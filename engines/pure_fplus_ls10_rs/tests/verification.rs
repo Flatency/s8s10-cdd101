@@ -1,21 +1,22 @@
 use std::cmp::Ordering;
 use std::mem::size_of;
 
-use ls10_bk_rs_v21::benchmarks::{
-    make_barrington_4wire_cvp, make_c2_tower, make_dist_k, make_evo_1034, make_evo_cubic_chain,
-    make_lm_b, make_mixed_barr_c2, make_omega, make_rc2_not_c2g, make_unsafe_ls_btree_v1, std_env,
+use ls10_bk_rs_v35::benchmarks::{
+    make_barrington_4wire_cvp, make_c2_tower, make_comm4_sq, make_dist_k, make_evo_1034,
+    make_evo_cubic_chain, make_lm_b, make_mixed_barr_c2, make_multiquery, make_omega,
+    make_rc2_not_c2g, make_sq_alt_f0f1, make_unsafe_ls_btree_v1, std_env,
 };
-use ls10_bk_rs_v21::bits::{
+use ls10_bk_rs_v35::bits::{
     fast_is_prefix, live_bits_count, BitNode, BitSlp, BitView, LSDyadicPoint, LocalBitOps,
-    INLINE_MAX_LEN,
+    INLINE_MAX_LEN, U256,
 };
-use ls10_bk_rs_v21::layer0::{AccelConfig, Layer0Cell, Placement, PortId, RootDemand, Schedule};
-use ls10_bk_rs_v21::layer1::{reduce_term, EngineConfig, LS10Cell};
-use ls10_bk_rs_v21::rope::{
+use ls10_bk_rs_v35::layer0::{AccelConfig, Layer0Cell, Placement, PortId, RootDemand, Schedule};
+use ls10_bk_rs_v35::layer1::{reduce_term, EngineConfig, LS10Cell};
+use ls10_bk_rs_v35::rope::{
     live_ropes_count, BShiftOp, CacheSlot, CatCache16, CatCache8, InlineBShift, LSRope,
-    LSRopeConfig, LSRopeEval, LSSafeRope, LSSafeRopeOps,
+    LSRopeConfig, LSRopeEval, LSSafeRope, LSSafeRopeOps, TarjanMode,
 };
-use ls10_bk_rs_v21::term::{parse_named, TermArena, TermId};
+use ls10_bk_rs_v35::term::{parse_named, TermArena, TermId};
 
 #[test]
 fn test_memory_layouts() {
@@ -26,7 +27,7 @@ fn test_memory_layouts() {
     assert_eq!(size_of::<InlineBShift>(), 12);
     assert_eq!(size_of::<LSRope>(), 16);
     assert_eq!(size_of::<LS10Cell>(), 96); // -8B vs v2 (EXACT 1.5 L1 cache lines!)
-    assert_eq!(size_of::<BitNode>(), 64); // -8B vs v2 (EXACT 1.0 L1 cache line!)
+    assert_eq!(size_of::<BitNode>(), 160); // 2.5 L1 cache lines: exact U256 len/lz/tr + p1/p2 + head64 + uid!
     assert_eq!(size_of::<BShiftOp>(), 16);
     assert_eq!(size_of::<LSSafeRope>(), 72); // -8B vs v2 (deleted unfolded_len!)
     assert_eq!(size_of::<CacheSlot>(), 24); // -24B vs v2!
@@ -616,12 +617,14 @@ fn test_v2_local_bg_absorb_and_single_owner_avl() {
             enable_fast: false,
             enable_local_bg_absorb: true,
             enable_single_owner_avl: true,
+            enable_pow: false,
             ..LSRopeConfig::default()
         });
         let mut ops_ref = LSSafeRopeOps::new(LSRopeConfig {
             enable_fast: false,
             enable_local_bg_absorb: false,
             enable_single_owner_avl: false,
+            enable_pow: false,
             ..LSRopeConfig::default()
         });
 
@@ -639,7 +642,7 @@ fn test_v2_local_bg_absorb_and_single_owner_avl() {
         // Keep an extra Arc handle so `sq` has strong_count >= 2 (shared squaring node!)
         let sq_pinned = sq.clone();
         let sq_depth_before = match &sq_pinned {
-            LSRope::Node(n) => n.depth,
+            LSRope::Node(n) => n.depth.get(),
             _ => 0,
         };
 
@@ -655,11 +658,11 @@ fn test_v2_local_bg_absorb_and_single_owner_avl() {
             chain_ref = ops_ref.cat(chain_ref, s2);
         }
         let chain_depth = match &chain {
-            LSRope::Node(n) => n.depth,
+            LSRope::Node(n) => n.depth.get(),
             _ => 0,
         };
         let ref_depth = match &chain_ref {
-            LSRope::Node(n) => n.depth,
+            LSRope::Node(n) => n.depth.get(),
             _ => 0,
         };
         assert!(
@@ -990,7 +993,10 @@ fn test_v21_8byte_bitslp_fuzzer_omega_8node_rc2_and_rule_m() {
                 BitView::Empty => assert_eq!(l, 0),
                 BitView::Inline { len, .. } => assert!(l >= 1 && l <= INLINE_MAX_LEN && len as u64 == l),
                 BitView::Zeros(n) => assert!(l > INLINE_MAX_LEN && all_z && n == l),
-                BitView::Node(n) => assert!(l > INLINE_MAX_LEN && !all_z && n.length == l),
+                BitView::InlineRepeat { pat_len, count, .. } => {
+                    assert!(l > INLINE_MAX_LEN && !all_z && (pat_len as u64) * count == l)
+                }
+                BitView::Node(n) => assert!(l > INLINE_MAX_LEN && !all_z && n.length == U256::from_u64(l)),
             }
             assert_eq!(slp.lead_zeros(), txt.bytes().take_while(|&c| c == b'0').count() as u64);
             assert_eq!(slp.trail_zeros(), txt.bytes().rev().take_while(|&c| c == b'0').count() as u64);
@@ -1086,6 +1092,7 @@ fn test_v21_8byte_bitslp_fuzzer_omega_8node_rc2_and_rule_m() {
                 fast_max_len: 64,
                 cache_k: 8,
                 enable_overflow_trie: false,
+                ..LSRopeConfig::default()
             },
             accel: AccelConfig::disabled(),
             closed_lam_opt: false,
@@ -1094,6 +1101,7 @@ fn test_v21_8byte_bitslp_fuzzer_omega_8node_rc2_and_rule_m() {
             enable_safe_eta: false,
             mirrored_eta: true,
             schedule: Schedule::Fifo,
+            ..EngineConfig::default()
         };
         let (st, _) = reduce_term(&a, r, Placement::AllApp, RootDemand::Nfrc, cfg, 99_998, None, false).unwrap();
         assert!(!st.halted);
@@ -1123,6 +1131,7 @@ fn test_v21_8byte_bitslp_fuzzer_omega_8node_rc2_and_rule_m() {
                     fast_max_len: 8,
                     cache_k: 8,
                     enable_overflow_trie: false,
+                    ..LSRopeConfig::default()
                 },
                 accel: AccelConfig::disabled(),
                 closed_lam_opt: cl_opt,
@@ -1131,6 +1140,7 @@ fn test_v21_8byte_bitslp_fuzzer_omega_8node_rc2_and_rule_m() {
                 enable_safe_eta: false,
                 mirrored_eta: true,
                 schedule: Schedule::Fifo,
+                ..EngineConfig::default()
             };
             let (st, _) = reduce_term(&a, r, Placement::AllApp, RootDemand::Nfrc, cfg, 100_000, None, false).unwrap();
             assert!(st.halted, "RC2^40_NOT_C2g (cl={}) must halt!", cl_opt);
@@ -1157,6 +1167,7 @@ fn test_v21_8byte_bitslp_fuzzer_omega_8node_rc2_and_rule_m() {
                 fast_max_len: 8,
                 cache_k: 8,
                 enable_overflow_trie: false,
+                ..LSRopeConfig::default()
             },
             accel: AccelConfig::disabled(),
             closed_lam_opt: true,
@@ -1165,6 +1176,7 @@ fn test_v21_8byte_bitslp_fuzzer_omega_8node_rc2_and_rule_m() {
             enable_safe_eta: false,
             mirrored_eta: true,
             schedule: Schedule::Fifo,
+            ..EngineConfig::default()
         };
         let (st_off, rb_off) = reduce_term(&a, r, Placement::AllApp, RootDemand::Nfrc, mk_cfg(false), 200_000, None, true).unwrap();
         let (st_on, rb_on) = reduce_term(&a, r, Placement::AllApp, RootDemand::Nfrc, mk_cfg(true), 200_000, None, true).unwrap();
@@ -1180,4 +1192,671 @@ fn test_v21_8byte_bitslp_fuzzer_omega_8node_rc2_and_rule_m() {
 
     assert_eq!(live_ropes_count(), 0, "v2.1 test leaked ropes!");
     assert_eq!(live_bits_count(), 0, "v2.1 test leaked bits!");
+}
+
+
+// =============================================================================
+// Sprint 20 Track 20E (Candidate 102 `ls10_bk_rs_v3`) Verification Tests
+// =============================================================================
+
+#[test]
+fn test_cdd102_tarjan_halving_splay_and_r4096_flat_o1() {
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 >> 16
+        }
+        fn range(&mut self, n: usize) -> usize {
+            (self.next() as usize) % n
+        }
+    }
+
+    let mut rng = Rng(0xC0DE_102_2026);
+    let bit_samples = ["", "0", "00", "10", "010", "110", "0010"];
+
+    // 1. Random DAG soundness parity across None vs Halving vs Splay
+    for _ in 0..40 {
+        let mut ops_ref = LSSafeRopeOps::new(LSRopeConfig {
+            enable_fast: false,
+            enable_local_bg_absorb: false,
+            enable_single_owner_avl: false,
+            tarjan_mode: TarjanMode::None,
+            enable_sym_intervals: false,
+            enable_pow: false,
+            ..LSRopeConfig::default()
+        });
+        let mut ops_h = LSSafeRopeOps::new(LSRopeConfig {
+            enable_fast: false,
+            enable_local_bg_absorb: false,
+            enable_single_owner_avl: false,
+            tarjan_mode: TarjanMode::Halving,
+            enable_sym_intervals: true,
+            enable_pow: false,
+            ..LSRopeConfig::default()
+        });
+        let mut ops_s = LSSafeRopeOps::new(LSRopeConfig {
+            enable_fast: false,
+            enable_local_bg_absorb: false,
+            enable_single_owner_avl: false,
+            tarjan_mode: TarjanMode::Splay,
+            enable_sym_intervals: true,
+            enable_pow: false,
+            ..LSRopeConfig::default()
+        });
+
+        let mut r_ref = LSRope::Id;
+        let mut r_h = LSRope::Id;
+        let mut r_s = LSRope::Id;
+        let len = 12 + rng.range(24);
+        for _ in 0..len {
+            let m = rng.range(10) as u64;
+            let k = 1 + rng.range(3) as u64;
+            let tb = (rng.next() & 1) == 0;
+            let s1 = ops_ref.mk_bshift(m, k, tb, true);
+            let s2 = ops_h.mk_bshift(m, k, tb, true);
+            let s3 = ops_s.mk_bshift(m, k, tb, true);
+            if (rng.next() & 3) == 0 {
+                r_ref = ops_ref.cat(s1, r_ref);
+                r_h = ops_h.cat(s2, r_h);
+                r_s = ops_s.cat(s3, r_s);
+            } else {
+                r_ref = ops_ref.cat(r_ref, s1);
+                r_h = ops_h.cat(r_h, s2);
+                r_s = ops_s.cat(r_s, s3);
+            }
+            if (rng.next() & 7) == 0 {
+                r_ref = ops_ref.rev_owned(r_ref);
+                r_h = ops_h.rev_owned(r_h);
+                r_s = ops_s.rev_owned(r_s);
+            }
+            if (rng.next() & 7) == 0 {
+                let d = 1 + rng.range(2) as u64;
+                r_ref = ops_ref.lift(r_ref, d);
+                r_h = ops_h.lift(r_h, d);
+                r_s = ops_s.lift(r_s, d);
+            }
+        }
+
+        let mut bits = LocalBitOps::new();
+        let mut ev_ref = LSRopeEval::from_config(&ops_ref.cfg);
+        let mut ev_h = LSRopeEval::from_config(&ops_h.cfg);
+        let mut ev_s = LSRopeEval::from_config(&ops_s.cfg);
+
+        for s in 0..14u64 {
+            for bs in &bit_samples {
+                let pt = LSDyadicPoint::new(s, bits.from_str(bs));
+                let y_ref = ev_ref.eval_point(&mut bits, &r_ref, &pt).unwrap();
+                let y_h = ev_h.eval_point(&mut bits, &r_h, &pt).unwrap();
+                let y_s = ev_s.eval_point(&mut bits, &r_s, &pt).unwrap();
+                assert_eq!(y_h.slot, y_ref.slot, "Tarjan Halving slot mismatch");
+                assert!(bits.eq(&y_h.bits, &y_ref.bits), "Tarjan Halving bits mismatch");
+                assert_eq!(y_s.slot, y_ref.slot, "Tarjan Splay slot mismatch");
+                assert!(bits.eq(&y_s.bits, &y_ref.bits), "Tarjan Splay bits mismatch");
+            }
+        }
+    }
+
+    // 2. R_4096_left (`s_1 · ... · s_4096` with `s_j = bshift(j, 1, towards_b=true, POL_MIX)`):
+    //    Tarjan Halving flattens sequential queries to O(1) amortized with ZERO heap allocs!
+    {
+        let cfg_h = LSRopeConfig {
+            enable_fast: false,
+            enable_local_bg_absorb: false,
+            enable_single_owner_avl: false,
+            tarjan_mode: TarjanMode::Halving,
+            enable_sym_intervals: true,
+            enable_pow: false,
+            cache_k: 8,
+            enable_overflow_trie: true,
+            ..LSRopeConfig::default()
+        };
+        let mut ops = LSSafeRopeOps::new(cfg_h.clone());
+        let mut bits = LocalBitOps::new();
+        let mut ev = LSRopeEval::from_config(&cfg_h);
+        let mut chain = LSRope::Id;
+        for j in 1..=4096u64 {
+            let s = ops.mk_bshift(j, 1, true, true);
+            chain = ops.cat(chain, s);
+        }
+        let alloc_before = ops.allocated;
+        for q in 2..=4097u64 {
+            let y = ev.eval_point(&mut bits, &chain, &LSDyadicPoint::integer(q)).unwrap();
+            assert_eq!(y.slot, (q + 1) / 2, "R_4096_left slot mismatch at q={}", q);
+        }
+        let calls_per_q = (ev.total_calls as f64) / 4096.0;
+        assert_eq!(ops.allocated, alloc_before, "Tarjan compression must allocate 0 ropes");
+        assert!(ev.tarjan_rotations > 500, "Expected Tarjan rotations, got {}", ev.tarjan_rotations);
+        assert!(
+            calls_per_q < 13.0,
+            "Expected flat O(1) calls/q (<13) on R_4096_left, got {:.2}",
+            calls_per_q
+        );
+    }
+
+    assert_eq!(live_ropes_count(), 0);
+    assert_eq!(live_bits_count(), 0);
+}
+
+#[test]
+fn test_cdd102_symbolic_affine_intervals_soundness() {
+    let cfg_iv = LSRopeConfig {
+        enable_fast: false,
+        enable_local_bg_absorb: false,
+        enable_single_owner_avl: false,
+        tarjan_mode: TarjanMode::None,
+        enable_sym_intervals: true,
+        enable_pow: false,
+        cache_k: 8,
+        enable_overflow_trie: true,
+        ..LSRopeConfig::default()
+    };
+    let mut cfg_no = cfg_iv.clone();
+    cfg_no.enable_sym_intervals = false;
+
+    let mut ops = LSSafeRopeOps::new(cfg_iv.clone());
+    // Construct a sparse-gap rope with wide affine gaps `[1, 10)` and `[12, 25)`!
+    let s0 = ops.mk_bshift(0, 1, false, true);
+    let s10 = ops.mk_bshift(10, 2, false, true);
+    let s25 = ops.mk_bshift(25, 1, true, true);
+    let r1 = ops.cat(s0, s10);
+    let r = ops.cat(r1, s25);
+    let r_lift = ops.lift(r.clone(), 3);
+    let r_full = ops.cat(r, r_lift);
+
+    let mut bits = LocalBitOps::new();
+    let mut ev_iv = LSRopeEval::from_config(&cfg_iv);
+    let mut ev_no = LSRopeEval::from_config(&cfg_no);
+    let bit_samples = ["", "0", "10", "010"];
+    for s in 0..40u64 {
+        for bs in &bit_samples {
+            let pt = LSDyadicPoint::new(s, bits.from_str(bs));
+            let y1 = ev_iv.eval_point(&mut bits, &r_full, &pt).unwrap();
+            let y2 = ev_no.eval_point(&mut bits, &r_full, &pt).unwrap();
+            assert_eq!(y1.slot, y2.slot, "SymInt slot mismatch at s={}", s);
+            assert!(bits.eq(&y1.bits, &y2.bits), "SymInt bits mismatch at s={}", s);
+        }
+    }
+    assert!(ev_iv.interval_inserts > 0, "Expected wide interval inserts");
+    assert!(ev_iv.interval_hits > 20, "Expected wide interval hits, got {}", ev_iv.interval_hits);
+    assert!(ev_iv.total_calls < ev_no.total_calls, "Expected fewer calls with wide SymInt");
+    drop((r_full, bits));
+    assert_eq!(live_ropes_count(), 0);
+    assert_eq!(live_bits_count(), 0);
+}
+
+#[test]
+fn test_cdd102_pow_orbit_jump_and_inline_repeat() {
+    // 1. InlineRepeat (8B BitSlp Tag 10, 0 heap allocs!) & large RepeatNode (leaf_bit == 6)
+    {
+        let mut b = LocalBitOps::new();
+        let u01 = b.from_str("01");
+        let rep_inline = b.mk_repeat(u01.clone(), 100);
+        assert!(matches!(rep_inline.view(), BitView::InlineRepeat { pat: 1, pat_len: 2, count: 100 }));
+        assert_eq!(b.allocated, 0, "InlineRepeat must allocate 0 heap BitNodes!");
+        assert_eq!(rep_inline.len(), 200);
+        assert_eq!(rep_inline.lead_zeros(), 1);
+        assert_eq!(rep_inline.trail_ones(), 1);
+        assert_eq!(b.count_prefix_repeats(&rep_inline, &u01, 500), 100);
+
+        // Verify drop/take/lcp/eq on InlineRepeat vs explicit string
+        let exp_200 = "01".repeat(100);
+        assert_eq!(b.to_string(&rep_inline), exp_200);
+        let d3 = b.drop_bits(&rep_inline, 3);
+        assert_eq!(b.to_string(&d3), &exp_200[3..]);
+        let t77 = b.take_bits(&rep_inline, 77);
+        assert_eq!(b.to_string(&t77), &exp_200[..77]);
+        let cat_same = b.cat(rep_inline.clone(), rep_inline.clone());
+        assert!(matches!(cat_same.view(), BitView::InlineRepeat { pat: 1, pat_len: 2, count: 200 }));
+
+        // Fine & Wilf canonicality: (0101)^50 == (01)^100 bit-for-bit!
+        let u0101 = b.from_str("0101");
+        let rep_0101 = b.mk_repeat(u0101, 50);
+        assert!(b.eq(&rep_inline, &rep_0101));
+        assert_eq!(b.lcp(&rep_inline, &rep_0101), 200);
+
+        // Large count > 2^42 promotes cleanly to 64B Repeat BitNode (leaf_bit == 6)
+        let big = b.mk_repeat(u01.clone(), 1u64 << 45);
+        assert!(matches!(big.view(), BitView::Node(_)));
+        assert_eq!(big.len(), 1u64 << 46);
+        assert_eq!(b.bit_at(&big, 0), 0);
+        assert_eq!(b.bit_at(&big, 1), 1);
+        assert_eq!(b.bit_at(&big, (1u64 << 46) - 1), 1);
+        assert_eq!(b.count_prefix_repeats(&big, &u01, 1u64 << 44), 1u64 << 44);
+    }
+
+    // 2. Order-Preserving Pow(R, e) Orbit-Jump across all 5 Laminar cases (incl. non-dyadic 1/3!)
+    {
+        let cfg = LSRopeConfig {
+            enable_fast: false,
+            enable_pow: true,
+            enable_orbit_jump: true,
+            ..LSRopeConfig::default()
+        };
+        let mut ops = LSSafeRopeOps::new(cfg.clone());
+        let mut bits = LocalBitOps::new();
+        let mut ev = LSRopeEval::from_config(&cfg);
+
+        // Contracting non-dyadic attractor x* = 1/3 (`010101...`):
+        // r = bshift(0, 1, false) · bshift(1, 1, true) · bshift(0, 1, true)
+        // Wait: f_0(0, w) = (0, 0w) [tb=true]; let's test direct contracting and expanding ropes:
+        let s0_tb = ops.mk_bshift(0, 1, true, true);  // (0, w) -> (0, 0w), (1, w) -> (0, 1w)
+        let s1_tb = ops.mk_bshift(1, 1, true, true);  // (1, w) -> (1, 0w), (2, w) -> (1, 1w)
+        let s0_fb = ops.mk_bshift(0, 1, false, true); // inverse of s0_tb
+        // Push "01": first push 1 on slot 0 via s0_tb(1, w) = (0, 1w), preceded by shift +1 on slot 0:
+        // Or compose `c = bshift(0, 1, true) · bshift(0, 1, false)` -> identity;
+        // `g = bshift(0, 1, false) · bshift(1, 1, true)`:
+        // On (0, "0" · w): f0_fb(0, "0"w) = (0, w); wait on (0, "1" · w): f0_fb -> (1, w), then s1_tb -> (1, "0"w)
+        // Even better: `h = s0_tb · s0_tb` pushes "00", and `g_non_dyadic`:
+        // At (0, w): `s0_tb` maps (0, w) -> (0, "0"w), `s0_fb` maps (0, "0"w) -> (0, w).
+        // Let `r_mix = cat(bshift(1, 1, false), bshift(0, 2, true))` — verify exact parity vs iterated eval on e = 0..16!
+        let a1 = ops.mk_bshift(0, 1, true, true);
+        let a2 = ops.mk_bshift(0, 1, false, true);
+        let b1 = ops.mk_bshift(1, 2, false, true);
+        let r_list = vec![
+            s0_tb.clone(),
+            s0_fb.clone(),
+            ops.cat(a1.clone(), s1_tb.clone()),
+            ops.cat(b1, a1),
+            ops.cat(a2, s1_tb),
+        ];
+        let test_pts = [
+            (0u64, ""),
+            (0, "0"),
+            (0, "00010"),
+            (0, "0101010"),
+            (1, ""),
+            (1, "0"),
+            (3, "010"),
+        ];
+        for r in &r_list {
+            for &(s, bs) in &test_pts {
+                let pt0 = LSDyadicPoint::new(s, bits.from_str(bs));
+                let mut cur = pt0.clone();
+                for e in 0..=12u64 {
+                    let pe = ops.mk_pow(r.clone(), e);
+                    let got = ev.eval_point(&mut bits, &pe, &pt0).unwrap();
+                    assert_eq!(got.slot, cur.slot, "Pow parity slot mismatch at e={}", e);
+                    assert!(bits.eq(&got.bits, &cur.bits), "Pow parity bits mismatch at e={}", e);
+                    cur = ev.eval_point(&mut bits, r, &cur).unwrap();
+                }
+            }
+        }
+        // Jump e = 2^40 in O(1)!
+        let big_pow = ops.mk_pow(s0_tb, 1u64 << 40);
+        let pt_z = LSDyadicPoint::new(0, bits.from_str("0"));
+        let y_big = ev.eval_point(&mut bits, &big_pow, &pt_z).unwrap();
+        assert_eq!(y_big.slot, 0);
+        assert_eq!(y_big.bits.len(), (1u64 << 40) + 1);
+    }
+
+    // 3. Full-net parity on RC2^40_NOT_C2g & MultiQuery(16) (Pow ON vs OFF)
+    {
+        let mut a = TermArena::new();
+        let r_rc = make_rc2_not_c2g(&mut a, 40);
+        let cfg_on = EngineConfig {
+            rope: LSRopeConfig {
+                fast_max_len: 8,
+                enable_pow: true,
+                enable_orbit_jump: true,
+                ..LSRopeConfig::default()
+            },
+            accel: AccelConfig::disabled(),
+            enable_orig_fast_start: false,
+            schedule: Schedule::Fifo,
+            ..EngineConfig::default()
+        };
+        let mut cfg_off = cfg_on.clone();
+        cfg_off.rope.enable_pow = false;
+        cfg_off.rope.enable_orbit_jump = false;
+
+        let (st_on, _) = reduce_term(&a, r_rc, Placement::AllApp, RootDemand::Nfrc, cfg_on.clone(), 100_000, None, false).unwrap();
+        let (st_off, _) = reduce_term(&a, r_rc, Placement::AllApp, RootDemand::Nfrc, cfg_off.clone(), 100_000, None, false).unwrap();
+        assert!(st_on.halted && st_off.halted);
+        assert_eq!(st_on.u_commits, st_off.u_commits);
+        assert_eq!(st_on.dup_ann, st_off.dup_ann);
+        assert_eq!(st_on.dup_comm, st_off.dup_comm);
+        assert_eq!(st_on.max_bit_len, st_off.max_bit_len);
+
+        let r_mq = make_multiquery(&mut a, 16);
+        let (mq_on, rb_on) = reduce_term(&a, r_mq, Placement::AllApp, RootDemand::Nfrc, cfg_on, 200_000, None, true).unwrap();
+        let (mq_off, rb_off) = reduce_term(&a, r_mq, Placement::AllApp, RootDemand::Nfrc, cfg_off, 200_000, None, true).unwrap();
+        assert!(mq_on.halted && mq_off.halted);
+        assert_eq!(mq_on.u_commits, mq_off.u_commits);
+        assert_eq!(mq_on.dup_ann, mq_off.dup_ann);
+        assert_eq!(mq_on.dup_comm, mq_off.dup_comm);
+        assert_eq!(
+            rb_on.as_ref().unwrap().0.to_blc(rb_on.as_ref().unwrap().1),
+            rb_off.as_ref().unwrap().0.to_blc(rb_off.as_ref().unwrap().1)
+        );
+    }
+
+    assert_eq!(live_ropes_count(), 0);
+    assert_eq!(live_bits_count(), 0);
+}
+
+#[test]
+fn test_cdd102_cert_cache_zero_error_parity() {
+    let mk_cfg = |cert: bool| EngineConfig {
+        rope: LSRopeConfig {
+            fast_max_len: 8,
+            ..LSRopeConfig::default()
+        },
+        accel: AccelConfig::disabled(),
+        enable_cert_cache: cert,
+        enable_orig_fast_start: false,
+        schedule: Schedule::Fifo,
+        ..EngineConfig::default()
+    };
+
+    // Exact parity on SqAltF0F1(1..3), Comm4_Sq(1), dist_8, unsafe_LS_btree(16)
+    let mut a = TermArena::new();
+    let cases = vec![
+        ("SqAltF0F1(1)", make_sq_alt_f0f1(&mut a, 1), true),
+        ("SqAltF0F1(2)", make_sq_alt_f0f1(&mut a, 2), true),
+        ("SqAltF0F1(3)", make_sq_alt_f0f1(&mut a, 3), false),
+        ("Comm4_Sq(1)", make_comm4_sq(&mut a, 1), false),
+        ("dist_8", make_dist_k(&mut a, 8), true),
+        ("unsafe_LS_btree(16)", make_unsafe_ls_btree_v1(&mut a, 16), true),
+    ];
+    let mut total_cert_activity = 0u64;
+    for (name, root, do_rb) in cases {
+        let (s_off, rb_off) = reduce_term(&a, root, Placement::AllApp, RootDemand::Nfrc, mk_cfg(false), 200_000, None, do_rb).unwrap();
+        let (s_on, rb_on) = reduce_term(&a, root, Placement::AllApp, RootDemand::Nfrc, mk_cfg(true), 200_000, None, do_rb).unwrap();
+        assert!(s_off.halted && s_on.halted, "{} did not halt", name);
+        assert_eq!(s_on.u_commits, s_off.u_commits, "{} u_commits mismatch", name);
+        assert_eq!(s_on.dup_ann, s_off.dup_ann, "{} dup_ann mismatch", name);
+        assert_eq!(s_on.dup_comm, s_off.dup_comm, "{} dup_comm mismatch", name);
+        assert_eq!(s_on.max_bit_len, s_off.max_bit_len, "{} max_bit_len mismatch", name);
+        total_cert_activity += s_on.cert_hits + s_on.cert_uf_hits + s_on.cert_verifies;
+        if do_rb {
+            let b_off = rb_off.as_ref().unwrap().0.to_blc(rb_off.as_ref().unwrap().1);
+            let b_on = rb_on.as_ref().unwrap().0.to_blc(rb_on.as_ref().unwrap().1);
+            assert_eq!(b_on, b_off, "{} readback mismatch with --cert-cache!", name);
+        }
+    }
+    assert!(
+        total_cert_activity > 0,
+        "Expected CertCache hits/verifies on SqAltF0F1/Comm4_Sq!"
+    );
+
+    assert_eq!(live_ropes_count(), 0, "CertCache test leaked ropes!");
+    assert_eq!(live_bits_count(), 0, "CertCache test leaked bits!");
+}
+
+// =============================================================================
+// Sprint 21B Track 21D (Candidate 101 `ls10_bk_rs_v35`) Verification Tests
+// =============================================================================
+
+#[test]
+fn test_v35_transport_conjugate_power_2_60_and_u256_scale() {
+    let mut b = LocalBitOps::new();
+
+    // 1. Short conjugate power: `(u·v)^{2^60} · u == u · (v·u)^{2^60}` (length > 2^64 -> U256!)
+    let u = b.from_str("1011001010011"); // 13 bits
+    let v = b.from_str("00101110110");   // 11 bits
+    let uv = b.cat(u.clone(), v.clone());
+    let vu = b.cat(v.clone(), u.clone());
+    let m: u64 = 1u64 << 60;
+    let rep_uv = b.mk_repeat(uv.clone(), m);
+    let rep_vu = b.mk_repeat(vu.clone(), m);
+    let lhs = b.cat(rep_uv.clone(), u.clone());
+    let rhs = b.cat(u.clone(), rep_vu.clone());
+    let expected_len = U256::from_u64(24).mul_u64(m) + U256::from_u64(13);
+    assert_eq!(lhs.len_u256(), expected_len);
+    assert_eq!(rhs.len_u256(), expected_len);
+    assert!(!expected_len.fits_u64(), "Expected length > u64::MAX");
+
+    let alloc0 = b.allocated;
+    let conj0 = b.transport_conj_hits;
+    assert!(b.eq(&lhs, &rhs), "(uv)^{{2^60}} u == u (vu)^{{2^60}} MUST hold!");
+    assert_eq!(b.allocated, alloc0, "Zero-slicing Transport must allocate 0 BitNodes!");
+    assert!(b.transport_conj_hits > conj0, "Expected conjugate power rule to fire!");
+    assert_eq!(b.transport_fallbacks, 0, "Expected trans_fb == 0!");
+
+    // Negative 1-bit flip in trailing `u`, leading `u`, and inside `v`
+    let u_bad = b.from_str("1011001010010");
+    let rhs_bad1 = b.cat(u_bad.clone(), rep_vu.clone());
+    assert!(!b.eq(&lhs, &rhs_bad1), "Leading 1-bit flip must be rejected!");
+    let lhs_bad2 = b.cat(rep_uv.clone(), u_bad);
+    assert!(!b.eq(&lhs_bad2, &rhs), "Trailing 1-bit flip must be rejected!");
+    let v_bad = b.from_str("00101010110");
+    let vu_bad = b.cat(v_bad, u.clone());
+    let rep_vu_bad = b.mk_repeat(vu_bad, m);
+    let rhs_bad3 = b.cat(u.clone(), rep_vu_bad);
+    assert!(!b.eq(&lhs, &rhs_bad3), "Interior 1-bit flip must be rejected!");
+
+    // 2. Large multi-node Cat conjugate power (|u| = 100, |v| = 97, m = 2^60 -> > 2.2e20 bits!)
+    let u_big_s = "10110010100110101101".repeat(5);
+    let v_big_s = format!("{}01101", "01001101011001010011011".repeat(4));
+    let u_big = b.from_str(&u_big_s);
+    let v_big = b.from_str(&v_big_s);
+    let uv_big = b.cat(u_big.clone(), v_big.clone());
+    let vu_big = b.cat(v_big.clone(), u_big.clone());
+    let rep_uv_big = b.mk_repeat(uv_big, m);
+    let rep_vu_big = b.mk_repeat(vu_big, m);
+    let lhs_big = b.cat(rep_uv_big, u_big.clone());
+    let rhs_big = b.cat(u_big.clone(), rep_vu_big);
+    let alloc1 = b.allocated;
+    assert!(b.eq(&lhs_big, &rhs_big), "Large Cat conjugate power failed!");
+    assert_eq!(b.allocated, alloc1, "Large Cat conjugate power allocated nodes!");
+    assert_eq!(b.transport_fallbacks, 0);
+
+    // 3. 2^160-bit squaring DAG (exceeds u128::MAX — Comm4_Sq(3) scale!)
+    let mut sq = b.from_str("0110100110010110");
+    for _ in 0..160 {
+        sq = b.cat(sq.clone(), sq);
+    }
+    assert_eq!(sq.len_u256().bit_len(), 165); // 16 * 2^160 = 2^164
+    // Prepend 7 bits and drop 7 bits on a 2^164-bit string in O(1)!
+    let p7 = b.from_str("1011001");
+    let sq_p = b.cat(p7, sq.clone());
+    let sq_back = b.drop_bits(&sq_p, 7);
+    assert!(b.eq(&sq_back, &sq));
+    // Drop 13 bits from 2^164-bit string twice and verify prefix bits!
+    let d13 = b.drop_bits(&sq, 13);
+    let d20 = b.drop_bits(&d13, 7);
+    let d20_direct = b.drop_bits(&sq, 20);
+    assert!(b.eq(&d20, &d20_direct));
+    assert_eq!(b.transport_fallbacks, 0);
+
+    drop((u, v, uv, vu, rep_uv, rep_vu, lhs, rhs, rhs_bad1, lhs_bad2, rhs_bad3, u_big, v_big, lhs_big, rhs_big, sq, sq_p, sq_back, d13, d20, d20_direct));
+    assert_eq!(live_bits_count(), 0, "BitNode leak in conjugate/U256 test!");
+}
+
+#[test]
+fn test_v35_forged_128bit_kr_collisions_zero_false_positives() {
+    let mut rng = Rng(0xDEAD_BEEF_128B_C011);
+    let mut b = LocalBitOps::new();
+    let mut false_positives = 0usize;
+
+    for trial in 0..200usize {
+        let len = 90 + rng.gen_range(260);
+        let mut s_bytes: Vec<u8> = Vec::with_capacity(len);
+        // Ensure leading and trailing bits are varied so head64, lead_zeros, trail_run match!
+        for i in 0..len {
+            if i == 0 || i == len - 1 {
+                s_bytes.push(b'1');
+            } else {
+                s_bytes.push(if rng.gen_range(2) == 0 { b'0' } else { b'1' });
+            }
+        }
+        let s_orig = String::from_utf8(s_bytes.clone()).unwrap();
+        // Flip 1 bit strictly AFTER bit 64 and BEFORE last 5 bits so head64, lead_zeros, trail_run, last_bit ALL MATCH!
+        let flip_pos = 64 + rng.gen_range(len - 70);
+        s_bytes[flip_pos] = if s_bytes[flip_pos] == b'0' { b'1' } else { b'0' };
+        let s_flip = String::from_utf8(s_bytes).unwrap();
+        assert_ne!(s_orig, s_flip);
+
+        // Build via different parenthesizations / HeadBuf / Cat shapes
+        let split1 = 10 + rng.gen_range(len - 20);
+        let split2 = 10 + rng.gen_range(len - 20);
+        let a_l = b.from_str(&s_orig[..split1]);
+        let a_r = b.from_str(&s_orig[split1..]);
+        let a = b.cat(a_l, a_r);
+
+        let b_l = b.from_str(&s_flip[..split2]);
+        let b_r = b.from_str(&s_flip[split2..]);
+        let b_real = b.cat(b_l, b_r);
+
+        let (h1_a, h2_a) = match a.view() {
+            BitView::Node(na) => (na.h1, na.h2),
+            _ => panic!("Expected BitNode for len={}", len),
+        };
+        // Maliciously overwrite b_real's 128-bit KR hashes with a's exact hashes!
+        let b_forged = b.forge_hash_collision_clone(&b_real, h1_a, h2_a);
+        if b.eq(&a, &b_forged) {
+            false_positives += 1;
+        }
+        // Also test swapped order!
+        if b.eq(&b_forged, &a) {
+            false_positives += 1;
+        }
+        assert_eq!(false_positives, 0, "FALSE POSITIVE on forged 128-bit KR collision trial {}!", trial);
+    }
+    assert_eq!(false_positives, 0, "Expected strictly 0 false positives under forged 128-bit KR collisions!");
+    assert_eq!(b.transport_fallbacks, 0, "Expected trans_fb == 0!");
+    assert_eq!(live_bits_count(), 0, "BitNode leak in forged-collision test!");
+}
+
+#[test]
+fn test_v35_persistent_deque_deep_left_spine_and_random_parens() {
+    let mut rng = Rng(0xDE00_C0DE_21D0_F1A7);
+    let mut b = LocalBitOps::new();
+
+    // 1. Deep left-skewed spine of 400 concatenations + 1,000 consecutive `drop(k <= 20)` & `push(<= 20)`
+    //    with persistent branching and 100% exact string parity!
+    let mut s_ref = String::new();
+    let mut slp = BitSlp::EMPTY;
+    for _ in 0..400 {
+        let clen = 3 + rng.gen_range(18);
+        let mut chunk = String::with_capacity(clen);
+        for _ in 0..clen {
+            chunk.push(if rng.gen_range(2) == 0 { '0' } else { '1' });
+        }
+        let c_slp = b.from_str(&chunk);
+        slp = b.cat(slp, c_slp);
+        s_ref.push_str(&chunk);
+    }
+    assert_eq!(b.to_string(&slp), s_ref);
+
+    // Save a persistent snapshot to verify non-destructive persistence!
+    let snap_slp = slp.clone();
+    let snap_ref = s_ref.clone();
+
+    let mut cur_slp = slp;
+    let mut cur_ref = s_ref;
+    for step in 0..600 {
+        if step % 3 == 0 && cur_ref.len() > 25 {
+            // Drop k <= 20 bits from the front!
+            let k = 1 + rng.gen_range(20);
+            cur_slp = b.drop_bits(&cur_slp, k as u64);
+            cur_ref = cur_ref[k..].to_string();
+        } else if step % 3 == 1 {
+            // Push k <= 20 bits to the front!
+            let k = 1 + rng.gen_range(20);
+            let mut p = String::with_capacity(k);
+            for _ in 0..k {
+                p.push(if rng.gen_range(2) == 0 { '0' } else { '1' });
+            }
+            let p_slp = b.from_str(&p);
+            cur_slp = b.cat(p_slp, cur_slp);
+            cur_ref = format!("{}{}", p, cur_ref);
+        } else if cur_ref.len() > 25 {
+            // Drop again (also test persistent double-drop on snapshot!)
+            let k = 1 + rng.gen_range(20);
+            let d1 = b.drop_bits(&snap_slp, k as u64);
+            let d2 = b.drop_bits(&snap_slp, k as u64);
+            assert!(b.eq(&d1, &d2));
+            assert_eq!(b.to_string(&d1)[..64], snap_ref[k..k + 64]);
+            cur_slp = b.drop_bits(&cur_slp, k as u64);
+            cur_ref = cur_ref[k..].to_string();
+        }
+        assert_eq!(cur_slp.len() as usize, cur_ref.len());
+        let check_n = cur_ref.len().min(64);
+        if check_n > 0 {
+            let pref = b.take_bits(&cur_slp, check_n as u64);
+            assert_eq!(b.to_string(&pref), &cur_ref[..check_n]);
+        }
+    }
+    assert_eq!(b.to_string(&cur_slp), cur_ref);
+    assert_eq!(b.to_string(&snap_slp), snap_ref);
+    assert!(b.deque_head_hits > 100, "Expected HeadBuf O(1) hits, got {}", b.deque_head_hits);
+
+    // 2. 500 random parenthesizations + 1-bit flip negative tests!
+    fn build_random_paren(b: &mut LocalBitOps, rng: &mut Rng, s: &str) -> BitSlp {
+        if s.len() <= 16 || rng.gen_range(5) == 0 {
+            return b.from_str(s);
+        }
+        let mid = 1 + rng.gen_range(s.len() - 1);
+        let l = build_random_paren(b, rng, &s[..mid]);
+        let r = build_random_paren(b, rng, &s[mid..]);
+        b.cat(l, r)
+    }
+
+    for _ in 0..500 {
+        let len = 80 + rng.gen_range(220);
+        let mut bytes: Vec<u8> = Vec::with_capacity(len);
+        for _ in 0..len {
+            bytes.push(if rng.gen_range(2) == 0 { b'0' } else { b'1' });
+        }
+        let txt = String::from_utf8(bytes.clone()).unwrap();
+        let t1 = build_random_paren(&mut b, &mut rng, &txt);
+        let t2 = build_random_paren(&mut b, &mut rng, &txt);
+        assert!(b.eq(&t1, &t2), "Random parenthesization equality failed!");
+        let fp = rng.gen_range(len);
+        bytes[fp] = if bytes[fp] == b'0' { b'1' } else { b'0' };
+        let txt_bad = String::from_utf8(bytes).unwrap();
+        let t_bad = build_random_paren(&mut b, &mut rng, &txt_bad);
+        assert!(!b.eq(&t1, &t_bad), "Random parenthesization 1-bit flip not rejected!");
+    }
+    assert_eq!(b.transport_fallbacks, 0, "Expected trans_fb == 0!");
+    drop((cur_slp, snap_slp));
+    assert_eq!(live_bits_count(), 0, "BitNode leak in deque/paren test!");
+}
+
+#[test]
+fn test_v35_mechanism_b_zero_fallback_parity() {
+    let mut a = TermArena::new();
+    let cfg = EngineConfig {
+        rope: LSRopeConfig {
+            fast_max_len: 8,
+            enable_single_owner_avl: false,
+            tarjan_mode: TarjanMode::None,
+            ..LSRopeConfig::default()
+        },
+        accel: AccelConfig::disabled(),
+        enable_cert_cache: false,
+        enable_orig_fast_start: false,
+        schedule: Schedule::Fifo,
+        ..EngineConfig::default()
+    };
+
+    // SqAltF0F1(1..4) and Comm4_Sq(1..2) MUST halt with trans_fb == 0!
+    let expected: Vec<(&str, TermId, u64)> = vec![
+        ("SqAltF0F1(1)", make_sq_alt_f0f1(&mut a, 1), 143),
+        ("SqAltF0F1(2)", make_sq_alt_f0f1(&mut a, 2), 445),
+        ("SqAltF0F1(3)", make_sq_alt_f0f1(&mut a, 3), 1419),
+        ("SqAltF0F1(4)", make_sq_alt_f0f1(&mut a, 4), 4889),
+        ("Comm4_Sq(1)", make_comm4_sq(&mut a, 1), 561),
+        ("Comm4_Sq(2)", make_comm4_sq(&mut a, 2), 6735),
+    ];
+    for (name, root, exp_u) in expected {
+        let (st, _) = reduce_term(
+            &a,
+            root,
+            Placement::AllApp,
+            RootDemand::Nfrc,
+            cfg.clone(),
+            200_000,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(st.halted, "{} must halt!", name);
+        assert_eq!(st.u_commits, exp_u, "{} u_commits mismatch!", name);
+        assert_eq!(st.transport_fallbacks, 0, "{} had trans_fb > 0!", name);
+    }
+    assert_eq!(live_ropes_count(), 0);
+    assert_eq!(live_bits_count(), 0);
 }

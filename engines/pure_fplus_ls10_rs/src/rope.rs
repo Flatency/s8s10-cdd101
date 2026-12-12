@@ -1,9 +1,20 @@
-//! Zero-global 5-kind Pure-$F^+$ Lambdascope `LSSafeRope` (`Id | BShift | Cat | Rev | Lift`, **72 bytes**)
-//! with Zero-Allocation `InlineBShift` (16-byte `LSRope`), ZERO croissants, ZERO Branch B,
-//! ZERO `all_safe`, total bijection `eval_bshift`, Pure Single-Owner AVL (`Arc::strong_count == 1`
-//! + strict-progress guard), cycle-free `Arc`/`Weak` `_rev_ref`, and Two-Tier Per-`Cat` SoA Local Cache
-//! (272B `CatCache8` / 528B `CatCache16` with 8B `BitSlp` + lazy `FxHash` Z-Node Patricia overflow trie).
+//! Candidate 102 Pure-$F^+$ Lambdascope `LSSafeRope` (`Id | BShift | Cat | Rev | Lift | Pow`, **72 bytes**)
+//! with:
+//! 1. **Tarjan `rc == 1` Path Compression (`Halving` / `Splay`)**: zero-allocation in-place rotations
+//!    on unshared `POL_MIX` `Cat` spines (with zero `Arc` refcount traffic and zero UB via `UnsafeCell`/`Cell`),
+//!    flattening sequential unbalanced chains (`R_4096`) to amortized O(1)/query!
+//! 2. **`Hash-First Wide-Only` Symbolic Affine-Interval Macro Cache (`hf_wide`)**: exact bottom-up
+//!    half-open `[lo_v, hi_v) -> s' + Δ` validity propagation across `id/bshift/rev/lift/cat/pow`,
+//!    keeping `CatCache8` at **272 bytes** (`CatCache16` at **528 bytes**) with `1.000x` zero overhead
+//!    on active-slot fast paths, plus optional online Z-Node `contractPol`!
+//! 3. **Order-Preserving `Pow(R, e)` Folding & Monotonic Orbit-Jump**: exact conjugate folding
+//!    `(A·B·A^{-1})^e -> A·Pow(B,e)·A^{-1}` + Laminar Dyadic 5-Case Orbit Jump (Fixed / Shift /
+//!    Contracting `Repeat(u, e)` / Expanding `count_prefix_repeats` / Binary Split) shattering
+//!    `RC2^40_NOT_C2g` & `MultiQuery(24)` in sub-millisecond native Rust!
+//! 4. **Honest Telemetry**: `resolved_records` (`|R(D, Q)|`), `words_read`, `tarjan_rotations`,
+//!    `interval_hits`, `pow_jumps_*`, and deterministic 0-leak `LIVE_ROPES`.
 
+use std::cell::{Cell, UnsafeCell};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::mem::ManuallyDrop;
@@ -12,7 +23,7 @@ use std::sync::atomic::{AtomicIsize, AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
-use crate::bits::{fast_is_prefix, BitSlp, LSDyadicPoint, LocalBitOps};
+use crate::bits::{fast_is_prefix, BitSlp, LSDyadicPoint, LocalBitOps, U256};
 
 /// Ultra-fast zero-dependency integer hasher for `u64` keys in per-object `ZOverflowTable`.
 #[derive(Default)]
@@ -43,6 +54,26 @@ impl Hasher for FxHasher {
 pub type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 pub const CACHE_EMPTY: u64 = u64::MAX;
+pub const KEY_WIDE_FWD: u64 = u64::MAX - 1;
+pub const KEY_WIDE_REV: u64 = u64::MAX - 2;
+pub const NEG_INF: i64 = i64::MIN / 4;
+pub const POS_INF: i64 = i64::MAX / 4;
+
+#[inline]
+fn shift_bound(b: i64, off: i64) -> i64 {
+    if b <= NEG_INF || b >= POS_INF {
+        b
+    } else {
+        b.saturating_add(off).clamp(NEG_INF + 1, POS_INF - 1)
+    }
+}
+
+#[inline]
+fn intersect_cat_intervals(lo1: i64, hi1: i64, d1: i64, lo2: i64, hi2: i64) -> (i64, i64) {
+    let lo2s = shift_bound(lo2, -d1);
+    let hi2s = shift_bound(hi2, -d1);
+    (lo1.max(lo2s), hi1.min(hi2s))
+}
 
 #[repr(u8)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -52,6 +83,7 @@ pub enum LSRopeKind {
     Cat = 2,
     Rev = 3,
     Lift = 4,
+    Pow = 5,
 }
 
 #[repr(u8)]
@@ -62,6 +94,14 @@ pub enum PolClass {
     R = 2,
     LR = 3,
     Mix = 4,
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum TarjanMode {
+    None = 0,
+    Halving = 1,
+    Splay = 2,
 }
 
 #[repr(C)]
@@ -150,7 +190,7 @@ impl InlineBShift {
 }
 
 /// Compact 16-byte `LSRope` value: `Id` (0 heap), `BShift(InlineBShift)` (0 heap!),
-/// or `Node(Arc<LSSafeRope>)` (for `Cat`, `Rev`, `Lift`, or >31-bit shifts).
+/// or `Node(Arc<LSSafeRope>)` (for `Cat`, `Rev`, `Lift`, `Pow`, or >31-bit shifts).
 #[derive(Clone)]
 pub enum LSRope {
     Id,
@@ -190,18 +230,19 @@ pub union LSRopePayload {
     pub cat: ManuallyDrop<(Arc<LSSafeRope>, Arc<LSSafeRope>)>,
     pub rev: ManuallyDrop<(Arc<LSSafeRope>, usize)>,
     pub lift: ManuallyDrop<(Arc<LSSafeRope>, u64)>,
+    pub pow: ManuallyDrop<(Arc<LSSafeRope>, u64)>,
 }
 
-/// One value slot in a `Cat` node's fixed-width K-slot SoA cache (**24 bytes** with 8B `BitSlp`!).
+/// Concrete `(s_out, pop, push)` cache entry (**24 bytes** with 8B `BitSlp`!).
 #[repr(C)]
 #[derive(Clone)]
-pub struct CacheSlot {
+pub struct ConcreteSlot {
     pub s_out: u64,
     pub pop: BitSlp,
     pub push: BitSlp,
 }
 
-impl CacheSlot {
+impl ConcreteSlot {
     pub const EMPTY: Self = Self {
         s_out: 0,
         pop: BitSlp::EMPTY,
@@ -209,23 +250,58 @@ impl CacheSlot {
     };
 }
 
-/// Check if `haystack` (with `haystack.len() >= needle.len()`) starts with `needle`.
+/// Symbolic wide affine-interval entry `[lo, hi) -> s' + delta` (`hi - lo >= 2`, `pop == push == ε`, **24 bytes**!).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct WideIv {
+    pub lo: i64,
+    pub hi: i64,
+    pub delta: i64,
+}
+
+/// One value slot in a `Cat` node's fixed-width K-slot SoA cache (**EXACTLY 24 bytes**!).
+/// Discriminated by `CatCache.wide_mask` bit `i`: `0` = `ConcreteSlot`, `1` = inline `WideIv` (ZERO heap allocs!).
+#[repr(C)]
+pub union CacheSlot {
+    pub concrete: ManuallyDrop<ConcreteSlot>,
+    pub wide: WideIv,
+}
+
+impl CacheSlot {
+    pub const EMPTY: Self = Self {
+        concrete: ManuallyDrop::new(ConcreteSlot::EMPTY),
+    };
+
+    #[inline]
+    pub const fn from_concrete(c: ConcreteSlot) -> Self {
+        Self {
+            concrete: ManuallyDrop::new(c),
+        }
+    }
+
+    #[inline]
+    pub const fn from_wide(w: WideIv) -> Self {
+        Self { wide: w }
+    }
+}
+
+/// Check if `haystack` (with `haystack.len_u256() >= needle.len_u256()`) starts with `needle`.
 #[inline]
 fn prefix_matches(bits: &mut LocalBitOps, haystack: &BitSlp, needle: &BitSlp) -> bool {
     if let Some(m) = fast_is_prefix(haystack, needle) {
         return m;
     }
-    let nl = needle.len();
-    let nlz = needle.lead_zeros();
-    let hlz = haystack.lead_zeros();
+    let nl = needle.len_u256();
+    let nlz = needle.lead_zeros_u256();
+    let hlz = haystack.lead_zeros_u256();
     if nlz == nl {
         hlz >= nl
     } else if hlz != nlz {
         false
-    } else if nl == nlz + 1 {
+    } else if nl == nlz + U256::ONE {
         true
     } else {
-        let pref = bits.take_bits(haystack, nl);
+        let pref = bits.take_bits_u256(haystack, nl);
         bits.eq(&pref, needle)
     }
 }
@@ -233,7 +309,7 @@ fn prefix_matches(bits: &mut LocalBitOps, haystack: &BitSlp, needle: &BitSlp) ->
 /// Pure-zeros leaf inside a `ZBranch`.
 #[derive(Clone)]
 pub struct ZeroOnlyLeaf {
-    pub zero_len: u64,
+    pub zero_len: U256,
     pub s_out: u64,
     pub push: BitSlp,
     pub full_pop: BitSlp,
@@ -250,7 +326,7 @@ pub enum ZTrieNode {
     Branch {
         edge: BitSlp,
         zleaf: Option<Box<ZeroOnlyLeaf>>,
-        zmap: FxMap<u64, ZTrieNode>,
+        zmap: FxMap<U256, ZTrieNode>,
     },
 }
 
@@ -270,7 +346,8 @@ impl ZTrieNode {
     }
 }
 
-/// Per-`Cat` lazy Z-Node overflow trie with exact Pure-$F^+$ `1^∞` complemented prefix matching.
+/// Per-`Cat` lazy Z-Node overflow trie with exact Pure-$F^+$ `1^∞` complemented prefix matching
+/// and optional Track 1 bottom-up online `contractPol` contraction.
 pub struct ZOverflowTable {
     pub roots: FxMap<u64, ZTrieNode>,
 }
@@ -288,27 +365,30 @@ impl ZOverflowTable {
         key: u64,
         stk: &BitSlp,
         ops: &mut u64,
+        words_read: &mut u64,
     ) -> Option<(u64, BitSlp, BitSlp, BitSlp)> {
         *ops += 1;
+        *words_read += 2;
         let mut node = self.roots.get(&key)?;
         let mut cur = stk.clone();
         loop {
             *ops += 1;
+            *words_read += 4;
             let e = node.edge();
-            let el = e.len();
-            if el > 0 {
-                let cl = cur.len();
+            let el = e.len_u256();
+            if !el.is_zero() {
+                let cl = cur.len_u256();
                 if cl >= el {
                     if !prefix_matches(bits, &cur, e) {
                         return None;
                     }
-                    cur = bits.drop_bits(&cur, el);
+                    cur = bits.drop_bits_u256(&cur, el);
                 } else {
                     // Complemented `cur · 1^∞` matching against longer edge `e`
-                    if e.trail_ones() < el - cl {
+                    if e.trail_ones_u256() < el - cl {
                         return None;
                     }
-                    if cl > 0 && !prefix_matches(bits, e, &cur) {
+                    if !cl.is_zero() && !prefix_matches(bits, e, &cur) {
                         return None;
                     }
                     cur = BitSlp::EMPTY;
@@ -322,22 +402,98 @@ impl ZOverflowTable {
                     ..
                 } => return Some((*s_out, push.clone(), full_pop.clone(), cur)),
                 ZTrieNode::Branch { zleaf, zmap, .. } => {
-                    let lz = cur.lead_zeros();
+                    let lz = cur.lead_zeros_u256();
                     if let Some(zl) = zleaf {
                         if lz >= zl.zero_len {
-                            let rem = bits.drop_bits(&cur, zl.zero_len);
+                            let rem = bits.drop_bits_u256(&cur, zl.zero_len);
                             return Some((zl.s_out, zl.push.clone(), zl.full_pop.clone(), rem));
                         }
                     }
-                    // In Pure-F+, even if `lz == cur.len()`, `cur · 1^∞` has a `1` at position `lz`!
                     node = zmap.get(&lz)?;
-                    cur = if lz == cur.len() {
+                    cur = if lz == cur.len_u256() {
                         BitSlp::EMPTY
                     } else {
-                        bits.drop_bits(&cur, lz + 1)
+                        bits.drop_bits_u256(&cur, lz + U256::ONE)
                     };
                 }
             }
+        }
+    }
+
+    /// Track 1 Lean-verified bottom-up `contractPol` on a Z-node:
+    /// Merge `zleaf = (k, s0, base·0, pop·0)` with `zmap[k-1] = Leaf(ε, s0, base·1, pop·1)`
+    /// into `zleaf = (k-1, s0, base, pop)`, collapsing to Leaf when `k == 0 && zmap.is_empty()`.
+    fn try_contract_pol(
+        slot: &mut ZTrieNode,
+        bits: &mut LocalBitOps,
+        ops: &mut u64,
+        cpol_merges: &mut u64,
+    ) {
+        let collapse_to = match slot {
+            ZTrieNode::Branch { edge, zleaf, zmap } => {
+                let zl = match zleaf.as_mut() {
+                    Some(z) => z,
+                    None => return,
+                };
+                let mut changed = false;
+                while zl.zero_len >= U256::ONE {
+                    let k_prev = zl.zero_len - U256::ONE;
+                    *ops += 1;
+                    let can_merge = match zmap.get(&k_prev) {
+                        Some(ZTrieNode::Leaf {
+                            edge: se,
+                            s_out: s1,
+                            push: p1,
+                            ..
+                        }) => {
+                            if !se.is_empty() || *s1 != zl.s_out {
+                                false
+                            } else {
+                                let pl = zl.push.len_u256();
+                                if pl < U256::ONE || p1.len_u256() != pl {
+                                    false
+                                } else if zl.push.trail_zeros_u256() < U256::ONE
+                                    || p1.trail_ones_u256() < U256::ONE
+                                {
+                                    false
+                                } else {
+                                    let b0 = bits.take_bits_u256(&zl.push, pl - U256::ONE);
+                                    let b1 = bits.take_bits_u256(p1, pl - U256::ONE);
+                                    bits.eq(&b0, &b1)
+                                }
+                            }
+                        }
+                        _ => false,
+                    };
+                    if !can_merge {
+                        break;
+                    }
+                    zmap.remove(&k_prev);
+                    *cpol_merges += 1;
+                    zl.zero_len = zl.zero_len - U256::ONE;
+                    let pl = zl.push.len_u256();
+                    zl.push = bits.take_bits_u256(&zl.push, pl - U256::ONE);
+                    let fl = zl.full_pop.len_u256();
+                    if fl >= U256::ONE {
+                        zl.full_pop = bits.take_bits_u256(&zl.full_pop, fl - U256::ONE);
+                    }
+                    changed = true;
+                }
+                if changed && zl.zero_len.is_zero() && zmap.is_empty() {
+                    Some(ZTrieNode::Leaf {
+                        edge: edge.clone(),
+                        s_out: zl.s_out,
+                        push: zl.push.clone(),
+                        full_pop: zl.full_pop.clone(),
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(leaf) = collapse_to {
+            *slot = leaf;
         }
     }
 
@@ -349,16 +505,18 @@ impl ZOverflowTable {
         s_out: u64,
         push: BitSlp,
         ops: &mut u64,
+        enable_cpol: bool,
+        cpol_merges: &mut u64,
     ) {
         *ops += 1;
-        let el = slot.edge().len();
-        let lcp_len = if el == 0 {
-            0
+        let el = slot.edge().len_u256();
+        let lcp_len = if el.is_zero() {
+            U256::ZERO
         } else {
-            bits.lcp(slot.edge(), &rem)
+            bits.lcp_u256(slot.edge(), &rem)
         };
         if lcp_len < el {
-            if lcp_len == rem.len() {
+            if lcp_len == rem.len_u256() {
                 *slot = ZTrieNode::Leaf {
                     edge: rem,
                     s_out,
@@ -367,15 +525,15 @@ impl ZOverflowTable {
                 };
                 return;
             }
-            let pref = bits.take_bits(slot.edge(), lcp_len);
-            let cut = lcp_len - pref.trail_zeros();
+            let pref = bits.take_bits_u256(slot.edge(), lcp_len);
+            let cut = lcp_len - pref.trail_zeros_u256();
             let common = if cut < lcp_len {
-                bits.take_bits(&pref, cut)
+                bits.take_bits_u256(&pref, cut)
             } else {
                 pref
             };
-            let old_suf = bits.drop_bits(slot.edge(), cut);
-            let new_suf = bits.drop_bits(&rem, cut);
+            let old_suf = bits.drop_bits_u256(slot.edge(), cut);
+            let new_suf = bits.drop_bits_u256(&rem, cut);
             let mut old_node = std::mem::replace(
                 slot,
                 ZTrieNode::Leaf {
@@ -385,11 +543,11 @@ impl ZOverflowTable {
                     full_pop: BitSlp::EMPTY,
                 },
             );
-            let mut zmap: FxMap<u64, ZTrieNode> = FxMap::default();
+            let mut zmap: FxMap<U256, ZTrieNode> = FxMap::default();
             let mut zleaf: Option<Box<ZeroOnlyLeaf>> = None;
-            let oz = old_suf.lead_zeros();
-            let nz = new_suf.lead_zeros();
-            if oz == old_suf.len() {
+            let oz = old_suf.lead_zeros_u256();
+            let nz = new_suf.lead_zeros_u256();
+            if oz == old_suf.len_u256() {
                 if let ZTrieNode::Leaf {
                     s_out: os,
                     push: op,
@@ -405,11 +563,11 @@ impl ZOverflowTable {
                     }));
                 }
             } else {
-                let oe = bits.drop_bits(&old_suf, oz + 1);
+                let oe = bits.drop_bits_u256(&old_suf, oz + U256::ONE);
                 old_node.set_edge(oe);
                 zmap.insert(oz, old_node);
             }
-            if nz == new_suf.len() {
+            if nz == new_suf.len_u256() {
                 zleaf = Some(Box::new(ZeroOnlyLeaf {
                     zero_len: nz,
                     s_out,
@@ -417,7 +575,7 @@ impl ZOverflowTable {
                     full_pop,
                 }));
             } else {
-                let ne = bits.drop_bits(&new_suf, nz + 1);
+                let ne = bits.drop_bits_u256(&new_suf, nz + U256::ONE);
                 zmap.insert(
                     nz,
                     ZTrieNode::Leaf {
@@ -433,9 +591,13 @@ impl ZOverflowTable {
                 zleaf,
                 zmap,
             };
+            if enable_cpol {
+                Self::try_contract_pol(slot, bits, ops, cpol_merges);
+            }
             return;
         }
 
+        let mut modified_branch = false;
         match slot {
             ZTrieNode::Leaf {
                 s_out: os,
@@ -448,7 +610,7 @@ impl ZOverflowTable {
                 *ofp = full_pop;
             }
             ZTrieNode::Branch { edge, zleaf, zmap } => {
-                let rem2 = bits.drop_bits(&rem, el);
+                let rem2 = bits.drop_bits_u256(&rem, el);
                 if rem2.is_empty() {
                     let e = edge.clone();
                     *slot = ZTrieNode::Leaf {
@@ -459,31 +621,46 @@ impl ZOverflowTable {
                     };
                     return;
                 }
-                let lz = rem2.lead_zeros();
-                if lz == rem2.len() {
+                let lz = rem2.lead_zeros_u256();
+                if lz == rem2.len_u256() {
                     *zleaf = Some(Box::new(ZeroOnlyLeaf {
                         zero_len: lz,
                         s_out,
                         push,
                         full_pop,
                     }));
-                    return;
-                }
-                let rem3 = bits.drop_bits(&rem2, lz + 1);
-                if let Some(child) = zmap.get_mut(&lz) {
-                    Self::insert_node(child, bits, rem3, full_pop, s_out, push, ops);
+                    modified_branch = true;
                 } else {
-                    zmap.insert(
-                        lz,
-                        ZTrieNode::Leaf {
-                            edge: rem3,
+                    let rem3 = bits.drop_bits_u256(&rem2, lz + U256::ONE);
+                    if let Some(child) = zmap.get_mut(&lz) {
+                        Self::insert_node(
+                            child,
+                            bits,
+                            rem3,
+                            full_pop,
                             s_out,
                             push,
-                            full_pop,
-                        },
-                    );
+                            ops,
+                            enable_cpol,
+                            cpol_merges,
+                        );
+                    } else {
+                        zmap.insert(
+                            lz,
+                            ZTrieNode::Leaf {
+                                edge: rem3,
+                                s_out,
+                                push,
+                                full_pop,
+                            },
+                        );
+                    }
+                    modified_branch = true;
                 }
             }
+        }
+        if enable_cpol && modified_branch {
+            Self::try_contract_pol(slot, bits, ops, cpol_merges);
         }
     }
 
@@ -495,11 +672,23 @@ impl ZOverflowTable {
         s_out: u64,
         push: BitSlp,
         ops: &mut u64,
+        enable_cpol: bool,
+        cpol_merges: &mut u64,
     ) {
         *ops += 1;
         if let Some(root) = self.roots.get_mut(&key) {
             let rem = full_pop.clone();
-            Self::insert_node(root, bits, rem, full_pop, s_out, push, ops);
+            Self::insert_node(
+                root,
+                bits,
+                rem,
+                full_pop,
+                s_out,
+                push,
+                ops,
+                enable_cpol,
+                cpol_merges,
+            );
         } else {
             self.roots.insert(
                 key,
@@ -514,15 +703,167 @@ impl ZOverflowTable {
     }
 }
 
-/// Fixed-width K-slot SoA ring-buffer FIFO cache (+ optional lazy Z-Node overflow on >K hot nodes).
+/// Lazily allocated overflow + `Hash-First Wide-Only` symbolic affine-interval table
+/// (keeps `CatCache8` at EXACT **272 bytes** and adds **ZERO** overhead to active-slot fast paths!).
+pub struct CatOverflow {
+    pub trie: Option<ZOverflowTable>,
+    pub ivs_fwd: Vec<WideIv>,
+    pub ivs_rev: Vec<WideIv>,
+}
+
+impl CatOverflow {
+    pub fn new() -> Self {
+        Self {
+            trie: None,
+            ivs_fwd: Vec::new(),
+            ivs_rev: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn ivs(&self, rev: bool) -> &[WideIv] {
+        if rev {
+            &self.ivs_rev
+        } else {
+            &self.ivs_fwd
+        }
+    }
+
+    #[inline]
+    pub fn ivs_mut(&mut self, rev: bool) -> &mut Vec<WideIv> {
+        if rev {
+            &mut self.ivs_rev
+        } else {
+            &mut self.ivs_fwd
+        }
+    }
+
+    /// Binary search sorted disjoint `ivs` for `lo <= s < hi`.
+    #[inline]
+    pub fn iv_lookup(
+        ivs: &[WideIv],
+        s: i64,
+        ops: &mut u64,
+        words_read: &mut u64,
+    ) -> Option<WideIv> {
+        let mut lo_i = 0usize;
+        let mut hi_i = ivs.len();
+        while lo_i < hi_i {
+            *ops += 1;
+            *words_read += 3;
+            let mid = lo_i + ((hi_i - lo_i) >> 1);
+            let e = ivs[mid];
+            if s < e.lo {
+                hi_i = mid;
+            } else if s >= e.hi {
+                lo_i = mid + 1;
+            } else {
+                return Some(e);
+            }
+        }
+        None
+    }
+
+    /// Insert `[lo_v, hi_v) -> delta` into sorted disjoint `ivs`, coalescing overlapping or touching
+    /// intervals with identical `delta`.
+    pub fn iv_insert(
+        ivs: &mut Vec<WideIv>,
+        lo_v: i64,
+        hi_v: i64,
+        delta: i64,
+        ops: &mut u64,
+        coalesces: &mut u64,
+    ) {
+        if ivs.is_empty() {
+            *ops += 1;
+            ivs.push(WideIv {
+                lo: lo_v,
+                hi: hi_v,
+                delta,
+            });
+            return;
+        }
+        let mut lo_i = 0usize;
+        let mut hi_i = ivs.len();
+        while lo_i < hi_i {
+            *ops += 1;
+            let mid = lo_i + ((hi_i - lo_i) >> 1);
+            if ivs[mid].lo < lo_v {
+                lo_i = mid + 1;
+            } else {
+                hi_i = mid;
+            }
+        }
+        let mut idx = lo_i;
+        let mut merged = false;
+        let mut new_hi = hi_v;
+
+        if idx > 0 {
+            let prev = &mut ivs[idx - 1];
+            if prev.hi > lo_v {
+                debug_assert_eq!(prev.delta, delta, "Symbolic interval delta conflict");
+                if prev.hi > new_hi {
+                    new_hi = prev.hi;
+                }
+                prev.hi = new_hi;
+                idx -= 1;
+                merged = true;
+                *coalesces += 1;
+                *ops += 1;
+            } else if prev.hi == lo_v && prev.delta == delta {
+                prev.hi = new_hi;
+                idx -= 1;
+                merged = true;
+                *coalesces += 1;
+                *ops += 1;
+            }
+        }
+
+        if !merged {
+            ivs.insert(
+                idx,
+                WideIv {
+                    lo: lo_v,
+                    hi: new_hi,
+                    delta,
+                },
+            );
+            *ops += 1 + (ivs.len() - 1 - idx) as u64;
+        }
+
+        while idx + 1 < ivs.len() {
+            let nxt = ivs[idx + 1];
+            if ivs[idx].hi > nxt.lo {
+                debug_assert_eq!(nxt.delta, delta, "Symbolic interval right delta conflict");
+                if nxt.hi > ivs[idx].hi {
+                    ivs[idx].hi = nxt.hi;
+                }
+                ivs.remove(idx + 1);
+                *coalesces += 1;
+                *ops += 1 + (ivs.len() - idx) as u64;
+            } else if ivs[idx].hi == nxt.lo && nxt.delta == delta {
+                ivs[idx].hi = nxt.hi;
+                ivs.remove(idx + 1);
+                *coalesces += 1;
+                *ops += 1 + (ivs.len() - idx) as u64;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// Fixed-width K-slot SoA ring-buffer FIFO cache with **zero-alloc inline `WideIv` slots**
+/// (`wide_mask: u16`) + lazy Z-Node overflow on >K hot nodes!
 /// `keys: [u64; 8]` fits in EXACTLY 1 L1 cache line (64B) so cache misses never touch `slots`!
-/// K = 8 -> **272 bytes** (-128B vs v2!); K = 16 -> **528 bytes** (-256B vs v2!).
+/// K = 8 -> **272 bytes**; K = 16 -> **528 bytes** (ZERO growth vs v2.1!).
 #[repr(C)]
 pub struct CatCache<const K: usize> {
     pub lock: AtomicU32,
-    pub count: u16,
-    pub head: u16,
-    pub overflow: Option<Box<ZOverflowTable>>,
+    pub count: u8,
+    pub head: u8,
+    pub wide_mask: u16,
+    pub overflow: Option<Box<CatOverflow>>,
     pub keys: [u64; K],
     pub slots: [CacheSlot; K],
 }
@@ -533,10 +874,28 @@ impl<const K: usize> CatCache<K> {
             lock: AtomicU32::new(0),
             count: 0,
             head: 0,
+            wide_mask: 0,
             overflow: None,
             keys: [CACHE_EMPTY; K],
-            slots: [CacheSlot::EMPTY; K],
+            slots: [const { CacheSlot::EMPTY }; K],
         }
+    }
+
+    #[inline]
+    fn clear_inline_slots(&mut self) {
+        let n = self.count as usize;
+        for i in 0..n {
+            if (self.wide_mask & (1u16 << i)) == 0 {
+                unsafe {
+                    ManuallyDrop::drop(&mut self.slots[i].concrete);
+                }
+            }
+            self.keys[i] = CACHE_EMPTY;
+            self.slots[i] = CacheSlot::EMPTY;
+        }
+        self.count = 0;
+        self.head = 0;
+        self.wide_mask = 0;
     }
 
     #[inline]
@@ -556,6 +915,19 @@ impl<const K: usize> CatCache<K> {
     }
 }
 
+impl<const K: usize> Drop for CatCache<K> {
+    fn drop(&mut self) {
+        let n = self.count as usize;
+        for i in 0..n {
+            if (self.wide_mask & (1u16 << i)) == 0 {
+                unsafe {
+                    ManuallyDrop::drop(&mut self.slots[i].concrete);
+                }
+            }
+        }
+    }
+}
+
 pub type CatCache8 = CatCache<8>;
 pub type CatCache16 = CatCache<16>;
 
@@ -567,24 +939,53 @@ pub fn live_ropes_count() -> isize {
     LIVE_ROPES.load(Ordering::Relaxed)
 }
 
-/// Zero-global 5-kind Pure-$F^+$ `LSSafeRope` — compact **72-byte** payload (`x86_64` Windows; -8B vs v2!).
+/// Zero-global 6-kind Pure-$F^+$ `LSSafeRope` (`Id | BShift | Cat | Rev | Lift | Pow`) —
+/// compact **72-byte** payload (`x86_64` Windows, ZERO growth vs v2.1!).
+/// Uses `Cell` / `UnsafeCell` for sound zero-allocation Tarjan `rc == 1` in-place rotations.
 #[repr(C)]
 pub struct LSSafeRope {
-    pub lo: u64,                           // offset  0 (8B)
-    pub ts: i64,                           // offset  8 (8B)
-    pub sh: i64,                           // offset 16 (8B)
-    pub payload: LSRopePayload,            // offset 24 (16B)
-    pub rev_weak: Mutex<Weak<LSSafeRope>>, // offset 40 (16B on x86_64 Windows)
-    pub cat_cache: AtomicPtr<u8>,          // offset 56 (8B) — null until POL_MIX Cat eval
-    pub depth: u32,                        // offset 64 (4B)
-    pub kind: LSRopeKind,                  // offset 68 (1B)
-    pub pol: PolClass,                     // offset 69 (1B)
-    pub flags: u8,                         // offset 70 (1B)
-    pub _pad: u8,                          // offset 71 (1B) -> 72B exact!
+    pub lo: Cell<u64>,                        // offset  0 (8B)
+    pub ts: Cell<i64>,                        // offset  8 (8B)
+    pub sh: Cell<i64>,                        // offset 16 (8B)
+    pub payload: UnsafeCell<LSRopePayload>,   // offset 24 (16B)
+    pub rev_weak: Mutex<Weak<LSSafeRope>>,    // offset 40 (16B on x86_64 Windows)
+    pub cat_cache: AtomicPtr<u8>,             // offset 56 (8B) — null until POL_MIX Cat/Pow eval
+    pub depth: Cell<u32>,                     // offset 64 (4B)
+    pub kind: LSRopeKind,                     // offset 68 (1B)
+    pub pol: PolClass,                        // offset 69 (1B)
+    pub flags: u8,                            // offset 70 (1B)
+    pub heavy_cache: Cell<u8>,                // offset 71 (1B) -> 72B exact! 1 if cache has non-inline BitSlp
 }
 
 unsafe impl Send for LSSafeRope {}
 unsafe impl Sync for LSSafeRope {}
+
+impl LSSafeRope {
+    /// Reset `cat_cache` IN PLACE (zero heap free/realloc!) and skip `rev_weak` lock when `weak_count == 0`.
+    #[inline]
+    fn reset_cache_in_place(&self, has_weak: bool) {
+        let cptr = self.cat_cache.load(Ordering::Acquire);
+        if !cptr.is_null() {
+            unsafe {
+                if (self.flags & FLAG_CACHE_K16) != 0 {
+                    let c = &mut *(cptr as *mut CatCache16);
+                    c.clear_inline_slots();
+                    c.overflow = None;
+                } else {
+                    let c = &mut *(cptr as *mut CatCache8);
+                    c.clear_inline_slots();
+                    c.overflow = None;
+                }
+            }
+        }
+        self.heavy_cache.set(0);
+        if has_weak {
+            if let Ok(mut g) = self.rev_weak.lock() {
+                *g = Weak::new();
+            }
+        }
+    }
+}
 
 impl Drop for LSSafeRope {
     fn drop(&mut self) {
@@ -599,13 +1000,14 @@ impl Drop for LSSafeRope {
                 }
             }
         }
-        if self.depth <= 64 {
-            // Fast zero-alloc direct drop for 99.99%+ of balanced ropes!
+        if self.depth.get() <= 64 {
             unsafe {
+                let pl = self.payload.get_mut();
                 match self.kind {
-                    LSRopeKind::Cat => ManuallyDrop::drop(&mut self.payload.cat),
-                    LSRopeKind::Rev => ManuallyDrop::drop(&mut self.payload.rev),
-                    LSRopeKind::Lift => ManuallyDrop::drop(&mut self.payload.lift),
+                    LSRopeKind::Cat => ManuallyDrop::drop(&mut pl.cat),
+                    LSRopeKind::Rev => ManuallyDrop::drop(&mut pl.rev),
+                    LSRopeKind::Lift => ManuallyDrop::drop(&mut pl.lift),
+                    LSRopeKind::Pow => ManuallyDrop::drop(&mut pl.pow),
                     LSRopeKind::Id | LSRopeKind::BShift => {}
                 }
             }
@@ -614,9 +1016,10 @@ impl Drop for LSSafeRope {
         // Iterative drop fallback for pathologically deep rope chains (>64 depth): 100% stack-safe!
         let mut stack: Vec<Arc<LSSafeRope>> = Vec::with_capacity(64);
         unsafe {
+            let pl = self.payload.get_mut();
             match self.kind {
                 LSRopeKind::Cat => {
-                    let (a, b) = ManuallyDrop::take(&mut self.payload.cat);
+                    let (a, b) = ManuallyDrop::take(&mut pl.cat);
                     self.kind = LSRopeKind::Id;
                     if Arc::strong_count(&a) == 1 {
                         stack.push(a);
@@ -626,14 +1029,21 @@ impl Drop for LSSafeRope {
                     }
                 }
                 LSRopeKind::Rev => {
-                    let (a, _) = ManuallyDrop::take(&mut self.payload.rev);
+                    let (a, _) = ManuallyDrop::take(&mut pl.rev);
                     self.kind = LSRopeKind::Id;
                     if Arc::strong_count(&a) == 1 {
                         stack.push(a);
                     }
                 }
                 LSRopeKind::Lift => {
-                    let (a, _) = ManuallyDrop::take(&mut self.payload.lift);
+                    let (a, _) = ManuallyDrop::take(&mut pl.lift);
+                    self.kind = LSRopeKind::Id;
+                    if Arc::strong_count(&a) == 1 {
+                        stack.push(a);
+                    }
+                }
+                LSRopeKind::Pow => {
+                    let (a, _) = ManuallyDrop::take(&mut pl.pow);
                     self.kind = LSRopeKind::Id;
                     if Arc::strong_count(&a) == 1 {
                         stack.push(a);
@@ -645,9 +1055,10 @@ impl Drop for LSSafeRope {
         while let Some(arc) = stack.pop() {
             if let Ok(mut inner) = Arc::try_unwrap(arc) {
                 unsafe {
+                    let pl = inner.payload.get_mut();
                     match inner.kind {
                         LSRopeKind::Cat => {
-                            let (a, b) = ManuallyDrop::take(&mut inner.payload.cat);
+                            let (a, b) = ManuallyDrop::take(&mut pl.cat);
                             inner.kind = LSRopeKind::Id;
                             if Arc::strong_count(&a) == 1 {
                                 stack.push(a);
@@ -657,14 +1068,21 @@ impl Drop for LSSafeRope {
                             }
                         }
                         LSRopeKind::Rev => {
-                            let (a, _) = ManuallyDrop::take(&mut inner.payload.rev);
+                            let (a, _) = ManuallyDrop::take(&mut pl.rev);
                             inner.kind = LSRopeKind::Id;
                             if Arc::strong_count(&a) == 1 {
                                 stack.push(a);
                             }
                         }
                         LSRopeKind::Lift => {
-                            let (a, _) = ManuallyDrop::take(&mut inner.payload.lift);
+                            let (a, _) = ManuallyDrop::take(&mut pl.lift);
+                            inner.kind = LSRopeKind::Id;
+                            if Arc::strong_count(&a) == 1 {
+                                stack.push(a);
+                            }
+                        }
+                        LSRopeKind::Pow => {
+                            let (a, _) = ManuallyDrop::take(&mut pl.pow);
                             inner.kind = LSRopeKind::Id;
                             if Arc::strong_count(&a) == 1 {
                                 stack.push(a);
@@ -673,7 +1091,6 @@ impl Drop for LSSafeRope {
                         LSRopeKind::Id | LSRopeKind::BShift => {}
                     }
                 }
-                // `inner` now has `kind == LSRopeKind::Id`, so its Drop is O(1) non-recursive!
             }
         }
     }
@@ -688,25 +1105,40 @@ impl LSSafeRope {
     #[inline]
     pub fn bshift_op(&self) -> BShiftOp {
         debug_assert_eq!(self.kind, LSRopeKind::BShift);
-        unsafe { self.payload.bshift }
+        unsafe { (*self.payload.get()).bshift }
     }
 
     #[inline]
     pub fn cat_children(&self) -> (&Arc<LSSafeRope>, &Arc<LSSafeRope>) {
         debug_assert_eq!(self.kind, LSRopeKind::Cat);
-        unsafe { (&self.payload.cat.0, &self.payload.cat.1) }
+        unsafe {
+            let p = &(*self.payload.get()).cat;
+            (&p.0, &p.1)
+        }
     }
 
     #[inline]
     pub fn rev_child(&self) -> &Arc<LSSafeRope> {
         debug_assert_eq!(self.kind, LSRopeKind::Rev);
-        unsafe { &self.payload.rev.0 }
+        unsafe { &(&(*self.payload.get()).rev).0 }
     }
 
     #[inline]
     pub fn lift_parts(&self) -> (&Arc<LSSafeRope>, u64) {
         debug_assert_eq!(self.kind, LSRopeKind::Lift);
-        unsafe { (&self.payload.lift.0, self.payload.lift.1) }
+        unsafe {
+            let p = &(*self.payload.get()).lift;
+            (&p.0, p.1)
+        }
+    }
+
+    #[inline]
+    pub fn pow_parts(&self) -> (&Arc<LSSafeRope>, u64) {
+        debug_assert_eq!(self.kind, LSRopeKind::Pow);
+        unsafe {
+            let p = &(*self.payload.get()).pow;
+            (&p.0, p.1)
+        }
     }
 
     #[inline]
@@ -716,7 +1148,7 @@ impl LSSafeRope {
             match cur.kind {
                 LSRopeKind::Rev => cur = cur.rev_child(),
                 LSRopeKind::Lift => cur = cur.lift_parts().0,
-                _ => return cur.depth,
+                _ => return cur.depth.get(),
             }
         }
     }
@@ -760,6 +1192,11 @@ pub struct LSRopeConfig {
     pub ungated_zero_absorb: bool,
     pub enable_local_bg_absorb: bool,
     pub enable_single_owner_avl: bool,
+    pub tarjan_mode: TarjanMode,
+    pub enable_sym_intervals: bool,
+    pub enable_contract_pol: bool,
+    pub enable_pow: bool,
+    pub enable_orbit_jump: bool,
     pub fast_max_len: usize,
     pub cache_k: usize,             // 8 (default), 16, or 0 (disabled)
     pub enable_overflow_trie: bool, // false = pure fixed-K FIFO ring; true = K-inline + Z-Node overflow
@@ -772,6 +1209,11 @@ impl Default for LSRopeConfig {
             ungated_zero_absorb: true,
             enable_local_bg_absorb: true,
             enable_single_owner_avl: true,
+            tarjan_mode: TarjanMode::Halving,
+            enable_sym_intervals: true,
+            enable_contract_pol: true,
+            enable_pow: true,
+            enable_orbit_jump: true,
             fast_max_len: 64,
             cache_k: 8,
             enable_overflow_trie: false,
@@ -783,6 +1225,7 @@ pub struct LSSafeRopeOps {
     pub cfg: LSRopeConfig,
     pub ops: u64,
     pub shift_ops: u64,
+    pub words_read: u64,
     pub allocated: u64,
     pub mirror_cancels: u64,
     pub rev_weak_hits: u64,
@@ -791,6 +1234,9 @@ pub struct LSSafeRopeOps {
     pub shared_split_blocks: u64,
     pub bg_mix_absorbs: u64,
     pub zero_absorbs: u64,
+    pub pow_nodes_created: u64,
+    pub pow_merges: u64,
+    pub max_pow_exp: u64,
 
     // Reusable zero-alloc scratch buffers
     scratch_st: Vec<BShiftDesc>,
@@ -806,6 +1252,7 @@ impl LSSafeRopeOps {
             cfg,
             ops: 0,
             shift_ops: 0,
+            words_read: 0,
             allocated: 0,
             mirror_cancels: 0,
             rev_weak_hits: 0,
@@ -814,6 +1261,9 @@ impl LSSafeRopeOps {
             shared_split_blocks: 0,
             bg_mix_absorbs: 0,
             zero_absorbs: 0,
+            pow_nodes_created: 0,
+            pow_merges: 0,
+            max_pow_exp: 1,
             scratch_st: Vec::with_capacity(32),
             scratch_b: Vec::with_capacity(16),
             scratch_pend: Vec::with_capacity(16),
@@ -840,22 +1290,22 @@ impl LSSafeRopeOps {
             flags |= FLAG_CACHE_K16;
         }
         self.alloc_rope(LSSafeRope {
-            lo,
-            ts,
-            sh,
-            payload: LSRopePayload {
+            lo: Cell::new(lo),
+            ts: Cell::new(ts),
+            sh: Cell::new(sh),
+            payload: UnsafeCell::new(LSRopePayload {
                 bshift: BShiftOp {
                     m: s.m as u64,
                     k: s.k_abs(),
                 },
-            },
+            }),
             rev_weak: Mutex::new(Weak::new()),
             cat_cache: AtomicPtr::new(ptr::null_mut()),
-            depth: 1,
+            depth: Cell::new(1),
             kind: LSRopeKind::BShift,
             pol: s.pol(),
             flags,
-            _pad: 0,
+            heavy_cache: Cell::new(0),
         })
     }
 
@@ -898,20 +1348,190 @@ impl LSSafeRopeOps {
             flags |= FLAG_CACHE_K16;
         }
         LSRope::Node(self.alloc_rope(LSSafeRope {
-            lo: m,
-            ts,
-            sh,
-            payload: LSRopePayload {
+            lo: Cell::new(m),
+            ts: Cell::new(ts),
+            sh: Cell::new(sh),
+            payload: UnsafeCell::new(LSRopePayload {
                 bshift: BShiftOp { m, k },
-            },
+            }),
             rev_weak: Mutex::new(Weak::new()),
             cat_cache: AtomicPtr::new(ptr::null_mut()),
-            depth: 1,
+            depth: Cell::new(1),
             kind: LSRopeKind::BShift,
             pol,
             flags,
-            _pad: 0,
+            heavy_cache: Cell::new(0),
         }))
+    }
+
+    /// Construct exact `Pow(base, exp)` with automatic algebraic simplification and conjugate folding
+    /// `(A · M · A^{-1})^e == A · Pow(M, e) · A^{-1}`!
+    pub fn mk_pow(&mut self, base: LSRope, exp: u64) -> LSRope {
+        self.ops += 1;
+        if exp == 0 || base.is_id() {
+            return LSRope::Id;
+        }
+        if exp == 1 {
+            return base;
+        }
+        match base {
+            LSRope::Id => LSRope::Id,
+            LSRope::BShift(s) => {
+                if let Some(prod) = s.k_abs().checked_mul(exp) {
+                    return self.mk_bshift(s.m as u64, prod, s.towards_b(), true);
+                }
+                let arc = self.materialize_bshift(s);
+                self.mk_pow_arc(arc, exp)
+            }
+            LSRope::Node(n) => self.mk_pow_arc(n, exp),
+        }
+    }
+
+    pub fn mk_pow_arc(&mut self, base: Arc<LSSafeRope>, exp: u64) -> LSRope {
+        self.ops += 1;
+        if exp == 0 {
+            return LSRope::Id;
+        }
+        if exp == 1 {
+            return LSRope::Node(base);
+        }
+        match base.kind {
+            LSRopeKind::Id => return LSRope::Id,
+            LSRopeKind::BShift => {
+                let op = base.bshift_op();
+                if let Some(prod) = op.k.checked_mul(exp) {
+                    if prod <= (i64::MAX / 4) as u64 {
+                        return self.mk_bshift(op.m, prod, base.towards_b(), true);
+                    }
+                }
+            }
+            LSRopeKind::Pow => {
+                let (inn, e0) = base.pow_parts();
+                if let Some(prod) = e0.checked_mul(exp) {
+                    if prod <= (i64::MAX / 4) as u64 {
+                        let inn_c = Arc::clone(inn);
+                        self.pow_merges += 1;
+                        return self.mk_pow_arc(inn_c, prod);
+                    }
+                }
+            }
+            LSRopeKind::Rev => {
+                let inn = Arc::clone(base.rev_child());
+                let p = self.mk_pow_arc(inn, exp);
+                return self.rev_owned(p);
+            }
+            LSRopeKind::Lift => {
+                let (inn, d) = base.lift_parts();
+                let inn_c = Arc::clone(inn);
+                let p = self.mk_pow_arc(inn_c, exp);
+                return self.lift(p, d);
+            }
+            LSRopeKind::Cat => {
+                // Conjugate folding: `(A · M · A^{-1})^e == A · M^e · A^{-1}`!
+                let conj = {
+                    let (l, r) = base.cat_children();
+                    if l.kind == LSRopeKind::Cat {
+                        let (ll, lr) = l.cat_children();
+                        if Self::is_mirror_arcs(ll, r) {
+                            Some((Arc::clone(ll), Arc::clone(lr), Arc::clone(r)))
+                        } else {
+                            None
+                        }
+                    } else if r.kind == LSRopeKind::Cat {
+                        let (rl, rr) = r.cat_children();
+                        if Self::is_mirror_arcs(l, rr) {
+                            Some((Arc::clone(l), Arc::clone(rl), Arc::clone(rr)))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some((a, mid, a_inv)) = conj {
+                    let mid_pow = self.mk_pow_arc(mid, exp);
+                    let p1 = match self.materialize(mid_pow) {
+                        None => return LSRope::Id,
+                        Some(mp) => self.mk_cat_arcs(a, mp, PolClass::Mix),
+                    };
+                    return match self.materialize(p1) {
+                        None => LSRope::Node(a_inv),
+                        Some(p1a) => self.mk_cat_arcs(p1a, a_inv, PolClass::Mix),
+                    };
+                }
+            }
+        }
+        // Bounding box with strict overflow protection (if shift * exp overflows i64, fall back to binary Cat)
+        let b_lo = base.lo.get();
+        let b_ts = base.ts.get();
+        let b_sh = base.sh.get();
+        let exp_i = if exp <= (i64::MAX / 4) as u64 {
+            exp as i64
+        } else {
+            return self.mk_pow_binary_cat(base, exp);
+        };
+        let sh = match b_sh.checked_mul(exp_i) {
+            Some(v) if v > NEG_INF && v < POS_INF => v,
+            _ => return self.mk_pow_binary_cat(base, exp),
+        };
+        let ts = if b_sh >= 0 {
+            b_ts
+        } else {
+            match (exp_i - 1)
+                .checked_mul(-b_sh)
+                .and_then(|d| b_ts.checked_add(d))
+            {
+                Some(v) if v < POS_INF => v,
+                _ => return self.mk_pow_binary_cat(base, exp),
+            }
+        };
+        let dep = base.depth.get() + 1;
+        let flags = if self.cfg.cache_k == 16 {
+            FLAG_CACHE_K16
+        } else {
+            0
+        };
+        self.pow_nodes_created += 1;
+        if exp > self.max_pow_exp {
+            self.max_pow_exp = exp;
+        }
+        LSRope::Node(self.alloc_rope(LSSafeRope {
+            lo: Cell::new(b_lo),
+            ts: Cell::new(ts),
+            sh: Cell::new(sh),
+            payload: UnsafeCell::new(LSRopePayload {
+                pow: ManuallyDrop::new((base, exp)),
+            }),
+            rev_weak: Mutex::new(Weak::new()),
+            cat_cache: AtomicPtr::new(ptr::null_mut()),
+            depth: Cell::new(dep),
+            kind: LSRopeKind::Pow,
+            pol: PolClass::Mix,
+            flags,
+            heavy_cache: Cell::new(0),
+        }))
+    }
+
+    fn mk_pow_binary_cat(&mut self, base: Arc<LSSafeRope>, mut exp: u64) -> LSRope {
+        let mut res = LSRope::Id;
+        let mut cur = base;
+        while exp > 0 {
+            if (exp & 1) != 0 {
+                res = match res {
+                    LSRope::Id => LSRope::Node(Arc::clone(&cur)),
+                    r => {
+                        let ra = self.materialize(r).unwrap();
+                        self.mk_cat_arcs(ra, Arc::clone(&cur), PolClass::Mix)
+                    }
+                };
+            }
+            exp >>= 1;
+            if exp > 0 {
+                let next = self.mk_cat_arcs(Arc::clone(&cur), cur, PolClass::Mix);
+                cur = self.materialize(next).unwrap();
+            }
+        }
+        res
     }
 
     #[inline]
@@ -946,29 +1566,29 @@ impl LSSafeRopeOps {
     #[inline]
     fn mk_cat_arcs(&mut self, a: Arc<LSSafeRope>, b: Arc<LSSafeRope>, pol: PolClass) -> LSRope {
         self.ops += 1;
-        let dep = a.depth.max(b.depth) + 1;
-        let lo = a.lo.min(b.lo);
-        let ts = a.ts.max(b.ts - a.sh);
-        let sh = a.sh + b.sh;
+        let dep = a.depth.get().max(b.depth.get()) + 1;
+        let lo = a.lo.get().min(b.lo.get());
+        let ts = a.ts.get().max(b.ts.get() - a.sh.get());
+        let sh = a.sh.get() + b.sh.get();
         let flags = if self.cfg.cache_k == 16 {
             FLAG_CACHE_K16
         } else {
             0
         };
         LSRope::Node(self.alloc_rope(LSSafeRope {
-            lo,
-            ts,
-            sh,
-            payload: LSRopePayload {
+            lo: Cell::new(lo),
+            ts: Cell::new(ts),
+            sh: Cell::new(sh),
+            payload: UnsafeCell::new(LSRopePayload {
                 cat: ManuallyDrop::new((a, b)),
-            },
+            }),
             rev_weak: Mutex::new(Weak::new()),
             cat_cache: AtomicPtr::new(ptr::null_mut()),
-            depth: dep,
+            depth: Cell::new(dep),
             kind: LSRopeKind::Cat,
             pol,
             flags,
-            _pad: 0,
+            heavy_cache: Cell::new(0),
         }))
     }
 
@@ -1059,30 +1679,72 @@ impl LSSafeRopeOps {
                 } else {
                     (n, d)
                 };
-                let lo = child.lo + total_d;
-                let ts = child.ts + (total_d as i64);
-                let sh = child.sh;
-                let depth = child.depth + 1;
+                let lo = child.lo.get() + total_d;
+                let ts = child.ts.get() + (total_d as i64);
+                let sh = child.sh.get();
+                let depth = child.depth.get() + 1;
                 let flags = if self.cfg.cache_k == 16 {
                     FLAG_CACHE_K16
                 } else {
                     0
                 };
                 LSRope::Node(self.alloc_rope(LSSafeRope {
-                    lo,
-                    ts,
-                    sh,
-                    payload: LSRopePayload {
+                    lo: Cell::new(lo),
+                    ts: Cell::new(ts),
+                    sh: Cell::new(sh),
+                    payload: UnsafeCell::new(LSRopePayload {
                         lift: ManuallyDrop::new((child, total_d)),
-                    },
+                    }),
                     rev_weak: Mutex::new(Weak::new()),
                     cat_cache: AtomicPtr::new(ptr::null_mut()),
-                    depth,
+                    depth: Cell::new(depth),
                     kind: LSRopeKind::Lift,
                     pol: PolClass::Mix,
                     flags,
-                    _pad: 0,
+                    heavy_cache: Cell::new(0),
                 }))
+            }
+        }
+    }
+
+    /// Fast bounded structural equality for `Arc<LSSafeRope>` (O(1) rejected on `(kind, lo, ts, sh, depth)`).
+    /// Enables `Pow(R, e)` folding across independently constructed identical `Lift`/`Rev`/`Cat` branches!
+    #[inline]
+    fn struct_eq_arcs(a: &Arc<LSSafeRope>, b: &Arc<LSSafeRope>, budget: u8) -> bool {
+        if Arc::ptr_eq(a, b) {
+            return true;
+        }
+        if budget == 0
+            || a.kind != b.kind
+            || a.lo.get() != b.lo.get()
+            || a.ts.get() != b.ts.get()
+            || a.sh.get() != b.sh.get()
+            || a.depth.get() != b.depth.get()
+        {
+            return false;
+        }
+        match a.kind {
+            LSRopeKind::Id => true,
+            LSRopeKind::BShift => {
+                let oa = a.bshift_op();
+                let ob = b.bshift_op();
+                a.towards_b() == b.towards_b() && oa.m == ob.m && oa.k == ob.k
+            }
+            LSRopeKind::Rev => Self::struct_eq_arcs(a.rev_child(), b.rev_child(), budget - 1),
+            LSRopeKind::Lift => {
+                let (ac, ad) = a.lift_parts();
+                let (bc, bd) = b.lift_parts();
+                ad == bd && Self::struct_eq_arcs(ac, bc, budget - 1)
+            }
+            LSRopeKind::Pow => {
+                let (ab, ae) = a.pow_parts();
+                let (bb, be) = b.pow_parts();
+                ae == be && Self::struct_eq_arcs(ab, bb, budget - 1)
+            }
+            LSRopeKind::Cat => {
+                let (al, ar) = a.cat_children();
+                let (bl, br) = b.cat_children();
+                Self::struct_eq_arcs(al, bl, budget - 1) && Self::struct_eq_arcs(ar, br, budget - 1)
             }
         }
     }
@@ -1098,9 +1760,10 @@ impl LSSafeRopeOps {
             a = ac;
             b = bc;
         }
-        if (a.kind == LSRopeKind::Rev && Arc::ptr_eq(a.rev_child(), b))
-            || (b.kind == LSRopeKind::Rev && Arc::ptr_eq(b.rev_child(), a))
-        {
+        if a.kind == LSRopeKind::Rev && Arc::ptr_eq(a.rev_child(), b) {
+            return true;
+        }
+        if b.kind == LSRopeKind::Rev && Arc::ptr_eq(b.rev_child(), a) {
             return true;
         }
         if a.kind == LSRopeKind::BShift && b.kind == LSRopeKind::BShift {
@@ -1108,7 +1771,164 @@ impl LSSafeRopeOps {
             let ob = b.bshift_op();
             return a.towards_b() != b.towards_b() && oa.m == ob.m && oa.k == ob.k;
         }
+        if a.kind == LSRopeKind::Pow && b.kind == LSRopeKind::Pow {
+            let (ab, ae) = a.pow_parts();
+            let (bb, be) = b.pow_parts();
+            if ae == be {
+                return Self::is_mirror_arcs(ab, bb);
+            }
+        }
         false
+    }
+
+    /// Zero-allocation normalized view `(node, rev, lift_d)` representing `lift(rev? node, lift_d)`.
+    #[inline]
+    fn norm_view(
+        mut n: &Arc<LSSafeRope>,
+        mut rev: bool,
+        mut lift_d: u64,
+    ) -> (&Arc<LSSafeRope>, bool, u64) {
+        loop {
+            match n.kind {
+                LSRopeKind::Rev => {
+                    n = n.rev_child();
+                    rev = !rev;
+                }
+                LSRopeKind::Lift => {
+                    let (c, d) = n.lift_parts();
+                    n = c;
+                    lift_d += d;
+                }
+                _ => return (n, rev, lift_d),
+            }
+        }
+    }
+
+    /// Zero-allocation O(1) check if `lift(rev_a? a, da) == (lift(rev_b? b, db))^{-1}`.
+    #[inline]
+    fn views_are_mirror(
+        a: &Arc<LSSafeRope>,
+        ra: bool,
+        da: u64,
+        b: &Arc<LSSafeRope>,
+        rb: bool,
+        db: u64,
+    ) -> bool {
+        let (a, ra, da) = Self::norm_view(a, ra, da);
+        let (b, rb, db) = Self::norm_view(b, rb, db);
+        if a.kind == LSRopeKind::BShift && b.kind == LSRopeKind::BShift {
+            let oa = a.bshift_op();
+            let ob = b.bshift_op();
+            return (a.towards_b() ^ ra) != (b.towards_b() ^ rb)
+                && oa.m + da == ob.m + db
+                && oa.k == ob.k;
+        }
+        if da != db {
+            return false;
+        }
+        if ra != rb {
+            Arc::ptr_eq(a, b)
+        } else {
+            Self::is_mirror_arcs(a, b)
+        }
+    }
+
+    /// Zero-allocation O(1) check if `lift(rev_a? a, da)` and `lift(rev_b? b, db)` share a Pow base
+    /// or are inverse powers of the same base (fast pointer-eq first, bounded `struct_eq` only if `allow_struct`).
+    #[inline]
+    fn views_pow_combine(
+        a: &Arc<LSSafeRope>,
+        ra: bool,
+        da: u64,
+        b: &Arc<LSSafeRope>,
+        rb: bool,
+        db: u64,
+        allow_struct: bool,
+    ) -> Option<(Arc<LSSafeRope>, bool, u64, u64)> {
+        let (a, ra, da) = Self::norm_view(a, ra, da);
+        let (b, rb, db) = Self::norm_view(b, rb, db);
+        if da != db {
+            return None;
+        }
+        let (ba, ea) = Self::decompose_pow(a);
+        let (bb, eb) = Self::decompose_pow(b);
+        let (ba, ra, da) = Self::norm_view(ba, ra, da);
+        let (bb, rb, db) = Self::norm_view(bb, rb, db);
+        if da != db {
+            return None;
+        }
+        let same_base = if allow_struct {
+            Self::struct_eq_arcs(ba, bb, 4)
+        } else {
+            Arc::ptr_eq(ba, bb)
+        };
+        if ra == rb && same_base {
+            let sum = ea.checked_add(eb)?;
+            return Some((Arc::clone(ba), ra, da, sum));
+        }
+        if (ra != rb && same_base) || (ra == rb && Self::is_mirror_arcs(ba, bb)) {
+            if ea == eb {
+                return Some((Arc::clone(ba), ra, da, 0));
+            } else if ea > eb {
+                return Some((Arc::clone(ba), ra, da, ea - eb));
+            } else {
+                return Some((Arc::clone(bb), rb, db, eb - ea));
+            }
+        }
+        None
+    }
+
+    /// Zero-allocation peek of right boundary `(rem_node, rem_rev, rem_lift, edge_node, edge_rev, edge_lift)`
+    /// for `Cat`, `Rev(Cat)`, `Lift(Cat)`, `Rev(Lift(Cat))`.
+    #[inline]
+    fn peek_right_boundary(
+        n: &Arc<LSSafeRope>,
+    ) -> Option<(&Arc<LSSafeRope>, bool, u64, &Arc<LSSafeRope>, bool, u64)> {
+        let (core, rev, lift_d) = Self::norm_view(n, false, 0);
+        if core.kind == LSRopeKind::Cat {
+            let (l, r) = core.cat_children();
+            if rev {
+                // rev(Cat(l, r)) = Cat(rev(r), rev(l)) -> rem = rev(r), right_edge = rev(l)
+                Some((r, true, lift_d, l, true, lift_d))
+            } else {
+                Some((l, false, lift_d, r, false, lift_d))
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Zero-allocation peek of left boundary `(edge_node, edge_rev, edge_lift, rem_node, rem_rev, rem_lift)`.
+    #[inline]
+    fn peek_left_boundary(
+        n: &Arc<LSSafeRope>,
+    ) -> Option<(&Arc<LSSafeRope>, bool, u64, &Arc<LSSafeRope>, bool, u64)> {
+        let (core, rev, lift_d) = Self::norm_view(n, false, 0);
+        if core.kind == LSRopeKind::Cat {
+            let (l, r) = core.cat_children();
+            if rev {
+                // rev(Cat(l, r)) = Cat(rev(r), rev(l)) -> left_edge = rev(r), rem = rev(l)
+                Some((r, true, lift_d, l, true, lift_d))
+            } else {
+                Some((l, false, lift_d, r, false, lift_d))
+            }
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn materialize_view(&mut self, n: Arc<LSSafeRope>, rev: bool, lift_d: u64) -> LSRope {
+        let r = if rev {
+            self.rev_owned(LSRope::Node(n))
+        } else {
+            LSRope::Node(n)
+        };
+        if lift_d > 0 {
+            self.lift(r, lift_d)
+        } else {
+            r
+        }
     }
 
     #[inline]
@@ -1118,6 +1938,15 @@ impl LSSafeRopeOps {
             return s.towards_b() != n.towards_b() && (s.m as u64) == ob.m && s.k_abs() == ob.k;
         }
         false
+    }
+
+    #[inline]
+    fn decompose_pow(n: &Arc<LSSafeRope>) -> (&Arc<LSSafeRope>, u64) {
+        if n.kind == LSRopeKind::Pow {
+            n.pow_parts()
+        } else {
+            (n, 1)
+        }
     }
 
     #[inline]
@@ -1142,8 +1971,7 @@ impl LSSafeRopeOps {
         None
     }
 
-    /// Pure Single-Owner (`Arc::strong_count == 1`) splittability check (Sprint 18E).
-    /// Replaces DAG-Safe AVL completely (zero `unfolded_len` field, zero shared-DAG memo destruction!).
+    /// Pure Single-Owner (`Arc::strong_count == 1`) splittability check.
     #[inline]
     fn is_so_splittable(r: &Arc<LSSafeRope>) -> bool {
         if Arc::strong_count(r) != 1 {
@@ -1254,8 +2082,6 @@ impl LSSafeRopeOps {
         }
     }
 
-    /// Owned reverse that unwraps `Rev(child)` by value and transfers single-owner `Cat` directly
-    /// so `Arc::strong_count == 1` is preserved across rotations!
     #[inline]
     pub fn rev_owned(&mut self, r: LSRope) -> LSRope {
         match r {
@@ -1270,7 +2096,9 @@ impl LSSafeRopeOps {
                     let inner = Arc::clone(n.rev_child());
                     drop(n);
                     LSRope::Node(inner)
-                } else if n.kind == LSRopeKind::Cat && n.pol == PolClass::Mix {
+                } else if matches!(n.kind, LSRopeKind::Cat | LSRopeKind::Pow)
+                    && n.pol == PolClass::Mix
+                {
                     self.ops += 1;
                     {
                         let guard = n.rev_weak.lock().unwrap();
@@ -1281,29 +2109,29 @@ impl LSSafeRopeOps {
                             return LSRope::Node(existing);
                         }
                     }
-                    let lo = n.lo;
-                    let ts = n.ts + n.sh;
-                    let sh = -n.sh;
-                    let depth = n.depth + 1;
+                    let lo = n.lo.get();
+                    let ts = n.ts.get() + n.sh.get();
+                    let sh = -n.sh.get();
+                    let depth = n.depth.get() + 1;
                     let flags = if self.cfg.cache_k == 16 {
                         FLAG_CACHE_K16
                     } else {
                         0
                     };
                     let rv = self.alloc_rope(LSSafeRope {
-                        lo,
-                        ts,
-                        sh,
-                        payload: LSRopePayload {
+                        lo: Cell::new(lo),
+                        ts: Cell::new(ts),
+                        sh: Cell::new(sh),
+                        payload: UnsafeCell::new(LSRopePayload {
                             rev: ManuallyDrop::new((n, 0)),
-                        },
+                        }),
                         rev_weak: Mutex::new(Weak::new()),
                         cat_cache: AtomicPtr::new(ptr::null_mut()),
-                        depth,
+                        depth: Cell::new(depth),
                         kind: LSRopeKind::Rev,
                         pol: PolClass::Mix,
                         flags,
-                        _pad: 0,
+                        heavy_cache: Cell::new(0),
                     });
                     {
                         let mut guard = rv.rev_child().rev_weak.lock().unwrap();
@@ -1355,7 +2183,7 @@ impl LSSafeRopeOps {
             self.scratch_b = ops;
             return res;
         }
-        // POL_MIX Cat: cycle-free Weak `_rev_ref` memoization!
+        // POL_MIX Cat/Pow: cycle-free Weak `_rev_ref` memoization!
         {
             let guard = r.rev_weak.lock().unwrap();
             if let Some(existing) = guard.upgrade() {
@@ -1369,19 +2197,19 @@ impl LSSafeRopeOps {
             0
         };
         let rv = self.alloc_rope(LSSafeRope {
-            lo: r.lo,
-            ts: r.ts + r.sh,
-            sh: -r.sh,
-            payload: LSRopePayload {
+            lo: Cell::new(r.lo.get()),
+            ts: Cell::new(r.ts.get() + r.sh.get()),
+            sh: Cell::new(-r.sh.get()),
+            payload: UnsafeCell::new(LSRopePayload {
                 rev: ManuallyDrop::new((Arc::clone(r), 0)),
-            },
+            }),
             rev_weak: Mutex::new(Weak::new()),
             cat_cache: AtomicPtr::new(ptr::null_mut()),
-            depth: r.depth + 1,
+            depth: Cell::new(r.depth.get() + 1),
             kind: LSRopeKind::Rev,
             pol: PolClass::Mix,
             flags,
-            _pad: 0,
+            heavy_cache: Cell::new(0),
         });
         {
             let mut guard = r.rev_weak.lock().unwrap();
@@ -1401,6 +2229,7 @@ impl LSSafeRopeOps {
         pend.push(op);
         while let Some(cur) = pend.pop() {
             self.shift_ops += 1;
+            self.words_read += 2;
             let top = match st.last() {
                 None => {
                     st.push(cur);
@@ -1468,8 +2297,6 @@ impl LSSafeRopeOps {
                     });
                     continue;
                 }
-                // Exact Thompson-F Brown-Geoghegan normal-form sorting:
-                // POL_L (!towards_b): keep strictly ascending `m` (`f_{m2}^{k2} · f_{m1}^{k1} = f_{m1}^{k1} · f_{m2+k1}^{k2}` for `m1 < m2`)
                 if !top.towards_b && top.m > cur.m {
                     st.pop();
                     pend.push(BShiftDesc {
@@ -1481,7 +2308,6 @@ impl LSSafeRopeOps {
                     pend.push(cur);
                     continue;
                 }
-                // POL_R (towards_b): keep strictly descending `m` (`f_{m1}^{-k1} · f_{m2}^{-k2} = f_{m2+k1}^{-k2} · f_{m1}^{-k1}` for `m1 < m2`)
                 if top.towards_b && top.m < cur.m {
                     st.pop();
                     pend.push(top);
@@ -1514,58 +2340,171 @@ impl LSSafeRopeOps {
             return LSRope::Id;
         }
 
-        // Feature 2: Strictly non-expanding O(1) local Brown-Geoghegan absorption at Cat boundaries
-        // (exact Thompson-F group identities valid on ALL dyadic points, including sub-unit!).
+        // Order-Preserving Pow(R, e) folding (`r·r -> Pow(r,2)`, `r^a·r^b -> r^{a+b}`, `r^a·r^{-b}`)
+        if self.cfg.enable_pow {
+            if let Some((base, rev_b, lift_b, exp)) =
+                Self::views_pow_combine(&na, false, 0, &nb, false, 0, true)
+            {
+                drop(na);
+                drop(nb);
+                if exp == 0 {
+                    self.mirror_cancels += 1;
+                    return LSRope::Id;
+                }
+                self.pow_merges += 1;
+                let pw = self.mk_pow_arc(base, exp);
+                let pw = if rev_b { self.rev_owned(pw) } else { pw };
+                return if lift_b > 0 { self.lift(pw, lift_b) } else { pw };
+            }
+        }
+
+        // Strictly non-expanding O(1) local Brown-Geoghegan + Boundary Mirror + Boundary Pow folding
+        // across `Cat`, `Rev(Cat)`, and `Lift(Cat)` (zero-alloc O(1) pointer peek, materialize only on match!).
         if self.cfg.enable_local_bg_absorb && absorb_budget > 0 {
             if let Some(coalesced) = self.try_coalesce_same_m_arcs(&na, &nb) {
                 self.bg_mix_absorbs += 1;
                 return coalesced;
             }
-            // Boundary mirror cancel: Cat(A, X) · Y == A if X · Y == Id
-            if na.kind == LSRopeKind::Cat {
-                let is_m = {
-                    let (_, ax) = na.cat_children();
-                    Self::is_mirror_arcs(ax, &nb)
-                };
-                if is_m {
-                    let al = Arc::clone(na.cat_children().0);
+            // 1. Right boundary of `na` vs whole `nb` (`(A · X) · Y`)
+            if let Some((al, al_r, al_d, ax, ax_r, ax_d)) = Self::peek_right_boundary(&na) {
+                if Self::views_are_mirror(ax, ax_r, ax_d, &nb, false, 0) {
+                    let al_arc = Arc::clone(al);
                     drop(na);
                     drop(nb);
                     self.mirror_cancels += 1;
                     self.bg_mix_absorbs += 1;
-                    return LSRope::Node(al);
+                    return self.materialize_view(al_arc, al_r, al_d);
+                }
+                if self.cfg.enable_pow {
+                    if let Some((base, rev_b, lift_b, exp)) =
+                        Self::views_pow_combine(ax, ax_r, ax_d, &nb, false, 0, false)
+                    {
+                        let al_arc = Arc::clone(al);
+                        drop(na);
+                        drop(nb);
+                        self.pow_merges += 1;
+                        self.bg_mix_absorbs += 1;
+                        let left_r = self.materialize_view(al_arc, al_r, al_d);
+                        if exp == 0 {
+                            return left_r;
+                        }
+                        let pw = self.mk_pow_arc(base, exp);
+                        let pw = if rev_b { self.rev_owned(pw) } else { pw };
+                        let pw = if lift_b > 0 { self.lift(pw, lift_b) } else { pw };
+                        return match (self.materialize(left_r), self.materialize(pw)) {
+                            (Some(la), Some(pa)) => {
+                                self.cat_mix_arcs_inner(la, pa, absorb_budget - 1, avl_budget)
+                            }
+                            (Some(la), None) => LSRope::Node(la),
+                            (None, Some(pa)) => LSRope::Node(pa),
+                            (None, None) => LSRope::Id,
+                        };
+                    }
                 }
             }
-            // Boundary mirror cancel: X · Cat(Y, B) == B if X · Y == Id
-            if nb.kind == LSRopeKind::Cat {
-                let is_m = {
-                    let (by, _) = nb.cat_children();
-                    Self::is_mirror_arcs(&na, by)
-                };
-                if is_m {
-                    let br = Arc::clone(nb.cat_children().1);
+            // 2. Whole `na` vs left boundary of `nb` (`X · (Y · B)`)
+            if let Some((by, by_r, by_d, br, br_r, br_d)) = Self::peek_left_boundary(&nb) {
+                if Self::views_are_mirror(&na, false, 0, by, by_r, by_d) {
+                    let br_arc = Arc::clone(br);
                     drop(na);
                     drop(nb);
                     self.mirror_cancels += 1;
                     self.bg_mix_absorbs += 1;
-                    return LSRope::Node(br);
+                    return self.materialize_view(br_arc, br_r, br_d);
+                }
+                if self.cfg.enable_pow {
+                    if let Some((base, rev_b, lift_b, exp)) =
+                        Self::views_pow_combine(&na, false, 0, by, by_r, by_d, false)
+                    {
+                        let br_arc = Arc::clone(br);
+                        drop(na);
+                        drop(nb);
+                        self.pow_merges += 1;
+                        self.bg_mix_absorbs += 1;
+                        let right_r = self.materialize_view(br_arc, br_r, br_d);
+                        if exp == 0 {
+                            return right_r;
+                        }
+                        let pw = self.mk_pow_arc(base, exp);
+                        let pw = if rev_b { self.rev_owned(pw) } else { pw };
+                        let pw = if lift_b > 0 { self.lift(pw, lift_b) } else { pw };
+                        return match (self.materialize(pw), self.materialize(right_r)) {
+                            (Some(pa), Some(ra)) => {
+                                self.cat_mix_arcs_inner(pa, ra, absorb_budget - 1, avl_budget)
+                            }
+                            (Some(pa), None) => LSRope::Node(pa),
+                            (None, Some(ra)) => LSRope::Node(ra),
+                            (None, None) => LSRope::Id,
+                        };
+                    }
                 }
             }
-            // Double-Cat boundary mirror cancel: Cat(A, X) · Cat(Y, B) == A · B if X · Y == Id
-            if na.kind == LSRopeKind::Cat && nb.kind == LSRopeKind::Cat {
-                let is_m = {
-                    let (_, ax) = na.cat_children();
-                    let (by, _) = nb.cat_children();
-                    Self::is_mirror_arcs(ax, by)
-                };
-                if is_m {
-                    let al = Arc::clone(na.cat_children().0);
-                    let br = Arc::clone(nb.cat_children().1);
+            // 3. Double boundary cancel / Pow merge (`(A · X) · (Y · B)` across Cat/Rev(Cat)/Lift(Cat)!)
+            if let (
+                Some((al, al_r, al_d, ax, ax_r, ax_d)),
+                Some((by, by_r, by_d, br, br_r, br_d)),
+            ) = (Self::peek_right_boundary(&na), Self::peek_left_boundary(&nb))
+            {
+                if Self::views_are_mirror(ax, ax_r, ax_d, by, by_r, by_d) {
+                    let al_arc = Arc::clone(al);
+                    let br_arc = Arc::clone(br);
                     drop(na);
                     drop(nb);
                     self.mirror_cancels += 1;
                     self.bg_mix_absorbs += 1;
-                    return self.cat_mix_arcs_inner(al, br, absorb_budget - 1, avl_budget);
+                    let lr = self.materialize_view(al_arc, al_r, al_d);
+                    let rr = self.materialize_view(br_arc, br_r, br_d);
+                    return match (self.materialize(lr), self.materialize(rr)) {
+                        (Some(la), Some(ra)) => {
+                            self.cat_mix_arcs_inner(la, ra, absorb_budget - 1, avl_budget)
+                        }
+                        (Some(la), None) => LSRope::Node(la),
+                        (None, Some(ra)) => LSRope::Node(ra),
+                        (None, None) => LSRope::Id,
+                    };
+                }
+                if self.cfg.enable_pow {
+                    if let Some((base, rev_b, lift_b, exp)) =
+                        Self::views_pow_combine(ax, ax_r, ax_d, by, by_r, by_d, false)
+                    {
+                        let al_arc = Arc::clone(al);
+                        let br_arc = Arc::clone(br);
+                        drop(na);
+                        drop(nb);
+                        self.pow_merges += 1;
+                        self.bg_mix_absorbs += 1;
+                        let lr = self.materialize_view(al_arc, al_r, al_d);
+                        let rr = self.materialize_view(br_arc, br_r, br_d);
+                        if exp == 0 {
+                            return match (self.materialize(lr), self.materialize(rr)) {
+                                (Some(la), Some(ra)) => {
+                                    self.cat_mix_arcs_inner(la, ra, absorb_budget - 1, avl_budget)
+                                }
+                                (Some(la), None) => LSRope::Node(la),
+                                (None, Some(ra)) => LSRope::Node(ra),
+                                (None, None) => LSRope::Id,
+                            };
+                        }
+                        let pw = self.mk_pow_arc(base, exp);
+                        let pw = if rev_b { self.rev_owned(pw) } else { pw };
+                        let pw = if lift_b > 0 { self.lift(pw, lift_b) } else { pw };
+                        let left = match (self.materialize(lr), self.materialize(pw)) {
+                            (Some(la), Some(pa)) => {
+                                self.cat_mix_arcs_inner(la, pa, absorb_budget - 1, avl_budget)
+                            }
+                            (Some(la), None) => LSRope::Node(la),
+                            (None, Some(pa)) => LSRope::Node(pa),
+                            (None, None) => LSRope::Id,
+                        };
+                        return match (self.materialize(left), self.materialize(rr)) {
+                            (Some(la), Some(ra)) => {
+                                self.cat_mix_arcs_inner(la, ra, absorb_budget - 1, avl_budget)
+                            }
+                            (Some(la), None) => LSRope::Node(la),
+                            (None, Some(ra)) => LSRope::Node(ra),
+                            (None, None) => LSRope::Id,
+                        };
+                    }
                 }
             }
             // Boundary same-m BShift coalescing: Cat(A, BShift(m,k1)) · BShift(m,k2)
@@ -1602,7 +2541,7 @@ impl LSSafeRopeOps {
                     };
                 }
             }
-            // Single-owner Double-Cat same-m BShift coalescing (reclaims single-owner Cat immediately!)
+            // Single-owner Double-Cat same-m BShift coalescing
             if na.kind == LSRopeKind::Cat
                 && nb.kind == LSRopeKind::Cat
                 && (Arc::strong_count(&na) == 1 || Arc::strong_count(&nb) == 1)
@@ -1621,7 +2560,8 @@ impl LSSafeRopeOps {
                     return match self.materialize(z) {
                         None => self.cat_mix_arcs_inner(al, br, absorb_budget - 1, avl_budget),
                         Some(za) => {
-                            let left = self.cat_mix_arcs_inner(al, za, absorb_budget - 1, avl_budget);
+                            let left =
+                                self.cat_mix_arcs_inner(al, za, absorb_budget - 1, avl_budget);
                             match self.materialize(left) {
                                 None => LSRope::Node(br),
                                 Some(la) => {
@@ -1634,7 +2574,7 @@ impl LSSafeRopeOps {
             }
         }
 
-        // Pure Single-Owner AVL (`Arc::strong_count == 1` + strict-progress guard; Sprint 18E!)
+        // Optional build-time Pure Single-Owner AVL (`--single-owner-avl`)
         if avl_budget > 0 && self.cfg.enable_single_owner_avl {
             let da = na.eff_depth();
             let db = nb.eff_depth();
@@ -1735,7 +2675,6 @@ impl LSSafeRopeOps {
                 } else if !sa.towards_b() && sb.towards_b() {
                     return self.mk_cat_raw(a, b, PolClass::LR);
                 } else {
-                    // sa.towards_b() && !sb.towards_b() -> total head-on commutation/partial cancel!
                     if ma == mb {
                         return if ka > kb {
                             self.mk_bshift(ma, ka - kb, true, false)
@@ -1845,8 +2784,6 @@ impl LSSafeRopeOps {
         self.cat_mix_arcs(na, nb)
     }
 
-    /// Split a polarized `LSRope` into `(ops_L, ops_R)` into reusable scratch slices,
-    /// returning `(w_l, w_r)` or computing `push_dup` directly with ZERO heap allocations on `Id`/`BShift`!
     #[inline]
     pub fn split_polarized_into(
         &mut self,
@@ -1883,8 +2820,6 @@ impl LSSafeRopeOps {
         }
     }
 
-    /// Absorb any polarized `L`-shifts (`towards_b == false`) on the left of a wire exiting a closed component.
-    /// Returns `(stripped_wire, absorbed_any)`. On `PolClass::Mix`, returns `(w, false)` unchanged!
     #[inline]
     pub fn absorb_closed_left(&mut self, w: LSRope) -> (LSRope, bool) {
         if !self.cfg.enable_fast {
@@ -1926,7 +2861,6 @@ impl LSSafeRopeOps {
         }
     }
 
-    /// Exact Pure-$F^+$ `push_dup(slot, ops, is_right)` for integer-slot `dup`.
     #[inline]
     pub fn push_dup_descs(
         &mut self,
@@ -1938,6 +2872,7 @@ impl LSSafeRopeOps {
             return (LSDyadicPoint::integer(slot), LSRope::Id);
         }
         self.shift_ops += ops.len() as u64;
+        self.words_read += (ops.len() as u64) * 2;
         let n = ops.len();
         for idx in 0..n {
             let o = if is_right { ops[n - 1 - idx] } else { ops[idx] };
@@ -1974,13 +2909,63 @@ impl LSSafeRopeOps {
 }
 
 // =============================================================================
-// Two-Tier Per-`Cat` Evaluator: Inline K-Slot Ring-Buffer FIFO + Lazy Z-Node Overflow
+// Candidate 102 Evaluator: Tarjan rc==1 + Hash-First Wide-Only SymInt + Pow Orbit Jump
 // =============================================================================
+
+struct EvalVal {
+    s_out: u64,
+    push: BitSlp,
+    pop: BitSlp,
+    rem: BitSlp,
+    lo_v: i64,
+    hi_v: i64,
+    path_start: u32,
+    path_len: u32,
+}
+
+enum EvalFrame {
+    Eval(*const LSSafeRope, bool, u64, BitSlp, bool),
+    FlushRev,
+    AddLift(u64),
+    CatMid {
+        node: *const LSSafeRope,
+        rev: bool,
+        s_in: u64,
+        is_rc1: bool,
+        u2: *const LSSafeRope,
+        r2: bool,
+        u2_rc1: bool,
+        c_before_1: u64,
+    },
+    CatFinish {
+        node: *const LSSafeRope,
+        rev: bool,
+        s_in: u64,
+        is_rc1: bool,
+        p1: BitSlp,
+        pop1: BitSlp,
+        rem1: BitSlp,
+        lo1: i64,
+        hi1: i64,
+        d1: i64,
+        c1: u64,
+        c_after_1: u64,
+        path1_start: u32,
+        path1_len: u32,
+    },
+}
 
 pub struct LSRopeEval {
     pub cache_k: usize,
     pub enable_overflow_trie: bool,
+    pub tarjan_mode: TarjanMode,
+    pub enable_sym_intervals: bool,
+    pub enable_contract_pol: bool,
+    pub enable_orbit_jump: bool,
+
     pub ops: u64,
+    pub words_read: u64,
+    pub resolved_records: u64, // Reviewer |R(D, Q)|!
     pub total_evals: u64,
     pub total_calls: u64,
     pub total_hits: u64,
@@ -1988,20 +2973,57 @@ pub struct LSRopeEval {
     pub cache_lookups: u64,
     pub cache_hits: u64,
     pub cache_evictions: u64,
+
+    // Symbolic Interval & contractPol telemetry
+    pub interval_hits: u64,
+    pub interval_inserts: u64,
+    pub interval_coalesces: u64,
+    pub cpol_merges: u64,
+
+    // Tarjan rc==1 Path Compression telemetry
+    pub tarjan_rotations: u64,
+    pub tarjan_compress_events: u64,
+    pub tarjan_halvings: u64,
+    pub tarjan_zigzigs: u64,
+    pub tarjan_zigzags: u64,
+
+    // Pow Orbit-Jump telemetry
+    pub pow_evals: u64,
+    pub pow_jumps_fixed: u64,
+    pub pow_jumps_shift: u64,
+    pub pow_jumps_contract: u64,
+    pub pow_jumps_expand: u64,
+    pub pow_binary_splits: u64,
+
     pub max_bit_len: u64,
+    pub max_bit_len_u256: U256,
     pub timed_out: bool,
+
+    // Zero-alloc reusable evaluator & Tarjan scratch stacks (0 malloc/free per eval_point!)
+    eval_frames: Vec<EvalFrame>,
+    eval_vals: Vec<EvalVal>,
+    tarjan_nodes: Vec<(*const LSSafeRope, u8)>,
 }
 
 impl LSRopeEval {
     pub fn new(cache_k: usize) -> Self {
-        Self::with_overflow(cache_k, false)
+        Self::from_config(&LSRopeConfig {
+            cache_k,
+            ..LSRopeConfig::default()
+        })
     }
 
-    pub fn with_overflow(cache_k: usize, enable_overflow_trie: bool) -> Self {
+    pub fn from_config(cfg: &LSRopeConfig) -> Self {
         Self {
-            cache_k,
-            enable_overflow_trie,
+            cache_k: cfg.cache_k,
+            enable_overflow_trie: cfg.enable_overflow_trie,
+            tarjan_mode: cfg.tarjan_mode,
+            enable_sym_intervals: cfg.enable_sym_intervals,
+            enable_contract_pol: cfg.enable_contract_pol,
+            enable_orbit_jump: cfg.enable_orbit_jump,
             ops: 0,
+            words_read: 0,
+            resolved_records: 0,
             total_evals: 0,
             total_calls: 0,
             total_hits: 0,
@@ -2009,10 +3031,252 @@ impl LSRopeEval {
             cache_lookups: 0,
             cache_hits: 0,
             cache_evictions: 0,
+            interval_hits: 0,
+            interval_inserts: 0,
+            interval_coalesces: 0,
+            cpol_merges: 0,
+            tarjan_rotations: 0,
+            tarjan_compress_events: 0,
+            tarjan_halvings: 0,
+            tarjan_zigzigs: 0,
+            tarjan_zigzags: 0,
+            pow_evals: 0,
+            pow_jumps_fixed: 0,
+            pow_jumps_shift: 0,
+            pow_jumps_contract: 0,
+            pow_jumps_expand: 0,
+            pow_binary_splits: 0,
             max_bit_len: 0,
+            max_bit_len_u256: U256::ZERO,
             timed_out: false,
+            eval_frames: Vec::with_capacity(64),
+            eval_vals: Vec::with_capacity(32),
+            tarjan_nodes: Vec::with_capacity(32),
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Zero-Allocation In-Place Tarjan `rc == 1` Cat Rotations (Halving & Splay)
+    // -------------------------------------------------------------------------
+
+    #[inline]
+    fn rot_right_inplace(&mut self, p: &LSSafeRope) -> bool {
+        if p.kind != LSRopeKind::Cat || p.pol != PolClass::Mix {
+            return false;
+        }
+        unsafe {
+            let p_cat = &mut (*p.payload.get()).cat;
+            if p_cat.0.kind != LSRopeKind::Cat
+                || p_cat.0.pol != PolClass::Mix
+                || Arc::strong_count(&p_cat.0) != 1
+                || p_cat.0.heavy_cache.get() != 0
+            {
+                return false;
+            }
+            self.ops += 3;
+            self.words_read += 6;
+            self.tarjan_rotations += 1;
+
+            let c_arc: Arc<LSSafeRope> = ptr::read(&p_cat.0);
+            let r_arc: Arc<LSSafeRope> = ptr::read(&p_cat.1);
+            let c_has_weak = Arc::weak_count(&c_arc) > 0;
+            let c_ref: &LSSafeRope = &*c_arc;
+            let c_cat = &mut (*c_ref.payload.get()).cat;
+            let a_arc: Arc<LSSafeRope> = ptr::read(&c_cat.0);
+            let b_arc: Arc<LSSafeRope> = ptr::read(&c_cat.1);
+
+            let new_lo = b_arc.lo.get().min(r_arc.lo.get());
+            let new_ts = b_arc.ts.get().max(r_arc.ts.get() - b_arc.sh.get());
+            let new_sh = b_arc.sh.get() + r_arc.sh.get();
+            let new_dep = b_arc.depth.get().max(r_arc.depth.get()) + 1;
+
+            ptr::write(&mut c_cat.0, b_arc);
+            ptr::write(&mut c_cat.1, r_arc);
+            c_ref.lo.set(new_lo);
+            c_ref.ts.set(new_ts);
+            c_ref.sh.set(new_sh);
+            c_ref.depth.set(new_dep);
+            c_ref.reset_cache_in_place(c_has_weak);
+
+            let p_dep = a_arc.depth.get().max(new_dep) + 1;
+            ptr::write(&mut p_cat.0, a_arc);
+            ptr::write(&mut p_cat.1, c_arc);
+            p.depth.set(p_dep);
+        }
+        true
+    }
+
+    #[inline]
+    fn rot_left_inplace(&mut self, p: &LSSafeRope) -> bool {
+        if p.kind != LSRopeKind::Cat || p.pol != PolClass::Mix {
+            return false;
+        }
+        unsafe {
+            let p_cat = &mut (*p.payload.get()).cat;
+            if p_cat.1.kind != LSRopeKind::Cat
+                || p_cat.1.pol != PolClass::Mix
+                || Arc::strong_count(&p_cat.1) != 1
+                || p_cat.1.heavy_cache.get() != 0
+            {
+                return false;
+            }
+            self.ops += 3;
+            self.words_read += 6;
+            self.tarjan_rotations += 1;
+
+            let l_arc: Arc<LSSafeRope> = ptr::read(&p_cat.0);
+            let c_arc: Arc<LSSafeRope> = ptr::read(&p_cat.1);
+            let c_has_weak = Arc::weak_count(&c_arc) > 0;
+            let c_ref: &LSSafeRope = &*c_arc;
+            let c_cat = &mut (*c_ref.payload.get()).cat;
+            let b_arc: Arc<LSSafeRope> = ptr::read(&c_cat.0);
+            let d_arc: Arc<LSSafeRope> = ptr::read(&c_cat.1);
+
+            let new_lo = l_arc.lo.get().min(b_arc.lo.get());
+            let new_ts = l_arc.ts.get().max(b_arc.ts.get() - l_arc.sh.get());
+            let new_sh = l_arc.sh.get() + b_arc.sh.get();
+            let new_dep = l_arc.depth.get().max(b_arc.depth.get()) + 1;
+
+            ptr::write(&mut c_cat.0, l_arc);
+            ptr::write(&mut c_cat.1, b_arc);
+            c_ref.lo.set(new_lo);
+            c_ref.ts.set(new_ts);
+            c_ref.sh.set(new_sh);
+            c_ref.depth.set(new_dep);
+            c_ref.reset_cache_in_place(c_has_weak);
+
+            let p_dep = new_dep.max(d_arc.depth.get()) + 1;
+            ptr::write(&mut p_cat.0, c_arc);
+            ptr::write(&mut p_cat.1, d_arc);
+            p.depth.set(p_dep);
+        }
+        true
+    }
+
+    /// Compress an `rc == 1` descent path `[(N_0, d_0), ..., (N_{L-1}, d_{L-1})]` (top-down order)
+    /// via Tarjan Path-Halving or Sleator-Tarjan Bottom-Up Splay (ZERO heap allocations!).
+    fn compress_rc1_path(&mut self, path: &[(*const LSSafeRope, u8)]) {
+        let l = path.len();
+        if l < 2 {
+            return;
+        }
+        self.tarjan_compress_events += 1;
+
+        if self.tarjan_mode == TarjanMode::Halving {
+            let mut i = 0usize;
+            while i + 1 < l {
+                let (g_ptr, d1) = path[i];
+                let (p_ptr, d2) = path[i + 1];
+                let g = unsafe { &*g_ptr };
+                let p = unsafe { &*p_ptr };
+                if d1 == 0 && d2 == 0 {
+                    if self.rot_right_inplace(g) {
+                        self.tarjan_halvings += 1;
+                    }
+                    i += 2;
+                } else if d1 == 1 && d2 == 1 {
+                    if self.rot_left_inplace(g) {
+                        self.tarjan_halvings += 1;
+                    }
+                    i += 2;
+                } else if d1 == 0 && d2 == 1 {
+                    if self.rot_left_inplace(p) && self.rot_right_inplace(g) {
+                        self.tarjan_zigzags += 1;
+                    }
+                    i += 3;
+                } else {
+                    if self.rot_right_inplace(p) && self.rot_left_inplace(g) {
+                        self.tarjan_zigzags += 1;
+                    }
+                    i += 3;
+                }
+            }
+            return;
+        }
+
+        // Sleator-Tarjan bottom-up splay!
+        let mut idx = l - 1;
+        let mut cur_d = path[idx].1;
+        while idx >= 2 {
+            let (g_ptr, d1) = path[idx - 2];
+            let (p_ptr, d2) = path[idx - 1];
+            let g = unsafe { &*g_ptr };
+            let p = unsafe { &*p_ptr };
+            if d1 == 0 && d2 == 0 && cur_d == 0 {
+                if self.rot_right_inplace(g) && self.rot_right_inplace(g) {
+                    self.tarjan_zigzigs += 1;
+                    cur_d = 0;
+                } else {
+                    break;
+                }
+            } else if d1 == 1 && d2 == 1 && cur_d == 1 {
+                if self.rot_left_inplace(g) && self.rot_left_inplace(g) {
+                    self.tarjan_zigzigs += 1;
+                    cur_d = 1;
+                } else {
+                    break;
+                }
+            } else if d1 == 0 && d2 == 0 && cur_d == 1 {
+                if self.rot_right_inplace(g) {
+                    self.tarjan_zigzags += 1;
+                    cur_d = 0;
+                } else {
+                    break;
+                }
+            } else if d1 == 1 && d2 == 1 && cur_d == 0 {
+                if self.rot_left_inplace(g) {
+                    self.tarjan_zigzags += 1;
+                    cur_d = 1;
+                } else {
+                    break;
+                }
+            } else if d1 == 0 && d2 == 1 {
+                if self.rot_left_inplace(p) && self.rot_right_inplace(g) {
+                    self.tarjan_zigzags += 1;
+                } else {
+                    break;
+                }
+            } else {
+                if self.rot_right_inplace(p) && self.rot_left_inplace(g) {
+                    self.tarjan_zigzags += 1;
+                } else {
+                    break;
+                }
+            }
+            idx -= 2;
+        }
+        if idx == 1 {
+            let (g_ptr, d1) = path[0];
+            let g = unsafe { &*g_ptr };
+            if d1 == 0 && cur_d == 0 {
+                self.rot_right_inplace(g);
+            } else if d1 == 1 && cur_d == 1 {
+                self.rot_left_inplace(g);
+            }
+        }
+    }
+
+    #[inline]
+    fn flush_path_slice(&mut self, start: u32, len: u32) {
+        if len == 0 {
+            return;
+        }
+        let s = start as usize;
+        let l = len as usize;
+        if l >= 2 {
+            self.tarjan_nodes[s..s + l].reverse();
+            let mut tmp = std::mem::take(&mut self.tarjan_nodes);
+            self.compress_rc1_path(&tmp[s..s + l]);
+            tmp.truncate(s);
+            self.tarjan_nodes = tmp;
+        } else {
+            self.tarjan_nodes.truncate(s);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Hash-First Wide-Only Two-Tier Cache (`CatCache8` / `CatCache16`)
+    // -------------------------------------------------------------------------
 
     #[inline]
     fn get_or_init_cache<const K: usize>(node: &LSSafeRope) -> *mut CatCache<K> {
@@ -2042,7 +3306,7 @@ impl LSRopeEval {
         rev: bool,
         s: u64,
         stk: &BitSlp,
-    ) -> Option<(u64, BitSlp, BitSlp, BitSlp)> {
+    ) -> Option<(u64, BitSlp, BitSlp, BitSlp, i64, i64)> {
         self.cache_lookups += 1;
         self.ops += 1;
         let ptr = node.cat_cache.load(Ordering::Acquire) as *mut CatCache<K>;
@@ -2050,23 +3314,55 @@ impl LSRopeEval {
             return None;
         }
         let key = if rev { (1u64 << 63) | s } else { s };
-        let sl = stk.len();
+        let sl = stk.len_u256();
         let cache = unsafe { &*ptr };
         cache.acquire();
 
-        if let Some(ref trie) = cache.overflow {
-            let res = trie.lookup(bits, key, stk, &mut self.ops);
-            cache.release();
-            if res.is_some() {
-                self.cache_hits += 1;
-                self.total_hits += 1;
+        // 1. HASH-FIRST: check concrete slot table / Z-trie first (1.000x zero overhead on active slots!)
+        if let Some(ref ovf) = cache.overflow {
+            if let Some(ref trie) = ovf.trie {
+                if let Some((so, pu, po, rem)) =
+                    trie.lookup(bits, key, stk, &mut self.ops, &mut self.words_read)
+                {
+                    cache.release();
+                    self.cache_hits += 1;
+                    self.total_hits += 1;
+                    let si = s as i64;
+                    return Some((so, pu, po, rem, si, si + 1));
+                }
+                // Concrete miss in overflow trie -> check wide intervals!
+                if self.enable_sym_intervals {
+                    let ivs = ovf.ivs(rev);
+                    if !ivs.is_empty() {
+                        if let Some(wiv) = CatOverflow::iv_lookup(
+                            ivs,
+                            s as i64,
+                            &mut self.ops,
+                            &mut self.words_read,
+                        ) {
+                            cache.release();
+                            self.cache_hits += 1;
+                            self.total_hits += 1;
+                            self.interval_hits += 1;
+                            return Some((
+                                ((s as i64) + wiv.delta) as u64,
+                                BitSlp::EMPTY,
+                                BitSlp::EMPTY,
+                                stk.clone(),
+                                wiv.lo,
+                                wiv.hi,
+                            ));
+                        }
+                    }
+                }
+                cache.release();
+                return None;
             }
-            return res;
         }
 
         let n = cache.count as usize;
         let head = cache.head as usize;
-        let mut found: Option<(u64, BitSlp, BitSlp, BitSlp)> = None;
+        let mut found: Option<(u64, BitSlp, BitSlp, BitSlp, i64, i64)> = None;
         for step in 0..n {
             let idx = if n < K {
                 n - 1 - step
@@ -2074,35 +3370,81 @@ impl LSRopeEval {
                 (head + K - 1 - step) % K
             };
             self.ops += 1;
+            self.words_read += 1;
             if cache.keys[idx] != key {
                 continue;
             }
-            let slot = &cache.slots[idx];
-            let pl = slot.pop.len();
-            if pl == 0 {
-                found = Some((slot.s_out, slot.push.clone(), slot.pop.clone(), stk.clone()));
+            self.words_read += 3;
+            let slot = unsafe { &*cache.slots[idx].concrete };
+            let pl = slot.pop.len_u256();
+            let si = s as i64;
+            if pl.is_zero() {
+                found = Some((
+                    slot.s_out,
+                    slot.push.clone(),
+                    slot.pop.clone(),
+                    stk.clone(),
+                    si,
+                    si + 1,
+                ));
                 break;
             } else if sl >= pl {
                 if prefix_matches(bits, stk, &slot.pop) {
-                    let rem = bits.drop_bits(stk, pl);
-                    found = Some((slot.s_out, slot.push.clone(), slot.pop.clone(), rem));
-                    break;
-                }
-            } else {
-                // Complemented `stk · 1^∞` matching against longer `slot.pop`
-                if slot.pop.trail_ones() >= pl - sl
-                    && (sl == 0 || prefix_matches(bits, &slot.pop, stk))
-                {
+                    let rem = bits.drop_bits_u256(stk, pl);
                     found = Some((
                         slot.s_out,
                         slot.push.clone(),
                         slot.pop.clone(),
+                        rem,
+                        si,
+                        si + 1,
+                    ));
+                    break;
+                }
+            } else if slot.pop.trail_ones_u256() >= pl - sl
+                && (sl.is_zero() || prefix_matches(bits, &slot.pop, stk))
+            {
+                found = Some((
+                    slot.s_out,
+                    slot.push.clone(),
+                    slot.pop.clone(),
+                    BitSlp::EMPTY,
+                    si,
+                    si + 1,
+                ));
+                break;
+            }
+        }
+
+        // 2. INLINE WIDE-ONLY fallback on concrete miss (1 register test when wide_mask == 0!)
+        if found.is_none() && cache.wide_mask != 0 && self.enable_sym_intervals {
+            let wkey = if rev { KEY_WIDE_REV } else { KEY_WIDE_FWD };
+            let si = s as i64;
+            let mut wm = cache.wide_mask;
+            while wm != 0 {
+                let idx = wm.trailing_zeros() as usize;
+                wm &= wm - 1;
+                if cache.keys[idx] != wkey {
+                    continue;
+                }
+                self.ops += 1;
+                self.words_read += 3;
+                let wiv = unsafe { cache.slots[idx].wide };
+                if si >= wiv.lo && si < wiv.hi {
+                    self.interval_hits += 1;
+                    found = Some((
+                        (si + wiv.delta) as u64,
                         BitSlp::EMPTY,
+                        BitSlp::EMPTY,
+                        stk.clone(),
+                        wiv.lo,
+                        wiv.hi,
                     ));
                     break;
                 }
             }
         }
+
         cache.release();
         if found.is_some() {
             self.cache_hits += 1;
@@ -2111,6 +3453,7 @@ impl LSRopeEval {
         found
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn cache_insert<const K: usize>(
         &mut self,
         bits: &mut LocalBitOps,
@@ -2120,63 +3463,200 @@ impl LSRopeEval {
         tot_pop: &BitSlp,
         s_out: u64,
         tot_push: &BitSlp,
+        lo_v: i64,
+        hi_v: i64,
     ) {
         self.ops += 1;
+        self.resolved_records += 1;
         let ptr = Self::get_or_init_cache::<K>(node);
-        let key = if rev { (1u64 << 63) | s } else { s };
         let cache = unsafe { &mut *ptr };
         cache.acquire();
 
-        if let Some(ref mut trie) = cache.overflow {
-            trie.insert(
-                bits,
-                key,
-                tot_pop.clone(),
-                s_out,
-                tot_push.clone(),
-                &mut self.ops,
-            );
-            cache.release();
-            return;
+        if !tot_pop.is_inline() || !tot_push.is_inline() {
+            node.heavy_cache.set(1);
+        }
+        let is_wide = self.enable_sym_intervals
+            && tot_pop.is_empty()
+            && tot_push.is_empty()
+            && hi_v.saturating_sub(lo_v) >= 2;
+
+        // If already in overflow mode, route directly to `ovf.ivs` or `ovf.trie`
+        if let Some(ref mut ovf) = cache.overflow {
+            if is_wide {
+                let ivs = ovf.ivs_mut(rev);
+                let delta = (s_out as i64) - (s as i64);
+                CatOverflow::iv_insert(
+                    ivs,
+                    lo_v,
+                    hi_v,
+                    delta,
+                    &mut self.ops,
+                    &mut self.interval_coalesces,
+                );
+                self.interval_inserts += 1;
+                cache.release();
+                return;
+            }
+            if let Some(ref mut trie) = ovf.trie {
+                let key = if rev { (1u64 << 63) | s } else { s };
+                trie.insert(
+                    bits,
+                    key,
+                    tot_pop.clone(),
+                    s_out,
+                    tot_push.clone(),
+                    &mut self.ops,
+                    self.enable_contract_pol,
+                    &mut self.cpol_merges,
+                );
+                cache.release();
+                return;
+            }
         }
 
-        let entry = CacheSlot {
-            s_out,
-            pop: tot_pop.clone(),
-            push: tot_push.clone(),
-        };
+        // Inline mode: try zero-alloc in-place coalescing for wide intervals first!
+        if is_wide {
+            let wkey = if rev { KEY_WIDE_REV } else { KEY_WIDE_FWD };
+            let delta = (s_out as i64) - (s as i64);
+            let mut wm = cache.wide_mask;
+            while wm != 0 {
+                let idx = wm.trailing_zeros() as usize;
+                wm &= wm - 1;
+                if cache.keys[idx] == wkey {
+                    let w = unsafe { &mut cache.slots[idx].wide };
+                    if w.delta == delta && w.hi >= lo_v && hi_v >= w.lo {
+                        if lo_v < w.lo {
+                            w.lo = lo_v;
+                        }
+                        if hi_v > w.hi {
+                            w.hi = hi_v;
+                        }
+                        self.interval_coalesces += 1;
+                        self.interval_inserts += 1;
+                        cache.release();
+                        return;
+                    }
+                }
+            }
+        }
+
         let n = cache.count as usize;
         if n < K {
-            cache.keys[n] = key;
-            cache.slots[n] = entry;
-            cache.count = (n + 1) as u16;
+            if is_wide {
+                let wkey = if rev { KEY_WIDE_REV } else { KEY_WIDE_FWD };
+                let delta = (s_out as i64) - (s as i64);
+                cache.keys[n] = wkey;
+                cache.slots[n] = CacheSlot::from_wide(WideIv {
+                    lo: lo_v,
+                    hi: hi_v,
+                    delta,
+                });
+                cache.wide_mask |= 1u16 << n;
+                self.interval_inserts += 1;
+            } else {
+                let key = if rev { (1u64 << 63) | s } else { s };
+                cache.keys[n] = key;
+                cache.slots[n] = CacheSlot::from_concrete(ConcreteSlot {
+                    s_out,
+                    pop: tot_pop.clone(),
+                    push: tot_push.clone(),
+                });
+            }
+            cache.count = (n + 1) as u8;
             if n + 1 == K {
                 cache.head = 0;
             }
         } else if self.enable_overflow_trie {
-            let mut trie = Box::new(ZOverflowTable::new());
+            // Migrate all K inline slots (concrete -> Z-trie, wide -> sorted disjoint ivs)
+            let mut ovf = Box::new(CatOverflow::new());
+            let mut trie = ZOverflowTable::new();
             for i in 0..K {
                 let k_i = std::mem::replace(&mut cache.keys[i], CACHE_EMPTY);
                 let sl = std::mem::replace(&mut cache.slots[i], CacheSlot::EMPTY);
-                if k_i != CACHE_EMPTY {
-                    trie.insert(bits, k_i, sl.pop, sl.s_out, sl.push, &mut self.ops);
+                if (cache.wide_mask & (1u16 << i)) != 0 {
+                    let w = unsafe { sl.wide };
+                    let ivs = ovf.ivs_mut(k_i == KEY_WIDE_REV);
+                    CatOverflow::iv_insert(
+                        ivs,
+                        w.lo,
+                        w.hi,
+                        w.delta,
+                        &mut self.ops,
+                        &mut self.interval_coalesces,
+                    );
+                } else if k_i != CACHE_EMPTY {
+                    let cs = ManuallyDrop::into_inner(unsafe { sl.concrete });
+                    trie.insert(
+                        bits,
+                        k_i,
+                        cs.pop,
+                        cs.s_out,
+                        cs.push,
+                        &mut self.ops,
+                        self.enable_contract_pol,
+                        &mut self.cpol_merges,
+                    );
                 }
             }
-            trie.insert(
-                bits,
-                key,
-                tot_pop.clone(),
-                s_out,
-                tot_push.clone(),
-                &mut self.ops,
-            );
-            cache.overflow = Some(trie);
+            cache.count = 0;
+            cache.wide_mask = 0;
+            if is_wide {
+                let ivs = ovf.ivs_mut(rev);
+                let delta = (s_out as i64) - (s as i64);
+                CatOverflow::iv_insert(
+                    ivs,
+                    lo_v,
+                    hi_v,
+                    delta,
+                    &mut self.ops,
+                    &mut self.interval_coalesces,
+                );
+                self.interval_inserts += 1;
+            } else {
+                let key = if rev { (1u64 << 63) | s } else { s };
+                trie.insert(
+                    bits,
+                    key,
+                    tot_pop.clone(),
+                    s_out,
+                    tot_push.clone(),
+                    &mut self.ops,
+                    self.enable_contract_pol,
+                    &mut self.cpol_merges,
+                );
+            }
+            ovf.trie = Some(trie);
+            cache.overflow = Some(ovf);
         } else {
             self.cache_evictions += 1;
             let h = cache.head as usize;
-            cache.keys[h] = key;
-            cache.slots[h] = entry;
-            cache.head = ((h + 1) % K) as u16;
+            if (cache.wide_mask & (1u16 << h)) == 0 {
+                unsafe {
+                    ManuallyDrop::drop(&mut cache.slots[h].concrete);
+                }
+            }
+            if is_wide {
+                let wkey = if rev { KEY_WIDE_REV } else { KEY_WIDE_FWD };
+                let delta = (s_out as i64) - (s as i64);
+                cache.keys[h] = wkey;
+                cache.slots[h] = CacheSlot::from_wide(WideIv {
+                    lo: lo_v,
+                    hi: hi_v,
+                    delta,
+                });
+                cache.wide_mask |= 1u16 << h;
+                self.interval_inserts += 1;
+            } else {
+                let key = if rev { (1u64 << 63) | s } else { s };
+                cache.keys[h] = key;
+                cache.slots[h] = CacheSlot::from_concrete(ConcreteSlot {
+                    s_out,
+                    pop: tot_pop.clone(),
+                    push: tot_push.clone(),
+                });
+                cache.wide_mask &= !(1u16 << h);
+            }
+            cache.head = ((h + 1) % K) as u8;
         }
         cache.release();
     }
@@ -2201,13 +3681,15 @@ impl LSRopeEval {
             };
             (m, push, BitSlp::EMPTY, stk.clone())
         } else {
-            let lz = stk.lead_zeros();
-            if lz >= k {
+            let lz_u = stk.lead_zeros_u256();
+            let ku = U256::from_u64(k);
+            if lz_u >= ku {
                 let pop = bits.mk_zeros(k);
                 let rem = bits.drop_bits(stk, k);
                 (m, BitSlp::EMPTY, pop, rem)
             } else {
-                let rem = if lz == stk.len() {
+                let lz = lz_u.as_u64();
+                let rem = if lz_u == stk.len_u256() {
                     BitSlp::EMPTY
                 } else {
                     bits.drop_bits(stk, lz + 1)
@@ -2219,7 +3701,192 @@ impl LSRopeEval {
         }
     }
 
-    /// Iterative stack-safe rope evaluator (ZERO recursion — immune to stack overflow on arbitrary depth!).
+    #[inline]
+    fn compose_steps(
+        bits: &mut LocalBitOps,
+        p1: BitSlp,
+        pop1: BitSlp,
+        rem1: BitSlp,
+        s2: u64,
+        p2: BitSlp,
+        pop2: BitSlp,
+        rem2: BitSlp,
+    ) -> (u64, BitSlp, BitSlp, BitSlp) {
+        let l1 = p1.len_u256();
+        let l2 = pop2.len_u256();
+        if l2 <= l1 {
+            let dp1 = bits.drop_bits_u256(&p1, l2);
+            (s2, bits.cat(p2, dp1), pop1, rem1)
+        } else {
+            let dpop2 = bits.drop_bits_u256(&pop2, l1);
+            (s2, p2, bits.cat(pop1, dpop2), rem2)
+        }
+    }
+
+    /// Exact Order-Preserving Monotonic Orbit Jump for `Pow(base, exp)` (Track 19A & 19F Wave 2).
+    #[allow(clippy::too_many_arguments)]
+    fn eval_pow_orbit(
+        &mut self,
+        bits: &mut LocalBitOps,
+        base: &LSSafeRope,
+        rev: bool,
+        exp: u64,
+        s: u64,
+        stk: &BitSlp,
+        deadline: Option<Instant>,
+    ) -> Result<(u64, BitSlp, BitSlp, BitSlp, i64, i64), String> {
+        self.ops += 1;
+        self.pow_evals += 1;
+        let si = s as i64;
+        if exp == 0 || base.kind == LSRopeKind::Id {
+            return Ok((s, BitSlp::EMPTY, BitSlp::EMPTY, stk.clone(), NEG_INF, POS_INF));
+        }
+        if exp == 1 {
+            let v = self.eval_sub(bits, base, rev, s, stk, false, deadline)?;
+            return Ok((v.s_out, v.push, v.pop, v.rem, v.lo_v, v.hi_v));
+        }
+
+        let (b_lo, b_ts, b_sh) = if rev {
+            (base.lo.get(), base.ts.get() + base.sh.get(), -base.sh.get())
+        } else {
+            (base.lo.get(), base.ts.get(), base.sh.get())
+        };
+
+        // Case 2a: Below support -> identity for all `exp` steps!
+        if s < b_lo {
+            self.pow_jumps_fixed += 1;
+            return Ok((s, BitSlp::EMPTY, BitSlp::EMPTY, stk.clone(), NEG_INF, b_lo as i64));
+        }
+
+        // Case 2b: Translation zone `s >= b_ts` -> exact O(1) slot jump!
+        if si >= b_ts {
+            if b_sh >= 0 {
+                self.pow_jumps_shift += 1;
+                let s_out = (si + (exp as i64) * b_sh) as u64;
+                return Ok((s_out, BitSlp::EMPTY, BitSlp::EMPTY, stk.clone(), b_ts, POS_INF));
+            }
+            let step_mag = (-b_sh) as u64;
+            let steps_in_zone = ((si - b_ts) as u64) / step_mag + 1;
+            let t = exp.min(steps_in_zone);
+            self.pow_jumps_shift += 1;
+            let s_mid = (si + (t as i64) * b_sh) as u64;
+            if t == exp {
+                let lo_ok = b_ts + ((exp - 1) as i64) * (-b_sh);
+                return Ok((s_mid, BitSlp::EMPTY, BitSlp::EMPTY, stk.clone(), lo_ok, POS_INF));
+            }
+            return self.eval_pow_orbit(bits, base, rev, exp - t, s_mid, stk, deadline);
+        }
+
+        // One-step probe to classify Laminar Cases 1, 3, 4!
+        if self.enable_orbit_jump {
+            let v1 = self.eval_sub(bits, base, rev, s, stk, false, deadline)?;
+            let (s1, p1, pop1, rem1) = (v1.s_out, v1.push, v1.pop, v1.rem);
+
+            if s1 == s {
+                let p1l = p1.len_u256();
+                let pop1l = pop1.len_u256();
+                // Case 1: Fixed point on dyadic piece `(s, pop1)`!
+                if p1l == pop1l && bits.eq(&p1, &pop1) {
+                    self.pow_jumps_fixed += 1;
+                    return Ok((s, pop1.clone(), pop1, rem1, si, si + 1));
+                }
+
+                // Case 3: Contracting self-similar bit-push `p1 = pop1 · u` -> O(1) `Repeat(u, exp)`!
+                if pop1l < p1l && bits.is_prefix_of(&pop1, &p1) {
+                    self.pow_jumps_contract += 1;
+                    let u = bits.drop_bits_u256(&p1, pop1l);
+                    let rep = bits.mk_repeat(u, exp);
+                    let tot_push = bits.cat(pop1.clone(), rep);
+                    return Ok((s, tot_push, pop1, rem1, si, si + 1));
+                }
+
+                // Case 4: Expanding self-similar bit-pop `pop1 = p1 · u` -> O(1)/O(log m) jump!
+                if p1l < pop1l && bits.is_prefix_of(&p1, &pop1) {
+                    let u = bits.drop_bits_u256(&pop1, p1l);
+                    let ul = u.len_u256();
+                    if u.trail_ones_u256() == ul && rem1.trail_ones_u256() == rem1.len_u256() {
+                        // `rem1 · 1^∞ == 1^∞ == u^∞` -> all `exp` steps pop `u`!
+                        self.pow_jumps_expand += 1;
+                        let rep = bits.mk_repeat(u, exp);
+                        let tot_pop = bits.cat(p1.clone(), rep);
+                        return Ok((s, p1, tot_pop, BitSlp::EMPTY, si, si + 1));
+                    }
+                    let m = bits.count_prefix_repeats(&rem1, &u, exp - 1);
+                    if m > 0 {
+                        self.pow_jumps_expand += 1;
+                        let t_jumped = 1 + m;
+                        let rep = bits.mk_repeat(u, t_jumped);
+                        let pop_t = bits.cat(p1.clone(), rep);
+                        let rem_t = bits.drop_bits_u256(&rem1, ul.mul_u64(m));
+                        if t_jumped == exp {
+                            return Ok((s, p1, pop_t, rem_t, si, si + 1));
+                        }
+                        let mid_stk = bits.cat(p1.clone(), rem_t.clone());
+                        let (s2, p2, pop2, rem2, _, _) = self.eval_pow_orbit(
+                            bits,
+                            base,
+                            rev,
+                            exp - t_jumped,
+                            s,
+                            &mid_stk,
+                            deadline,
+                        )?;
+                        let (so, pu, po, rm) =
+                            Self::compose_steps(bits, p1, pop_t, rem_t, s2, p2, pop2, rem2);
+                        return Ok((so, pu, po, rm, si, si + 1));
+                    }
+                }
+            }
+
+            // Case 5: Breakpoint crossing — advance step 1, then orbit-probe / binary-split `exp - 1`!
+            let mid_stk = bits.cat(p1.clone(), rem1.clone());
+            if exp == 2 {
+                let v2 = self.eval_sub(bits, base, rev, s1, &mid_stk, false, deadline)?;
+                let (so, pu, po, rm) =
+                    Self::compose_steps(bits, p1, pop1, rem1, v2.s_out, v2.push, v2.pop, v2.rem);
+                return Ok((so, pu, po, rm, si, si + 1));
+            }
+            let (s2, p2, pop2, rem2, _, _) = if exp <= 4 {
+                self.eval_pow_orbit(bits, base, rev, exp - 1, s1, &mid_stk, deadline)?
+            } else {
+                self.eval_pow_binsplit(bits, base, rev, exp - 1, s1, &mid_stk, deadline)?
+            };
+            let (so, pu, po, rm) = Self::compose_steps(bits, p1, pop1, rem1, s2, p2, pop2, rem2);
+            return Ok((so, pu, po, rm, si, si + 1));
+        }
+
+        self.eval_pow_binsplit(bits, base, rev, exp, s, stk, deadline)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_pow_binsplit(
+        &mut self,
+        bits: &mut LocalBitOps,
+        base: &LSSafeRope,
+        rev: bool,
+        exp: u64,
+        s: u64,
+        stk: &BitSlp,
+        deadline: Option<Instant>,
+    ) -> Result<(u64, BitSlp, BitSlp, BitSlp, i64, i64), String> {
+        self.pow_binary_splits += 1;
+        let si = s as i64;
+        if exp == 1 {
+            let v = self.eval_sub(bits, base, rev, s, stk, false, deadline)?;
+            return Ok((v.s_out, v.push, v.pop, v.rem, v.lo_v, v.hi_v));
+        }
+        let half = exp >> 1;
+        let (s1, p1, pop1, rem1, _, _) =
+            self.eval_pow_orbit(bits, base, rev, half, s, stk, deadline)?;
+        let mid_stk = bits.cat(p1.clone(), rem1.clone());
+        let (s2, p2, pop2, rem2, _, _) =
+            self.eval_pow_orbit(bits, base, rev, exp - half, s1, &mid_stk, deadline)?;
+        let (so, pu, po, rm) = Self::compose_steps(bits, p1, pop1, rem1, s2, p2, pop2, rem2);
+        Ok((so, pu, po, rm, si, si + 1))
+    }
+
+    /// Iterative stack-safe zero-allocation rope evaluator (reuses `eval_frames`, `eval_vals`, `tarjan_nodes`!).
+    #[allow(clippy::too_many_arguments)]
     fn eval_sub(
         &mut self,
         bits: &mut LocalBitOps,
@@ -2227,99 +3894,204 @@ impl LSRopeEval {
         root_rev: bool,
         root_s: u64,
         root_stk: &BitSlp,
+        root_is_rc1: bool,
         deadline: Option<Instant>,
-    ) -> Result<(u64, BitSlp, BitSlp, BitSlp), String> {
-        enum EvalFrame<'a> {
-            Eval(&'a LSSafeRope, bool, u64, BitSlp),
-            AddLift(u64),
-            CatMid {
-                node: &'a LSSafeRope,
-                rev: bool,
-                s_in: u64,
-                u2: &'a LSSafeRope,
-                r2: bool,
-            },
-            CatFinish {
-                node: &'a LSSafeRope,
-                rev: bool,
-                s_in: u64,
-                p1: BitSlp,
-                pop1: BitSlp,
-                rem1: BitSlp,
-            },
-        }
+    ) -> Result<EvalVal, String> {
+        let do_tarjan = self.tarjan_mode != TarjanMode::None;
+        let f_base = self.eval_frames.len();
+        let v_base = self.eval_vals.len();
+        let t_base = self.tarjan_nodes.len();
 
-        let mut frames: Vec<EvalFrame<'_>> = Vec::with_capacity(64);
-        let mut vals: Vec<(u64, BitSlp, BitSlp, BitSlp)> = Vec::with_capacity(32);
-        frames.push(EvalFrame::Eval(root_node, root_rev, root_s, root_stk.clone()));
+        self.eval_frames.push(EvalFrame::Eval(
+            root_node as *const LSSafeRope,
+            root_rev,
+            root_s,
+            root_stk.clone(),
+            root_is_rc1,
+        ));
 
-        while let Some(frame) = frames.pop() {
+        while self.eval_frames.len() > f_base {
+            let frame = self.eval_frames.pop().unwrap();
             match frame {
+                EvalFrame::FlushRev => {
+                    if do_tarjan {
+                        let (ps, pl) = {
+                            let top = self.eval_vals.last_mut().unwrap();
+                            let r = (top.path_start, top.path_len);
+                            top.path_len = 0;
+                            r
+                        };
+                        self.flush_path_slice(ps, pl);
+                    }
+                }
                 EvalFrame::AddLift(d) => {
-                    let top = vals.last_mut().unwrap();
-                    top.0 += d;
+                    let (ps, pl) = {
+                        let top = self.eval_vals.last_mut().unwrap();
+                        top.s_out += d;
+                        let di = d as i64;
+                        top.lo_v = shift_bound(top.lo_v, di);
+                        top.hi_v = shift_bound(top.hi_v, di);
+                        let r = (top.path_start, top.path_len);
+                        top.path_len = 0;
+                        r
+                    };
+                    if do_tarjan {
+                        self.flush_path_slice(ps, pl);
+                    }
                 }
                 EvalFrame::CatMid {
                     node,
                     rev,
                     s_in,
+                    is_rc1,
                     u2,
                     r2,
+                    u2_rc1,
+                    c_before_1,
                 } => {
-                    let (s1, p1, pop1, rem1) = vals.pop().unwrap();
-                    let mid_stk = bits.cat(p1.clone(), rem1.clone());
-                    frames.push(EvalFrame::CatFinish {
+                    let v1 = self.eval_vals.pop().unwrap();
+                    let c_after_1 = self.total_calls;
+                    let c1 = c_after_1 - c_before_1;
+                    let d1 = (v1.s_out as i64) - (s_in as i64);
+                    let mid_stk = bits.cat(v1.push.clone(), v1.rem.clone());
+                    self.eval_frames.push(EvalFrame::CatFinish {
                         node,
                         rev,
                         s_in,
-                        p1,
-                        pop1,
-                        rem1,
+                        is_rc1,
+                        p1: v1.push,
+                        pop1: v1.pop,
+                        rem1: v1.rem,
+                        lo1: v1.lo_v,
+                        hi1: v1.hi_v,
+                        d1,
+                        c1,
+                        c_after_1,
+                        path1_start: v1.path_start,
+                        path1_len: v1.path_len,
                     });
-                    frames.push(EvalFrame::Eval(u2, r2, s1, mid_stk));
+                    self.eval_frames
+                        .push(EvalFrame::Eval(u2, r2, v1.s_out, mid_stk, u2_rc1));
                 }
                 EvalFrame::CatFinish {
-                    node,
+                    node: node_ptr,
                     rev,
                     s_in,
+                    is_rc1,
                     p1,
                     pop1,
                     rem1,
+                    lo1,
+                    hi1,
+                    d1,
+                    c1,
+                    c_after_1,
+                    path1_start,
+                    path1_len,
                 } => {
-                    let (s2, p2, pop2, rem2) = vals.pop().unwrap();
-                    let l1 = p1.len();
-                    let l2 = pop2.len();
-                    let (tot_push, tot_pop, tot_rem) = if l2 <= l1 {
-                        let dp1 = bits.drop_bits(&p1, l2);
-                        (bits.cat(p2, dp1), pop1, rem1)
-                    } else {
-                        let dpop2 = bits.drop_bits(&pop2, l1);
-                        (p2, bits.cat(pop1, dpop2), rem2)
-                    };
-                    if self.cache_k == 8 {
-                        self.cache_insert::<8>(bits, node, rev, s_in, &tot_pop, s2, &tot_push);
-                    } else if self.cache_k == 16 {
-                        self.cache_insert::<16>(bits, node, rev, s_in, &tot_pop, s2, &tot_push);
+                    let node = unsafe { &*node_ptr };
+                    let v2 = self.eval_vals.pop().unwrap();
+                    let c2 = self.total_calls - c_after_1;
+                    let (lo_v, hi_v) = intersect_cat_intervals(lo1, hi1, d1, v2.lo_v, v2.hi_v);
+                    let (s2, tot_push, tot_pop, tot_rem) = Self::compose_steps(
+                        bits, p1, pop1, rem1, v2.s_out, v2.push, v2.pop, v2.rem,
+                    );
+
+                    // Strict-LIFO zero-alloc Tarjan `rc == 1` path propagation & compression!
+                    let mut out_ps = 0u32;
+                    let mut out_pl = 0u32;
+                    if do_tarjan && node.pol == PolClass::Mix {
+                        let d_u1: u8 = if rev { 1 } else { 0 };
+                        let d_u2: u8 = if rev { 0 } else { 1 };
+                        if c1 > 1 && c2 == 1 {
+                            debug_assert_eq!(v2.path_len, 0);
+                            if path1_len == 0 {
+                                out_ps = self.tarjan_nodes.len() as u32;
+                                out_pl = 1;
+                            } else {
+                                out_ps = path1_start;
+                                out_pl = path1_len + 1;
+                            }
+                            self.tarjan_nodes.push((node_ptr, d_u1));
+                        } else if c2 > 1 && c1 == 1 {
+                            debug_assert_eq!(path1_len, 0);
+                            if v2.path_len == 0 {
+                                out_ps = self.tarjan_nodes.len() as u32;
+                                out_pl = 1;
+                            } else {
+                                out_ps = v2.path_start;
+                                out_pl = v2.path_len + 1;
+                            }
+                            self.tarjan_nodes.push((node_ptr, d_u2));
+                        } else {
+                            self.flush_path_slice(v2.path_start, v2.path_len);
+                            self.flush_path_slice(path1_start, path1_len);
+                        }
+                        if !is_rc1 && out_pl > 0 {
+                            self.flush_path_slice(out_ps, out_pl);
+                            out_ps = 0;
+                            out_pl = 0;
+                        }
                     }
-                    vals.push((s2, tot_push, tot_pop, tot_rem));
+
+                    if self.cache_k == 8 {
+                        self.cache_insert::<8>(
+                            bits, node, rev, s_in, &tot_pop, s2, &tot_push, lo_v, hi_v,
+                        );
+                    } else if self.cache_k == 16 {
+                        self.cache_insert::<16>(
+                            bits, node, rev, s_in, &tot_pop, s2, &tot_push, lo_v, hi_v,
+                        );
+                    } else {
+                        self.resolved_records += 1;
+                    }
+                    self.eval_vals.push(EvalVal {
+                        s_out: s2,
+                        push: tot_push,
+                        pop: tot_pop,
+                        rem: tot_rem,
+                        lo_v,
+                        hi_v,
+                        path_start: out_ps,
+                        path_len: out_pl,
+                    });
                 }
-                EvalFrame::Eval(mut node, mut rev, mut s, stk) => {
+                EvalFrame::Eval(mut node_ptr, mut rev, mut s, stk, mut is_rc1) => {
                     loop {
+                        let node = unsafe { &*node_ptr };
                         self.total_calls += 1;
                         self.ops += 1;
+                        self.words_read += 5;
                         if let Some(dl) = deadline {
                             if (self.total_calls & 4095) == 0 && Instant::now() >= dl {
                                 self.timed_out = true;
+                                self.eval_frames.truncate(f_base);
+                                self.eval_vals.truncate(v_base);
+                                self.tarjan_nodes.truncate(t_base);
                                 return Err("TIMEOUT".into());
                             }
                         }
                         match node.kind {
                             LSRopeKind::Id => {
-                                vals.push((s, BitSlp::EMPTY, BitSlp::EMPTY, stk));
+                                self.eval_vals.push(EvalVal {
+                                    s_out: s,
+                                    push: BitSlp::EMPTY,
+                                    pop: BitSlp::EMPTY,
+                                    rem: stk,
+                                    lo_v: NEG_INF,
+                                    hi_v: POS_INF,
+                                    path_start: 0,
+                                    path_len: 0,
+                                });
                                 break;
                             }
                             LSRopeKind::Rev => {
-                                node = node.rev_child();
+                                if do_tarjan {
+                                    self.eval_frames.push(EvalFrame::FlushRev);
+                                }
+                                let child = node.rev_child();
+                                is_rc1 = do_tarjan && Arc::strong_count(child) == 1;
+                                node_ptr = child.as_ref() as *const LSSafeRope;
                                 rev = !rev;
                                 continue;
                             }
@@ -2327,22 +4099,45 @@ impl LSRopeEval {
                         }
 
                         let (lo, ts, sh) = if rev {
-                            (node.lo, node.ts + node.sh, -node.sh)
+                            (node.lo.get(), node.ts.get() + node.sh.get(), -node.sh.get())
                         } else {
-                            (node.lo, node.ts, node.sh)
+                            (node.lo.get(), node.ts.get(), node.sh.get())
                         };
                         let si = s as i64;
-                        if s < lo || si >= ts {
+                        if s < lo {
                             self.total_skips += 1;
-                            let out_s = if s < lo { s } else { (si + sh) as u64 };
-                            vals.push((out_s, BitSlp::EMPTY, BitSlp::EMPTY, stk));
+                            self.eval_vals.push(EvalVal {
+                                s_out: s,
+                                push: BitSlp::EMPTY,
+                                pop: BitSlp::EMPTY,
+                                rem: stk,
+                                lo_v: NEG_INF,
+                                hi_v: lo as i64,
+                                path_start: 0,
+                                path_len: 0,
+                            });
+                            break;
+                        }
+                        if si >= ts {
+                            self.total_skips += 1;
+                            self.eval_vals.push(EvalVal {
+                                s_out: (si + sh) as u64,
+                                push: BitSlp::EMPTY,
+                                pop: BitSlp::EMPTY,
+                                rem: stk,
+                                lo_v: ts,
+                                hi_v: POS_INF,
+                                path_start: 0,
+                                path_len: 0,
+                            });
                             break;
                         }
 
                         if node.kind == LSRopeKind::Lift {
                             let (child, d) = node.lift_parts();
-                            frames.push(EvalFrame::AddLift(d));
-                            node = child;
+                            self.eval_frames.push(EvalFrame::AddLift(d));
+                            is_rc1 = do_tarjan && Arc::strong_count(child) == 1;
+                            node_ptr = child.as_ref() as *const LSSafeRope;
                             s -= d;
                             continue;
                         }
@@ -2350,43 +4145,148 @@ impl LSRopeEval {
                         if node.kind == LSRopeKind::BShift {
                             let op = node.bshift_op();
                             let eff_tb = node.towards_b() ^ rev;
-                            vals.push(self.eval_bshift_prim(bits, op.m, op.k, eff_tb, s, &stk));
+                            let (so, pu, po, rm) =
+                                self.eval_bshift_prim(bits, op.m, op.k, eff_tb, s, &stk);
+                            self.eval_vals.push(EvalVal {
+                                s_out: so,
+                                push: pu,
+                                pop: po,
+                                rem: rm,
+                                lo_v: si,
+                                hi_v: si + 1,
+                                path_start: 0,
+                                path_len: 0,
+                            });
                             break;
                         }
 
-                        // LSRopeKind::Cat — check per-Cat two-tier cache
                         if self.cache_k == 8 {
-                            if let Some(hit) = self.cache_lookup::<8>(bits, node, rev, s, &stk) {
-                                vals.push(hit);
+                            if let Some((so, pu, po, rm, hlo, hhi)) =
+                                self.cache_lookup::<8>(bits, node, rev, s, &stk)
+                            {
+                                self.eval_vals.push(EvalVal {
+                                    s_out: so,
+                                    push: pu,
+                                    pop: po,
+                                    rem: rm,
+                                    lo_v: hlo,
+                                    hi_v: hhi,
+                                    path_start: 0,
+                                    path_len: 0,
+                                });
                                 break;
                             }
                         } else if self.cache_k == 16 {
-                            if let Some(hit) = self.cache_lookup::<16>(bits, node, rev, s, &stk) {
-                                vals.push(hit);
+                            if let Some((so, pu, po, rm, hlo, hhi)) =
+                                self.cache_lookup::<16>(bits, node, rev, s, &stk)
+                            {
+                                self.eval_vals.push(EvalVal {
+                                    s_out: so,
+                                    push: pu,
+                                    pop: po,
+                                    rem: rm,
+                                    lo_v: hlo,
+                                    hi_v: hhi,
+                                    path_start: 0,
+                                    path_len: 0,
+                                });
                                 break;
                             }
                         }
 
+                        if node.kind == LSRopeKind::Pow {
+                            let (base, exp) = node.pow_parts();
+                            let res = self.eval_pow_orbit(
+                                bits,
+                                base.as_ref(),
+                                rev,
+                                exp,
+                                s,
+                                &stk,
+                                deadline,
+                            );
+                            let (so, pu, po, rm, lo_v, hi_v) = match res {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    self.eval_frames.truncate(f_base);
+                                    self.eval_vals.truncate(v_base);
+                                    self.tarjan_nodes.truncate(t_base);
+                                    return Err(e);
+                                }
+                            };
+                            if self.cache_k == 8 {
+                                self.cache_insert::<8>(
+                                    bits, node, rev, s, &po, so, &pu, lo_v, hi_v,
+                                );
+                            } else if self.cache_k == 16 {
+                                self.cache_insert::<16>(
+                                    bits, node, rev, s, &po, so, &pu, lo_v, hi_v,
+                                );
+                            } else {
+                                self.resolved_records += 1;
+                            }
+                            self.eval_vals.push(EvalVal {
+                                s_out: so,
+                                push: pu,
+                                pop: po,
+                                rem: rm,
+                                lo_v,
+                                hi_v,
+                                path_start: 0,
+                                path_len: 0,
+                            });
+                            break;
+                        }
+
+                        // LSRopeKind::Cat miss: descend into `u1` then `u2`
                         let (l_child, r_child) = node.cat_children();
-                        let (u1, r1, u2, r2) = if rev {
-                            (r_child.as_ref(), true, l_child.as_ref(), true)
+                        let l_rc1 = do_tarjan && Arc::strong_count(l_child) == 1;
+                        let r_rc1 = do_tarjan && Arc::strong_count(r_child) == 1;
+                        let (u1, r1, u1_rc1, u2, r2, u2_rc1) = if rev {
+                            (
+                                r_child.as_ref() as *const LSSafeRope,
+                                true,
+                                r_rc1,
+                                l_child.as_ref() as *const LSSafeRope,
+                                true,
+                                l_rc1,
+                            )
                         } else {
-                            (l_child.as_ref(), false, r_child.as_ref(), false)
+                            (
+                                l_child.as_ref() as *const LSSafeRope,
+                                false,
+                                l_rc1,
+                                r_child.as_ref() as *const LSSafeRope,
+                                false,
+                                r_rc1,
+                            )
                         };
-                        frames.push(EvalFrame::CatMid {
-                            node,
+                        let c_before_1 = self.total_calls;
+                        self.eval_frames.push(EvalFrame::CatMid {
+                            node: node_ptr,
                             rev,
                             s_in: s,
+                            is_rc1,
                             u2,
                             r2,
+                            u2_rc1,
+                            c_before_1,
                         });
-                        node = u1;
+                        node_ptr = u1;
                         rev = r1;
+                        is_rc1 = u1_rc1;
                     }
                 }
             }
         }
-        Ok(vals.pop().unwrap())
+        let mut res = self.eval_vals.pop().unwrap();
+        if do_tarjan && res.path_len > 0 {
+            self.flush_path_slice(res.path_start, res.path_len);
+            res.path_len = 0;
+        }
+        debug_assert_eq!(self.eval_vals.len(), v_base);
+        debug_assert_eq!(self.tarjan_nodes.len(), t_base);
+        Ok(res)
     }
 
     pub fn eval_point_dl(
@@ -2405,6 +4305,7 @@ impl LSRopeEval {
             LSRope::BShift(sb) => {
                 self.total_calls += 1;
                 self.ops += 1;
+                self.words_read += 2;
                 let (lo, ts, sh) = sb.bbox();
                 let s = pt.slot;
                 let si = s as i64;
@@ -2413,26 +4314,29 @@ impl LSRopeEval {
                     let out_s = if s < lo { s } else { (si + sh) as u64 };
                     return Ok(LSDyadicPoint::new(out_s, pt.bits.clone()));
                 }
+                self.resolved_records += 1;
                 let (s_out, push, _, rem) =
                     self.eval_bshift_prim(bits, sb.m as u64, sb.k_abs(), sb.towards_b(), s, &pt.bits);
                 let combined = bits.cat(push, rem);
                 let out_slp = bits.strip_ones(combined);
-                let bl = out_slp.len();
-                if bl > self.max_bit_len {
-                    self.max_bit_len = bl;
+                let bl_u = out_slp.len_u256();
+                if bl_u > self.max_bit_len_u256 {
+                    self.max_bit_len_u256 = bl_u;
+                    self.max_bit_len = bl_u.saturating_u64();
                 }
                 Ok(LSDyadicPoint::new(s_out, out_slp))
             }
             LSRope::Node(node) => {
-                let (s_out, push, _, rem) =
-                    self.eval_sub(bits, node, false, pt.slot, &pt.bits, deadline)?;
-                let combined = bits.cat(push, rem);
+                // Top-level node is always the root of any `rc == 1` path (flushed at end of eval_sub)
+                let v = self.eval_sub(bits, node, false, pt.slot, &pt.bits, false, deadline)?;
+                let combined = bits.cat(v.push, v.rem);
                 let out_slp = bits.strip_ones(combined);
-                let bl = out_slp.len();
-                if bl > self.max_bit_len {
-                    self.max_bit_len = bl;
+                let bl_u = out_slp.len_u256();
+                if bl_u > self.max_bit_len_u256 {
+                    self.max_bit_len_u256 = bl_u;
+                    self.max_bit_len = bl_u.saturating_u64();
                 }
-                Ok(LSDyadicPoint::new(s_out, out_slp))
+                Ok(LSDyadicPoint::new(v.s_out, out_slp))
             }
         }
     }
@@ -2460,8 +4364,6 @@ pub enum EtaKind {
 }
 
 /// Verify Basic or Mirrored Local `Safe-η` soundness on Pure-$F^+$ `(lam, app)` aux wires.
-/// Condition: `w_body == w_arg` AND `eval(cat(rev(w_body), del0_fwd), (0, EMPTY)).slot == 0`.
-/// Returns `Some((cat(del0_bwd, w_body), eta_kind))`.
 pub fn check_ls_safe_eta_wire(
     rope_ops: &mut LSSafeRopeOps,
     evaluator: &mut LSRopeEval,

@@ -1,8 +1,8 @@
 [package]
-name = "ls10_bk_rs_v21"
-version = "0.2.1"
+name = "ls10_bk_rs_v35"
+version = "0.3.5"
 edition = "2021"
-description = "Native Rust v2.1 Converged Pure-F+ 10-Tag Lambdascope (LS10): 8B BitSlp + 64B Chunked BitNode + 72B LSSafeRope + 96B LS10Cell + 272B SoA CatCache8 + Pure Single-Owner AVL + Per-Origin Rule M (zero external dependencies)"
+description = "Candidate 101 (s8s10-cdd101) Native Rust v3.5 Pure-F+ 10-Tag Lambdascope (LS10): Persistent Catenable Deque / Left-Buffered Finger-Tree Bit-SLP + Zero-Slicing Algebraic Transport(L,X,Y,R) Prover + Exact U256 Bit-Lengths + Tarjan rc==1 Path Compression + Symbolic Affine-Interval Macros + Pow(R,e) Orbit-Jump (zero external dependencies)"
 
 [dependencies]
 

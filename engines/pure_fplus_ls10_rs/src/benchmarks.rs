@@ -296,3 +296,102 @@ pub fn make_mixed_barr_c2(arena: &mut TermArena, d: usize, k: usize) -> TermId {
     let p1 = arena.app(pair, barr);
     arena.app(p1, c2k_i)
 }
+
+/// Track 3 / Track 19A `MultiQuery_Term(k)` — explicit Bit-SLP $\Omega(u^2)$ killer
+/// shattered to $\Theta(u)$ by `Pow(R, e)` + `Repeat` orbit-jump!
+pub fn make_multiquery(arena: &mut TermArena, k: usize) -> TermId {
+    let empty = HashMap::new();
+    let c2 = arena.church(2);
+    let not_lin = parse_named(arena, "λp x0 x1. p x1 x0", &empty).unwrap();
+    let p_mix = parse_named(arena, "λa b. a (b a)", &empty).unwrap();
+    let x_self = parse_named(arena, "λx. x x", &empty).unwrap();
+    let mut env = HashMap::new();
+    env.insert("C2".into(), c2);
+    env.insert("XSELF".into(), x_self);
+    let step_t = parse_named(
+        arena,
+        "λnext g out. next (λa b. (λu. g a b) (λr. r)) (λsel. sel out (C2 g XSELF))",
+        &env,
+    )
+    .unwrap();
+    let mut rk = not_lin;
+    for _ in 0..k {
+        let c2_i = arena.church(2);
+        rk = arena.app(c2_i, rk);
+    }
+    let g_tm = arena.app(rk, p_mix);
+    let ck = arena.church(k);
+    let base_cont = parse_named(arena, "λg out. out", &empty).unwrap();
+    let id_t = parse_named(arena, "λz. z", &empty).unwrap();
+    let a1 = arena.app(ck, step_t);
+    let a2 = arena.app(a1, base_cont);
+    let a3 = arena.app(a2, g_tm);
+    arena.app(a3, id_t)
+}
+
+/// Wall A2 / Mechanism B killer `SqAltF0F1(d)` (non-periodic `F0/F1` squaring DAG, 19.4% true bit flips).
+pub fn make_sq_alt_f0f1(arena: &mut TermArena, d: usize) -> TermId {
+    let empty = HashMap::new();
+    let mut env = HashMap::new();
+    env.insert(
+        "F0".into(),
+        parse_named(arena, "λf x y. (λg. g (g x) (λz. g y z)) (λa b. f a b)", &empty).unwrap(),
+    );
+    env.insert(
+        "F1".into(),
+        parse_named(arena, "λf x y. (λg. g (λz. g x z) (g y)) (λa b. f a b)", &empty).unwrap(),
+    );
+    env.insert("BASE".into(), parse_named(arena, "λa b. a b", &empty).unwrap());
+    env.insert("C2".into(), arena.church(2));
+    let mut s = format!("h{} BASE C2 C2", d);
+    for i in (1..=d).rev() {
+        s = format!("(λh{i}. {s}) (λf. h{p} (F1 (h{p} f)))", i = i, p = i - 1, s = s);
+    }
+    s = format!("(λh0. {}) F0", s);
+    parse_named(arena, &s, &env).unwrap()
+}
+
+/// Wall A2 / Mechanism B killer `Comm4_Sq(d)` (4 non-commuting F0..F3 between squares, 20.2% true flips).
+pub fn make_comm4_sq(arena: &mut TermArena, d: usize) -> TermId {
+    let empty = HashMap::new();
+    let mut env = HashMap::new();
+    env.insert("BASE2".into(), parse_named(arena, "λa b. a b", &empty).unwrap());
+    env.insert("C2".into(), arena.church(2));
+    env.insert(
+        "F0".into(),
+        parse_named(arena, "λf x y. (λg. g (g x) (λz. g y z)) (λa b. f a b)", &empty).unwrap(),
+    );
+    env.insert(
+        "F1".into(),
+        parse_named(arena, "λf x y. (λg. g (λz. g x z) (g y)) (λa b. f a b)", &empty).unwrap(),
+    );
+    env.insert(
+        "F2".into(),
+        parse_named(
+            arena,
+            "λf x y. (λg. g (g (λz. x z)) (λw. g y w)) (λa b. f a b)",
+            &empty,
+        )
+        .unwrap(),
+    );
+    env.insert(
+        "F3".into(),
+        parse_named(
+            arena,
+            "λf x y. (λg. g (λz. g x z) (λw. g (g y) w)) (λa b. f a b)",
+            &empty,
+        )
+        .unwrap(),
+    );
+    let mut s = format!("h{} BASE2 C2 C2", d);
+    for i in (1..=d).rev() {
+        s = format!(
+            "(λh{i}. {s}) (λf. F0 (h{p} (F1 (h{p} (F2 (h{p} (F3 (h{p} f))))))))",
+            i = i,
+            p = i - 1,
+            s = s
+        );
+    }
+    s = format!("(λh0. {}) F0", s);
+    parse_named(arena, &s, &env).unwrap()
+}

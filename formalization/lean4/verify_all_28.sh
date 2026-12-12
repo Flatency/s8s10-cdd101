@@ -37,6 +37,13 @@ MODULES=(
   Addendum2Synthesis
   CausalCopyTax
   Wave2BreakthroughSpec
+  RAMPotentialAndEffectiveBranch
+  CommComplexityAndDynObsEquiv
+  Wave3CommBounds
+  TransportCertKernel
+  CertifiedTraceWitnesses
+  BidirectionalApartAndDeque
+  SnapshotCutWidthBounds
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate)
@@ -54,4 +61,4 @@ for mod in "${MODULES[@]}"; do
   fi
   echo "  [PASS] $mod"
 done
-echo "ALL 21/21 MODULES VERIFIED CLEAN (0 errors, 0 warnings)."
+echo "ALL ${#MODULES[@]}/${#MODULES[@]} MODULES VERIFIED CLEAN (0 errors, 0 warnings)."

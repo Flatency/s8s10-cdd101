@@ -5,14 +5,14 @@ param(
 $ErrorActionPreference = "Stop"
 
 if (-not $LeanExe) {
-    $cmd = $null
-    try { $cmd = Get-Command lean -ErrorAction SilentlyContinue } catch {}
-    if ($cmd) {
-        $LeanExe = $cmd.Source
+    $elanDefault = Join-Path $env:USERPROFILE ".elan\toolchains\leanprover--lean4---v4.24.0\bin\lean.exe"
+    if (Test-Path $elanDefault) {
+        $LeanExe = $elanDefault
     } else {
-        $elanDefault = Join-Path $env:USERPROFILE ".elan\toolchains\leanprover--lean4---v4.24.0\bin\lean.exe"
-        if (Test-Path $elanDefault) {
-            $LeanExe = $elanDefault
+        $cmd = $null
+        try { $cmd = Get-Command lean -ErrorAction SilentlyContinue } catch {}
+        if ($cmd) {
+            $LeanExe = $cmd.Source
         } else {
             throw "Lean 4.24.0 not found. Pass -LeanExe <path> or install leanprover/lean4:v4.24.0 via elan."
         }
@@ -54,7 +54,14 @@ $modules = @(
     "BKModelHierarchySpec",
     "Addendum2Synthesis",
     "CausalCopyTax",
-    "Wave2BreakthroughSpec"
+    "Wave2BreakthroughSpec",
+    "RAMPotentialAndEffectiveBranch",
+    "CommComplexityAndDynObsEquiv",
+    "Wave3CommBounds",
+    "TransportCertKernel",
+    "CertifiedTraceWitnesses",
+    "BidirectionalApartAndDeque",
+    "SnapshotCutWidthBounds"
 )
 if ($includeBridge) {
     $modules += "RAMCostCertificate"
@@ -63,9 +70,9 @@ if ($includeBridge) {
 $leanVer = (& $LeanExe --version 2>&1 | Out-String).Trim()
 Write-Host "Lean compiler: $leanVer"
 if ($includeBridge) {
-    Write-Host "=== Compiling ALL 21/21 Lean 4 modules (20 standalone + RAMCostCertificate bridge) ==="
+    Write-Host "=== Compiling ALL 28/28 Lean 4 modules (27 standalone + RAMCostCertificate bridge) ==="
 } else {
-    Write-Host "=== Compiling 20/20 standalone Lean 4 modules (pass -UpstreamS8S10Lib <path> to also compile RAMCostCertificate) ==="
+    Write-Host "=== Compiling 27/27 standalone Lean 4 modules (pass -UpstreamS8S10Lib <path> to also compile RAMCostCertificate) ==="
 }
 
 $totalLines = 0
@@ -79,10 +86,10 @@ foreach ($mod in $modules) {
     $lines = ([System.IO.File]::ReadAllLines($src)).Length
     $pub = (Select-String -Path $src -Pattern "^\s*(@\[.*\]\s*)?(theorem|lemma)\s+").Count
     $priv = (Select-String -Path $src -Pattern "^\s*private\s+(@\[.*\]\s*)?(theorem|lemma)\s+").Count
-    $axioms = (Select-String -Path $src -Pattern "^\s*axiom\s+").Count
     $raw = [System.IO.File]::ReadAllText($src)
     $noBlock = [System.Text.RegularExpressions.Regex]::Replace($raw, "/-[\s\S]*?-/", "")
     $noLine = [System.Text.RegularExpressions.Regex]::Replace($noBlock, "--[^\r\n]*", "")
+    $axioms = ([System.Text.RegularExpressions.Regex]::Matches($noLine, "(?m)^\s*axiom\s+")).Count
     $sorries = ([System.Text.RegularExpressions.Regex]::Matches($noLine, "\bsorry\b")).Count
 
     if ($axioms -gt 0 -or $sorries -gt 0) {

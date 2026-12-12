@@ -10,9 +10,11 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, VecDeque};
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::time::Instant;
 
-use crate::bits::{LSDyadicPoint, LocalBitOps};
+use crate::bits::{LSDyadicPoint, LocalBitOps, U256};
 use crate::layer0::{
     AccelConfig, EraTask, Layer0Net, Placement, PortId, RootDemand, Schedule, Tag10, FLAG_DUP_SOLO,
 };
@@ -39,6 +41,7 @@ pub struct LS10Cell {
 pub struct EngineConfig {
     pub rope: LSRopeConfig,
     pub accel: AccelConfig,
+    pub enable_cert_cache: bool,
     pub closed_lam_opt: bool,
     pub enable_orig_fast_start: bool,
     pub enable_orig_bypass: bool,
@@ -52,6 +55,7 @@ impl Default for EngineConfig {
         Self {
             rope: LSRopeConfig::default(),
             accel: AccelConfig::default(),
+            enable_cert_cache: false,
             closed_lam_opt: true,
             enable_orig_fast_start: true,
             enable_orig_bypass: true,
@@ -97,6 +101,36 @@ pub struct RunStats {
     pub bg_mix_absorbs: u64,
     pub mirror_cancels: u64,
     pub rev_weak_hits: u64,
+    pub tarjan_rotations: u64,
+    pub tarjan_compress_events: u64,
+    pub interval_hits: u64,
+    pub interval_inserts: u64,
+    pub interval_coalesces: u64,
+    pub cpol_merges: u64,
+    pub pow_nodes_created: u64,
+    pub pow_merges: u64,
+    pub max_pow_exp: u64,
+    pub pow_jumps: u64,
+    pub pow_jumps_contract: u64,
+    pub pow_jumps_expand: u64,
+    pub pow_binary_splits: u64,
+    pub repeat_nodes: u64,
+    pub cert_hits: u64,
+    pub cert_verifies: u64,
+    pub cert_uf_hits: u64,
+    pub transport_calls: u64,
+    pub transport_ops: u64,
+    pub transport_hits: u64,
+    pub transport_conj_hits: u64,
+    pub transport_fallbacks: u64,
+    pub deque_head_hits: u64,
+    pub deque_refills: u64,
+    pub deque_cache_hits: u64,
+    pub rope_build_ops: u64,
+    pub eval_ops: u64,
+    pub bits_ops: u64,
+    pub resolved_records: u64,
+    pub words_read: u64,
     pub live_cells_end: usize,
     pub total_alloc_ropes: u64,
     pub total_alloc_bits: u64,
@@ -107,12 +141,43 @@ pub struct RunStats {
     pub cache_evictions: u64,
     pub max_slot: u64,
     pub max_bit_len: u64,
+    pub max_bit_len_u256: U256,
     pub eq_det_calls: u64,
     pub lcp_calls: u64,
     pub has_sub_unit_dup: bool,
     pub halted: bool,
     pub timed_out: bool,
     pub wall_ns: u64,
+}
+
+impl RunStats {
+    #[inline]
+    pub fn t_bk_per_u(&self) -> f64 {
+        (self.strict_ram_ops as f64) / (self.u_commits.max(1) as f64)
+    }
+
+    #[inline]
+    pub fn t_bk_per_u_log2(&self) -> f64 {
+        let u = self.u_commits.max(2) as f64;
+        (self.strict_ram_ops as f64) / (u * u.log2())
+    }
+
+    #[inline]
+    pub fn t_bk_per_u_log2_sq(&self) -> f64 {
+        let u = self.u_commits.max(2) as f64;
+        let l = u.log2();
+        (self.strict_ram_ops as f64) / (u * l * l)
+    }
+
+    #[inline]
+    pub fn r_dq_per_u(&self) -> f64 {
+        (self.resolved_records as f64) / (self.u_commits.max(1) as f64)
+    }
+
+    #[inline]
+    pub fn words_read_per_u(&self) -> f64 {
+        (self.words_read as f64) / (self.u_commits.max(1) as f64)
+    }
 }
 
 pub struct LS10Net<'a> {
@@ -153,20 +218,21 @@ pub struct LS10Net<'a> {
     bfs_o2n: Vec<u32>,
     bfs_epoch: u32,
 
+    pub trace_sink: Option<BufWriter<File>>,
     pub stats: RunStats,
 }
 
 impl<'a> LS10Net<'a> {
     pub fn new(cfg: EngineConfig) -> Self {
-        let cache_k = cfg.rope.cache_k;
-        let overflow = cfg.rope.enable_overflow_trie;
         let reuse_slots = cfg.schedule != Schedule::MinId;
+        let enable_cert = cfg.enable_cert_cache;
+        let evaluator = LSRopeEval::from_config(&cfg.rope);
         let rope_ops = LSSafeRopeOps::new(cfg.rope.clone());
         Self {
             cfg,
-            bits: LocalBitOps::new(),
+            bits: LocalBitOps::with_cert_cache(enable_cert),
             rope_ops,
-            evaluator: LSRopeEval::with_overflow(cache_k, overflow),
+            evaluator,
             cells: Vec::with_capacity(256),
             cell_gen: Vec::with_capacity(256),
             next_gen: 1,
@@ -199,6 +265,7 @@ impl<'a> LS10Net<'a> {
             bfs_mark: Vec::new(),
             bfs_o2n: Vec::new(),
             bfs_epoch: 0,
+            trace_sink: None,
             stats: RunStats::default(),
         }
     }
@@ -866,11 +933,30 @@ impl<'a> LS10Net<'a> {
         pt: &LSDyadicPoint,
         deadline: Option<Instant>,
     ) -> Result<LSDyadicPoint, String> {
+        let calls0 = self.evaluator.total_calls;
+        let ops0 = self.evaluator.ops + self.bits.ops;
+        let words0 = self.evaluator.words_read + self.bits.words_read;
+        let rec0 = self.evaluator.resolved_records;
         let res = self
             .evaluator
             .eval_point_dl(&mut self.bits, rope, pt, deadline)?;
         if res.slot > self.stats.max_slot {
             self.stats.max_slot = res.slot;
+        }
+        if let Some(ref mut sink) = self.trace_sink {
+            let _ = writeln!(
+                sink,
+                "{{\"step\":{},\"event\":\"eval\",\"s_in\":{},\"bl_in\":{},\"s_out\":{},\"bl_out\":{},\"calls\":{},\"ram_ops\":{},\"words_read\":{},\"resolved\":{}}}",
+                self.stats.u_commits,
+                pt.slot,
+                pt.bits.len(),
+                res.slot,
+                res.bits.len(),
+                self.evaluator.total_calls - calls0,
+                (self.evaluator.ops + self.bits.ops) - ops0,
+                (self.evaluator.words_read + self.bits.words_read) - words0,
+                self.evaluator.resolved_records - rec0,
+            );
         }
         Ok(res)
     }
@@ -2332,6 +2418,40 @@ impl<'a> LS10Net<'a> {
         self.stats.bg_mix_absorbs = self.rope_ops.bg_mix_absorbs;
         self.stats.mirror_cancels = self.rope_ops.mirror_cancels;
         self.stats.rev_weak_hits = self.rope_ops.rev_weak_hits;
+        self.stats.tarjan_rotations = self.evaluator.tarjan_rotations;
+        self.stats.tarjan_compress_events = self.evaluator.tarjan_compress_events;
+        self.stats.interval_hits = self.evaluator.interval_hits;
+        self.stats.interval_inserts = self.evaluator.interval_inserts;
+        self.stats.interval_coalesces = self.evaluator.interval_coalesces;
+        self.stats.cpol_merges = self.evaluator.cpol_merges;
+        self.stats.pow_nodes_created = self.rope_ops.pow_nodes_created;
+        self.stats.pow_merges = self.rope_ops.pow_merges;
+        self.stats.max_pow_exp = self.rope_ops.max_pow_exp;
+        self.stats.pow_jumps = self.evaluator.pow_jumps_fixed
+            + self.evaluator.pow_jumps_shift
+            + self.evaluator.pow_jumps_contract
+            + self.evaluator.pow_jumps_expand;
+        self.stats.pow_jumps_contract = self.evaluator.pow_jumps_contract;
+        self.stats.pow_jumps_expand = self.evaluator.pow_jumps_expand;
+        self.stats.pow_binary_splits = self.evaluator.pow_binary_splits;
+        self.stats.repeat_nodes = self.bits.repeat_nodes;
+        self.stats.cert_hits = self.bits.cert_hits;
+        self.stats.cert_verifies = self.bits.cert_verifies;
+        self.stats.cert_uf_hits = self.bits.cert_uf_hits;
+        self.stats.transport_calls = self.bits.transport_calls;
+        self.stats.transport_ops = self.bits.transport_ops;
+        self.stats.transport_hits = self.bits.transport_hits;
+        self.stats.transport_conj_hits = self.bits.transport_conj_hits;
+        self.stats.transport_fallbacks = self.bits.transport_fallbacks;
+        self.stats.deque_head_hits = self.bits.deque_head_hits;
+        self.stats.deque_refills = self.bits.deque_refills;
+        self.stats.deque_cache_hits = self.bits.deque_cache_hits;
+        self.stats.rope_build_ops = self.rope_ops.ops;
+        self.stats.eval_ops = self.evaluator.ops;
+        self.stats.bits_ops = self.bits.ops;
+        self.stats.resolved_records = self.evaluator.resolved_records;
+        self.stats.words_read =
+            self.rope_ops.words_read + self.evaluator.words_read + self.bits.words_read;
         self.stats.live_cells_end = self.cells.iter().filter(|c| c.alive != 0).count();
         self.stats.total_alloc_ropes = self.rope_ops.allocated;
         self.stats.total_alloc_bits = self.bits.allocated;
@@ -2341,6 +2461,7 @@ impl<'a> LS10Net<'a> {
         self.stats.a3p_skips = self.evaluator.total_skips;
         self.stats.cache_evictions = self.evaluator.cache_evictions;
         self.stats.max_bit_len = self.evaluator.max_bit_len;
+        self.stats.max_bit_len_u256 = self.evaluator.max_bit_len_u256;
         self.stats.eq_det_calls = self.bits.eq_det_calls;
         self.stats.lcp_calls = self.bits.lcp_calls;
         self.stats.has_sub_unit_dup = self.has_sub_unit_dup;
@@ -2685,5 +2806,89 @@ pub fn reduce_term(
     net.stats.layer0_speculative_u = l0_spec_u;
     net.stats.strict_ram_ops += l0_spec_ops;
     net.stats.wall_ns = t0.elapsed().as_nanos() as u64;
+    Ok((net.stats, rb))
+}
+
+/// Run Layer-1 `LS10Net` with JSONL BK trace export (`--export-trace`) emitting per-eval records
+/// and final reviewer scaling curves (`T_BK/u`, `T_BK/(u log2 u)`, `T_BK/(u log2^2 u)`, `|R(D,Q)|/u`, `words_read/u`).
+#[allow(clippy::too_many_arguments)]
+pub fn reduce_term_with_trace(
+    arena: &TermArena,
+    root: TermId,
+    placement: Placement,
+    root_demand: RootDemand,
+    cfg: EngineConfig,
+    max_steps: u64,
+    deadline: Option<Instant>,
+    do_readback: bool,
+    bench_name: &str,
+    trace_path: &str,
+) -> Result<(RunStats, Option<(TermArena, TermId)>), String> {
+    let t0 = Instant::now();
+    let file = File::create(trace_path).map_err(|e| format!("create trace {}: {}", trace_path, e))?;
+    let mut sink = BufWriter::new(file);
+    let _ = writeln!(
+        sink,
+        "{{\"event\":\"meta\",\"engine\":\"ls10_bk_rs_v3\",\"benchmark\":\"{}\",\"tarjan\":\"{:?}\",\"sym_iv\":{},\"pow\":{},\"cert_cache\":{},\"cache_k\":{}}}",
+        bench_name,
+        cfg.rope.tarjan_mode,
+        cfg.rope.enable_sym_intervals,
+        cfg.rope.enable_pow,
+        cfg.enable_cert_cache,
+        cfg.rope.cache_k,
+    );
+    let is_dw = cfg.schedule == Schedule::DemandWalk;
+    let mut net = LS10Net::new(cfg);
+    net.trace_sink = Some(sink);
+    net.compile_term(arena, root, placement, root_demand);
+    let rb = if is_dw {
+        let res = net.run_and_readback_demand_walk(max_steps, 5_000_000, deadline)?;
+        if do_readback {
+            res
+        } else {
+            None
+        }
+    } else {
+        net.run(max_steps, deadline)?;
+        if do_readback && net.stats.halted && !net.stats.timed_out {
+            match net.readback(5_000_000, deadline) {
+                Ok(res) => Some(res),
+                Err(ref e) if e == "TIMEOUT" => {
+                    net.stats.timed_out = true;
+                    net.stats.halted = false;
+                    None
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        }
+    };
+    net.stats.wall_ns = t0.elapsed().as_nanos() as u64;
+    if let Some(mut sink) = net.trace_sink.take() {
+        let st = &net.stats;
+        let ns_per_u = (st.wall_ns as f64) / (st.u_commits.max(1) as f64);
+        let _ = writeln!(
+            sink,
+            "{{\"event\":\"summary\",\"benchmark\":\"{}\",\"u\":{},\"T_BK\":{},\"T_BK_per_u\":{:.4},\"T_BK_per_u_log2\":{:.4},\"T_BK_per_u_log2_sq\":{:.4},\"R_DQ\":{},\"R_DQ_per_u\":{:.4},\"words_read\":{},\"words_read_per_u\":{:.4},\"ns_per_u\":{:.2},\"tarjan_rots\":{},\"iv_hits\":{},\"pow_jumps\":{},\"cert_hits\":{},\"halted\":{}}}",
+            bench_name,
+            st.u_commits,
+            st.strict_ram_ops,
+            st.t_bk_per_u(),
+            st.t_bk_per_u_log2(),
+            st.t_bk_per_u_log2_sq(),
+            st.resolved_records,
+            st.r_dq_per_u(),
+            st.words_read,
+            st.words_read_per_u(),
+            ns_per_u,
+            st.tarjan_rotations,
+            st.interval_hits,
+            st.pow_jumps,
+            st.cert_hits,
+            st.halted,
+        );
+        let _ = sink.flush();
+    }
     Ok((net.stats, rb))
 }

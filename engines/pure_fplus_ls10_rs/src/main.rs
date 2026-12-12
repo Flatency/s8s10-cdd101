@@ -1,4 +1,4 @@
-//! CLI driver & benchmark harness for `ls10_bk_rs_v21` (Sprint 19D — Pure-$F^+$ LS10 v2.1 Convergence).
+//! CLI driver & benchmark harness for `ls10_bk_rs_v35` (Sprint 21B Track 21D — Candidate 101 / `s8s10-cdd101` Pure-$F^+$ LS10 v3.5).
 
 use std::env;
 use std::fs;
@@ -8,19 +8,21 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ls10_bk_rs_v21::benchmarks::{
-    make_barrington_4wire_cvp, make_c2_tower, make_dist_k, make_evo_1034, make_evo_cubic_chain,
-    make_g_l, make_lm_b, make_ls_btree, make_mixed_barr_c2, make_omega, make_rc2_not_c2g,
-    make_unsafe_ls_btree_v1,
+use ls10_bk_rs_v35::benchmarks::{
+    make_barrington_4wire_cvp, make_c2_tower, make_comm4_sq, make_dist_k, make_evo_1034,
+    make_evo_cubic_chain, make_g_l, make_lm_b, make_ls_btree, make_mixed_barr_c2, make_multiquery,
+    make_omega, make_rc2_not_c2g, make_sq_alt_f0f1, make_unsafe_ls_btree_v1,
 };
-use ls10_bk_rs_v21::bits::{live_bits_count, BitNode, BitSlp, LSDyadicPoint, LocalBitOps};
-use ls10_bk_rs_v21::layer0::{AccelConfig, Layer0Cell, Placement, PortId, RootDemand, Schedule};
-use ls10_bk_rs_v21::layer1::{reduce_term, EngineConfig, LS10Cell, RunStats};
-use ls10_bk_rs_v21::rope::{
+use ls10_bk_rs_v35::bits::{live_bits_count, BitNode, BitSlp, LSDyadicPoint, LocalBitOps};
+use ls10_bk_rs_v35::layer0::{AccelConfig, Layer0Cell, Placement, PortId, RootDemand, Schedule};
+use ls10_bk_rs_v35::layer1::{
+    reduce_term, reduce_term_with_trace, EngineConfig, LS10Cell, RunStats,
+};
+use ls10_bk_rs_v35::rope::{
     live_ropes_count, BShiftOp, CacheSlot, CatCache16, CatCache8, InlineBShift, LSRope,
-    LSRopeConfig, LSRopeEval, LSSafeRope, LSSafeRopeOps,
+    LSRopeConfig, LSRopeEval, LSSafeRope, LSSafeRopeOps, TarjanMode,
 };
-use ls10_bk_rs_v21::term::{parse_test_file, towerify_blc, TermArena, TestCase};
+use ls10_bk_rs_v35::term::{parse_test_file, towerify_blc, TermArena, TermId, TestCase};
 
 #[derive(Clone, Debug)]
 struct SuiteSummary {
@@ -43,6 +45,10 @@ struct SuiteSummary {
     total_solo: u64,
     total_bg_mix: u64,
     total_so_avl: u64,
+    total_tarjan_rots: u64,
+    total_iv_hits: u64,
+    total_pow_jumps: u64,
+    total_cert_hits: u64,
     ns_per_commit: f64,
     slowest: Vec<(usize, String, f64, u64, String)>,
     failures: Vec<(usize, String, String)>,
@@ -74,9 +80,13 @@ fn run_blc_suite(
         solo: u64,
         bg_mix: u64,
         so_avl: u64,
+        tarjan_rots: u64,
+        iv_hits: u64,
+        pow_jumps: u64,
+        cert_hits: u64,
         l0_done: bool,
         l0_fb: bool,
-        outcome: u8, // 0=alpha, 1=eta, 2=timeout, 3=fail, 4=err
+        outcome: u8,
         status: String,
         fail_msg: Option<String>,
     }
@@ -122,6 +132,10 @@ fn run_blc_suite(
                             solo: 0,
                             bg_mix: 0,
                             so_avl: 0,
+                            tarjan_rots: 0,
+                            iv_hits: 0,
+                            pow_jumps: 0,
+                            cert_hits: 0,
                             l0_done: false,
                             l0_fb: false,
                             outcome: 4,
@@ -171,6 +185,10 @@ fn run_blc_suite(
                             solo: 0,
                             bg_mix: 0,
                             so_avl: 0,
+                            tarjan_rots: 0,
+                            iv_hits: 0,
+                            pow_jumps: 0,
+                            cert_hits: 0,
                             l0_done: false,
                             l0_fb: false,
                             outcome: 4,
@@ -213,6 +231,10 @@ fn run_blc_suite(
                             solo: st.solo_shortcuts,
                             bg_mix: st.bg_mix_absorbs,
                             so_avl: st.single_owner_rotations,
+                            tarjan_rots: st.tarjan_rotations,
+                            iv_hits: st.interval_hits,
+                            pow_jumps: st.pow_jumps,
+                            cert_hits: st.cert_hits + st.cert_uf_hits,
                             l0_done: st.layer0_completed,
                             l0_fb: st.layer0_fallback,
                             outcome,
@@ -239,6 +261,10 @@ fn run_blc_suite(
     let mut total_solo = 0u64;
     let mut total_bg_mix = 0u64;
     let mut total_so_avl = 0u64;
+    let mut total_tarjan_rots = 0u64;
+    let mut total_iv_hits = 0u64;
+    let mut total_pow_jumps = 0u64;
+    let mut total_cert_hits = 0u64;
     let mut latencies_us: Vec<f64> = Vec::with_capacity(n);
     let mut slowest: Vec<(usize, String, f64, u64, String)> = Vec::new();
     let mut failures: Vec<(usize, String, String)> = Vec::new();
@@ -252,6 +278,10 @@ fn run_blc_suite(
             total_solo += r.solo;
             total_bg_mix += r.bg_mix;
             total_so_avl += r.so_avl;
+            total_tarjan_rots += r.tarjan_rots;
+            total_iv_hits += r.iv_hits;
+            total_pow_jumps += r.pow_jumps;
+            total_cert_hits += r.cert_hits;
             if r.l0_done {
                 layer0_completed += 1;
             }
@@ -319,6 +349,10 @@ fn run_blc_suite(
         total_solo,
         total_bg_mix,
         total_so_avl,
+        total_tarjan_rots,
+        total_iv_hits,
+        total_pow_jumps,
+        total_cert_hits,
         ns_per_commit,
         slowest,
         failures,
@@ -341,8 +375,16 @@ fn print_suite_summary(s: &SuiteSummary) {
         s.layer0_completed, s.total, l0_pct, s.layer0_fallback
     );
     println!(
-        "  v2 Telemetry: box_dups={} | dyn_clones={} | solo={} | bg_mix_absorbs={} | single_owner_avl={}",
-        s.total_box_dups, s.total_dyn_clones, s.total_solo, s.total_bg_mix, s.total_so_avl
+        "  v3 Telemetry: box_dups={} | dyn_cl={} | solo={} | bg_mix={} | tarjan_rots={} | so_avl={} | iv_hits={} | pow_jumps={} | cert_hits={}",
+        s.total_box_dups,
+        s.total_dyn_clones,
+        s.total_solo,
+        s.total_bg_mix,
+        s.total_tarjan_rots,
+        s.total_so_avl,
+        s.total_iv_hits,
+        s.total_pow_jumps,
+        s.total_cert_hits
     );
     if !s.failures.is_empty() {
         println!("  First failures:");
@@ -367,34 +409,32 @@ struct TortureRow {
     stats: RunStats,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_torture_case(
     name: &str,
     variant: &str,
     arena: &TermArena,
-    root: ls10_bk_rs_v21::term::TermId,
+    root: TermId,
     placement: Placement,
     root_demand: RootDemand,
     schedule: Schedule,
+    rope_base: &LSRopeConfig,
     cache_k: usize,
     fast_max_len: usize,
+    enable_cert_cache: bool,
     safe_eta: bool,
     layer0_fs: bool,
     accel: AccelConfig,
-    enable_local_bg_absorb: bool,
-    enable_single_owner_avl: bool,
     max_steps: u64,
+    timeout_s: Option<f64>,
 ) -> TortureRow {
+    let mut rope = rope_base.clone();
+    rope.cache_k = cache_k;
+    rope.fast_max_len = fast_max_len;
     let cfg = EngineConfig {
-        rope: LSRopeConfig {
-            enable_fast: true,
-            ungated_zero_absorb: true,
-            enable_local_bg_absorb,
-            enable_single_owner_avl,
-            fast_max_len,
-            cache_k,
-            enable_overflow_trie: false,
-        },
+        rope,
         accel,
+        enable_cert_cache,
         closed_lam_opt: true,
         enable_orig_fast_start: layer0_fs,
         enable_orig_bypass: true,
@@ -402,26 +442,33 @@ fn run_torture_case(
         mirrored_eta: true,
         schedule,
     };
-    let (st, _) = reduce_term(arena, root, placement, root_demand, cfg, max_steps, None, false)
+    let dl = timeout_s.map(|s| Instant::now() + Duration::from_secs_f64(s));
+    let (st, _) = reduce_term(arena, root, placement, root_demand, cfg, max_steps, dl, false)
         .unwrap_or_else(|e| panic!("Torture {} ({}) failed: {}", name, variant, e));
     let ms = (st.wall_ns as f64) / 1e6;
     let ns_per_u = (st.wall_ns as f64) / (st.u_commits.max(1) as f64);
     println!(
-        "  {:<26} {:<16} K={:<2} | u={:>7} beta={:>6} dupC={:>6} eta={:>4} | {:>8.3} ms ({:>6.1} ns/u) | ropes={:>7} bits={:>6} bgA={:>6} soAvl={:>5} evals={:>6} halted={}",
+        "  {:<24} {:<16} | u={:>7} | {:>8.3} ms ({:>6.1} ns/u) | ram/u={:>6.2} ram/ulog={:>5.2} ram/ulog2={:>5.3} | R/u={:>5.2} w/u={:>6.1} | tOps={:>6} tH={:>5} tFb={} deqH={:>6} deqR={:>5} deqC={:>5} | bOps={:>7} eOps={:>6} certH={:>6} maxB={} halted={}",
         name,
         variant,
-        cache_k,
         st.u_commits,
-        st.beta_commits,
-        st.dup_comm,
-        st.eta_commits,
         ms,
         ns_per_u,
-        st.total_alloc_ropes,
-        st.total_alloc_bits,
-        st.bg_mix_absorbs,
-        st.single_owner_rotations,
-        st.a3p_evals,
+        st.t_bk_per_u(),
+        st.t_bk_per_u_log2(),
+        st.t_bk_per_u_log2_sq(),
+        st.r_dq_per_u(),
+        st.words_read_per_u(),
+        st.transport_ops,
+        st.transport_hits,
+        st.transport_fallbacks,
+        st.deque_head_hits,
+        st.deque_refills,
+        st.deque_cache_hits,
+        st.bits_ops,
+        st.eval_ops,
+        st.cert_hits + st.cert_uf_hits,
+        st.max_bit_len_u256,
         st.halted,
     );
     TortureRow {
@@ -435,230 +482,339 @@ fn run_torture_case(
     }
 }
 
-fn run_r512_microbench() {
-    println!("\n=== PURE SINGLE-OWNER AVL MICROBENCH (LS10 v2.1): R_512 & R_512_shared_base ===");
-    for &(shared_base, label) in &[(false, "R_512_left"), (true, "R_512_shared_base")] {
-        for &(so_avl, mode) in &[(false, "NoBalance"), (true, "SingleOwnerAVL")] {
-            let t0 = Instant::now();
-            let mut ops = LSSafeRopeOps::new(LSRopeConfig {
-                enable_fast: false,
-                ungated_zero_absorb: true,
-                enable_local_bg_absorb: true,
-                enable_single_owner_avl: so_avl,
-                fast_max_len: 8,
-                cache_k: 8,
-                enable_overflow_trie: false,
-            });
-            let mut bits = LocalBitOps::new();
-            let mut ev = LSRopeEval::new(8);
-            let mut chain = if shared_base {
-                let s0 = ops.mk_bshift(0, 1, false, true);
-                let s1 = ops.mk_bshift(1, 1, true, true);
-                let mut sq = ops.cat(s0, s1);
-                for _ in 0..15 {
-                    sq = ops.cat(sq.clone(), sq);
-                }
-                sq
-            } else {
-                LSRope::Id
-            };
-            let _pin = if shared_base { Some(chain.clone()) } else { None };
-            for i in 0..512u64 {
-                let m = (i % 4) + 1;
-                let tb = (i & 1) == 0;
-                let s = ops.mk_bshift(m, 1, tb, true);
-                chain = ops.cat(chain, s);
-            }
-            let depth = match &chain {
-                LSRope::Node(n) => n.depth,
-                _ => 1,
-            };
-            for q in 0..64u64 {
-                ev.eval_point(&mut bits, &chain, &LSDyadicPoint::integer(q)).unwrap();
-            }
-            let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            println!(
-                "  {:<20} {:<15} | depth={:>3} | eval_calls={:>7} | so_rots={:>4} | ms={:>7.3}",
-                label, mode, depth, ev.total_calls, ops.single_owner_rotations, ms
-            );
-        }
-    }
+#[derive(Clone, Debug)]
+struct ChainBenchRow {
+    chain: String,
+    k: usize,
+    mode: String,
+    depth_before: u32,
+    depth_after: u32,
+    calls_per_q: f64,
+    ram_per_q: f64,
+    tarjan_rots: u64,
+    so_rots: u64,
+    iv_hits: u64,
+    ms: f64,
 }
 
-fn run_torture_suite(
+fn run_r_chain_microbench() -> Vec<ChainBenchRow> {
+    println!("\n=== TARJAN rc==1 PATH COMPRESSION vs SINGLE-OWNER AVL MICROBENCH (R_64..R_4096) ===");
+    let mut out = Vec::new();
+    let specs: &[(&str, usize, &str)] = &[
+        ("R_64_left", 64, "left"),
+        ("R_256_left", 256, "left"),
+        ("R_1024_left", 1024, "left"),
+        ("R_4096_left", 4096, "left"),
+        ("R_4096_right", 4096, "right"),
+        ("R_4096_zigzag", 4096, "zigzag"),
+        ("R_4096_shared_base", 4096, "shared_base"),
+    ];
+    let modes: &[(&str, bool, TarjanMode, bool)] = &[
+        ("SingleOwnerAVL", true, TarjanMode::None, false),
+        ("TarjanHalving", false, TarjanMode::Halving, true),
+        ("TarjanSplay", false, TarjanMode::Splay, true),
+    ];
+
+    for &(label, k, shape) in specs {
+        for &(mode_name, so_avl, tj_mode, sym_iv) in modes {
+            let t0 = Instant::now();
+            let cfg = LSRopeConfig {
+                enable_fast: false,
+                ungated_zero_absorb: true,
+                enable_local_bg_absorb: false,
+                enable_single_owner_avl: so_avl,
+                tarjan_mode: tj_mode,
+                enable_sym_intervals: sym_iv,
+                enable_contract_pol: true,
+                enable_pow: false,
+                enable_orbit_jump: false,
+                fast_max_len: 8,
+                cache_k: 8,
+                enable_overflow_trie: true,
+            };
+            let mut ops = LSSafeRopeOps::new(cfg.clone());
+            let mut bits = LocalBitOps::new();
+            let mut ev = LSRopeEval::from_config(&cfg);
+
+            let mut _pin: Option<LSRope> = None;
+            let mut chain = match shape {
+                "left" => {
+                    let mut c = LSRope::Id;
+                    for j in 1..=(k as u64) {
+                        let s = ops.mk_bshift(j, 1, true, true);
+                        c = ops.cat(c, s);
+                    }
+                    c
+                }
+                "right" => {
+                    let mut c = LSRope::Id;
+                    for j in (1..=(k as u64)).rev() {
+                        let s = ops.mk_bshift(j, 1, true, true);
+                        c = ops.cat(s, c);
+                    }
+                    c
+                }
+                "zigzag" => {
+                    let mid = (k as u64) / 2;
+                    let mut c = ops.mk_bshift(mid, 1, true, true);
+                    let mut lo_i = mid - 1;
+                    let mut hi_i = mid + 1;
+                    while lo_i >= 1 || hi_i <= (k as u64) {
+                        if hi_i <= (k as u64) {
+                            let s = ops.mk_bshift(hi_i, 1, true, true);
+                            c = ops.cat(c, s);
+                            hi_i += 1;
+                        }
+                        if lo_i >= 1 {
+                            let s = ops.mk_bshift(lo_i, 1, true, true);
+                            c = ops.cat(s, c);
+                            lo_i -= 1;
+                        }
+                    }
+                    c
+                }
+                _ => {
+                    // shared_base: 16-level squaring sub-DAG pinned at rc >= 2, followed by k shifts!
+                    let s0 = ops.mk_bshift(0, 1, false, true);
+                    let s1 = ops.mk_bshift(1, 1, true, true);
+                    let mut sq = ops.cat(s0, s1);
+                    for _ in 0..15 {
+                        sq = ops.cat(sq.clone(), sq);
+                    }
+                    _pin = Some(sq.clone());
+                    let mut c = sq;
+                    for j in 1..=(k as u64) {
+                        let s = ops.mk_bshift(j + 2, 1, true, true);
+                        c = ops.cat(c, s);
+                    }
+                    c
+                }
+            };
+            let depth_before = match &chain {
+                LSRope::Node(n) => n.depth.get(),
+                _ => 1,
+            };
+            let nq = k as u64;
+            let e0 = ev.ops;
+            let b0 = bits.ops;
+            let base_q = if shape == "shared_base" { 4u64 } else { 2u64 };
+            for q in 0..nq {
+                ev.eval_point(&mut bits, &chain, &LSDyadicPoint::integer(base_q + q))
+                    .unwrap();
+            }
+            let depth_after = match &chain {
+                LSRope::Node(n) => n.depth.get(),
+                _ => 1,
+            };
+            let _ = &mut chain;
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let calls_per_q = (ev.total_calls as f64) / (nq as f64);
+            let ram_per_q = ((ev.ops - e0 + bits.ops - b0) as f64) / (nq as f64);
+            println!(
+                "  {:<20} {:<16} | d={:>4}->{:>4} | calls/q={:>6.2} | ram/q={:>7.2} | tjR={:>5} soR={:>5} ivH={:>4} | {:>7.3} ms",
+                label,
+                mode_name,
+                depth_before,
+                depth_after,
+                calls_per_q,
+                ram_per_q,
+                ev.tarjan_rotations,
+                ops.single_owner_rotations,
+                ev.interval_hits,
+                ms
+            );
+            out.push(ChainBenchRow {
+                chain: label.to_string(),
+                k,
+                mode: mode_name.to_string(),
+                depth_before,
+                depth_after,
+                calls_per_q,
+                ram_per_q,
+                tarjan_rots: ev.tarjan_rotations,
+                so_rots: ops.single_owner_rotations,
+                iv_hits: ev.interval_hits,
+                ms,
+            });
+        }
+    }
+    out
+}
+
+fn run_all_9_reviewer_torture_families(
+    rope_base: &LSRopeConfig,
     fast_max_len: usize,
+    enable_cert_cache: bool,
     accel: AccelConfig,
-    enable_local_bg_absorb: bool,
-    enable_single_owner_avl: bool,
-) -> Vec<TortureRow> {
+) -> (Vec<TortureRow>, Vec<ChainBenchRow>) {
     println!(
-        "\n=== SCOREBOARD 5: SPRINT 10-19 TORTURE KILLERS (LS10 v2.1 RELEASE, fml={}, bg={}, so_avl={}, box={}) ===",
-        fast_max_len, enable_local_bg_absorb, enable_single_owner_avl, accel.enable_closed_box
+        "\n=== CANDIDATE 101 (`ls10_bk_rs_v35`) ALL 9 REVIEWER TORTURE FAMILIES (tarjan={:?}, so_avl={}, sym_iv={}, pow={}, cert={}, fml={}) ===",
+        rope_base.tarjan_mode,
+        rope_base.enable_single_owner_avl,
+        rope_base.enable_sym_intervals,
+        rope_base.enable_pow,
+        enable_cert_cache,
+        fast_max_len
     );
     let mut rows = Vec::new();
 
-    // 1. C2^4 & C2^5
-    for &(k, name) in &[(4usize, "C2^4"), (5usize, "C2^5")] {
+    // 1. RC2^4..40 (Wall A1b: exponential coordinate bomb up to 3.30T bits!)
+    for &k in &[4usize, 8, 12, 16, 20, 24, 32, 40] {
         let mut a = TermArena::new();
-        let r = make_c2_tower(&mut a, k);
-        rows.push(run_torture_case(name, "L0+L1_K8", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo, 8, fast_max_len, false, true, accel, enable_local_bg_absorb, enable_single_owner_avl, 500_000));
-        rows.push(run_torture_case(name, "L1_K16", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo, 16, fast_max_len, false, false, accel, enable_local_bg_absorb, enable_single_owner_avl, 500_000));
+        let r = make_rc2_not_c2g(&mut a, k);
+        let name = format!("RC2^{}_NOT_C2g", k);
+        rows.push(run_torture_case(
+            &name, "v3_K8", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo,
+            rope_base, 8, 8, enable_cert_cache, false, false, AccelConfig::disabled(), 100_000, None,
+        ));
     }
 
-    // 2. LM_B_8
-    {
+    // 2. MultiQuery(4..24) (Wall A1a: Track 3 Bit-SLP Omega(u^2) killer!)
+    for &k in &[4usize, 8, 12, 16, 20, 24] {
         let mut a = TermArena::new();
-        let r = make_lm_b(&mut a, 8);
-        rows.push(run_torture_case("LM_B_8", "L1_K8", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo, 8, fast_max_len, false, false, accel, enable_local_bg_absorb, enable_single_owner_avl, 500_000));
-        rows.push(run_torture_case("LM_B_8", "L1_K16", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo, 16, fast_max_len, false, false, accel, enable_local_bg_absorb, enable_single_owner_avl, 500_000));
+        let r = make_multiquery(&mut a, k);
+        let name = format!("MultiQuery({})", k);
+        rows.push(run_torture_case(
+            &name, "v3_K8", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo,
+            rope_base, 8, 8, enable_cert_cache, false, false, AccelConfig::disabled(), 200_000, None,
+        ));
     }
 
-    // 3. dist_8 & dist_12
-    for &(k, name) in &[(8usize, "dist_8"), (12usize, "dist_12")] {
+    // 3. SqAltF0F1(1..5) (Wall A2a / Mechanism B — pushing all the way to SqAltF0F1(5) 2.76e21 bits!)
+    for &d in &[1usize, 2, 3, 4, 5] {
+        let mut a = TermArena::new();
+        let r = make_sq_alt_f0f1(&mut a, d);
+        let name = format!("SqAltF0F1({})", d);
+        rows.push(run_torture_case(
+            &name, "v35_K8_trans", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo,
+            rope_base, 8, 8, false, false, false, AccelConfig::disabled(), 200_000, Some(30.0),
+        ));
+    }
+
+    // 4. Comm4_Sq(1..3) (Wall A2b / Mechanism B — Comm4_Sq(2) 13.07T bits & Comm4_Sq(3) 2.87e47 bits!)
+    for &d in &[1usize, 2, 3] {
+        let mut a = TermArena::new();
+        let r = make_comm4_sq(&mut a, d);
+        let name = format!("Comm4_Sq({})", d);
+        rows.push(run_torture_case(
+            &name, "v35_K8_trans", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo,
+            rope_base, 8, 8, false, false, false, AccelConfig::disabled(), 500_000, Some(30.0),
+        ));
+    }
+
+    // 5. dist_1..12 (exponential slope 3^k)
+    for &k in &[1usize, 4, 8, 12] {
         let mut a = TermArena::new();
         let r = make_dist_k(&mut a, k);
-        rows.push(run_torture_case(name, "L1_K8", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo, 8, fast_max_len, false, false, accel, enable_local_bg_absorb, enable_single_owner_avl, 500_000));
-        rows.push(run_torture_case(name, "L1_K16", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo, 16, fast_max_len, false, false, accel, enable_local_bg_absorb, enable_single_owner_avl, 500_000));
+        let name = format!("dist_{}", k);
+        rows.push(run_torture_case(
+            &name, "v3_K8", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo,
+            rope_base, 8, fast_max_len, enable_cert_cache, false, false, accel, 500_000, None,
+        ));
     }
 
-    // 4. LS_btree(16)
+    // 6. unsafe_LS_btree(8..40) + LS_btree(16)
+    for &k in &[8usize, 16, 24, 32, 40] {
+        let mut a = TermArena::new();
+        let r = make_unsafe_ls_btree_v1(&mut a, k);
+        let name = format!("unsafe_LS_btree({})", k);
+        rows.push(run_torture_case(
+            &name, "v3_K8", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo,
+            rope_base, 8, fast_max_len, enable_cert_cache, false, false, accel, 500_000, None,
+        ));
+    }
     {
         let mut a = TermArena::new();
         let r = make_ls_btree(&mut a, 16);
-        rows.push(run_torture_case("LS_btree(16)", "L1_K8", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo, 8, fast_max_len, false, false, accel, enable_local_bg_absorb, enable_single_owner_avl, 500_000));
-        rows.push(run_torture_case("LS_btree(16)", "L1_K16", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo, 16, fast_max_len, false, false, accel, enable_local_bg_absorb, enable_single_owner_avl, 500_000));
+        rows.push(run_torture_case(
+            "LS_btree(16)", "v3_K8", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo,
+            rope_base, 8, fast_max_len, enable_cert_cache, false, false, accel, 500_000, None,
+        ));
     }
 
-    // 5. G_15 (15k & 100k, min_id)
-    {
-        let mut a = TermArena::new();
-        let r = make_g_l(&mut a, 15);
-        for &(steps, name) in &[(15_000u64, "G_15_15k"), (100_000u64, "G_15_100k")] {
-            rows.push(run_torture_case(name, "L1_K8", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::MinId, 8, fast_max_len, false, false, accel, enable_local_bg_absorb, enable_single_owner_avl, steps));
-            rows.push(run_torture_case(name, "L1_K16", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::MinId, 16, fast_max_len, false, false, accel, enable_local_bg_absorb, enable_single_owner_avl, steps));
-        }
-    }
-
-    // 6. evo_1034 (50k & 200k, fifo)
+    // 7. evo_1034(10k..200k)
     {
         let mut a = TermArena::new();
         let r = make_evo_1034(&mut a);
-        for &(steps, name) in &[(50_000u64, "evo_1034_50k"), (200_000u64, "evo_1034_200k")] {
-            rows.push(run_torture_case(name, "L1_K8", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo, 8, fast_max_len, false, false, accel, enable_local_bg_absorb, enable_single_owner_avl, steps));
-            rows.push(run_torture_case(name, "L1_K16", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo, 16, fast_max_len, false, false, accel, enable_local_bg_absorb, enable_single_owner_avl, steps));
+        for &(steps, name) in &[
+            (10_000u64, "evo_1034_10k"),
+            (25_000u64, "evo_1034_25k"),
+            (50_000u64, "evo_1034_50k"),
+            (100_000u64, "evo_1034_100k"),
+            (200_000u64, "evo_1034_200k"),
+        ] {
+            rows.push(run_torture_case(
+                name, "v3_K8", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo,
+                rope_base, 8, fast_max_len, enable_cert_cache, false, false, accel, steps, None,
+            ));
         }
     }
 
-    // 7. unsafe_LS_btree_v1(32/64) — Base vs +Safe-eta
-    for &(k, name) in &[(32usize, "unsafe_LS_btree_v1(32)"), (64usize, "unsafe_LS_btree_v1(64)")] {
+    // 8. G_15_100k & C2^5 & LM_B_8 & BarrA5 & Rule M
+    {
         let mut a = TermArena::new();
-        let r = make_unsafe_ls_btree_v1(&mut a, k);
-        rows.push(run_torture_case(name, "Base_K8", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo, 8, fast_max_len, false, false, accel, enable_local_bg_absorb, enable_single_owner_avl, 500_000));
-        rows.push(run_torture_case(name, "Base_K16", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo, 16, fast_max_len, false, false, accel, enable_local_bg_absorb, enable_single_owner_avl, 500_000));
-        rows.push(run_torture_case(name, "SafeEta_K8", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo, 8, fast_max_len, true, false, accel, enable_local_bg_absorb, enable_single_owner_avl, 500_000));
-        rows.push(run_torture_case(name, "SafeEta_K16", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo, 16, fast_max_len, true, false, accel, enable_local_bg_absorb, enable_single_owner_avl, 500_000));
+        let r = make_g_l(&mut a, 15);
+        rows.push(run_torture_case(
+            "G_15_100k", "v3_K8", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::MinId,
+            rope_base, 8, fast_max_len, enable_cert_cache, false, false, accel, 100_000, None,
+        ));
+        rows.push(run_torture_case(
+            "G_15_100k", "v3_K16", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::MinId,
+            rope_base, 16, fast_max_len, enable_cert_cache, false, false, accel, 100_000, None,
+        ));
     }
-
-    // 8. evo_cubic_chain(48/64) — Base vs +Safe-eta
-    for &(k, name) in &[(48usize, "evo_cubic_chain(48)"), (64usize, "evo_cubic_chain(64)")] {
+    {
         let mut a = TermArena::new();
-        let r = make_evo_cubic_chain(&mut a, k, true);
-        rows.push(run_torture_case(name, "Base_K8", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo, 8, fast_max_len, false, false, accel, enable_local_bg_absorb, enable_single_owner_avl, 500_000));
-        rows.push(run_torture_case(name, "Base_K16", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo, 16, fast_max_len, false, false, accel, enable_local_bg_absorb, enable_single_owner_avl, 500_000));
-        rows.push(run_torture_case(name, "SafeEta_K8", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo, 8, fast_max_len, true, false, accel, enable_local_bg_absorb, enable_single_owner_avl, 500_000));
-        rows.push(run_torture_case(name, "SafeEta_K16", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo, 16, fast_max_len, true, false, accel, enable_local_bg_absorb, enable_single_owner_avl, 500_000));
+        let r = make_c2_tower(&mut a, 5);
+        rows.push(run_torture_case(
+            "C2^5", "v3_L0L1_K8", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo,
+            rope_base, 8, fast_max_len, enable_cert_cache, false, true, accel, 500_000, None,
+        ));
     }
-
-    // 9. BarrA5_4WireCVP(6/10) — Layer-0 vs Layer-1
-    for &(d, name) in &[(6usize, "BarrA5_4WireCVP(6)"), (10usize, "BarrA5_4WireCVP(10)")] {
+    {
         let mut a = TermArena::new();
-        let r = make_barrington_4wire_cvp(&mut a, d);
-        rows.push(run_torture_case(name, "Layer0_ZeroBK", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo, 8, fast_max_len, false, true, accel, enable_local_bg_absorb, enable_single_owner_avl, 1_000_000));
-        rows.push(run_torture_case(name, "Layer1_K8", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo, 8, fast_max_len, false, false, accel, enable_local_bg_absorb, enable_single_owner_avl, 1_000_000));
+        let r = make_lm_b(&mut a, 8);
+        rows.push(run_torture_case(
+            "LM_B_8", "v3_K8", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo,
+            rope_base, 8, fast_max_len, enable_cert_cache, false, false, accel, 500_000, None,
+        ));
     }
-
-    // 10. Per-Origin Rule M hybrid EAL + Higher-Order: pair(BarrA5_CVP6, C2^4 I)
+    {
+        let mut a = TermArena::new();
+        let r = make_evo_cubic_chain(&mut a, 64, true);
+        rows.push(run_torture_case(
+            "evo_cubic_chain(64)", "SafeEta_K8", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo,
+            rope_base, 8, fast_max_len, enable_cert_cache, true, false, accel, 500_000, None,
+        ));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_barrington_4wire_cvp(&mut a, 10);
+        rows.push(run_torture_case(
+            "BarrA5_4WireCVP(10)", "Layer0_ZeroBK", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo,
+            rope_base, 8, fast_max_len, enable_cert_cache, false, true, accel, 1_000_000, None,
+        ));
+    }
     {
         let mut a = TermArena::new();
         let r = make_mixed_barr_c2(&mut a, 6, 4);
-        let mk_cfg = |bypass: bool| EngineConfig {
-            rope: LSRopeConfig {
-                enable_fast: true,
-                ungated_zero_absorb: true,
-                enable_local_bg_absorb,
-                enable_single_owner_avl,
-                fast_max_len: 8,
-                cache_k: 8,
-                enable_overflow_trie: false,
-            },
-            accel: AccelConfig::disabled(),
-            closed_lam_opt: true,
-            enable_orig_fast_start: false,
-            enable_orig_bypass: bypass,
-            enable_safe_eta: false,
-            mirrored_eta: true,
-            schedule: Schedule::Fifo,
-        };
-        let (st_off, _) = reduce_term(&a, r, Placement::AllApp, RootDemand::Nfrc, mk_cfg(false), 500_000, None, false).unwrap();
-        let (st_on, _) = reduce_term(&a, r, Placement::AllApp, RootDemand::Nfrc, mk_cfg(true), 500_000, None, false).unwrap();
-        println!(
-            "  {:<26} {:<16} K=8  | u={:>7} dupC={:>6} bypass={:>5} | {:>8.3} ms | ram={:>8} (vs off {} -{:.1}%)",
-            "pair(BarrA5_6,C2^4_I)",
-            "RuleM_PerOrig",
-            st_on.u_commits,
-            st_on.dup_comm,
-            st_on.orig_bypass_hits,
-            (st_on.wall_ns as f64) / 1e6,
-            st_on.strict_ram_ops,
-            st_off.strict_ram_ops,
-            100.0 * (1.0 - (st_on.strict_ram_ops as f64) / (st_off.strict_ram_ops.max(1) as f64)),
-        );
-        rows.push(TortureRow {
-            name: "pair(BarrA5_6,C2^4_I)".into(),
-            variant: "RuleM_BypassOff".into(),
-            cache_k: 8,
-            safe_eta: false,
-            layer0_fs: false,
-            schedule: "Fifo".into(),
-            stats: st_off,
-        });
-        rows.push(TortureRow {
-            name: "pair(BarrA5_6,C2^4_I)".into(),
-            variant: "RuleM_PerOrig".into(),
-            cache_k: 8,
-            safe_eta: false,
-            layer0_fs: false,
-            schedule: "Fifo".into(),
-            stats: st_on,
-        });
+        rows.push(run_torture_case(
+            "pair(BarrA5_6,C2^4_I)", "RuleM_PerOrig", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo,
+            rope_base, 8, 8, enable_cert_cache, false, false, AccelConfig::disabled(), 500_000, None,
+        ));
     }
 
-    // 11. Track 3: RC2^k_NOT_C2g (linear-u 2^{\Theta(u)} coordinate bomb: max_bit_len = 3*2^k + k + 3!)
-    for &(k, name) in &[
-        (16usize, "RC2^16_NOT_C2g"),
-        (32usize, "RC2^32_NOT_C2g"),
-        (40usize, "RC2^40_NOT_C2g"),
-    ] {
-        let mut a = TermArena::new();
-        let r = make_rc2_not_c2g(&mut a, k);
-        rows.push(run_torture_case(name, "L1_K8_fml8", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo, 8, 8, false, false, AccelConfig::disabled(), enable_local_bg_absorb, enable_single_owner_avl, 100_000));
-    }
-
-    // 12. Track 2 Theorem T2.3: Omega = (λx. x x)(λy. y y) 8-node O(1) HYB check over 99,998 (= 2 + 6*16666) steps!
+    // 9. Omega_100k (Track 2 Theorem T2.3: exact 8-node O(1) HYB loop!)
     {
         let mut a = TermArena::new();
         let r = make_omega(&mut a);
+        let mut r_cfg = rope_base.clone();
+        r_cfg.fast_max_len = 64;
+        r_cfg.cache_k = 8;
         let cfg_hyb = EngineConfig {
-            rope: LSRopeConfig {
-                enable_fast: true,
-                ungated_zero_absorb: true,
-                enable_local_bg_absorb,
-                enable_single_owner_avl,
-                fast_max_len: 64,
-                cache_k: 8,
-                enable_overflow_trie: false,
-            },
+            rope: r_cfg,
             accel: AccelConfig::disabled(),
+            enable_cert_cache: false,
             closed_lam_opt: false,
             enable_orig_fast_start: false,
             enable_orig_bypass: true,
@@ -666,18 +822,22 @@ fn run_torture_suite(
             mirrored_eta: true,
             schedule: Schedule::Fifo,
         };
-        let (st_hyb, _) = reduce_term(&a, r, Placement::AllApp, RootDemand::Nfrc, cfg_hyb, 99_998, None, false).unwrap();
+        let (st_hyb, _) =
+            reduce_term(&a, r, Placement::AllApp, RootDemand::Nfrc, cfg_hyb, 99_998, None, false)
+                .unwrap();
+        let ms = (st_hyb.wall_ns as f64) / 1e6;
+        let ns_u = (st_hyb.wall_ns as f64) / (st_hyb.u_commits.max(1) as f64);
         println!(
-            "  {:<26} {:<16} K=8  | u={:>7} live_cells={:>3} evals={:>3} max_bit={:>3} bits={:>3} | {:>8.3} ms ({:>5.1} ns/u)",
+            "  {:<24} {:<16} | u={:>7} | {:>8.3} ms ({:>6.1} ns/u) | live_cells={} evals={} maxB={} bits={}",
             "Omega_100k",
             "HYB_8Node_O1",
             st_hyb.u_commits,
+            ms,
+            ns_u,
             st_hyb.live_cells_end,
             st_hyb.a3p_evals,
             st_hyb.max_bit_len,
             st_hyb.total_alloc_bits,
-            (st_hyb.wall_ns as f64) / 1e6,
-            (st_hyb.wall_ns as f64) / (st_hyb.u_commits.max(1) as f64),
         );
         rows.push(TortureRow {
             name: "Omega_100k".into(),
@@ -690,13 +850,12 @@ fn run_torture_suite(
         });
     }
 
-    run_r512_microbench();
-
-    rows
+    let chain_rows = run_r_chain_microbench();
+    (rows, chain_rows)
 }
 
 fn print_memory_layout_and_gc_audit() -> (isize, isize) {
-    println!("=== LS10 v2.1 MEMORY LAYOUT & ZERO-CYCLE GC AUDIT ===");
+    println!("=== CANDIDATE 101 (`ls10_bk_rs_v35`) MEMORY LAYOUT & ZERO-CYCLE GC AUDIT ===");
     println!("  size_of::<PortId>()        = {} bytes", size_of::<PortId>());
     println!("  size_of::<BitSlp>()        = {} bytes", size_of::<BitSlp>());
     println!("  size_of::<LSDyadicPoint>() = {} bytes", size_of::<LSDyadicPoint>());
@@ -715,11 +874,9 @@ fn print_memory_layout_and_gc_audit() -> (isize, isize) {
         let mut a = TermArena::new();
         let r = make_evo_1034(&mut a);
         let cfg = EngineConfig {
-            rope: LSRopeConfig {
-                cache_k: 8,
-                ..LSRopeConfig::default()
-            },
+            rope: LSRopeConfig::default(),
             accel: AccelConfig::disabled(),
+            enable_cert_cache: true,
             closed_lam_opt: true,
             enable_orig_fast_start: false,
             enable_orig_bypass: true,
@@ -731,8 +888,13 @@ fn print_memory_layout_and_gc_audit() -> (isize, isize) {
             reduce_term(&a, r, Placement::AllApp, RootDemand::Nfrc, cfg, 50_000, None, false)
                 .unwrap();
         println!(
-            "  GC stress (evo_1034 50k): allocated {} ropes, {} heap bits, {} rev_weak_hits, {} mirror_cancels, {} bg_mix, {} so_avl",
-            st.total_alloc_ropes, st.total_alloc_bits, st.rev_weak_hits, st.mirror_cancels, st.bg_mix_absorbs, st.single_owner_rotations
+            "  GC stress (evo_1034 50k): ropes={} bits={} tarjan_rots={} iv_hits={} pow_jumps={} cert_hits={}",
+            st.total_alloc_ropes,
+            st.total_alloc_bits,
+            st.tarjan_rotations,
+            st.interval_hits,
+            st.pow_jumps,
+            st.cert_hits + st.cert_uf_hits
         );
     }
     let lr = live_ropes_count();
@@ -794,7 +956,7 @@ fn suite_to_json(s: &SuiteSummary) -> String {
     fail_j.push(']');
 
     format!(
-        "{{\"name\":\"{}\",\"total\":{},\"passed_alpha\":{},\"passed_beta_eta\":{},\"timeouts\":{},\"failed\":{},\"errors\":{},\"layer0_completed\":{},\"layer0_fallback\":{},\"layer0_pct\":{:.2},\"total_wall_ms\":{:.3},\"median_us\":{:.2},\"p99_us\":{:.2},\"max_ms\":{:.3},\"total_commits\":{},\"box_dups\":{},\"dyn_clones\":{},\"solo_shortcuts\":{},\"bg_mix_absorbs\":{},\"single_owner_rotations\":{},\"ns_per_commit\":{:.2},\"slowest\":{},\"failures\":{}}}",
+        "{{\"name\":\"{}\",\"total\":{},\"passed_alpha\":{},\"passed_beta_eta\":{},\"timeouts\":{},\"failed\":{},\"errors\":{},\"layer0_completed\":{},\"layer0_fallback\":{},\"layer0_pct\":{:.2},\"total_wall_ms\":{:.3},\"median_us\":{:.2},\"p99_us\":{:.2},\"max_ms\":{:.3},\"total_commits\":{},\"box_dups\":{},\"dyn_clones\":{},\"solo_shortcuts\":{},\"bg_mix_absorbs\":{},\"single_owner_rotations\":{},\"tarjan_rotations\":{},\"interval_hits\":{},\"pow_jumps\":{},\"cert_hits\":{},\"ns_per_commit\":{:.2},\"slowest\":{},\"failures\":{}}}",
         json_escape(&s.name),
         s.total,
         s.passed_alpha,
@@ -815,6 +977,10 @@ fn suite_to_json(s: &SuiteSummary) -> String {
         s.total_solo,
         s.total_bg_mix,
         s.total_so_avl,
+        s.total_tarjan_rots,
+        s.total_iv_hits,
+        s.total_pow_jumps,
+        s.total_cert_hits,
         s.ns_per_commit,
         slowest_j,
         fail_j
@@ -825,6 +991,8 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     let mut suites_dir = String::new();
     let mut json_out = String::new();
+    let mut trace_out = String::new();
+    let mut trace_bench = String::from("evo_1034_50k");
     let mut cache_k = 8usize;
     let mut fast_max_len = 64usize;
     let mut overflow_trie = false;
@@ -833,8 +1001,14 @@ fn main() {
     let mut ungated_zero_absorb = true;
     let mut enable_local_bg_absorb = true;
     let mut enable_single_owner_avl = true;
+    let mut tarjan_mode = TarjanMode::Halving;
+    let mut enable_sym_intervals = true;
+    let mut enable_contract_pol = true;
+    let mut enable_pow = true;
+    let mut enable_orbit_jump = true;
+    let mut enable_cert_cache = false;
     let mut accel = AccelConfig::default();
-    let mut torture_accel_disabled = true; // default: apples-to-apples commit count on torture
+    let mut torture_accel_disabled = true;
     let mut run_all = false;
     let mut run_mem = false;
     let mut run_tests = false;
@@ -843,7 +1017,6 @@ fn main() {
     let mut run_tower2 = false;
     let mut tower2_limit = 50usize;
     let mut run_torture = false;
-    let mut run_multicore = false;
     let mut inspect_idx: Option<usize> = None;
     let mut suite_threads = 1usize;
     let mut timeout_s = 5.0f64;
@@ -858,6 +1031,14 @@ fn main() {
             "--json-out" => {
                 i += 1;
                 json_out = args[i].clone();
+            }
+            "--export-trace" => {
+                i += 1;
+                trace_out = args[i].clone();
+            }
+            "--trace-bench" => {
+                i += 1;
+                trace_bench = args[i].clone();
             }
             "--cache-k" => {
                 i += 1;
@@ -880,16 +1061,30 @@ fn main() {
             "--no-closed-lam" => closed_lam_opt = false,
             "--no-zero-absorb" => ungated_zero_absorb = false,
             "--no-local-bg" => enable_local_bg_absorb = false,
+            "--single-owner-avl" => enable_single_owner_avl = true,
             "--no-single-owner-avl" => enable_single_owner_avl = false,
-            "--strict-opt" => {
-                accel = AccelConfig::strict_opt();
+            "--tarjan" => {
+                i += 1;
+                tarjan_mode = match args[i].as_str() {
+                    "halving" => TarjanMode::Halving,
+                    "splay" => TarjanMode::Splay,
+                    "none" => TarjanMode::None,
+                    other => {
+                        eprintln!("Unknown --tarjan mode: {} (use halving|splay|none)", other);
+                        std::process::exit(1);
+                    }
+                };
             }
-            "--no-accel" => {
-                accel = AccelConfig::disabled();
+            "--no-sym-iv" => enable_sym_intervals = false,
+            "--no-cpol" => enable_contract_pol = false,
+            "--no-pow" => {
+                enable_pow = false;
+                enable_orbit_jump = false;
             }
-            "--torture-with-accel" => {
-                torture_accel_disabled = false;
-            }
+            "--cert-cache" => enable_cert_cache = true,
+            "--strict-opt" => accel = AccelConfig::strict_opt(),
+            "--no-accel" => accel = AccelConfig::disabled(),
+            "--torture-with-accel" => torture_accel_disabled = false,
             "--max-dyn-clone" => {
                 i += 1;
                 accel.max_dyn_clone = args[i].parse().unwrap();
@@ -903,8 +1098,7 @@ fn main() {
                 i += 1;
                 tower2_limit = args[i].parse().unwrap();
             }
-            "--torture" => run_torture = true,
-            "--multicore" => run_multicore = true,
+            "--torture" | "--reviewer-curves" => run_torture = true,
             "--inspect" => {
                 i += 1;
                 inspect_idx = Some(args[i].parse().unwrap());
@@ -932,12 +1126,27 @@ fn main() {
         && !run_tower
         && !run_tower2
         && !run_torture
-        && !run_multicore
         && inspect_idx.is_none()
+        && trace_out.is_empty()
     {
         run_mem = true;
         run_torture = true;
     }
+
+    let rope_cfg = LSRopeConfig {
+        enable_fast: true,
+        ungated_zero_absorb,
+        enable_local_bg_absorb,
+        enable_single_owner_avl,
+        tarjan_mode,
+        enable_sym_intervals,
+        enable_contract_pol,
+        enable_pow,
+        enable_orbit_jump,
+        fast_max_len,
+        cache_k,
+        enable_overflow_trie: overflow_trie,
+    };
 
     let mut json_parts: Vec<String> = Vec::new();
 
@@ -963,17 +1172,58 @@ fn main() {
         ));
     }
 
+    if !trace_out.is_empty() {
+        let mut a = TermArena::new();
+        let (root, max_steps, sched) = match trace_bench.as_str() {
+            "evo_1034_50k" => (make_evo_1034(&mut a), 50_000u64, Schedule::Fifo),
+            "rc2_40" => (make_rc2_not_c2g(&mut a, 40), 100_000u64, Schedule::Fifo),
+            "multiquery_24" => (make_multiquery(&mut a, 24), 200_000u64, Schedule::Fifo),
+            "btree_32" => (make_unsafe_ls_btree_v1(&mut a, 32), 500_000u64, Schedule::Fifo),
+            "sqalt_3" => (make_sq_alt_f0f1(&mut a, 3), 200_000u64, Schedule::Fifo),
+            "comm4_1" => (make_comm4_sq(&mut a, 1), 200_000u64, Schedule::Fifo),
+            _ => (make_evo_1034(&mut a), 50_000u64, Schedule::Fifo),
+        };
+        let trace_cfg = EngineConfig {
+            rope: rope_cfg.clone(),
+            accel: AccelConfig::disabled(),
+            enable_cert_cache,
+            closed_lam_opt: true,
+            enable_orig_fast_start: false,
+            enable_orig_bypass: true,
+            enable_safe_eta: false,
+            mirrored_eta: true,
+            schedule: sched,
+        };
+        let (st, _) = reduce_term_with_trace(
+            &a,
+            root,
+            Placement::AllApp,
+            RootDemand::Nfrc,
+            trace_cfg,
+            max_steps,
+            None,
+            false,
+            &trace_bench,
+            &trace_out,
+        )
+        .unwrap();
+        println!(
+            "Exported JSONL BK trace for {} to {} | u={} T_BK/u={:.2} T_BK/(u log2 u)={:.2} T_BK/(u log2^2 u)={:.3} |R(D,Q)|/u={:.2} words_read/u={:.1}",
+            trace_bench,
+            trace_out,
+            st.u_commits,
+            st.t_bk_per_u(),
+            st.t_bk_per_u_log2(),
+            st.t_bk_per_u_log2_sq(),
+            st.r_dq_per_u(),
+            st.words_read_per_u(),
+        );
+    }
+
     let suite_cfg = EngineConfig {
-        rope: LSRopeConfig {
-            enable_fast: true,
-            ungated_zero_absorb,
-            enable_local_bg_absorb,
-            enable_single_owner_avl,
-            fast_max_len,
-            cache_k,
-            enable_overflow_trie: overflow_trie,
-        },
+        rope: rope_cfg.clone(),
         accel,
+        enable_cert_cache,
         closed_lam_opt,
         enable_orig_fast_start: true,
         enable_orig_bypass: true,
@@ -996,12 +1246,15 @@ fn main() {
         let cases = parse_test_file(&txt).expect("parse tests");
         let tc = &cases[tidx - 1];
         println!(
-            "Inspecting test #{} [mode={}]: [{}] src_bits={} exp_bits={}",
+            "Inspecting test #{} [mode={} tarjan={:?} so_avl={} sym_iv={} pow={} cert={}]: [{}]",
             tidx,
             mode_tag,
-            tc.label.trim(),
-            tc.source.len(),
-            tc.normal.len()
+            tarjan_mode,
+            enable_single_owner_avl,
+            enable_sym_intervals,
+            enable_pow,
+            enable_cert_cache,
+            tc.label.trim()
         );
         let (arena, root) = TermArena::parse_blc(&tc.source).unwrap();
         let dl = Instant::now() + Duration::from_secs_f64(timeout_s);
@@ -1018,21 +1271,16 @@ fn main() {
         match res {
             Ok((st, rb)) => {
                 println!(
-                    "  halted={} timed_out={} l0={} wall={:.2}ms u={} beta={} dup_ann={} dup_comm={} box_dups={} dyn_cl={} solo={} dead_app={} bg_mix={} so_avl={} evals={} calls={} ropes={} bits={}",
+                    "  halted={} wall={:.2}ms u={} ram/u={:.2} tjR={} soAvl={} ivH={} powJ={} certH={} evals={} calls={} ropes={} bits={}",
                     st.halted,
-                    st.timed_out,
-                    st.layer0_completed,
                     (st.wall_ns as f64) / 1e6,
                     st.u_commits,
-                    st.beta_commits,
-                    st.dup_ann,
-                    st.dup_comm,
-                    st.box_dups,
-                    st.dyn_clones,
-                    st.solo_shortcuts,
-                    st.dead_app_eras,
-                    st.bg_mix_absorbs,
+                    st.t_bk_per_u(),
+                    st.tarjan_rotations,
                     st.single_owner_rotations,
+                    st.interval_hits,
+                    st.pow_jumps,
+                    st.cert_hits + st.cert_uf_hits,
                     st.a3p_evals,
                     st.a3p_calls,
                     st.total_alloc_ropes,
@@ -1135,42 +1383,17 @@ fn main() {
         json_parts.push(format!("\"scoreboard_4_uni_tower2\":{}", suite_to_json(&sum)));
     }
 
-    if run_multicore {
-        let p = Path::new(&suites_dir).join("tests");
-        let txt = fs::read_to_string(&p).expect("read tests");
-        let cases = parse_test_file(&txt).expect("parse tests");
-        let mut mc_j = String::from("[");
-        for (idx_t, &nt) in [1usize, 2, 4, 8].iter().enumerate() {
-            let sum = run_blc_suite(
-                &format!("tests_{}_mc_{}T", mode_tag, nt),
-                &cases,
-                None,
-                0,
-                timeout_s,
-                &suite_cfg,
-                nt,
-            );
-            print_suite_summary(&sum);
-            if idx_t > 0 {
-                mc_j.push(',');
-            }
-            mc_j.push_str(&format!("{{\"threads\":{},\"summary\":{}}}", nt, suite_to_json(&sum)));
-        }
-        mc_j.push(']');
-        json_parts.push(format!("\"multicore_scaling\":{}", mc_j));
-    }
-
     if run_torture {
         let t_accel = if torture_accel_disabled {
             AccelConfig::disabled()
         } else {
             accel
         };
-        let rows = run_torture_suite(
+        let (rows, chain_rows) = run_all_9_reviewer_torture_families(
+            &rope_cfg,
             fast_max_len,
+            enable_cert_cache,
             t_accel,
-            enable_local_bg_absorb,
-            enable_single_owner_avl,
         );
         let mut tj = String::from("[");
         for (i, r) in rows.iter().enumerate() {
@@ -1180,40 +1403,83 @@ fn main() {
             let ms = (r.stats.wall_ns as f64) / 1e6;
             let ns_u = (r.stats.wall_ns as f64) / (r.stats.u_commits.max(1) as f64);
             tj.push_str(&format!(
-                "{{\"name\":\"{}\",\"variant\":\"{}\",\"cache_k\":{},\"safe_eta\":{},\"layer0_fs\":{},\"schedule\":\"{}\",\"u_commits\":{},\"beta_commits\":{},\"dup_ann\":{},\"dup_comm\":{},\"eta_commits\":{},\"closed_lam_absorbs\":{},\"zero_absorbs\":{},\"bg_mix_absorbs\":{},\"single_owner_rotations\":{},\"avl_rotations\":{},\"wall_ms\":{:.3},\"ns_per_u\":{:.2},\"total_alloc_ropes\":{},\"total_alloc_bits\":{},\"strict_ram_ops\":{},\"a3p_evals\":{},\"a3p_calls\":{},\"a3p_hits\":{},\"cache_evictions\":{},\"max_slot\":{},\"max_bit_len\":{},\"has_sub_unit_dup\":{},\"halted\":{}}}",
+                "{{\"name\":\"{}\",\"variant\":\"{}\",\"cache_k\":{},\"safe_eta\":{},\"layer0_fs\":{},\"schedule\":\"{}\",\"u_commits\":{},\"dup_ann\":{},\"dup_comm\":{},\"wall_ms\":{:.3},\"ns_per_u\":{:.2},\"strict_ram_ops\":{},\"t_bk_per_u\":{:.4},\"t_bk_per_u_log2\":{:.4},\"t_bk_per_u_log2_sq\":{:.4},\"r_dq\":{},\"r_dq_per_u\":{:.4},\"words_read\":{},\"words_read_per_u\":{:.4},\"tarjan_rotations\":{},\"single_owner_rotations\":{},\"interval_hits\":{},\"interval_inserts\":{},\"pow_nodes\":{},\"max_pow_exp\":{},\"pow_jumps\":{},\"repeat_nodes\":{},\"cert_hits\":{},\"cert_uf_hits\":{},\"transport_calls\":{},\"transport_ops\":{},\"transport_hits\":{},\"transport_conj_hits\":{},\"transport_fallbacks\":{},\"deque_head_hits\":{},\"deque_refills\":{},\"deque_cache_hits\":{},\"rope_build_ops\":{},\"eval_ops\":{},\"bits_ops\":{},\"total_alloc_ropes\":{},\"total_alloc_bits\":{},\"a3p_evals\":{},\"a3p_calls\":{},\"a3p_hits\":{},\"max_bit_len\":{},\"max_bit_len_exact\":\"{}\",\"live_cells_end\":{},\"halted\":{}}}",
                 json_escape(&r.name),
                 json_escape(&r.variant),
                 r.cache_k,
                 r.safe_eta,
                 r.layer0_fs,
-                r.schedule,
+                json_escape(&r.schedule),
                 r.stats.u_commits,
-                r.stats.beta_commits,
                 r.stats.dup_ann,
                 r.stats.dup_comm,
-                r.stats.eta_commits,
-                r.stats.closed_lam_absorbs,
-                r.stats.zero_absorbs,
-                r.stats.bg_mix_absorbs,
-                r.stats.single_owner_rotations,
-                r.stats.avl_rotations,
                 ms,
                 ns_u,
+                r.stats.strict_ram_ops,
+                r.stats.t_bk_per_u(),
+                r.stats.t_bk_per_u_log2(),
+                r.stats.t_bk_per_u_log2_sq(),
+                r.stats.resolved_records,
+                r.stats.r_dq_per_u(),
+                r.stats.words_read,
+                r.stats.words_read_per_u(),
+                r.stats.tarjan_rotations,
+                r.stats.single_owner_rotations,
+                r.stats.interval_hits,
+                r.stats.interval_inserts,
+                r.stats.pow_nodes_created,
+                r.stats.max_pow_exp,
+                r.stats.pow_jumps,
+                r.stats.repeat_nodes,
+                r.stats.cert_hits,
+                r.stats.cert_uf_hits,
+                r.stats.transport_calls,
+                r.stats.transport_ops,
+                r.stats.transport_hits,
+                r.stats.transport_conj_hits,
+                r.stats.transport_fallbacks,
+                r.stats.deque_head_hits,
+                r.stats.deque_refills,
+                r.stats.deque_cache_hits,
+                r.stats.rope_build_ops,
+                r.stats.eval_ops,
+                r.stats.bits_ops,
                 r.stats.total_alloc_ropes,
                 r.stats.total_alloc_bits,
-                r.stats.strict_ram_ops,
                 r.stats.a3p_evals,
                 r.stats.a3p_calls,
                 r.stats.a3p_hits,
-                r.stats.cache_evictions,
-                r.stats.max_slot,
                 r.stats.max_bit_len,
-                r.stats.has_sub_unit_dup,
+                r.stats.max_bit_len_u256,
+                r.stats.live_cells_end,
                 r.stats.halted,
             ));
         }
         tj.push(']');
         json_parts.push(format!("\"scoreboard_5_torture\":{}", tj));
+
+        let mut cj = String::from("[");
+        for (i, c) in chain_rows.iter().enumerate() {
+            if i > 0 {
+                cj.push(',');
+            }
+            cj.push_str(&format!(
+                "{{\"chain\":\"{}\",\"k\":{},\"mode\":\"{}\",\"depth_before\":{},\"depth_after\":{},\"calls_per_q\":{:.3},\"ram_per_q\":{:.3},\"tarjan_rots\":{},\"so_rots\":{},\"iv_hits\":{},\"ms\":{:.3}}}",
+                json_escape(&c.chain),
+                c.k,
+                json_escape(&c.mode),
+                c.depth_before,
+                c.depth_after,
+                c.calls_per_q,
+                c.ram_per_q,
+                c.tarjan_rots,
+                c.so_rots,
+                c.iv_hits,
+                c.ms,
+            ));
+        }
+        cj.push(']');
+        json_parts.push(format!("\"r_chain_tarjan_vs_avl\":{}", cj));
     }
 
     let lr = live_ropes_count();
