@@ -1,0 +1,13 @@
+[package]
+name = "ls10_bk_rs_v21"
+version = "0.2.1"
+edition = "2021"
+description = "Native Rust v2.1 Converged Pure-F+ 10-Tag Lambdascope (LS10): 8B BitSlp + 64B Chunked BitNode + 72B LSSafeRope + 96B LS10Cell + 272B SoA CatCache8 + Pure Single-Owner AVL + Per-Origin Rule M (zero external dependencies)"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

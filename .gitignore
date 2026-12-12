@@ -1,0 +1,26 @@
+# Rust build artifacts
+/engines/**/target/
+target/
+**/*.rs.bk
+*.pdb
+*.exe
+
+# Lean 4 build artifacts
+/formalization/lean4/lean_pkg/build/
+*.olean
+*.ilean
+*.trace
+.lake/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

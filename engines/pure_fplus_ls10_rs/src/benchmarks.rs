@@ -1,0 +1,298 @@
+//! Sprint 10–16 canonical torture benchmark term constructors (including `LM_B_8`).
+
+use std::collections::HashMap;
+
+use crate::term::{parse_named, TermArena, TermId};
+
+pub fn std_env(arena: &mut TermArena) -> HashMap<String, TermId> {
+    let mut env = HashMap::new();
+    let empty = HashMap::new();
+    env.insert("I".into(), parse_named(arena, "λx. x", &empty).unwrap());
+    env.insert("K".into(), parse_named(arena, "λx y. x", &empty).unwrap());
+    env.insert("S".into(), parse_named(arena, "λx y z. x z (y z)", &empty).unwrap());
+    env.insert("SUCC".into(), parse_named(arena, "λn f x. f (n f x)", &empty).unwrap());
+    env.insert("PLUS".into(), parse_named(arena, "λm n f x. m f (n f x)", &empty).unwrap());
+    env.insert("MUL".into(), parse_named(arena, "λm n f. m (n f)", &empty).unwrap());
+    env.insert("MULT".into(), parse_named(arena, "λm n f x. m (n f) x", &empty).unwrap());
+    env.insert(
+        "PRED".into(),
+        parse_named(arena, "λn f x. n (λg h. h (g f)) (λu. x) (λu. u)", &empty).unwrap(),
+    );
+    for i in 0..10 {
+        env.insert(format!("C{}", i), arena.church(i));
+    }
+    env
+}
+
+pub fn make_c2_tower(arena: &mut TermArena, k: usize) -> TermId {
+    let c2 = arena.church(2);
+    let mut cur = c2;
+    for _ in 1..k {
+        let next = arena.church(2);
+        cur = arena.app(cur, next);
+    }
+    cur
+}
+
+/// `LM_B_n = (C_n C_2 (λx. x I) I)` — classic Lamping-Mairson tower benchmark (normalizes to `I`).
+pub fn make_lm_b(arena: &mut TermArena, n: usize) -> TermId {
+    let env = std_env(arena);
+    let cn = arena.church(n);
+    let c2 = env["C2"];
+    let i_term = env["I"];
+    let a_coerc = parse_named(arena, "λx. x I", &env).unwrap();
+    let t1 = arena.app(cn, c2);
+    let t2 = arena.app(t1, a_coerc);
+    arena.app(t2, i_term)
+}
+
+pub fn make_dist_k(arena: &mut TermArena, k: usize) -> TermId {
+    let empty = HashMap::new();
+    let inner = "((λv2.λv3.λv4.v2 (v3 v4)) v0 v0 \
+        ((λv2.v2 ((λv3.v3 (λv4.(λv5.λv6.v5 (λv7.v5 (v7 v6))) v2 (v1 v4))) (v0 v2))) (v0 v1)))";
+    let mut body = inner.to_string();
+    for _ in 0..k {
+        body = format!("(v0 {})", body);
+    }
+    let s = format!(
+        "(λv0.λv1.{}) (λv0.λv1.λv2.v0 (v0 v1) (λv3.v0 v2 v3)) (λv0.λv1.v0 v1) \
+         (λv0.(λv1.λv2.v1 (v1 (v1 v2))) (v0 (v0 v0)) v0)",
+        body
+    );
+    parse_named(arena, &s, &empty).unwrap()
+}
+
+pub fn make_ls_btree(arena: &mut TermArena, n: usize) -> TermId {
+    let empty = HashMap::new();
+    let cn = arena.church(n);
+    let step = parse_named(arena, "λf x y. f (f x) (λz. f y z)", &empty).unwrap();
+    let base = parse_named(arena, "λa b. a b", &empty).unwrap();
+    let a1 = arena.app(cn, step);
+    arena.app(a1, base)
+}
+
+pub fn make_unsafe_ls_btree_v1(arena: &mut TermArena, k: usize) -> TermId {
+    let empty = HashMap::new();
+    let ck = arena.church(k);
+    let step = parse_named(arena, "λf x y. (λg. g (g x) (λz. g y z)) (λa b. f a b)", &empty).unwrap();
+    let base = parse_named(arena, "λa b. a b", &empty).unwrap();
+    let a1 = arena.app(ck, step);
+    arena.app(a1, base)
+}
+
+pub fn make_evo_cubic_chain(arena: &mut TermArena, k: usize, with_self_app: bool) -> TermId {
+    let empty = HashMap::new();
+    let step = "λf x y. (λg. (λw. g w) (g x) (λz. z)) (λa b. f a b)";
+    let base = "λa b. a b";
+    let mut body = "v1".to_string();
+    for _ in 0..k {
+        body = format!("(v0 {})", body);
+    }
+    if with_self_app {
+        body = format!("(λh. h h (λz. z)) {}", body);
+    }
+    let s = format!("(λv0 v1. {}) ({}) ({})", body, step, base);
+    parse_named(arena, &s, &empty).unwrap()
+}
+
+pub fn make_g_l(arena: &mut TermArena, l: usize) -> TermId {
+    let env = std_env(arena);
+    let c2 = env["C2"];
+    let succ = env["SUCC"];
+    let mul = env["MUL"];
+    let mut t = c2;
+    for _ in 0..l {
+        let m1 = arena.app(mul, c2);
+        let m2 = arena.app(m1, t);
+        t = arena.app(succ, m2);
+    }
+    let f1 = parse_named(arena, "(λn. SUCC (n n)) MUL", &env).unwrap();
+    let a1 = arena.app(f1, t);
+    let xx = parse_named(arena, "λx. x x", &env).unwrap();
+    let a2 = arena.app(xx, a1);
+    let head = parse_named(arena, "λn. n (n n) n", &env).unwrap();
+    arena.app(head, a2)
+}
+
+pub fn make_evo_1034(arena: &mut TermArena) -> TermId {
+    let empty = HashMap::new();
+    let s = "(λv0.λv1.λv2.(λv3.λv4.λv5.v4 (v3 v4 v5)) (v2 (λv3.λv4.v3 v4 v4))) \
+        ((λv0.v0 ((λv1.λv2.λv3.v1 (v2 v3)) v0)) ((λv0.(λv1.λv2.λv3.v2 (v1 v2 v3)) (v0 v0)) \
+        (λv0.λv1.λv2.v0 (v1 v2)) ((λv0.λv1.λv2.v1 (v0 v1 v2)) \
+        (λv0.λv1.v0 (v0 (v0 v1))) (λv0.λv1.v0 (v0 v1))))) \
+        (λv0.λv1.(λv2.λv3.λv4.λv5.λv6.v5 (λv7.v5 (λv8.v6 (λv9.v7 (λv10.v8 (v9 v10)))))) \
+        (λv2.v1 v2)) (λv0.λv1.v1 (v0 v1))";
+    parse_named(arena, s, &empty).unwrap()
+}
+
+pub fn make_barrington_4wire_cvp(arena: &mut TermArena, d: usize) -> TermId {
+    fn compose(p: [usize; 5], q: [usize; 5]) -> [usize; 5] {
+        [p[q[0]], p[q[1]], p[q[2]], p[q[3]], p[q[4]]]
+    }
+    fn inv(p: [usize; 5]) -> [usize; 5] {
+        let mut r = [0; 5];
+        for i in 0..5 {
+            r[p[i]] = i;
+        }
+        r
+    }
+    fn is_even(p: [usize; 5]) -> bool {
+        let mut cnt = 0;
+        for i in 0..5 {
+            for j in (i + 1)..5 {
+                if p[i] > p[j] {
+                    cnt += 1;
+                }
+            }
+        }
+        cnt % 2 == 0
+    }
+    fn order(p: [usize; 5]) -> usize {
+        let mut cur = p;
+        for k in 1..10 {
+            if cur == [0, 1, 2, 3, 4] {
+                return k;
+            }
+            cur = compose(cur, p);
+        }
+        0
+    }
+    fn all_perms() -> Vec<[usize; 5]> {
+        let mut out = Vec::new();
+        let mut a = [0usize, 1, 2, 3, 4];
+        fn gen(k: usize, a: &mut [usize; 5], out: &mut Vec<[usize; 5]>) {
+            if k == 5 {
+                out.push(*a);
+                return;
+            }
+            for i in k..5 {
+                a.swap(k, i);
+                gen(k + 1, a, out);
+                a.swap(k, i);
+            }
+        }
+        gen(0, &mut a, &mut out);
+        out.sort();
+        out
+    }
+
+    let a5: Vec<[usize; 5]> = all_perms().into_iter().filter(|&p| is_even(p)).collect();
+    let five_cycles: Vec<[usize; 5]> = a5.iter().copied().filter(|&p| order(p) == 5).collect();
+    let a_p = [1, 2, 3, 4, 0];
+    let e_p = [0, 1, 2, 3, 4];
+    let mut found = None;
+    for &b_p in &five_cycles {
+        let c = compose(compose(compose(a_p, b_p), inv(a_p)), inv(b_p));
+        if order(c) == 5 {
+            let u = a5.iter().copied().find(|&x| compose(compose(x, c), inv(x)) == a_p);
+            let v = a5.iter().copied().find(|&x| compose(compose(x, c), inv(x)) == b_p);
+            if let (Some(u_p), Some(v_p)) = (u, v) {
+                found = Some((c, u_p, v_p));
+                break;
+            }
+        }
+    }
+    let (c_p, u_p, v_p) = found.unwrap();
+    let perm_term = |arena: &mut TermArena, p: [usize; 5]| -> TermId {
+        let empty = HashMap::new();
+        let s = format!(
+            "λp x0 x1 x2 x3 x4. p x{} x{} x{} x{} x{}",
+            p[0], p[1], p[2], p[3], p[4]
+        );
+        parse_named(arena, &s, &empty).unwrap()
+    };
+
+    let mut env = HashMap::new();
+    let empty = HashMap::new();
+    env.insert("PE".into(), perm_term(arena, e_p));
+    env.insert("PC".into(), perm_term(arena, c_p));
+    env.insert("PCi".into(), perm_term(arena, inv(c_p)));
+    env.insert("PU".into(), perm_term(arena, u_p));
+    env.insert("PUi".into(), perm_term(arena, inv(u_p)));
+    env.insert("PV".into(), perm_term(arena, v_p));
+    env.insert("PVi".into(), perm_term(arena, inv(v_p)));
+    env.insert("E0".into(), parse_named(arena, "λx0 x1 x2 x3 x4. x0", &empty).unwrap());
+    env.insert("PAIR".into(), parse_named(arena, "λx y k. k x y", &empty).unwrap());
+
+    let t = parse_named(arena, "λx p. PU (x (PUi p))", &env).unwrap();
+    env.insert("CONJU".into(), t);
+    let t = parse_named(arena, "λy p. PV (y (PVi p))", &env).unwrap();
+    env.insert("CONJV".into(), t);
+    let t = parse_named(arena, "PAIR PE PE", &env).unwrap();
+    env.insert("P_PE".into(), t);
+    let t = parse_named(arena, "PAIR PC PCi", &env).unwrap();
+    env.insert("P_PC".into(), t);
+    let t = parse_named(
+        arena,
+        "λa. a (λx xi. PAIR (λp. PC (xi p)) (λp. x (PCi p)))",
+        &env,
+    )
+    .unwrap();
+    env.insert("P_NOT".into(), t);
+    let t = parse_named(
+        arena,
+        "λa b. a (λx xi. b (λy yi. \
+         (λux uxi vy vyi. PAIR \
+         (λp. ux (vy (uxi (vyi p)))) \
+         (λp. vy (ux (vyi (uxi p))))) \
+         (CONJU x) (CONJU xi) (CONJV y) (CONJV yi)))",
+        &env,
+    )
+    .unwrap();
+    env.insert("P_AND".into(), t);
+    let t = parse_named(arena, "λa b. P_NOT (P_AND (P_NOT a) (P_NOT b))", &env).unwrap();
+    env.insert("P_OR".into(), t);
+    let t = parse_named(arena, "λa. a (λx xi. x E0)", &env).unwrap();
+    env.insert("P_READ".into(), t);
+
+    let mut s = format!("P_READ a{}", d);
+    for i in (1..=d).rev() {
+        s = format!(
+            "(λa{i} b{i} c{i} d{i}. {s}) \
+             (P_AND a{p} c{p}) (P_OR b{p} (P_NOT d{p})) \
+             (P_OR a{p} b{p}) (P_AND c{p} d{p})",
+            i = i,
+            p = i - 1,
+            s = s
+        );
+    }
+    s = format!("(λa0 b0 c0 d0. {}) P_PC P_PE P_PC P_PC", s);
+    parse_named(arena, &s, &env).unwrap()
+}
+
+/// `Omega = (λx. x x) (λy. y y)` (Track 2 Theorem T2.3: exact 8-node O(1) HYB loop!).
+pub fn make_omega(arena: &mut TermArena) -> TermId {
+    let empty = HashMap::new();
+    parse_named(arena, "(λx. x x) (λy. y y)", &empty).unwrap()
+}
+
+/// Track 3 Theorem 1.3 linear-step 2^{Θ(u)} coordinate bomb:
+/// `RC2^k_NOT_C2g := C2 (R_{C2}^k(NOT_lin) P_mix) X_self`
+/// Exact Pure-$F^+$ `max_bit_len = 3 * 2^k + k + 3` in `u = 13k + 56, dc = 4`!
+pub fn make_rc2_not_c2g(arena: &mut TermArena, k: usize) -> TermId {
+    let empty = HashMap::new();
+    let c2 = arena.church(2);
+    let not_lin = parse_named(arena, "λp x0 x1. p x1 x0", &empty).unwrap();
+    let p_mix = parse_named(arena, "λa b. a (b a)", &empty).unwrap();
+    let x_self = parse_named(arena, "λx. x x", &empty).unwrap();
+    let mut cur = not_lin;
+    for _ in 0..k {
+        let c2_i = arena.church(2);
+        cur = arena.app(c2_i, cur);
+    }
+    let a1 = arena.app(cur, p_mix);
+    let a2 = arena.app(c2, a1);
+    arena.app(a2, x_self)
+}
+
+/// Hybrid EAL + Higher-Order benchmark `pair(BarrA5_CVP(d), C2^k I)` for Per-Origin Rule M!
+pub fn make_mixed_barr_c2(arena: &mut TermArena, d: usize, k: usize) -> TermId {
+    let empty = HashMap::new();
+    let pair = parse_named(arena, "λx y p. p x y", &empty).unwrap();
+    let i_term = parse_named(arena, "λx. x", &empty).unwrap();
+    let barr = make_barrington_4wire_cvp(arena, d);
+    let c2k = make_c2_tower(arena, k);
+    let c2k_i = arena.app(c2k, i_term);
+    let p1 = arena.app(pair, barr);
+    arena.app(p1, c2k_i)
+}
