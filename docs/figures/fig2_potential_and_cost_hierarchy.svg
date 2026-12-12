@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="390" viewBox="0 0 920 390">
+  <title>Four-Layer Cost Model and Primitive Separation Hierarchy</title>
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#111827"/>
+    </marker>
+    <marker id="arr-pos" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#9B2C2C"/>
+    </marker>
+    <marker id="arr-neg" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#1E4E8C"/>
+    </marker>
+    <marker id="arr-ver" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#1F6F50"/>
+    </marker>
+    <marker id="arr-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#4B5563"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="920" height="390" fill="#FFFFFF"/>
+
+  <rect x="12" y="12" width="896" height="146" rx="4" fill="#FAFAFA" stroke="#D1D5DB" stroke-width="1"/>
+  <text x="22" y="31" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" fill="#111827">(a) 四层复杂度分解模型与势能计费通道</text>
+  <line x1="12" y1="38" x2="908" y2="38" stroke="#D1D5DB" stroke-width="0.8"/>
+
+  <rect x="28" y="52" width="138" height="62" rx="4" fill="#FFFFFF" stroke="#4B5563" stroke-width="1.5"/>
+  <text x="97.0" y="76" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="11" font-weight="700" fill="#4B5563">Layer I: 语用与共享</text>
+  <text x="97.0" y="97" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9.5" fill="#111827">(n, f) 源大小 / Lévy 族</text>
+  <line x1="168" y1="83" x2="192" y2="83" stroke="#111827" stroke-width="1.6" marker-end="url(#arr)"/>
+  <rect x="196" y="52" width="144" height="62" rx="4" fill="#FDF2F2" stroke="#9B2C2C" stroke-width="1.5"/>
+  <text x="268.0" y="76" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="11" font-weight="700" fill="#9B2C2C">Layer II: 原生结构步</text>
+  <text x="268.0" y="97" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9.5" fill="#111827">u (β/dup/era/dc)</text>
+  <line x1="342" y1="83" x2="366" y2="83" stroke="#111827" stroke-width="1.6" marker-end="url(#arr)"/>
+  <rect x="370" y="52" width="160" height="62" rx="4" fill="#FFFBEB" stroke="#925E18" stroke-width="1.5"/>
+  <text x="450.0" y="76" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="11" font-weight="700" fill="#925E18">Layer III: 物理交互步</text>
+  <text x="450.0" y="97" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9.5" fill="#111827">u + b  (T_silent ≤ 14u)</text>
+  <line x1="532" y1="83" x2="556" y2="83" stroke="#111827" stroke-width="1.6" marker-end="url(#arr)"/>
+  <rect x="560" y="52" width="162" height="62" rx="4" fill="#EFF6FF" stroke="#1E4E8C" stroke-width="1.5"/>
+  <text x="641.0" y="76" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="11" font-weight="700" fill="#1E4E8C">Layer IV: Word-RAM</text>
+  <text x="641.0" y="97" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9.5" fill="#111827">T_RAM ≤ Ψ₀ + C(N+B_tot)·c</text>
+  <line x1="724" y1="83" x2="748" y2="83" stroke="#111827" stroke-width="1.6" marker-end="url(#arr)"/>
+  <rect x="752" y="52" width="140" height="62" rx="4" fill="#ECFDF5" stroke="#1F6F50" stroke-width="1.5"/>
+  <text x="822.0" y="76" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="11" font-weight="700" fill="#1F6F50">Layer V: 并行深度</text>
+  <text x="822.0" y="97" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9.5" fill="#111827">L (非阻塞 WaitPair)</text>
+  <rect x="28" y="124" width="864" height="24" rx="3" fill="#FFFFFF" stroke="#D1D5DB"/>
+  <text x="460" y="140" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="11.5" fill="#111827">四分量 RAM 势能 [机证]:  Ψ(S) = Φ_net(S) + Φ_rope(S) + Φ_query(S) + Φ_memory(S)    ⇒    ∑ RAMCost_i ≤ Ψ(S₀) + C · (N + B_total) · opCost</text>
+  <rect x="12" y="170" width="540" height="208" rx="4" fill="#FAFAFA" stroke="#D1D5DB" stroke-width="1"/>
+  <text x="22" y="189" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" fill="#111827">(b) 硬件原语严格分离谱系 [机证 + 已证 + 实测]</text>
+  <line x1="12" y1="196" x2="552" y2="196" stroke="#D1D5DB" stroke-width="0.8"/>
+
+  <rect x="30" y="208" width="504" height="156" rx="5" fill="#ECFDF5" stroke="#1F6F50" stroke-width="1.5"/>
+  <text x="40" y="226" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="10.5" font-weight="700" fill="#1F6F50">Actor-Memo IN4IN (Model W2): IO 组合子 MemoCell + Thompson 阶梯折叠 + TransportLCP</text>
+  <text x="40" y="242" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="9.5" fill="#111827">全 10 族近线性 (L1/(u log²u) ≤ 3.45) · Omega(50k) 严格 20 活格 O(1) · 108/108 零泄漏</text>
+  <rect x="46" y="250" width="472" height="104" rx="5" fill="#EFF6FF" stroke="#1E4E8C" stroke-width="1.5"/>
+  <text x="56" y="268" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="10.5" font-weight="700" fill="#1E4E8C">纯无 Memo Lafont + NUM (无状态局部交互网)</text>
+  <text x="56" y="284" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="9.5" fill="#111827">EAL: 8.5 L1/u O(u) · Omega(50k): 58 活格 O(1) · 撞墙: 不同输入穿共享 DAG 必付 Θ(2^d)</text>
+  <rect x="62" y="294" width="440" height="50" rx="5" fill="#FDF2F2" stroke="#9B2C2C" stroke-width="1.5"/>
+  <text x="72" y="312" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="10.5" font-weight="700" fill="#9B2C2C">Model W3 (无指针 O(1)-Word 局部状态 / 急切一元方案)</text>
+  <text x="72" y="328" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="9.5" fill="#111827">Pure-F+ 网表示无关鸽巢下界无条件不可能 [机证] · dist_k 迫使急切方案 Ω(2^Ω(u))</text>
+  <rect x="564" y="170" width="344" height="208" rx="4" fill="#FAFAFA" stroke="#D1D5DB" stroke-width="1"/>
+  <text x="574" y="189" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" fill="#111827">(c) 局部 dup⁺ ⋈ dup⁻ 裁决三态复杂度对比</text>
+  <line x1="564" y1="196" x2="908" y2="196" stroke="#D1D5DB" stroke-width="0.8"/>
+
+  <rect x="578" y="208" width="316" height="48" rx="4" fill="#FDF2F2" stroke="#9B2C2C" stroke-width="1.3"/>
+  <text x="588" y="227" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="10" font-weight="700" fill="#111827">急切 / 一元 BK</text>
+  <text x="588" y="242" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="9" fill="#4B5563">(BOHM / ΔK-Nets)</text>
+  <text x="780" y="229" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="10.5" font-weight="700" fill="#9B2C2C">Ω(2^Ω(u))</text>
+  <text x="780" y="245" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="8.8" fill="#4B5563">dist_k 现 12·3^k 断点</text>
+  <rect x="578" y="264" width="316" height="48" rx="4" fill="#FFFBEB" stroke="#925E18" stroke-width="1.3"/>
+  <text x="588" y="283" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="10" font-weight="700" fill="#111827">纯无 Memo Lafont</text>
+  <text x="588" y="298" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="9" fill="#4B5563">+ NUM 数值单元</text>
+  <text x="780" y="281" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9.5" font-weight="700" fill="#925E18">EAL/Ω: O(u)</text>
+  <text x="780" y="294" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9.5" font-weight="700" fill="#925E18">DAG: Θ(2^d)</text>
+  <text x="780" y="307" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="8.3" fill="#4B5563">共享 DAG 反复重算</text>
+  <rect x="578" y="320" width="316" height="48" rx="4" fill="#ECFDF5" stroke="#1F6F50" stroke-width="1.3"/>
+  <text x="588" y="339" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="10" font-weight="700" fill="#111827">Pure-F+ v3.5 /</text>
+  <text x="588" y="354" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="9" fill="#4B5563">Actor-Memo IN4IN</text>
+  <text x="780" y="337" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9.5" font-weight="700" fill="#1F6F50">实测 O(u log^c u)</text>
+  <text x="780" y="350" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9.5" font-weight="700" fill="#1F6F50">(α = 1.21–1.28)</text>
+  <text x="780" y="363" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="8.3" fill="#4B5563">2.87×10⁴⁷ b 零回退停机</text>
+</svg>

@@ -1,8 +1,8 @@
 [package]
-name = "ls10_bk_rs_v35"
-version = "0.3.5"
+name = "ls10_bk_rs_v36"
+version = "0.3.6"
 edition = "2021"
-description = "Candidate 101 (s8s10-cdd101) Native Rust v3.5 Pure-F+ 10-Tag Lambdascope (LS10): Persistent Catenable Deque / Left-Buffered Finger-Tree Bit-SLP + Zero-Slicing Algebraic Transport(L,X,Y,R) Prover + Exact U256 Bit-Lengths + Tarjan rc==1 Path Compression + Symbolic Affine-Interval Macros + Pow(R,e) Orbit-Jump (zero external dependencies)"
+description = "Candidate 101 (s8s10-cdd101) Native Rust v3.6 Pure-F+ 10-Tag Lambdascope (LS10): Hybrid Arbitrary-Precision BitLen/BitOff (Inline127 + Unlimited BigUInt) + Zero-Slicing Prefix & Persistent Transport Prover + Depth-Capped Persistent Catenable Deque + Thompson Forward Shift Staircase Collapse (zero external dependencies)"
 
 [dependencies]
 

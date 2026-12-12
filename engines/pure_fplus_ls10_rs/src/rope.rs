@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicIsize, AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
-use crate::bits::{fast_is_prefix, BitSlp, LSDyadicPoint, LocalBitOps, U256};
+use crate::bits::{BitLen, BitSlp, LSDyadicPoint, LocalBitOps};
 
 /// Ultra-fast zero-dependency integer hasher for `u64` keys in per-object `ZOverflowTable`.
 #[derive(Default)]
@@ -285,31 +285,16 @@ impl CacheSlot {
     }
 }
 
-/// Check if `haystack` (with `haystack.len_u256() >= needle.len_u256()`) starts with `needle`.
+/// Zero-slicing check if `haystack` (with `haystack.len_exact() >= needle.len_exact()`) starts with `needle`.
 #[inline]
 fn prefix_matches(bits: &mut LocalBitOps, haystack: &BitSlp, needle: &BitSlp) -> bool {
-    if let Some(m) = fast_is_prefix(haystack, needle) {
-        return m;
-    }
-    let nl = needle.len_u256();
-    let nlz = needle.lead_zeros_u256();
-    let hlz = haystack.lead_zeros_u256();
-    if nlz == nl {
-        hlz >= nl
-    } else if hlz != nlz {
-        false
-    } else if nl == nlz + U256::ONE {
-        true
-    } else {
-        let pref = bits.take_bits_u256(haystack, nl);
-        bits.eq(&pref, needle)
-    }
+    bits.is_prefix_of(needle, haystack)
 }
 
 /// Pure-zeros leaf inside a `ZBranch`.
 #[derive(Clone)]
 pub struct ZeroOnlyLeaf {
-    pub zero_len: U256,
+    pub zero_len: BitLen,
     pub s_out: u64,
     pub push: BitSlp,
     pub full_pop: BitSlp,
@@ -326,7 +311,7 @@ pub enum ZTrieNode {
     Branch {
         edge: BitSlp,
         zleaf: Option<Box<ZeroOnlyLeaf>>,
-        zmap: FxMap<U256, ZTrieNode>,
+        zmap: FxMap<BitLen, ZTrieNode>,
     },
 }
 
@@ -375,17 +360,17 @@ impl ZOverflowTable {
             *ops += 1;
             *words_read += 4;
             let e = node.edge();
-            let el = e.len_u256();
+            let el = e.len_exact();
             if !el.is_zero() {
-                let cl = cur.len_u256();
+                let cl = cur.len_exact();
                 if cl >= el {
                     if !prefix_matches(bits, &cur, e) {
                         return None;
                     }
-                    cur = bits.drop_bits_u256(&cur, el);
+                    cur = bits.drop_bits_exact(&cur, &el);
                 } else {
                     // Complemented `cur · 1^∞` matching against longer edge `e`
-                    if e.trail_ones_u256() < el - cl {
+                    if e.trail_ones_exact() < el.sub_ref(&cl) {
                         return None;
                     }
                     if !cl.is_zero() && !prefix_matches(bits, e, &cur) {
@@ -402,18 +387,18 @@ impl ZOverflowTable {
                     ..
                 } => return Some((*s_out, push.clone(), full_pop.clone(), cur)),
                 ZTrieNode::Branch { zleaf, zmap, .. } => {
-                    let lz = cur.lead_zeros_u256();
+                    let lz = cur.lead_zeros_exact();
                     if let Some(zl) = zleaf {
                         if lz >= zl.zero_len {
-                            let rem = bits.drop_bits_u256(&cur, zl.zero_len);
+                            let rem = bits.drop_bits_exact(&cur, &zl.zero_len);
                             return Some((zl.s_out, zl.push.clone(), zl.full_pop.clone(), rem));
                         }
                     }
                     node = zmap.get(&lz)?;
-                    cur = if lz == cur.len_u256() {
+                    cur = if lz == cur.len_exact() {
                         BitSlp::EMPTY
                     } else {
-                        bits.drop_bits_u256(&cur, lz + U256::ONE)
+                        bits.drop_bits_exact(&cur, &lz.add_ref(&BitLen::ONE))
                     };
                 }
             }
@@ -436,8 +421,8 @@ impl ZOverflowTable {
                     None => return,
                 };
                 let mut changed = false;
-                while zl.zero_len >= U256::ONE {
-                    let k_prev = zl.zero_len - U256::ONE;
+                while zl.zero_len >= BitLen::ONE {
+                    let k_prev = zl.zero_len.sub_ref(&BitLen::ONE);
                     *ops += 1;
                     let can_merge = match zmap.get(&k_prev) {
                         Some(ZTrieNode::Leaf {
@@ -449,16 +434,17 @@ impl ZOverflowTable {
                             if !se.is_empty() || *s1 != zl.s_out {
                                 false
                             } else {
-                                let pl = zl.push.len_u256();
-                                if pl < U256::ONE || p1.len_u256() != pl {
+                                let pl = zl.push.len_exact();
+                                if pl < BitLen::ONE || p1.len_exact() != pl {
                                     false
-                                } else if zl.push.trail_zeros_u256() < U256::ONE
-                                    || p1.trail_ones_u256() < U256::ONE
+                                } else if zl.push.trail_zeros_exact() < BitLen::ONE
+                                    || p1.trail_ones_exact() < BitLen::ONE
                                 {
                                     false
                                 } else {
-                                    let b0 = bits.take_bits_u256(&zl.push, pl - U256::ONE);
-                                    let b1 = bits.take_bits_u256(p1, pl - U256::ONE);
+                                    let pl_m1 = pl.sub_ref(&BitLen::ONE);
+                                    let b0 = bits.take_bits_exact(&zl.push, &pl_m1);
+                                    let b1 = bits.take_bits_exact(p1, &pl_m1);
                                     bits.eq(&b0, &b1)
                                 }
                             }
@@ -470,12 +456,12 @@ impl ZOverflowTable {
                     }
                     zmap.remove(&k_prev);
                     *cpol_merges += 1;
-                    zl.zero_len = zl.zero_len - U256::ONE;
-                    let pl = zl.push.len_u256();
-                    zl.push = bits.take_bits_u256(&zl.push, pl - U256::ONE);
-                    let fl = zl.full_pop.len_u256();
-                    if fl >= U256::ONE {
-                        zl.full_pop = bits.take_bits_u256(&zl.full_pop, fl - U256::ONE);
+                    zl.zero_len = k_prev;
+                    let pl = zl.push.len_exact();
+                    zl.push = bits.take_bits_exact(&zl.push, &pl.sub_ref(&BitLen::ONE));
+                    let fl = zl.full_pop.len_exact();
+                    if fl >= BitLen::ONE {
+                        zl.full_pop = bits.take_bits_exact(&zl.full_pop, &fl.sub_ref(&BitLen::ONE));
                     }
                     changed = true;
                 }
@@ -509,14 +495,14 @@ impl ZOverflowTable {
         cpol_merges: &mut u64,
     ) {
         *ops += 1;
-        let el = slot.edge().len_u256();
+        let el = slot.edge().len_exact();
         let lcp_len = if el.is_zero() {
-            U256::ZERO
+            BitLen::ZERO
         } else {
-            bits.lcp_u256(slot.edge(), &rem)
+            bits.lcp_exact(slot.edge(), &rem)
         };
         if lcp_len < el {
-            if lcp_len == rem.len_u256() {
+            if lcp_len == rem.len_exact() {
                 *slot = ZTrieNode::Leaf {
                     edge: rem,
                     s_out,
@@ -525,15 +511,15 @@ impl ZOverflowTable {
                 };
                 return;
             }
-            let pref = bits.take_bits_u256(slot.edge(), lcp_len);
-            let cut = lcp_len - pref.trail_zeros_u256();
+            let pref = bits.take_bits_exact(slot.edge(), &lcp_len);
+            let cut = lcp_len.sub_ref(&pref.trail_zeros_exact());
             let common = if cut < lcp_len {
-                bits.take_bits_u256(&pref, cut)
+                bits.take_bits_exact(&pref, &cut)
             } else {
                 pref
             };
-            let old_suf = bits.drop_bits_u256(slot.edge(), cut);
-            let new_suf = bits.drop_bits_u256(&rem, cut);
+            let old_suf = bits.drop_bits_exact(slot.edge(), &cut);
+            let new_suf = bits.drop_bits_exact(&rem, &cut);
             let mut old_node = std::mem::replace(
                 slot,
                 ZTrieNode::Leaf {
@@ -543,11 +529,11 @@ impl ZOverflowTable {
                     full_pop: BitSlp::EMPTY,
                 },
             );
-            let mut zmap: FxMap<U256, ZTrieNode> = FxMap::default();
+            let mut zmap: FxMap<BitLen, ZTrieNode> = FxMap::default();
             let mut zleaf: Option<Box<ZeroOnlyLeaf>> = None;
-            let oz = old_suf.lead_zeros_u256();
-            let nz = new_suf.lead_zeros_u256();
-            if oz == old_suf.len_u256() {
+            let oz = old_suf.lead_zeros_exact();
+            let nz = new_suf.lead_zeros_exact();
+            if oz == old_suf.len_exact() {
                 if let ZTrieNode::Leaf {
                     s_out: os,
                     push: op,
@@ -563,11 +549,11 @@ impl ZOverflowTable {
                     }));
                 }
             } else {
-                let oe = bits.drop_bits_u256(&old_suf, oz + U256::ONE);
+                let oe = bits.drop_bits_exact(&old_suf, &oz.add_ref(&BitLen::ONE));
                 old_node.set_edge(oe);
                 zmap.insert(oz, old_node);
             }
-            if nz == new_suf.len_u256() {
+            if nz == new_suf.len_exact() {
                 zleaf = Some(Box::new(ZeroOnlyLeaf {
                     zero_len: nz,
                     s_out,
@@ -575,7 +561,7 @@ impl ZOverflowTable {
                     full_pop,
                 }));
             } else {
-                let ne = bits.drop_bits_u256(&new_suf, nz + U256::ONE);
+                let ne = bits.drop_bits_exact(&new_suf, &nz.add_ref(&BitLen::ONE));
                 zmap.insert(
                     nz,
                     ZTrieNode::Leaf {
@@ -610,7 +596,7 @@ impl ZOverflowTable {
                 *ofp = full_pop;
             }
             ZTrieNode::Branch { edge, zleaf, zmap } => {
-                let rem2 = bits.drop_bits_u256(&rem, el);
+                let rem2 = bits.drop_bits_exact(&rem, &el);
                 if rem2.is_empty() {
                     let e = edge.clone();
                     *slot = ZTrieNode::Leaf {
@@ -621,8 +607,8 @@ impl ZOverflowTable {
                     };
                     return;
                 }
-                let lz = rem2.lead_zeros_u256();
-                if lz == rem2.len_u256() {
+                let lz = rem2.lead_zeros_exact();
+                if lz == rem2.len_exact() {
                     *zleaf = Some(Box::new(ZeroOnlyLeaf {
                         zero_len: lz,
                         s_out,
@@ -631,7 +617,7 @@ impl ZOverflowTable {
                     }));
                     modified_branch = true;
                 } else {
-                    let rem3 = bits.drop_bits_u256(&rem2, lz + U256::ONE);
+                    let rem3 = bits.drop_bits_exact(&rem2, &lz.add_ref(&BitLen::ONE));
                     if let Some(child) = zmap.get_mut(&lz) {
                         Self::insert_node(
                             child,
@@ -1233,6 +1219,7 @@ pub struct LSSafeRopeOps {
     pub single_owner_rotations: u64,
     pub shared_split_blocks: u64,
     pub bg_mix_absorbs: u64,
+    pub thompson_shifts: u64,
     pub zero_absorbs: u64,
     pub pow_nodes_created: u64,
     pub pow_merges: u64,
@@ -1260,6 +1247,7 @@ impl LSSafeRopeOps {
             single_owner_rotations: 0,
             shared_split_blocks: 0,
             bg_mix_absorbs: 0,
+            thompson_shifts: 0,
             zero_absorbs: 0,
             pow_nodes_created: 0,
             pow_merges: 0,
@@ -1917,6 +1905,57 @@ impl LSSafeRopeOps {
         }
     }
 
+    /// Zero-allocation O(1) Thompson Forward/Backward Shift matcher on normalized views:
+    /// - T1: `view(A, ra, da) · BShift(0, k, towards_b = true)` = `BShift(0, k, true) · view(A, ra, da - k)`
+    ///       whenever `da >= k >= 1` and `A.lo >= 1`.
+    /// - T2: `BShift(0, k, towards_b = false) · view(A, ra, da)` = `view(A, ra, da - k) · BShift(0, k, false)`
+    ///       whenever `da >= k >= 1` and `A.lo >= 1`.
+    /// Strictly decreases total `Lift` depth `Phi(T)` by `k >= 1` (confluent, terminating, non-expanding!).
+    /// Automatically collapses generalized `Omega` staircases `lift(w^{-1}, 1) · x_0^{-1} · w = x_1^b · x_0^{-(b+1)}`!
+    #[inline]
+    fn views_thompson_shift(
+        a: &Arc<LSSafeRope>,
+        ra: bool,
+        da: u64,
+        b: &Arc<LSSafeRope>,
+        rb: bool,
+        db: u64,
+    ) -> Option<(bool, Arc<LSSafeRope>, bool, u64, u64)> {
+        let (ac, ra, da) = Self::norm_view(a, ra, da);
+        let (bc, rb, db) = Self::norm_view(b, rb, db);
+        // T1: `Lift(A, da) · x_0^{-k}` -> `(true, A, ra, da - k, k)`
+        if da > 0 && db == 0 && bc.kind == LSRopeKind::BShift && (bc.towards_b() ^ rb) {
+            let ob = bc.bshift_op();
+            if ob.m == 0 && ob.k >= 1 && ob.k <= da && ac.lo.get() >= 1 {
+                return Some((true, Arc::clone(ac), ra, da - ob.k, ob.k));
+            }
+        }
+        // T2: `x_0^{+k} · Lift(A, da)` -> `(false, A, rb, db - k, k)`
+        if db > 0 && da == 0 && ac.kind == LSRopeKind::BShift && !(ac.towards_b() ^ ra) {
+            let oa = ac.bshift_op();
+            if oa.m == 0 && oa.k >= 1 && oa.k <= db && bc.lo.get() >= 1 {
+                return Some((false, Arc::clone(bc), rb, db - oa.k, oa.k));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn cat_optional_mix(
+        &mut self,
+        a: LSRope,
+        b: LSRope,
+        absorb_budget: u8,
+        avl_budget: u8,
+    ) -> LSRope {
+        match (self.materialize(a), self.materialize(b)) {
+            (Some(la), Some(ra)) => self.cat_mix_arcs_inner(la, ra, absorb_budget, avl_budget),
+            (Some(la), None) => LSRope::Node(la),
+            (None, Some(ra)) => LSRope::Node(ra),
+            (None, None) => LSRope::Id,
+        }
+    }
+
     #[inline]
     fn materialize_view(&mut self, n: Arc<LSSafeRope>, rev: bool, lift_d: u64) -> LSRope {
         let r = if rev {
@@ -2365,6 +2404,22 @@ impl LSSafeRopeOps {
                 self.bg_mix_absorbs += 1;
                 return coalesced;
             }
+            // 0. Direct Universal Thompson Forward/Backward Shift (`Lift(A, da) · x_0^{-k}` or `x_0^{+k} · Lift(A, db)`)
+            if let Some((is_t1, core, core_rev, new_d, k)) =
+                Self::views_thompson_shift(&na, false, 0, &nb, false, 0)
+            {
+                drop(na);
+                drop(nb);
+                self.thompson_shifts += 1;
+                self.bg_mix_absorbs += 1;
+                let shifted = self.materialize_view(core, core_rev, new_d);
+                let x0 = self.mk_bshift(0, k, is_t1, true);
+                return if is_t1 {
+                    self.cat_optional_mix(x0, shifted, absorb_budget - 1, avl_budget)
+                } else {
+                    self.cat_optional_mix(shifted, x0, absorb_budget - 1, avl_budget)
+                };
+            }
             // 1. Right boundary of `na` vs whole `nb` (`(A · X) · Y`)
             if let Some((al, al_r, al_d, ax, ax_r, ax_d)) = Self::peek_right_boundary(&na) {
                 if Self::views_are_mirror(ax, ax_r, ax_d, &nb, false, 0) {
@@ -2374,6 +2429,26 @@ impl LSSafeRopeOps {
                     self.mirror_cancels += 1;
                     self.bg_mix_absorbs += 1;
                     return self.materialize_view(al_arc, al_r, al_d);
+                }
+                if let Some((is_t1, core, core_rev, new_d, k)) =
+                    Self::views_thompson_shift(ax, ax_r, ax_d, &nb, false, 0)
+                {
+                    let al_arc = Arc::clone(al);
+                    drop(na);
+                    drop(nb);
+                    self.thompson_shifts += 1;
+                    self.bg_mix_absorbs += 1;
+                    let left_r = self.materialize_view(al_arc, al_r, al_d);
+                    let shifted = self.materialize_view(core, core_rev, new_d);
+                    let x0 = self.mk_bshift(0, k, is_t1, true);
+                    return if is_t1 {
+                        let mid = self.cat_optional_mix(left_r, x0, absorb_budget - 1, avl_budget);
+                        self.cat_optional_mix(mid, shifted, absorb_budget - 1, avl_budget)
+                    } else {
+                        let mid =
+                            self.cat_optional_mix(left_r, shifted, absorb_budget - 1, avl_budget);
+                        self.cat_optional_mix(mid, x0, absorb_budget - 1, avl_budget)
+                    };
                 }
                 if self.cfg.enable_pow {
                     if let Some((base, rev_b, lift_b, exp)) =
@@ -2411,6 +2486,25 @@ impl LSSafeRopeOps {
                     self.mirror_cancels += 1;
                     self.bg_mix_absorbs += 1;
                     return self.materialize_view(br_arc, br_r, br_d);
+                }
+                if let Some((is_t1, core, core_rev, new_d, k)) =
+                    Self::views_thompson_shift(&na, false, 0, by, by_r, by_d)
+                {
+                    let br_arc = Arc::clone(br);
+                    drop(na);
+                    drop(nb);
+                    self.thompson_shifts += 1;
+                    self.bg_mix_absorbs += 1;
+                    let right_r = self.materialize_view(br_arc, br_r, br_d);
+                    let shifted = self.materialize_view(core, core_rev, new_d);
+                    let x0 = self.mk_bshift(0, k, is_t1, true);
+                    return if is_t1 {
+                        let rhs = self.cat_optional_mix(shifted, right_r, absorb_budget - 1, avl_budget);
+                        self.cat_optional_mix(x0, rhs, absorb_budget - 1, avl_budget)
+                    } else {
+                        let rhs = self.cat_optional_mix(x0, right_r, absorb_budget - 1, avl_budget);
+                        self.cat_optional_mix(shifted, rhs, absorb_budget - 1, avl_budget)
+                    };
                 }
                 if self.cfg.enable_pow {
                     if let Some((base, rev_b, lift_b, exp)) =
@@ -2461,6 +2555,29 @@ impl LSSafeRopeOps {
                         (Some(la), None) => LSRope::Node(la),
                         (None, Some(ra)) => LSRope::Node(ra),
                         (None, None) => LSRope::Id,
+                    };
+                }
+                if let Some((is_t1, core, core_rev, new_d, k)) =
+                    Self::views_thompson_shift(ax, ax_r, ax_d, by, by_r, by_d)
+                {
+                    let al_arc = Arc::clone(al);
+                    let br_arc = Arc::clone(br);
+                    drop(na);
+                    drop(nb);
+                    self.thompson_shifts += 1;
+                    self.bg_mix_absorbs += 1;
+                    let lr = self.materialize_view(al_arc, al_r, al_d);
+                    let rr = self.materialize_view(br_arc, br_r, br_d);
+                    let shifted = self.materialize_view(core, core_rev, new_d);
+                    let x0 = self.mk_bshift(0, k, is_t1, true);
+                    return if is_t1 {
+                        let lhs = self.cat_optional_mix(lr, x0, absorb_budget - 1, avl_budget);
+                        let rhs = self.cat_optional_mix(shifted, rr, absorb_budget - 1, avl_budget);
+                        self.cat_optional_mix(lhs, rhs, absorb_budget - 1, avl_budget)
+                    } else {
+                        let lhs = self.cat_optional_mix(lr, shifted, absorb_budget - 1, avl_budget);
+                        let rhs = self.cat_optional_mix(x0, rr, absorb_budget - 1, avl_budget);
+                        self.cat_optional_mix(lhs, rhs, absorb_budget - 1, avl_budget)
                     };
                 }
                 if self.cfg.enable_pow {
@@ -2996,7 +3113,7 @@ pub struct LSRopeEval {
     pub pow_binary_splits: u64,
 
     pub max_bit_len: u64,
-    pub max_bit_len_u256: U256,
+    pub max_bit_len_exact: BitLen,
     pub timed_out: bool,
 
     // Zero-alloc reusable evaluator & Tarjan scratch stacks (0 malloc/free per eval_point!)
@@ -3047,7 +3164,7 @@ impl LSRopeEval {
             pow_jumps_expand: 0,
             pow_binary_splits: 0,
             max_bit_len: 0,
-            max_bit_len_u256: U256::ZERO,
+            max_bit_len_exact: BitLen::ZERO,
             timed_out: false,
             eval_frames: Vec::with_capacity(64),
             eval_vals: Vec::with_capacity(32),
@@ -3314,7 +3431,7 @@ impl LSRopeEval {
             return None;
         }
         let key = if rev { (1u64 << 63) | s } else { s };
-        let sl = stk.len_u256();
+        let sl = stk.len_exact();
         let cache = unsafe { &*ptr };
         cache.acquire();
 
@@ -3376,7 +3493,7 @@ impl LSRopeEval {
             }
             self.words_read += 3;
             let slot = unsafe { &*cache.slots[idx].concrete };
-            let pl = slot.pop.len_u256();
+            let pl = slot.pop.len_exact();
             let si = s as i64;
             if pl.is_zero() {
                 found = Some((
@@ -3390,7 +3507,7 @@ impl LSRopeEval {
                 break;
             } else if sl >= pl {
                 if prefix_matches(bits, stk, &slot.pop) {
-                    let rem = bits.drop_bits_u256(stk, pl);
+                    let rem = bits.drop_bits_exact(stk, &pl);
                     found = Some((
                         slot.s_out,
                         slot.push.clone(),
@@ -3401,7 +3518,7 @@ impl LSRopeEval {
                     ));
                     break;
                 }
-            } else if slot.pop.trail_ones_u256() >= pl - sl
+            } else if slot.pop.trail_ones_exact() >= pl.sub_ref(&sl)
                 && (sl.is_zero() || prefix_matches(bits, &slot.pop, stk))
             {
                 found = Some((
@@ -3681,15 +3798,15 @@ impl LSRopeEval {
             };
             (m, push, BitSlp::EMPTY, stk.clone())
         } else {
-            let lz_u = stk.lead_zeros_u256();
-            let ku = U256::from_u64(k);
+            let lz_u = stk.lead_zeros_exact();
+            let ku = BitLen::from_u64(k);
             if lz_u >= ku {
                 let pop = bits.mk_zeros(k);
                 let rem = bits.drop_bits(stk, k);
                 (m, BitSlp::EMPTY, pop, rem)
             } else {
                 let lz = lz_u.as_u64();
-                let rem = if lz_u == stk.len_u256() {
+                let rem = if lz_u == stk.len_exact() {
                     BitSlp::EMPTY
                 } else {
                     bits.drop_bits(stk, lz + 1)
@@ -3712,13 +3829,13 @@ impl LSRopeEval {
         pop2: BitSlp,
         rem2: BitSlp,
     ) -> (u64, BitSlp, BitSlp, BitSlp) {
-        let l1 = p1.len_u256();
-        let l2 = pop2.len_u256();
+        let l1 = p1.len_exact();
+        let l2 = pop2.len_exact();
         if l2 <= l1 {
-            let dp1 = bits.drop_bits_u256(&p1, l2);
+            let dp1 = bits.drop_bits_exact(&p1, &l2);
             (s2, bits.cat(p2, dp1), pop1, rem1)
         } else {
-            let dpop2 = bits.drop_bits_u256(&pop2, l1);
+            let dpop2 = bits.drop_bits_exact(&pop2, &l1);
             (s2, p2, bits.cat(pop1, dpop2), rem2)
         }
     }
@@ -3783,8 +3900,8 @@ impl LSRopeEval {
             let (s1, p1, pop1, rem1) = (v1.s_out, v1.push, v1.pop, v1.rem);
 
             if s1 == s {
-                let p1l = p1.len_u256();
-                let pop1l = pop1.len_u256();
+                let p1l = p1.len_exact();
+                let pop1l = pop1.len_exact();
                 // Case 1: Fixed point on dyadic piece `(s, pop1)`!
                 if p1l == pop1l && bits.eq(&p1, &pop1) {
                     self.pow_jumps_fixed += 1;
@@ -3794,7 +3911,7 @@ impl LSRopeEval {
                 // Case 3: Contracting self-similar bit-push `p1 = pop1 · u` -> O(1) `Repeat(u, exp)`!
                 if pop1l < p1l && bits.is_prefix_of(&pop1, &p1) {
                     self.pow_jumps_contract += 1;
-                    let u = bits.drop_bits_u256(&p1, pop1l);
+                    let u = bits.drop_bits_exact(&p1, &pop1l);
                     let rep = bits.mk_repeat(u, exp);
                     let tot_push = bits.cat(pop1.clone(), rep);
                     return Ok((s, tot_push, pop1, rem1, si, si + 1));
@@ -3802,9 +3919,9 @@ impl LSRopeEval {
 
                 // Case 4: Expanding self-similar bit-pop `pop1 = p1 · u` -> O(1)/O(log m) jump!
                 if p1l < pop1l && bits.is_prefix_of(&p1, &pop1) {
-                    let u = bits.drop_bits_u256(&pop1, p1l);
-                    let ul = u.len_u256();
-                    if u.trail_ones_u256() == ul && rem1.trail_ones_u256() == rem1.len_u256() {
+                    let u = bits.drop_bits_exact(&pop1, &p1l);
+                    let ul = u.len_exact();
+                    if u.trail_ones_exact() == ul && rem1.trail_ones_exact() == rem1.len_exact() {
                         // `rem1 · 1^∞ == 1^∞ == u^∞` -> all `exp` steps pop `u`!
                         self.pow_jumps_expand += 1;
                         let rep = bits.mk_repeat(u, exp);
@@ -3817,7 +3934,7 @@ impl LSRopeEval {
                         let t_jumped = 1 + m;
                         let rep = bits.mk_repeat(u, t_jumped);
                         let pop_t = bits.cat(p1.clone(), rep);
-                        let rem_t = bits.drop_bits_u256(&rem1, ul.mul_u64(m));
+                        let rem_t = bits.drop_bits_exact(&rem1, &ul.mul_u64(m));
                         if t_jumped == exp {
                             return Ok((s, p1, pop_t, rem_t, si, si + 1));
                         }
@@ -4319,10 +4436,10 @@ impl LSRopeEval {
                     self.eval_bshift_prim(bits, sb.m as u64, sb.k_abs(), sb.towards_b(), s, &pt.bits);
                 let combined = bits.cat(push, rem);
                 let out_slp = bits.strip_ones(combined);
-                let bl_u = out_slp.len_u256();
-                if bl_u > self.max_bit_len_u256 {
-                    self.max_bit_len_u256 = bl_u;
+                let bl_u = out_slp.len_exact();
+                if bl_u > self.max_bit_len_exact {
                     self.max_bit_len = bl_u.saturating_u64();
+                    self.max_bit_len_exact = bl_u;
                 }
                 Ok(LSDyadicPoint::new(s_out, out_slp))
             }
@@ -4331,10 +4448,10 @@ impl LSRopeEval {
                 let v = self.eval_sub(bits, node, false, pt.slot, &pt.bits, false, deadline)?;
                 let combined = bits.cat(v.push, v.rem);
                 let out_slp = bits.strip_ones(combined);
-                let bl_u = out_slp.len_u256();
-                if bl_u > self.max_bit_len_u256 {
-                    self.max_bit_len_u256 = bl_u;
+                let bl_u = out_slp.len_exact();
+                if bl_u > self.max_bit_len_exact {
                     self.max_bit_len = bl_u.saturating_u64();
+                    self.max_bit_len_exact = bl_u;
                 }
                 Ok(LSDyadicPoint::new(v.s_out, out_slp))
             }

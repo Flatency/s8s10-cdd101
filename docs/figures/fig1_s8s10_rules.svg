@@ -1,0 +1,204 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="470" viewBox="0 0 920 470">
+  <title>Polarized S8S10 Interaction Net Rules</title>
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#111827"/>
+    </marker>
+    <marker id="arr-pos" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#9B2C2C"/>
+    </marker>
+    <marker id="arr-neg" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#1E4E8C"/>
+    </marker>
+    <marker id="arr-ver" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#1F6F50"/>
+    </marker>
+    <marker id="arr-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#4B5563"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="920" height="470" fill="#FFFFFF"/>
+
+  <rect x="12" y="12" width="442" height="212" rx="4" fill="#FAFAFA" stroke="#D1D5DB" stroke-width="1"/>
+  <text x="22" y="31" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" fill="#111827">(a) β-规约 (lam ⋈ app) — 仅拼接绳指针，零子图遍历</text>
+  <line x1="12" y1="38" x2="454" y2="38" stroke="#D1D5DB" stroke-width="0.8"/>
+
+  <line x1="72" y1="62" x2="72" y2="85" stroke="#111827" stroke-width="1.4"/>
+  <line x1="112" y1="62" x2="112" y2="85" stroke="#111827" stroke-width="1.4"/>
+  <text x="68" y="57" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="11" font-style="italic" fill="#4B5563">body (w_b)</text>
+  <text x="118" y="57" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="11" font-style="italic" fill="#4B5563">var (w_v)</text>
+  <circle cx="92.0" cy="98.0" r="20.0" fill="#FDF2F2" stroke="#9B2C2C" stroke-width="1.6"/>
+  <circle cx="92.0" cy="118.0" r="3.2" fill="#9B2C2C"/>
+  <text x="92.0" y="102.0" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="13.5" font-weight="600" fill="#9B2C2C">λ</text>
+
+  <line x1="92" y1="118" x2="92" y2="152" stroke="#9B2C2C" stroke-width="2.0"/>
+  <rect x="98" y="126" width="32" height="16" rx="2" fill="#FFFFFF" stroke="#D1D5DB"/>
+  <text x="114" y="138" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="11" font-style="italic" fill="#111827">w_ab</text>
+  <circle cx="92.0" cy="172.0" r="20.0" fill="#EFF6FF" stroke="#1E4E8C" stroke-width="1.6"/>
+  <circle cx="92.0" cy="152.0" r="3.2" fill="#1E4E8C"/>
+  <text x="92.0" y="176.0" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="13.5" font-weight="600" fill="#1E4E8C">@</text>
+
+  <line x1="72" y1="185" x2="72" y2="207" stroke="#111827" stroke-width="1.4"/>
+  <line x1="112" y1="185" x2="112" y2="207" stroke="#111827" stroke-width="1.4"/>
+  <text x="66" y="217" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="11" font-style="italic" fill="#4B5563">ret (w_r)</text>
+  <text x="120" y="217" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="11" font-style="italic" fill="#4B5563">arg (w_a)</text>
+  <line x1="158" y1="135" x2="202" y2="135" stroke="#111827" stroke-width="1.8" marker-end="url(#arr)"/>
+  <text x="180" y="126" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="10" fill="#4B5563">O(1)</text>
+  <line x1="258" y1="62" x2="258" y2="178" stroke="#111827" stroke-width="1.6"/>
+  <line x1="378" y1="62" x2="378" y2="178" stroke="#111827" stroke-width="1.6"/>
+  <text x="258" y="56" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="11" font-style="italic" fill="#4B5563">body</text>
+  <text x="258" y="191" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="11" font-style="italic" fill="#4B5563">ret</text>
+  <text x="378" y="56" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="11" font-style="italic" fill="#4B5563">var</text>
+  <text x="378" y="191" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="11" font-style="italic" fill="#4B5563">arg</text>
+  <rect x="215" y="102" width="88" height="34" rx="3" fill="#FFFFFF" stroke="#1E4E8C" stroke-width="1.2"/>
+  <text x="259" y="117" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9.5" fill="#1E4E8C">w_b · β_op</text>
+  <text x="259" y="130" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9.5" fill="#1E4E8C">· w_r</text>
+  <rect x="331" y="102" width="96" height="34" rx="3" fill="#FFFFFF" stroke="#9B2C2C" stroke-width="1.2"/>
+  <text x="379" y="117" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9.5" fill="#9B2C2C">w_a · rev(β_op)</text>
+  <text x="379" y="130" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9.5" fill="#9B2C2C">· w_v</text>
+  <rect x="206" y="198" width="232" height="19" rx="3" fill="#FFFFFF" stroke="#D1D5DB"/>
+  <text x="322" y="211" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="9.2" fill="#4B5563">Pure-F+: Universal β-二分 (ts(β_op) ≥ 2)</text>
+  <rect x="466" y="12" width="442" height="212" rx="4" fill="#FAFAFA" stroke="#D1D5DB" stroke-width="1"/>
+  <text x="476" y="31" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" fill="#111827">(b) 扇碰撞裁决 (dup⁺ ⋈ dup⁻) — 二进点相等湮灭 vs. 分离交换</text>
+  <line x1="466" y1="38" x2="908" y2="38" stroke="#D1D5DB" stroke-width="0.8"/>
+
+  <line x1="518" y1="58" x2="518" y2="82" stroke="#111827" stroke-width="1.4"/>
+  <line x1="554" y1="58" x2="554" y2="82" stroke="#111827" stroke-width="1.4"/>
+  <polygon points="514,81.5 558,81.5 536,118.9" fill="#FDF2F2" stroke="#9B2C2C" stroke-width="1.6" stroke-linejoin="round"/>
+  <circle cx="536.0" cy="118.9" r="3.2" fill="#9B2C2C"/>
+  <text x="536.0" y="97.0" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="13.5" font-weight="600" fill="#9B2C2C">δ⁺</text>
+
+  <text x="506" y="102" text-anchor="end" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="11" font-style="italic" fill="#4B5563">p_a</text>
+  <line x1="536" y1="119" x2="536" y2="152" stroke="#9B2C2C" stroke-width="2.0"/>
+  <rect x="542" y="126" width="32" height="16" rx="2" fill="#FFFFFF" stroke="#D1D5DB"/>
+  <text x="558" y="138" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="11" font-style="italic" fill="#111827">w_ab</text>
+  <polygon points="514,189.5 558,189.5 536,152.1" fill="#EFF6FF" stroke="#1E4E8C" stroke-width="1.6" stroke-linejoin="round"/>
+  <circle cx="536.0" cy="152.1" r="3.2" fill="#1E4E8C"/>
+  <text x="536.0" y="179.0" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="13.5" font-weight="600" fill="#1E4E8C">δ⁻</text>
+
+  <text x="506" y="180" text-anchor="end" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="11" font-style="italic" fill="#4B5563">p_b</text>
+  <line x1="518" y1="190" x2="518" y2="210" stroke="#111827" stroke-width="1.4"/>
+  <line x1="554" y1="190" x2="554" y2="210" stroke="#111827" stroke-width="1.4"/>
+  <path d="M 588 124 L 638 88" stroke="#1F6F50" stroke-width="1.6" fill="none" marker-end="url(#arr-ver)"/>
+  <text x="598" y="88" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="10.2" fill="#1F6F50">w(p_a)=p_b</text>
+  <rect x="646" y="48" width="106" height="72" rx="3" fill="#FFFFFF" stroke="#1F6F50" stroke-width="1.1"/>
+  <text x="699" y="63" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="10" font-weight="600" fill="#1F6F50">湮灭 (ANN)</text>
+  <line x1="678" y1="70" x2="678" y2="112" stroke="#111827" stroke-width="1.5"/>
+  <line x1="720" y1="70" x2="720" y2="112" stroke="#111827" stroke-width="1.5"/>
+  <text x="699" y="94" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9" fill="#4B5563">0 新节点</text>
+  <path d="M 588 148 L 638 170" stroke="#925E18" stroke-width="1.6" fill="none" marker-end="url(#arr)"/>
+  <text x="604" y="177" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="10.5" fill="#925E18">w(p_a) ≠ p_b</text>
+  <rect x="646" y="130" width="248" height="84" rx="3" fill="#FFFFFF" stroke="#925E18" stroke-width="1.1"/>
+  <text x="770" y="144" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="10" font-weight="600" fill="#925E18">交换 (COMM: 2×2 网格 + 单向移位)</text>
+  <line x1="706" y1="168" x2="706" y2="191" stroke="#111827" stroke-width="1.2"/>
+  <line x1="724" y1="168" x2="816" y2="191" stroke="#111827" stroke-width="1.2"/>
+  <line x1="816" y1="168" x2="724" y2="191" stroke="#111827" stroke-width="1.2"/>
+  <line x1="834" y1="168" x2="834" y2="191" stroke="#111827" stroke-width="1.2"/>
+  <polygon points="702,169.75 728,169.75 715,147.65" fill="#EFF6FF" stroke="#1E4E8C" stroke-width="1.6" stroke-linejoin="round"/>
+  <circle cx="715.0" cy="147.7" r="3.2" fill="#1E4E8C"/>
+  <text x="715.0" y="166.0" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="13.5" font-weight="600" fill="#1E4E8C">δ⁻</text>
+
+  <polygon points="812,169.75 838,169.75 825,147.65" fill="#EFF6FF" stroke="#1E4E8C" stroke-width="1.6" stroke-linejoin="round"/>
+  <circle cx="825.0" cy="147.7" r="3.2" fill="#1E4E8C"/>
+  <text x="825.0" y="166.0" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="13.5" font-weight="600" fill="#1E4E8C">δ⁻</text>
+
+  <polygon points="702,188.25 728,188.25 715,210.35" fill="#FDF2F2" stroke="#9B2C2C" stroke-width="1.6" stroke-linejoin="round"/>
+  <circle cx="715.0" cy="210.3" r="3.2" fill="#9B2C2C"/>
+  <text x="715.0" y="197.0" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="13.5" font-weight="600" fill="#9B2C2C">δ⁺</text>
+
+  <polygon points="812,188.25 838,188.25 825,210.35" fill="#FDF2F2" stroke="#9B2C2C" stroke-width="1.6" stroke-linejoin="round"/>
+  <circle cx="825.0" cy="210.3" r="3.2" fill="#9B2C2C"/>
+  <text x="825.0" y="197.0" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="13.5" font-weight="600" fill="#9B2C2C">δ⁺</text>
+
+  <text x="770" y="210" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.8" fill="#4B5563">bshift(m, ±1)</text>
+  <rect x="12" y="236" width="442" height="222" rx="4" fill="#FAFAFA" stroke="#D1D5DB" stroke-width="1"/>
+  <text x="22" y="255" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" fill="#111827">(c) 规范不变单侧穿越 (lam ⋈ dup⁻: Always-Move-Dup)</text>
+  <line x1="12" y1="262" x2="454" y2="262" stroke="#D1D5DB" stroke-width="0.8"/>
+
+  <line x1="66" y1="286" x2="66" y2="310" stroke="#111827" stroke-width="1.4"/>
+  <line x1="106" y1="286" x2="106" y2="310" stroke="#111827" stroke-width="1.4"/>
+  <circle cx="86.0" cy="323.0" r="19.0" fill="#FDF2F2" stroke="#9B2C2C" stroke-width="1.6"/>
+  <circle cx="86.0" cy="342.0" r="3.2" fill="#9B2C2C"/>
+  <text x="86.0" y="327.0" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="13.5" font-weight="600" fill="#9B2C2C">λ</text>
+
+  <line x1="86" y1="342" x2="86" y2="380" stroke="#9B2C2C" stroke-width="2.0"/>
+  <rect x="92" y="352" width="38" height="16" rx="2" fill="#FFFFFF" stroke="#D1D5DB"/>
+  <text x="111" y="364" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="10.5" font-style="italic" fill="#111827">w_mix</text>
+  <polygon points="66,415.0 106,415.0 86,381.0" fill="#EFF6FF" stroke="#1E4E8C" stroke-width="1.6" stroke-linejoin="round"/>
+  <circle cx="86.0" cy="381.0" r="3.2" fill="#1E4E8C"/>
+  <text x="86.0" y="406.0" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="13.5" font-weight="600" fill="#1E4E8C">δ⁻</text>
+
+  <text x="58" y="405" text-anchor="end" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="11" font-style="italic" fill="#4B5563">p</text>
+  <line x1="68" y1="416" x2="68" y2="438" stroke="#111827" stroke-width="1.4"/>
+  <line x1="104" y1="416" x2="104" y2="438" stroke="#111827" stroke-width="1.4"/>
+  <line x1="146" y1="360" x2="188" y2="360" stroke="#111827" stroke-width="1.8" marker-end="url(#arr)"/>
+  <text x="167" y="346" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9" fill="#4B5563">1×eval</text>
+  <text x="167" y="375" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9" fill="#1F6F50">0 新绳</text>
+  <line x1="254" y1="278" x2="254" y2="298" stroke="#111827" stroke-width="1.4"/>
+  <line x1="364" y1="278" x2="364" y2="298" stroke="#111827" stroke-width="1.4"/>
+  <line x1="242" y1="322" x2="242" y2="375" stroke="#1F6F50" stroke-width="1.5"/>
+  <line x1="266" y1="322" x2="352" y2="375" stroke="#1F6F50" stroke-width="1.5"/>
+  <line x1="352" y1="322" x2="266" y2="375" stroke="#1F6F50" stroke-width="1.5"/>
+  <line x1="376" y1="322" x2="376" y2="375" stroke="#1F6F50" stroke-width="1.5"/>
+  <polygon points="236,325.5 272,325.5 254,294.9" fill="#EFF6FF" stroke="#1E4E8C" stroke-width="1.6" stroke-linejoin="round"/>
+  <circle cx="254.0" cy="294.9" r="3.2" fill="#1E4E8C"/>
+  <text x="254.0" y="318.0" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="13.5" font-weight="600" fill="#1E4E8C">δ⁻</text>
+
+  <polygon points="346,298.5 382,298.5 364,329.1" fill="#FDF2F2" stroke="#9B2C2C" stroke-width="1.6" stroke-linejoin="round"/>
+  <circle cx="364.0" cy="329.1" r="3.2" fill="#9B2C2C"/>
+  <text x="364.0" y="311.0" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="13.5" font-weight="600" fill="#9B2C2C">δ⁺</text>
+
+  <text x="220" y="314" text-anchor="end" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="10" fill="#4B5563">p'=w⁻¹(p)</text>
+  <circle cx="254.0" cy="392.0" r="17.0" fill="#FDF2F2" stroke="#9B2C2C" stroke-width="1.6"/>
+  <circle cx="254.0" cy="409.0" r="3.2" fill="#9B2C2C"/>
+  <text x="254.0" y="396.0" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="13.5" font-weight="600" fill="#9B2C2C">λ</text>
+
+  <circle cx="364.0" cy="392.0" r="17.0" fill="#FDF2F2" stroke="#9B2C2C" stroke-width="1.6"/>
+  <circle cx="364.0" cy="409.0" r="3.2" fill="#9B2C2C"/>
+  <text x="364.0" y="396.0" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="13.5" font-weight="600" fill="#9B2C2C">λ</text>
+
+  <line x1="254" y1="409" x2="254" y2="442" stroke="#1E4E8C" stroke-width="1.8"/>
+  <line x1="364" y1="409" x2="364" y2="442" stroke="#1E4E8C" stroke-width="1.8"/>
+  <rect x="208" y="421" width="40" height="15" rx="2" fill="#FFFFFF" stroke="#1E4E8C"/>
+  <text x="228" y="432" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.8" fill="#1E4E8C">w_mix</text>
+  <rect x="370" y="421" width="40" height="15" rx="2" fill="#FFFFFF" stroke="#1E4E8C"/>
+  <text x="390" y="432" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.8" fill="#1E4E8C">w_mix</text>
+  <rect x="285" y="341" width="48" height="15" rx="2" fill="#ECFDF5" stroke="#1F6F50"/>
+  <text x="309" y="352" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.8" fill="#1F6F50">4× Id</text>
+  <rect x="466" y="236" width="442" height="222" rx="4" fill="#FAFAFA" stroke="#D1D5DB" stroke-width="1"/>
+  <text x="476" y="255" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" fill="#111827">(d) 纯 Lafont 降维 (BipolarAF) — 显式一元管理者 M± 吸收融合</text>
+  <line x1="466" y1="262" x2="908" y2="262" stroke="#D1D5DB" stroke-width="0.8"/>
+
+  <text x="484" y="282" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="10.5" fill="#4B5563">无标签纯 Lafont 边 (显式管理者节点)：</text>
+  <line x1="518" y1="318" x2="870" y2="318" stroke="#111827" stroke-width="1.6"/>
+  <circle cx="518.0" cy="318.0" r="17.0" fill="#FDF2F2" stroke="#9B2C2C" stroke-width="1.6"/>
+  <circle cx="535.0" cy="318.0" r="3.2" fill="#9B2C2C"/>
+  <text x="518.0" y="322.0" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="13.5" font-weight="600" fill="#9B2C2C">C⁺</text>
+
+  <rect x="572" y="301" width="76" height="34" rx="4" fill="#FFFBEB" stroke="#925E18" stroke-width="1.5"/>
+  <text x="610" y="315" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="10" font-weight="700" fill="#925E18">M_pure</text>
+  <text x="610" y="328" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="10" fill="#4B5563">Φ = 4</text>
+  <rect x="692" y="301" width="84" height="34" rx="4" fill="#EFF6FF" stroke="#1E4E8C" stroke-width="1.5"/>
+  <text x="734" y="315" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="10" font-weight="700" fill="#1E4E8C">M_two</text>
+  <text x="734" y="328" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="10" fill="#4B5563">Φ = 6</text>
+  <circle cx="852.0" cy="318.0" r="17.0" fill="#EFF6FF" stroke="#1E4E8C" stroke-width="1.6"/>
+  <circle cx="835.0" cy="318.0" r="3.2" fill="#1E4E8C"/>
+  <text x="852.0" y="322.0" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="13.5" font-weight="600" fill="#1E4E8C">C⁻</text>
+
+  <line x1="686" y1="344" x2="686" y2="382" stroke="#1F6F50" stroke-width="1.8" marker-end="url(#arr-ver)"/>
+  <text x="698" y="362" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="10" font-weight="600" fill="#1F6F50">静默吸收步 S1–S6：ΔΦ ≤ −2</text>
+  <text x="698" y="376" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="10.5" fill="#4B5563">证书 (4, 6, 21) ⇒ T_silent ≤ 14u (allLAPP: ≤ 8u)</text>
+  <line x1="560" y1="416" x2="812" y2="416" stroke="#111827" stroke-width="1.8"/>
+  <circle cx="560.0" cy="416.0" r="17.0" fill="#FDF2F2" stroke="#9B2C2C" stroke-width="1.6"/>
+  <circle cx="577.0" cy="416.0" r="3.2" fill="#9B2C2C"/>
+  <text x="560.0" y="420.0" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="13.5" font-weight="600" fill="#9B2C2C">C⁺</text>
+
+  <rect x="626" y="400" width="120" height="32" rx="3" fill="#ECFDF5" stroke="#1F6F50" stroke-width="1.3"/>
+  <text x="686" y="414" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="10" fill="#1F6F50">融合 Rope 句柄</text>
+  <text x="686" y="426" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9" fill="#4B5563">LSRope: 16B / 0 静默步</text>
+  <circle cx="812.0" cy="416.0" r="17.0" fill="#EFF6FF" stroke="#1E4E8C" stroke-width="1.6"/>
+  <circle cx="795.0" cy="416.0" r="3.2" fill="#1E4E8C"/>
+  <text x="812.0" y="420.0" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="13.5" font-weight="600" fill="#1E4E8C">C⁻</text>
+
+</svg>

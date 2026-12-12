@@ -1,0 +1,93 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="410" viewBox="0 0 920 410">
+  <title>Two-Layer Homogeneous IN for IN Architecture</title>
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#111827"/>
+    </marker>
+    <marker id="arr-pos" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#9B2C2C"/>
+    </marker>
+    <marker id="arr-neg" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#1E4E8C"/>
+    </marker>
+    <marker id="arr-ver" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#1F6F50"/>
+    </marker>
+    <marker id="arr-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#4B5563"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="920" height="410" fill="#FFFFFF"/>
+
+  <rect x="14" y="14" width="892" height="148" rx="6" fill="#EFF6FF" stroke="#1E4E8C" stroke-width="1.7"/>
+  <text x="28" y="36" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="12" font-weight="700" fill="#1E4E8C">Layer 0：完整无类型 λ-演算 S8S10 交互网（非阻塞并发，最高 13,120 步在途 / 132 并行红对）</text>
+  <rect x="30" y="52" width="236" height="94" rx="4" fill="#FFFFFF" stroke="#1F6F50" stroke-width="1.3"/>
+  <text x="148" y="70" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="10" font-weight="700" fill="#1F6F50">自由并发红对（永不阻塞）</text>
+  <circle cx="86.0" cy="108.0" r="16.0" fill="#FDF2F2" stroke="#9B2C2C" stroke-width="1.6"/>
+  <circle cx="102.0" cy="108.0" r="3.2" fill="#9B2C2C"/>
+  <text x="86.0" y="112.0" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="13.5" font-weight="600" fill="#9B2C2C">λ</text>
+
+  <line x1="102" y1="108" x2="128" y2="108" stroke="#111827" stroke-width="1.7"/>
+  <circle cx="144.0" cy="108.0" r="16.0" fill="#EFF6FF" stroke="#1E4E8C" stroke-width="1.6"/>
+  <circle cx="128.0" cy="108.0" r="3.2" fill="#1E4E8C"/>
+  <text x="144.0" y="112.0" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="13.5" font-weight="600" fill="#1E4E8C">@</text>
+
+  <text x="210" y="103" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9.5" fill="#4B5563">lapp ⋈ frc</text>
+  <text x="210" y="119" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9.5" fill="#4B5563">era ⋈ *</text>
+  <rect x="296" y="52" width="328" height="94" rx="4" fill="#FFFFFF" stroke="#9B2C2C" stroke-width="1.5"/>
+  <text x="460" y="70" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="10" font-weight="700" fill="#9B2C2C">非阻塞挂起节点 WaitPair (仅挂起单对 dup⁺ ⋈ dup⁻)</text>
+  <polygon points="340.4,91 340.4,125 370.15,108" fill="#FDF2F2" stroke="#9B2C2C" stroke-width="1.6" stroke-linejoin="round"/>
+  <circle cx="370.1" cy="108.0" r="3.2" fill="#9B2C2C"/>
+  <text x="354.0" y="112.0" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="13.5" font-weight="600" fill="#9B2C2C">δ⁺</text>
+
+  <rect x="404" y="92" width="112" height="32" rx="4" fill="#FFFBEB" stroke="#925E18" stroke-width="1.4"/>
+  <text x="460" y="106" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="10" font-weight="700" fill="#925E18">WaitPair</text>
+  <text x="460" y="119" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.8" fill="#4B5563">(w_ab, p_a, p_b)</text>
+  <polygon points="579.6,91 579.6,125 549.85,108" fill="#EFF6FF" stroke="#1E4E8C" stroke-width="1.6" stroke-linejoin="round"/>
+  <circle cx="549.9" cy="108.0" r="3.2" fill="#1E4E8C"/>
+  <text x="566.0" y="112.0" text-anchor="middle" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="13.5" font-weight="600" fill="#1E4E8C">δ⁻</text>
+
+  <line x1="372" y1="108" x2="404" y2="108" stroke="#9B2C2C" stroke-width="1.6"/>
+  <line x1="516" y1="108" x2="548" y2="108" stroke="#1E4E8C" stroke-width="1.6"/>
+  <rect x="654" y="52" width="236" height="94" rx="4" fill="#FFFFFF" stroke="#4B5563" stroke-width="1.2"/>
+  <text x="772" y="70" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="10" font-weight="700" fill="#111827">调度无关合流性保障</text>
+  <text x="772" y="92" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9.5" fill="#1F6F50">106/106 锁步 · 95/95 读回</text>
+  <text x="772" y="110" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9.5" fill="#1F6F50">60/60 十调度合流 (0 差异)</text>
+  <text x="772" y="128" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9.5" fill="#1E4E8C">108/108 零泄漏 (ERA RC)</text>
+  <line x1="422" y1="146" x2="422" y2="210" stroke="#9B2C2C" stroke-width="2.0" marker-end="url(#arr-pos)"/>
+  <text x="412" y="182" text-anchor="end" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="10" font-weight="600" fill="#9B2C2C">发射一阶求值查询 Q(w_ab, p_a)</text>
+  <line x1="498" y1="210" x2="498" y2="146" stroke="#1F6F50" stroke-width="2.0" marker-end="url(#arr-ver)"/>
+  <text x="508" y="182" text-anchor="start" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="10" font-weight="600" fill="#1F6F50">返回布尔裁决 ANN / COMM</text>
+  <rect x="14" y="212" width="892" height="184" rx="6" fill="#ECFDF5" stroke="#1F6F50" stroke-width="1.7"/>
+  <text x="28" y="234" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="12" font-weight="700" fill="#1F6F50">Layer 1：严格一阶、强正规化 BK 元交互网（零高阶复制 ⇒ 绝无第三层 Meta-Meta-BK）</text>
+  <rect x="30" y="250" width="198" height="94" rx="4" fill="#FFFFFF" stroke="#1E4E8C" stroke-width="1.4"/>
+  <text x="129.0" y="270" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="10.2" font-weight="700" fill="#1E4E8C">1. NUM 算术与移位原语</text>
+  <line x1="38" y1="277" x2="220" y2="277" stroke="#D1D5DB" stroke-width="0.8"/>
+  <text x="129.0" y="296" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="9.2" fill="#111827">纯一阶热带包围盒剪枝</text>
+  <text x="129.0" y="314" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9" fill="#4B5563">线性移动语义 (-73% ERA)</text>
+  <text x="129.0" y="332" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9" fill="#1E4E8C">x_m 移位与二进制点求值</text>
+  <rect x="246" y="250" width="208" height="94" rx="4" fill="#FFFFFF" stroke="#925E18" stroke-width="1.4"/>
+  <text x="350.0" y="270" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="10.2" font-weight="700" fill="#925E18">2. Thompson 前向移位折叠</text>
+  <line x1="254" y1="277" x2="446" y2="277" stroke="#D1D5DB" stroke-width="0.8"/>
+  <text x="350.0" y="296" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="9.2" fill="#111827">x_2⁻ᵏ·x_0⁻¹ = x_0⁻¹·x_1⁻ᵏ</text>
+  <text x="350.0" y="314" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9" fill="#4B5563">Omega(50k) 坍缩 2,084×</text>
+  <text x="350.0" y="332" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9" fill="#925E18">严格常数 20 活格 O(1)</text>
+  <rect x="472" y="250" width="208" height="94" rx="4" fill="#FFFFFF" stroke="#1F6F50" stroke-width="1.4"/>
+  <text x="576.0" y="270" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="10.2" font-weight="700" fill="#1F6F50">3. IO 组合子 MemoCell</text>
+  <line x1="480" y1="277" x2="672" y2="277" stroke="#D1D5DB" stroke-width="0.8"/>
+  <text x="576.0" y="296" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="9.2" fill="#111827">多对一 Actor 局部记忆化</text>
+  <text x="576.0" y="314" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9" fill="#4B5563">突破纯 Lafont Θ(2^d) 墙</text>
+  <text x="576.0" y="332" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9" fill="#1F6F50">ERA 引用计数 0 泄漏回收</text>
+  <rect x="698" y="250" width="192" height="94" rx="4" fill="#FFFFFF" stroke="#9B2C2C" stroke-width="1.4"/>
+  <text x="794.0" y="270" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="10.2" font-weight="700" fill="#9B2C2C">4. 零切片 TransportLCP</text>
+  <line x1="706" y1="277" x2="882" y2="277" stroke="#D1D5DB" stroke-width="0.8"/>
+  <text x="794.0" y="296" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="9.2" fill="#111827">一阶共归纳重叠校验</text>
+  <text x="794.0" y="314" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9" fill="#4B5563">SqAlt(4): 340 L1/u</text>
+  <text x="794.0" y="332" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9" fill="#9B2C2C">Comm4(2): 316 L1/u</text>
+  <line x1="229" y1="297" x2="244" y2="297" stroke="#111827" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="455" y1="297" x2="470" y2="297" stroke="#111827" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="681" y1="297" x2="696" y2="297" stroke="#111827" stroke-width="1.5" marker-end="url(#arr)"/>
+  <rect x="30" y="356" width="860" height="28" rx="3" fill="#FFFFFF" stroke="#1F6F50" stroke-width="1"/>
+  <text x="460" y="374" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="10" font-weight="600" fill="#111827">硬件同构性质：Layer 0 与 Layer 1 共用同一套局部主端口主动对改写织物 · 零全局哈希表 · 零全局锁 · 强正规化终止</text>
+</svg>

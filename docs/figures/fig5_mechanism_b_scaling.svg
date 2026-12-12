@@ -1,0 +1,141 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="400" viewBox="0 0 920 400">
+  <title>Mechanism B Scaling Collapse and 7-Rung Double Phase Transition</title>
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#111827"/>
+    </marker>
+    <marker id="arr-pos" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#9B2C2C"/>
+    </marker>
+    <marker id="arr-neg" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#1E4E8C"/>
+    </marker>
+    <marker id="arr-ver" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#1F6F50"/>
+    </marker>
+    <marker id="arr-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#4B5563"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="920" height="400" fill="#FFFFFF"/>
+
+  <rect x="12" y="12" width="466" height="376" rx="4" fill="#FAFAFA" stroke="#D1D5DB" stroke-width="1"/>
+  <text x="22" y="31" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" fill="#111827">(a) Mechanism B 标度坍缩：T_BK vs. 原生步 u（双对数坐标）</text>
+  <line x1="12" y1="38" x2="478" y2="38" stroke="#D1D5DB" stroke-width="0.8"/>
+
+  <rect x="78" y="56" width="378" height="258" fill="#FFFFFF" stroke="#4B5563" stroke-width="1"/>
+  <line x1="78.0" y1="56" x2="78.0" y2="314" stroke="#E5E7EB" stroke-width="0.8"/>
+  <text x="78.0" y="329" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9.5" fill="#4B5563">10^2</text>
+  <line x1="196.1" y1="56" x2="196.1" y2="314" stroke="#E5E7EB" stroke-width="0.8"/>
+  <text x="196.1" y="329" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9.5" fill="#4B5563">10^3</text>
+  <line x1="314.2" y1="56" x2="314.2" y2="314" stroke="#E5E7EB" stroke-width="0.8"/>
+  <text x="314.2" y="329" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9.5" fill="#4B5563">10^4</text>
+  <line x1="432.4" y1="56" x2="432.4" y2="314" stroke="#E5E7EB" stroke-width="0.8"/>
+  <text x="432.4" y="329" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9.5" fill="#4B5563">10^5</text>
+  <line x1="78" y1="288.2" x2="456" y2="288.2" stroke="#E5E7EB" stroke-width="0.8"/>
+  <text x="71" y="291.7" text-anchor="end" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9.5" fill="#4B5563">10^4</text>
+  <line x1="78" y1="236.6" x2="456" y2="236.6" stroke="#E5E7EB" stroke-width="0.8"/>
+  <text x="71" y="240.1" text-anchor="end" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9.5" fill="#4B5563">10^5</text>
+  <line x1="78" y1="185.0" x2="456" y2="185.0" stroke="#E5E7EB" stroke-width="0.8"/>
+  <text x="71" y="188.5" text-anchor="end" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9.5" fill="#4B5563">10^6</text>
+  <line x1="78" y1="133.4" x2="456" y2="133.4" stroke="#E5E7EB" stroke-width="0.8"/>
+  <text x="71" y="136.9" text-anchor="end" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9.5" fill="#4B5563">10^7</text>
+  <line x1="78" y1="81.8" x2="456" y2="81.8" stroke="#E5E7EB" stroke-width="0.8"/>
+  <text x="71" y="85.3" text-anchor="end" font-family="'Consolas', 'Source Code Pro', monospace" font-size="9.5" fill="#4B5563">10^8</text>
+  <text x="267.0" y="348" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="10.5" fill="#111827">原生结构交互步数 u</text>
+  <text x="30" y="185.0" text-anchor="middle" transform="rotate(-90 30 185.0)" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="10.5" fill="#111827">总记账操作数 T_BK (RAM ops)</text>
+  <polyline points="78.0,306.5 87.7,300.5 97.4,294.5 107.1,288.6 116.8,282.8 126.5,277.0 136.2,271.3 145.8,265.6 155.5,259.9 165.2,254.3 174.9,248.8 184.6,243.3 194.3,237.8 204.0,232.3 213.7,226.9 223.4,221.5 233.1,216.2 242.8,210.8 252.5,205.5 262.2,200.3 271.8,195.0 281.5,189.8 291.2,184.6 300.9,179.4 310.6,174.2 320.3,169.0 330.0,163.9 339.7,158.8 349.4,153.7 359.1,148.6 368.8,143.6 378.5,138.5 388.2,133.5 397.8,128.4 407.5,123.4 417.2,118.4 426.9,113.5 436.6,108.5 446.3,103.5 456.0,98.6" fill="none" stroke="#9CA3AF" stroke-width="1.4" stroke-dasharray="5,4"/>
+  <text x="441.7" y="123.9" text-anchor="end" font-family="'Libertinus Serif', 'Noto Serif SC', 'Times New Roman', serif" font-size="9.5" font-style="italic" fill="#4B5563">u·log₂² u</text>
+  <polyline points="96.3,288.2 154.6,220.3 214.1,151.0 277.5,77.0" fill="none" stroke="#9B2C2C" stroke-width="2.0" stroke-dasharray="3,2"/>
+  <circle cx="96.3" cy="288.2" r="3.8" fill="#FFFFFF" stroke="#9B2C2C" stroke-width="1.6"/>
+  <circle cx="154.6" cy="220.3" r="3.8" fill="#FFFFFF" stroke="#9B2C2C" stroke-width="1.6"/>
+  <circle cx="214.1" cy="151.0" r="3.8" fill="#FFFFFF" stroke="#9B2C2C" stroke-width="1.6"/>
+  <circle cx="277.5" cy="77.0" r="3.8" fill="#FFFFFF" stroke="#9B2C2C" stroke-width="1.6"/>
+  <polyline points="166.5,251.9 294.0,85.8" fill="none" stroke="#925E18" stroke-width="2.0" stroke-dasharray="3,2"/>
+  <rect x="163.0" y="248.4" width="7" height="7" fill="#FFFFFF" stroke="#925E18" stroke-width="1.6"/>
+  <rect x="290.5" y="82.3" width="7" height="7" fill="#FFFFFF" stroke="#925E18" stroke-width="1.6"/>
+  <polyline points="96.3,291.6 154.6,258.5 214.1,227.4 277.5,194.4 344.3,159.5" fill="none" stroke="#1F6F50" stroke-width="2.0"/>
+  <circle cx="96.3" cy="291.6" r="3.8" fill="#1F6F50" stroke="#FFFFFF" stroke-width="1"/>
+  <circle cx="154.6" cy="258.5" r="3.8" fill="#1F6F50" stroke="#FFFFFF" stroke-width="1"/>
+  <circle cx="214.1" cy="227.4" r="3.8" fill="#1F6F50" stroke="#FFFFFF" stroke-width="1"/>
+  <circle cx="277.5" cy="194.4" r="3.8" fill="#1F6F50" stroke="#FFFFFF" stroke-width="1"/>
+  <circle cx="344.3" cy="159.5" r="3.8" fill="#1F6F50" stroke="#FFFFFF" stroke-width="1"/>
+  <polyline points="166.5,255.9 294.0,187.9 431.5,108.4" fill="none" stroke="#1E4E8C" stroke-width="2.0"/>
+  <rect x="163.0" y="252.4" width="7" height="7" fill="#1E4E8C" stroke="#FFFFFF" stroke-width="1"/>
+  <rect x="290.5" y="184.4" width="7" height="7" fill="#1E4E8C" stroke="#FFFFFF" stroke-width="1"/>
+  <rect x="428.0" y="104.9" width="7" height="7" fill="#1E4E8C" stroke="#FFFFFF" stroke-width="1"/>
+  <line x1="277.5" y1="82.0" x2="277.5" y2="188.4" stroke="#9B2C2C" stroke-width="1.2" marker-end="url(#arr-pos)"/>
+  <rect x="282.5" y="127.7" width="44" height="14" rx="2" fill="#FFFFFF" opacity="0.9"/>
+  <text x="284.5" y="138.2" text-anchor="start" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.6" font-weight="700" fill="#9B2C2C">822.7×↓</text>
+  <text x="348.3" y="175.5" text-anchor="start" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.3" fill="#1F6F50">SqAlt(5) 2.76e21b</text>
+  <text x="425.5" y="98.4" text-anchor="end" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.3" fill="#1E4E8C">Comm4(3) 2.87e47b</text>
+  <rect x="26" y="354" width="438" height="26" rx="3" fill="#FFFFFF" stroke="#D1D5DB"/>
+  <circle cx="40" cy="367" r="3.2" fill="#1F6F50"/>
+  <text x="48" y="370" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.6" fill="#111827">v3.5 SqAlt (α=1.21)</text>
+  <rect x="155" y="363.5" width="6.5" height="6.5" fill="#1E4E8C"/>
+  <text x="166" y="370" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.6" fill="#111827">v3.5 Comm4 (α=1.28)</text>
+  <circle cx="282" cy="367" r="3.2" fill="#FFFFFF" stroke="#9B2C2C" stroke-width="1.4"/>
+  <text x="290" y="370" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.6" fill="#4B5563">v3 SqAlt (2.67)</text>
+  <rect x="376" y="363.5" width="6.5" height="6.5" fill="#FFFFFF" stroke="#925E18" stroke-width="1.4"/>
+  <text x="387" y="370" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.6" fill="#4B5563">v3 Comm4 (2.98)</text>
+  <rect x="490" y="12" width="418" height="376" rx="4" fill="#FAFAFA" stroke="#D1D5DB" stroke-width="1"/>
+  <text x="500" y="31" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" fill="#111827">(b) 7 阶语言分层与双重相变定位 [实测 + 已证]</text>
+  <line x1="490" y1="38" x2="908" y2="38" stroke="#D1D5DB" stroke-width="0.8"/>
+
+  <text x="515" y="52" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="9.5" font-weight="700" fill="#4B5563">阶</text>
+  <text x="536" y="52" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="9.5" font-weight="700" fill="#4B5563">语言片段</text>
+  <text x="724" y="52" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="9.5" font-weight="700" fill="#4B5563">比特深度</text>
+  <text x="795" y="52" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="9.5" font-weight="700" fill="#4B5563">机制 A</text>
+  <text x="863" y="52" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="9.5" font-weight="700" fill="#4B5563">机制 B</text>
+  <line x1="502" y1="58" x2="896" y2="58" stroke="#111827" stroke-width="1.1"/>
+  <rect x="502" y="64" width="394" height="32" rx="3" fill="#F3F4F6" stroke="#D1D5DB" stroke-width="0.9"/>
+  <text x="515" y="84" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="10" font-weight="700" fill="#4B5563">R1</text>
+  <text x="534" y="84" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="9.3" font-weight="600" fill="#111827">纯 EAL / 线性 (dc=0)</text>
+  <text x="724" y="84" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.8" fill="#4B5563">O(1)</text>
+  <text x="795" y="84" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.8" font-weight="700" fill="#4B5563">OFF</text>
+  <text x="863" y="84" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.8" font-weight="700" fill="#4B5563">OFF</text>
+  <rect x="502" y="100" width="394" height="32" rx="3" fill="#F3F4F6" stroke="#D1D5DB" stroke-width="0.9"/>
+  <text x="515" y="120" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="10" font-weight="700" fill="#4B5563">R2</text>
+  <text x="534" y="120" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="9.3" font-weight="600" fill="#111827">定阶 STLC_k (k=2..6)</text>
+  <text x="724" y="120" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.8" fill="#4B5563">O(log u)</text>
+  <text x="795" y="120" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.8" font-weight="700" fill="#4B5563">OFF</text>
+  <text x="863" y="120" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.8" font-weight="700" fill="#4B5563">OFF</text>
+  <rect x="502" y="136" width="394" height="32" rx="3" fill="#F9FAFB" stroke="#D1D5DB" stroke-width="0.9"/>
+  <text x="515" y="156" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="10" font-weight="700" fill="#4B5563">R3</text>
+  <text x="534" y="156" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="9.3" font-weight="600" fill="#111827">STLC_k + tail_fix</text>
+  <text x="724" y="156" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.8" fill="#4B5563">Θ(u) 线性</text>
+  <text x="795" y="156" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.8" font-weight="700" fill="#4B5563">线性</text>
+  <text x="863" y="156" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.8" font-weight="700" fill="#4B5563">OFF</text>
+  <rect x="502" y="172" width="394" height="32" rx="3" fill="#F9FAFB" stroke="#D1D5DB" stroke-width="0.9"/>
+  <text x="515" y="192" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="10" font-weight="700" fill="#4B5563">R4</text>
+  <text x="534" y="192" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="9.3" font-weight="600" fill="#111827">STLC_k + first_order_fix</text>
+  <text x="724" y="192" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.8" fill="#4B5563">Θ(u) 线性</text>
+  <text x="795" y="192" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.8" font-weight="700" fill="#4B5563">线性</text>
+  <text x="863" y="192" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.8" font-weight="700" fill="#4B5563">OFF</text>
+  <line x1="502" y1="217" x2="896" y2="217" stroke="#925E18" stroke-width="1.6" stroke-dasharray="4,2"/>
+  <rect x="646" y="209" width="170" height="16" rx="2" fill="#925E18"/>
+  <text x="731" y="220" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="8.4" font-weight="700" fill="#FFFFFF">▲ 相变 I：机制 A (Pow) 开启</text>
+  <rect x="502" y="230" width="394" height="32" rx="3" fill="#FFFBEB" stroke="#D1D5DB" stroke-width="0.9"/>
+  <text x="515" y="250" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="10" font-weight="700" fill="#925E18">R5</text>
+  <text x="534" y="250" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="9.3" font-weight="600" fill="#111827">STLC_k + higher_order_fix</text>
+  <text x="724" y="250" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.8" fill="#925E18">2^Θ(u) 指数</text>
+  <text x="795" y="250" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.8" font-weight="700" fill="#925E18">ON (Pow)</text>
+  <text x="863" y="250" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.8" font-weight="700" fill="#4B5563">OFF (|T|=0)</text>
+  <line x1="502" y1="275" x2="896" y2="275" stroke="#1E4E8C" stroke-width="1.6" stroke-dasharray="4,2"/>
+  <rect x="634" y="267" width="194" height="16" rx="2" fill="#1E4E8C"/>
+  <text x="731" y="278" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="8.4" font-weight="700" fill="#FFFFFF">▲ 相变 II：机制 B (Transport) 开启</text>
+  <rect x="502" y="288" width="394" height="32" rx="3" fill="#EFF6FF" stroke="#D1D5DB" stroke-width="0.9"/>
+  <text x="515" y="308" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="10" font-weight="700" fill="#1E4E8C">R6</text>
+  <text x="534" y="308" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="9.3" font-weight="600" fill="#111827">Rank-2 System F (F0/F1, 0 自应用)</text>
+  <text x="724" y="308" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.8" fill="#1E4E8C">2^Θ(u^0.58)</text>
+  <text x="795" y="308" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.8" font-weight="700" fill="#925E18">ON</text>
+  <text x="863" y="308" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.8" font-weight="700" fill="#1E4E8C">ON (|T|>0)</text>
+  <rect x="502" y="324" width="394" height="32" rx="3" fill="#FDF2F2" stroke="#D1D5DB" stroke-width="0.9"/>
+  <text x="515" y="344" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="10" font-weight="700" fill="#9B2C2C">R7</text>
+  <text x="534" y="344" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="9.3" font-weight="600" fill="#111827">完整 UTLC (fix + 数据依赖反馈)</text>
+  <text x="724" y="344" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.8" fill="#9B2C2C">2^Θ(u)</text>
+  <text x="795" y="344" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.8" font-weight="700" fill="#925E18">ON</text>
+  <text x="863" y="344" text-anchor="middle" font-family="'Consolas', 'Source Code Pro', monospace" font-size="8.8" font-weight="700" fill="#1E4E8C">ON</text>
+  <text x="699" y="376" text-anchor="middle" font-family="'Noto Sans SC', 'Segoe UI', sans-serif" font-size="9.2" fill="#4B5563">全 7 阶 100% 停机实测：max cBr ≤ 2 · 零 Transport 错配 · 证伪 STLC 类型阶单调性</text>
+</svg>

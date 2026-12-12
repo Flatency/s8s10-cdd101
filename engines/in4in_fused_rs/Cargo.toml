@@ -1,0 +1,12 @@
+[package]
+name = "in4in_fused_rs"
+version = "0.1.0"
+edition = "2021"
+description = "Candidate 101 (s8s10-cdd101): Zero-dependency multi-core Unified Fused Two-Layer S8S10-IN4IN engine"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -14,7 +14,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::time::Instant;
 
-use crate::bits::{LSDyadicPoint, LocalBitOps, U256};
+use crate::bits::{BitLen, LSDyadicPoint, LocalBitOps};
 use crate::layer0::{
     AccelConfig, EraTask, Layer0Net, Placement, PortId, RootDemand, Schedule, Tag10, FLAG_DUP_SOLO,
 };
@@ -99,6 +99,7 @@ pub struct RunStats {
     pub single_owner_rotations: u64,
     pub shared_split_blocks: u64,
     pub bg_mix_absorbs: u64,
+    pub thompson_shifts: u64,
     pub mirror_cancels: u64,
     pub rev_weak_hits: u64,
     pub tarjan_rotations: u64,
@@ -126,6 +127,7 @@ pub struct RunStats {
     pub deque_head_hits: u64,
     pub deque_refills: u64,
     pub deque_cache_hits: u64,
+    pub max_bit_height: u16,
     pub rope_build_ops: u64,
     pub eval_ops: u64,
     pub bits_ops: u64,
@@ -141,7 +143,7 @@ pub struct RunStats {
     pub cache_evictions: u64,
     pub max_slot: u64,
     pub max_bit_len: u64,
-    pub max_bit_len_u256: U256,
+    pub max_bit_len_exact: BitLen,
     pub eq_det_calls: u64,
     pub lcp_calls: u64,
     pub has_sub_unit_dup: bool,
@@ -2416,6 +2418,7 @@ impl<'a> LS10Net<'a> {
         self.stats.single_owner_rotations = self.rope_ops.single_owner_rotations;
         self.stats.shared_split_blocks = self.rope_ops.shared_split_blocks;
         self.stats.bg_mix_absorbs = self.rope_ops.bg_mix_absorbs;
+        self.stats.thompson_shifts = self.rope_ops.thompson_shifts;
         self.stats.mirror_cancels = self.rope_ops.mirror_cancels;
         self.stats.rev_weak_hits = self.rope_ops.rev_weak_hits;
         self.stats.tarjan_rotations = self.evaluator.tarjan_rotations;
@@ -2446,6 +2449,7 @@ impl<'a> LS10Net<'a> {
         self.stats.deque_head_hits = self.bits.deque_head_hits;
         self.stats.deque_refills = self.bits.deque_refills;
         self.stats.deque_cache_hits = self.bits.deque_cache_hits;
+        self.stats.max_bit_height = self.bits.max_bit_height;
         self.stats.rope_build_ops = self.rope_ops.ops;
         self.stats.eval_ops = self.evaluator.ops;
         self.stats.bits_ops = self.bits.ops;
@@ -2461,7 +2465,7 @@ impl<'a> LS10Net<'a> {
         self.stats.a3p_skips = self.evaluator.total_skips;
         self.stats.cache_evictions = self.evaluator.cache_evictions;
         self.stats.max_bit_len = self.evaluator.max_bit_len;
-        self.stats.max_bit_len_u256 = self.evaluator.max_bit_len_u256;
+        self.stats.max_bit_len_exact = self.evaluator.max_bit_len_exact.clone();
         self.stats.eq_det_calls = self.bits.eq_det_calls;
         self.stats.lcp_calls = self.bits.lcp_calls;
         self.stats.has_sub_unit_dup = self.has_sub_unit_dup;

@@ -1,4 +1,4 @@
-//! CLI driver & benchmark harness for `ls10_bk_rs_v35` (Sprint 21B Track 21D — Candidate 101 / `s8s10-cdd101` Pure-$F^+$ LS10 v3.5).
+//! CLI driver & benchmark harness for `ls10_bk_rs_v36` (Sprint 23 Track 23B — Candidate 101 / `s8s10-cdd101` Pure-$F^+$ LS10 v3.6).
 
 use std::env;
 use std::fs;
@@ -8,21 +8,23 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ls10_bk_rs_v35::benchmarks::{
+use ls10_bk_rs_v36::benchmarks::{
     make_barrington_4wire_cvp, make_c2_tower, make_comm4_sq, make_dist_k, make_evo_1034,
     make_evo_cubic_chain, make_g_l, make_lm_b, make_ls_btree, make_mixed_barr_c2, make_multiquery,
     make_omega, make_rc2_not_c2g, make_sq_alt_f0f1, make_unsafe_ls_btree_v1,
 };
-use ls10_bk_rs_v35::bits::{live_bits_count, BitNode, BitSlp, LSDyadicPoint, LocalBitOps};
-use ls10_bk_rs_v35::layer0::{AccelConfig, Layer0Cell, Placement, PortId, RootDemand, Schedule};
-use ls10_bk_rs_v35::layer1::{
-    reduce_term, reduce_term_with_trace, EngineConfig, LS10Cell, RunStats,
+use ls10_bk_rs_v36::bits::{
+    live_bigs_count, live_bits_count, BitLen, BitNode, BitOff, BitSlp, LSDyadicPoint, LocalBitOps,
 };
-use ls10_bk_rs_v35::rope::{
+use ls10_bk_rs_v36::layer0::{AccelConfig, Layer0Cell, Placement, PortId, RootDemand, Schedule};
+use ls10_bk_rs_v36::layer1::{
+    reduce_term, reduce_term_with_trace, EngineConfig, LS10Cell, LS10Net, RunStats,
+};
+use ls10_bk_rs_v36::rope::{
     live_ropes_count, BShiftOp, CacheSlot, CatCache16, CatCache8, InlineBShift, LSRope,
     LSRopeConfig, LSRopeEval, LSSafeRope, LSSafeRopeOps, TarjanMode,
 };
-use ls10_bk_rs_v35::term::{parse_test_file, towerify_blc, TermArena, TermId, TestCase};
+use ls10_bk_rs_v36::term::{parse_test_file, towerify_blc, TermArena, TermId, TestCase};
 
 #[derive(Clone, Debug)]
 struct SuiteSummary {
@@ -468,7 +470,7 @@ fn run_torture_case(
         st.bits_ops,
         st.eval_ops,
         st.cert_hits + st.cert_uf_hits,
-        st.max_bit_len_u256,
+        st.max_bit_len_exact,
         st.halted,
     );
     TortureRow {
@@ -648,7 +650,7 @@ fn run_all_9_reviewer_torture_families(
     accel: AccelConfig,
 ) -> (Vec<TortureRow>, Vec<ChainBenchRow>) {
     println!(
-        "\n=== CANDIDATE 101 (`ls10_bk_rs_v35`) ALL 9 REVIEWER TORTURE FAMILIES (tarjan={:?}, so_avl={}, sym_iv={}, pow={}, cert={}, fml={}) ===",
+        "\n=== CANDIDATE 101 (`ls10_bk_rs_v36`) ALL 9 REVIEWER TORTURE FAMILIES (tarjan={:?}, so_avl={}, sym_iv={}, pow={}, cert={}, fml={}) ===",
         rope_base.tarjan_mode,
         rope_base.enable_single_owner_avl,
         rope_base.enable_sym_intervals,
@@ -680,14 +682,14 @@ fn run_all_9_reviewer_torture_families(
         ));
     }
 
-    // 3. SqAltF0F1(1..5) (Wall A2a / Mechanism B — pushing all the way to SqAltF0F1(5) 2.76e21 bits!)
-    for &d in &[1usize, 2, 3, 4, 5] {
+    // 3. SqAltF0F1(1..6) (Wall A2a / Mechanism B — pushing all the way to SqAltF0F1(6) 1.035e41 bits!)
+    for &d in &[1usize, 2, 3, 4, 5, 6] {
         let mut a = TermArena::new();
         let r = make_sq_alt_f0f1(&mut a, d);
         let name = format!("SqAltF0F1({})", d);
         rows.push(run_torture_case(
-            &name, "v35_K8_trans", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo,
-            rope_base, 8, 8, false, false, false, AccelConfig::disabled(), 200_000, Some(30.0),
+            &name, "v36_K8_trans", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo,
+            rope_base, 8, 8, false, false, false, AccelConfig::disabled(), 500_000, Some(30.0),
         ));
     }
 
@@ -697,7 +699,7 @@ fn run_all_9_reviewer_torture_families(
         let r = make_comm4_sq(&mut a, d);
         let name = format!("Comm4_Sq({})", d);
         rows.push(run_torture_case(
-            &name, "v35_K8_trans", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo,
+            &name, "v36_K8_trans", &a, r, Placement::AllApp, RootDemand::Nfrc, Schedule::Fifo,
             rope_base, 8, 8, false, false, false, AccelConfig::disabled(), 500_000, Some(30.0),
         ));
     }
@@ -854,10 +856,12 @@ fn run_all_9_reviewer_torture_families(
     (rows, chain_rows)
 }
 
-fn print_memory_layout_and_gc_audit() -> (isize, isize) {
-    println!("=== CANDIDATE 101 (`ls10_bk_rs_v35`) MEMORY LAYOUT & ZERO-CYCLE GC AUDIT ===");
+fn print_memory_layout_and_gc_audit() -> (isize, isize, isize) {
+    println!("=== CANDIDATE 101 (`ls10_bk_rs_v36`) MEMORY LAYOUT & ZERO-CYCLE GC AUDIT ===");
     println!("  size_of::<PortId>()        = {} bytes", size_of::<PortId>());
     println!("  size_of::<BitSlp>()        = {} bytes", size_of::<BitSlp>());
+    println!("  size_of::<BitLen>()        = {} bytes", size_of::<BitLen>());
+    println!("  size_of::<BitOff>()        = {} bytes", size_of::<BitOff>());
     println!("  size_of::<LSDyadicPoint>() = {} bytes", size_of::<LSDyadicPoint>());
     println!("  size_of::<Layer0Cell>()    = {} bytes", size_of::<Layer0Cell>());
     println!("  size_of::<InlineBShift>()  = {} bytes", size_of::<InlineBShift>());
@@ -899,13 +903,15 @@ fn print_memory_layout_and_gc_audit() -> (isize, isize) {
     }
     let lr = live_ropes_count();
     let lb = live_bits_count();
+    let lbig = live_bigs_count();
     println!(
-        "  After drop: live_ropes = {} (expected 0), live_bits = {} (expected 0)",
-        lr, lb
+        "  After drop: live_ropes = {} (expected 0), live_bits = {} (expected 0), live_bigs = {} (expected 0)",
+        lr, lb, lbig
     );
     assert_eq!(lr, 0, "MEMORY LEAK / ARC CYCLE DETECTED: live_ropes != 0");
     assert_eq!(lb, 0, "MEMORY LEAK DETECTED: live_bits != 0");
-    (lr, lb)
+    assert_eq!(lbig, 0, "MEMORY LEAK DETECTED: live_bigs != 0");
+    (lr, lb, lbig)
 }
 
 fn json_escape(s: &str) -> String {
@@ -1017,6 +1023,9 @@ fn main() {
     let mut run_tower2 = false;
     let mut tower2_limit = 50usize;
     let mut run_torture = false;
+    let mut run_probe_comm4_4 = false;
+    let mut comm4_timeout_s = 90.0f64;
+    let mut comm4_max_steps = 3_000_000u64;
     let mut inspect_idx: Option<usize> = None;
     let mut suite_threads = 1usize;
     let mut timeout_s = 5.0f64;
@@ -1099,6 +1108,15 @@ fn main() {
                 tower2_limit = args[i].parse().unwrap();
             }
             "--torture" | "--reviewer-curves" => run_torture = true,
+            "--probe-comm4-4" => run_probe_comm4_4 = true,
+            "--comm4-timeout" => {
+                i += 1;
+                comm4_timeout_s = args[i].parse().unwrap();
+            }
+            "--comm4-max-steps" => {
+                i += 1;
+                comm4_max_steps = args[i].parse().unwrap();
+            }
             "--inspect" => {
                 i += 1;
                 inspect_idx = Some(args[i].parse().unwrap());
@@ -1126,6 +1144,7 @@ fn main() {
         && !run_tower
         && !run_tower2
         && !run_torture
+        && !run_probe_comm4_4
         && inspect_idx.is_none()
         && trace_out.is_empty()
     {
@@ -1151,11 +1170,13 @@ fn main() {
     let mut json_parts: Vec<String> = Vec::new();
 
     if run_mem {
-        let (lr, lb) = print_memory_layout_and_gc_audit();
+        let (lr, lb, lbig) = print_memory_layout_and_gc_audit();
         json_parts.push(format!(
-            "\"memory_layout\":{{\"PortId\":{},\"BitSlp\":{},\"LSDyadicPoint\":{},\"Layer0Cell\":{},\"InlineBShift\":{},\"LSRope\":{},\"LS10Cell\":{},\"BitNode\":{},\"BShiftOp\":{},\"LSSafeRope\":{},\"CacheSlot\":{},\"CatCache8\":{},\"CatCache16\":{},\"gc_live_ropes\":{},\"gc_live_bits\":{}}}",
+            "\"memory_layout\":{{\"PortId\":{},\"BitSlp\":{},\"BitLen\":{},\"BitOff\":{},\"LSDyadicPoint\":{},\"Layer0Cell\":{},\"InlineBShift\":{},\"LSRope\":{},\"LS10Cell\":{},\"BitNode\":{},\"BShiftOp\":{},\"LSSafeRope\":{},\"CacheSlot\":{},\"CatCache8\":{},\"CatCache16\":{},\"gc_live_ropes\":{},\"gc_live_bits\":{},\"gc_live_bigs\":{}}}",
             size_of::<PortId>(),
             size_of::<BitSlp>(),
+            size_of::<BitLen>(),
+            size_of::<BitOff>(),
             size_of::<LSDyadicPoint>(),
             size_of::<Layer0Cell>(),
             size_of::<InlineBShift>(),
@@ -1168,7 +1189,8 @@ fn main() {
             size_of::<CatCache8>(),
             size_of::<CatCache16>(),
             lr,
-            lb
+            lb,
+            lbig
         ));
     }
 
@@ -1403,7 +1425,7 @@ fn main() {
             let ms = (r.stats.wall_ns as f64) / 1e6;
             let ns_u = (r.stats.wall_ns as f64) / (r.stats.u_commits.max(1) as f64);
             tj.push_str(&format!(
-                "{{\"name\":\"{}\",\"variant\":\"{}\",\"cache_k\":{},\"safe_eta\":{},\"layer0_fs\":{},\"schedule\":\"{}\",\"u_commits\":{},\"dup_ann\":{},\"dup_comm\":{},\"wall_ms\":{:.3},\"ns_per_u\":{:.2},\"strict_ram_ops\":{},\"t_bk_per_u\":{:.4},\"t_bk_per_u_log2\":{:.4},\"t_bk_per_u_log2_sq\":{:.4},\"r_dq\":{},\"r_dq_per_u\":{:.4},\"words_read\":{},\"words_read_per_u\":{:.4},\"tarjan_rotations\":{},\"single_owner_rotations\":{},\"interval_hits\":{},\"interval_inserts\":{},\"pow_nodes\":{},\"max_pow_exp\":{},\"pow_jumps\":{},\"repeat_nodes\":{},\"cert_hits\":{},\"cert_uf_hits\":{},\"transport_calls\":{},\"transport_ops\":{},\"transport_hits\":{},\"transport_conj_hits\":{},\"transport_fallbacks\":{},\"deque_head_hits\":{},\"deque_refills\":{},\"deque_cache_hits\":{},\"rope_build_ops\":{},\"eval_ops\":{},\"bits_ops\":{},\"total_alloc_ropes\":{},\"total_alloc_bits\":{},\"a3p_evals\":{},\"a3p_calls\":{},\"a3p_hits\":{},\"max_bit_len\":{},\"max_bit_len_exact\":\"{}\",\"live_cells_end\":{},\"halted\":{}}}",
+                "{{\"name\":\"{}\",\"variant\":\"{}\",\"cache_k\":{},\"safe_eta\":{},\"layer0_fs\":{},\"schedule\":\"{}\",\"u_commits\":{},\"dup_ann\":{},\"dup_comm\":{},\"wall_ms\":{:.3},\"ns_per_u\":{:.2},\"strict_ram_ops\":{},\"t_bk_per_u\":{:.4},\"t_bk_per_u_log2\":{:.4},\"t_bk_per_u_log2_sq\":{:.4},\"r_dq\":{},\"r_dq_per_u\":{:.4},\"words_read\":{},\"words_read_per_u\":{:.4},\"tarjan_rotations\":{},\"single_owner_rotations\":{},\"thompson_shifts\":{},\"interval_hits\":{},\"interval_inserts\":{},\"pow_nodes\":{},\"max_pow_exp\":{},\"pow_jumps\":{},\"repeat_nodes\":{},\"cert_hits\":{},\"cert_uf_hits\":{},\"transport_calls\":{},\"transport_ops\":{},\"transport_hits\":{},\"transport_conj_hits\":{},\"transport_fallbacks\":{},\"deque_head_hits\":{},\"deque_refills\":{},\"deque_cache_hits\":{},\"max_bit_height\":{},\"rope_build_ops\":{},\"eval_ops\":{},\"bits_ops\":{},\"total_alloc_ropes\":{},\"total_alloc_bits\":{},\"a3p_evals\":{},\"a3p_calls\":{},\"a3p_hits\":{},\"max_bit_len\":{},\"max_bit_len_bits\":{},\"max_bit_len_digits\":{},\"max_bit_len_exact\":\"{}\",\"live_cells_end\":{},\"halted\":{}}}",
                 json_escape(&r.name),
                 json_escape(&r.variant),
                 r.cache_k,
@@ -1425,6 +1447,7 @@ fn main() {
                 r.stats.words_read_per_u(),
                 r.stats.tarjan_rotations,
                 r.stats.single_owner_rotations,
+                r.stats.thompson_shifts,
                 r.stats.interval_hits,
                 r.stats.interval_inserts,
                 r.stats.pow_nodes_created,
@@ -1441,6 +1464,7 @@ fn main() {
                 r.stats.deque_head_hits,
                 r.stats.deque_refills,
                 r.stats.deque_cache_hits,
+                r.stats.max_bit_height,
                 r.stats.rope_build_ops,
                 r.stats.eval_ops,
                 r.stats.bits_ops,
@@ -1450,7 +1474,9 @@ fn main() {
                 r.stats.a3p_calls,
                 r.stats.a3p_hits,
                 r.stats.max_bit_len,
-                r.stats.max_bit_len_u256,
+                r.stats.max_bit_len_exact.bit_len(),
+                r.stats.max_bit_len_exact.to_decimal_string().len(),
+                r.stats.max_bit_len_exact,
                 r.stats.live_cells_end,
                 r.stats.halted,
             ));
@@ -1482,14 +1508,138 @@ fn main() {
         json_parts.push(format!("\"r_chain_tarjan_vs_avl\":{}", cj));
     }
 
+    if run_probe_comm4_4 {
+        println!(
+            "\n=== CANDIDATE 101 (`ls10_bk_rs_v36`) EXTREME TITAN PROBE: Comm4_Sq(4) (timeout={:.1}s, max_steps={}) ===",
+            comm4_timeout_s, comm4_max_steps
+        );
+        let mut a = TermArena::new();
+        let r4 = make_comm4_sq(&mut a, 4);
+        let mut r_cfg = rope_cfg.clone();
+        r_cfg.fast_max_len = 8;
+        r_cfg.cache_k = 8;
+        let p_cfg = EngineConfig {
+            rope: r_cfg,
+            accel: AccelConfig::disabled(),
+            enable_cert_cache: false,
+            closed_lam_opt: true,
+            enable_orig_fast_start: false,
+            enable_orig_bypass: true,
+            enable_safe_eta: false,
+            mirrored_eta: true,
+            schedule: Schedule::Fifo,
+        };
+        let t0 = Instant::now();
+        let dl = t0 + Duration::from_secs_f64(comm4_timeout_s);
+        let mut net = LS10Net::new(p_cfg);
+        net.compile_term(&a, r4, Placement::AllApp, RootDemand::Nfrc);
+        let chunk_size = 250_000u64;
+        let mut ckpts: Vec<String> = Vec::new();
+        while net.stats.u_commits < comm4_max_steps && !net.stats.halted && !net.stats.timed_out {
+            let rem = comm4_max_steps - net.stats.u_commits;
+            let step_lim = rem.min(chunk_size);
+            net.run(step_lim, Some(dl)).unwrap();
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let st = &net.stats;
+            let b_bits = st.max_bit_len_exact.bit_len();
+            let b_dec = st.max_bit_len_exact.to_decimal_string();
+            println!(
+                "  Comm4_Sq(4) | u={:>8} | {:>9.1} ms | ram/u={:>6.2} ram/ulog2={:>5.3} | bOps={:>10} eOps={:>10} | allocB={:>8} maxH={:>4} | tC={:>4} tOps={:>9} tH={:>7} tFb={} | maxB={}b ({}d) halt={} to={}",
+                st.u_commits,
+                ms,
+                st.t_bk_per_u(),
+                st.t_bk_per_u_log2_sq(),
+                st.bits_ops,
+                st.eval_ops,
+                st.total_alloc_bits,
+                st.max_bit_height,
+                st.transport_calls,
+                st.transport_ops,
+                st.transport_hits,
+                st.transport_fallbacks,
+                b_bits,
+                b_dec.len(),
+                st.halted,
+                st.timed_out,
+            );
+            ckpts.push(format!(
+                "{{\"u_commits\":{},\"wall_ms\":{:.3},\"strict_ram_ops\":{},\"t_bk_per_u\":{:.4},\"t_bk_per_u_log2\":{:.4},\"t_bk_per_u_log2_sq\":{:.4},\"bits_ops\":{},\"eval_ops\":{},\"total_alloc_bits\":{},\"max_bit_height\":{},\"transport_calls\":{},\"transport_ops\":{},\"transport_hits\":{},\"transport_fallbacks\":{},\"max_bit_len_bits\":{},\"max_bit_len_digits\":{},\"halted\":{},\"timed_out\":{}}}",
+                st.u_commits,
+                ms,
+                st.strict_ram_ops,
+                st.t_bk_per_u(),
+                st.t_bk_per_u_log2(),
+                st.t_bk_per_u_log2_sq(),
+                st.bits_ops,
+                st.eval_ops,
+                st.total_alloc_bits,
+                st.max_bit_height,
+                st.transport_calls,
+                st.transport_ops,
+                st.transport_hits,
+                st.transport_fallbacks,
+                b_bits,
+                b_dec.len(),
+                st.halted,
+                st.timed_out,
+            ));
+            if Instant::now() >= dl {
+                break;
+            }
+        }
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let st = &net.stats;
+        let b_bits = st.max_bit_len_exact.bit_len();
+        let b_dec = st.max_bit_len_exact.to_decimal_string();
+        json_parts.push(format!(
+            "\"comm4_sq4_probe\":{{\"name\":\"Comm4_Sq(4)\",\"variant\":\"v36_K8_trans\",\"timeout_s\":{:.1},\"max_steps\":{},\"u_commits\":{},\"wall_ms\":{:.3},\"strict_ram_ops\":{},\"t_bk_per_u\":{:.4},\"t_bk_per_u_log2\":{:.4},\"t_bk_per_u_log2_sq\":{:.4},\"rope_build_ops\":{},\"eval_ops\":{},\"bits_ops\":{},\"total_alloc_ropes\":{},\"total_alloc_bits\":{},\"max_bit_height\":{},\"thompson_shifts\":{},\"transport_calls\":{},\"transport_ops\":{},\"transport_hits\":{},\"transport_conj_hits\":{},\"transport_fallbacks\":{},\"deque_head_hits\":{},\"deque_refills\":{},\"deque_cache_hits\":{},\"max_bit_len_bits\":{},\"max_bit_len_digits\":{},\"max_bit_len_exact\":\"{}\",\"live_cells_end\":{},\"halted\":{},\"timed_out\":{},\"checkpoints\":[{}]}}",
+            comm4_timeout_s,
+            comm4_max_steps,
+            st.u_commits,
+            total_ms,
+            st.strict_ram_ops,
+            st.t_bk_per_u(),
+            st.t_bk_per_u_log2(),
+            st.t_bk_per_u_log2_sq(),
+            st.rope_build_ops,
+            st.eval_ops,
+            st.bits_ops,
+            st.total_alloc_ropes,
+            st.total_alloc_bits,
+            st.max_bit_height,
+            st.thompson_shifts,
+            st.transport_calls,
+            st.transport_ops,
+            st.transport_hits,
+            st.transport_conj_hits,
+            st.transport_fallbacks,
+            st.deque_head_hits,
+            st.deque_refills,
+            st.deque_cache_hits,
+            b_bits,
+            b_dec.len(),
+            b_dec,
+            st.live_cells_end,
+            st.halted,
+            st.timed_out,
+            ckpts.join(","),
+        ));
+        drop(net);
+    }
+
     let lr = live_ropes_count();
     let lb = live_bits_count();
-    println!("\n=== POST-RUN GC CHECK: live_ropes = {}, live_bits = {} ===", lr, lb);
+    let lbig = live_bigs_count();
+    println!(
+        "\n=== POST-RUN GC CHECK: live_ropes = {}, live_bits = {}, live_bigs = {} ===",
+        lr, lb, lbig
+    );
     assert_eq!(lr, 0, "POST-RUN ROPE LEAK: {}", lr);
     assert_eq!(lb, 0, "POST-RUN BIT LEAK: {}", lb);
+    assert_eq!(lbig, 0, "POST-RUN BIGUINT LEAK: {}", lbig);
     json_parts.push(format!(
-        "\"post_run_gc\":{{\"live_ropes\":{},\"live_bits\":{}}}",
-        lr, lb
+        "\"post_run_gc\":{{\"live_ropes\":{},\"live_bits\":{},\"live_bigs\":{}}}",
+        lr, lb, lbig
     ));
 
     if !json_out.is_empty() {

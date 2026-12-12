@@ -44,6 +44,13 @@ MODULES=(
   CertifiedTraceWitnesses
   BidirectionalApartAndDeque
   SnapshotCutWidthBounds
+  PolySatSoundnessAndAllLAPP
+  Wave4AllLappPolyRAM
+  Wave4PolySatComplexity
+  Wave4MonoInjBounds
+  SLPEqAndTransportBounds
+  S0WordWidthAndLengthBarrier
+  SLPEqPITAndRecompressionBounds
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate)

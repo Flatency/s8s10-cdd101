@@ -1,22 +1,22 @@
 use std::cmp::Ordering;
 use std::mem::size_of;
 
-use ls10_bk_rs_v35::benchmarks::{
+use ls10_bk_rs_v36::benchmarks::{
     make_barrington_4wire_cvp, make_c2_tower, make_comm4_sq, make_dist_k, make_evo_1034,
     make_evo_cubic_chain, make_lm_b, make_mixed_barr_c2, make_multiquery, make_omega,
     make_rc2_not_c2g, make_sq_alt_f0f1, make_unsafe_ls_btree_v1, std_env,
 };
-use ls10_bk_rs_v35::bits::{
-    fast_is_prefix, live_bits_count, BitNode, BitSlp, BitView, LSDyadicPoint, LocalBitOps,
-    INLINE_MAX_LEN, U256,
+use ls10_bk_rs_v36::bits::{
+    fast_is_prefix, live_bigs_count, live_bits_count, BitLen, BitNode, BitOff, BitSlp, BitView,
+    LSDyadicPoint, LocalBitOps, INLINE_MAX_LEN,
 };
-use ls10_bk_rs_v35::layer0::{AccelConfig, Layer0Cell, Placement, PortId, RootDemand, Schedule};
-use ls10_bk_rs_v35::layer1::{reduce_term, EngineConfig, LS10Cell};
-use ls10_bk_rs_v35::rope::{
+use ls10_bk_rs_v36::layer0::{AccelConfig, Layer0Cell, Placement, PortId, RootDemand, Schedule};
+use ls10_bk_rs_v36::layer1::{reduce_term, EngineConfig, LS10Cell};
+use ls10_bk_rs_v36::rope::{
     live_ropes_count, BShiftOp, CacheSlot, CatCache16, CatCache8, InlineBShift, LSRope,
     LSRopeConfig, LSRopeEval, LSSafeRope, LSSafeRopeOps, TarjanMode,
 };
-use ls10_bk_rs_v35::term::{parse_named, TermArena, TermId};
+use ls10_bk_rs_v36::term::{parse_named, TermArena, TermId};
 
 #[test]
 fn test_memory_layouts() {
@@ -27,7 +27,9 @@ fn test_memory_layouts() {
     assert_eq!(size_of::<InlineBShift>(), 12);
     assert_eq!(size_of::<LSRope>(), 16);
     assert_eq!(size_of::<LS10Cell>(), 96); // -8B vs v2 (EXACT 1.5 L1 cache lines!)
-    assert_eq!(size_of::<BitNode>(), 160); // 2.5 L1 cache lines: exact U256 len/lz/tr + p1/p2 + head64 + uid!
+    assert_eq!(size_of::<BitNode>(), 112); // -48B vs v3.5! Hybrid 16B BitLen (Inline127|BigUInt) + u16 height + p1/p2 + head64 + uid!
+    assert_eq!(size_of::<BitLen>(), 16);
+    assert_eq!(size_of::<BitOff>(), 24);
     assert_eq!(size_of::<BShiftOp>(), 16);
     assert_eq!(size_of::<LSSafeRope>(), 72); // -8B vs v2 (deleted unfolded_len!)
     assert_eq!(size_of::<CacheSlot>(), 24); // -24B vs v2!
@@ -996,7 +998,7 @@ fn test_v21_8byte_bitslp_fuzzer_omega_8node_rc2_and_rule_m() {
                 BitView::InlineRepeat { pat_len, count, .. } => {
                     assert!(l > INLINE_MAX_LEN && !all_z && (pat_len as u64) * count == l)
                 }
-                BitView::Node(n) => assert!(l > INLINE_MAX_LEN && !all_z && n.length == U256::from_u64(l)),
+                BitView::Node(n) => assert!(l > INLINE_MAX_LEN && !all_z && n.length == BitLen::from_u64(l)),
             }
             assert_eq!(slp.lead_zeros(), txt.bytes().take_while(|&c| c == b'0').count() as u64);
             assert_eq!(slp.trail_zeros(), txt.bytes().rev().take_while(|&c| c == b'0').count() as u64);
@@ -1336,7 +1338,10 @@ fn test_cdd102_tarjan_halving_splay_and_r4096_flat_o1() {
 
     assert_eq!(live_ropes_count(), 0);
     assert_eq!(live_bits_count(), 0);
+    assert_eq!(live_bigs_count(), 0);
 }
+
+
 
 #[test]
 fn test_cdd102_symbolic_affine_intervals_soundness() {
@@ -1383,7 +1388,10 @@ fn test_cdd102_symbolic_affine_intervals_soundness() {
     drop((r_full, bits));
     assert_eq!(live_ropes_count(), 0);
     assert_eq!(live_bits_count(), 0);
+    assert_eq!(live_bigs_count(), 0);
 }
+
+
 
 #[test]
 fn test_cdd102_pow_orbit_jump_and_inline_repeat() {
@@ -1533,7 +1541,10 @@ fn test_cdd102_pow_orbit_jump_and_inline_repeat() {
 
     assert_eq!(live_ropes_count(), 0);
     assert_eq!(live_bits_count(), 0);
+    assert_eq!(live_bigs_count(), 0);
 }
+
+
 
 #[test]
 fn test_cdd102_cert_cache_zero_error_parity() {
@@ -1585,7 +1596,7 @@ fn test_cdd102_cert_cache_zero_error_parity() {
 }
 
 // =============================================================================
-// Sprint 21B Track 21D (Candidate 101 `ls10_bk_rs_v35`) Verification Tests
+// Sprint 21B Track 21D (Candidate 101 `ls10_bk_rs_v36`) Verification Tests
 // =============================================================================
 
 #[test]
@@ -1602,9 +1613,9 @@ fn test_v35_transport_conjugate_power_2_60_and_u256_scale() {
     let rep_vu = b.mk_repeat(vu.clone(), m);
     let lhs = b.cat(rep_uv.clone(), u.clone());
     let rhs = b.cat(u.clone(), rep_vu.clone());
-    let expected_len = U256::from_u64(24).mul_u64(m) + U256::from_u64(13);
-    assert_eq!(lhs.len_u256(), expected_len);
-    assert_eq!(rhs.len_u256(), expected_len);
+    let expected_len = BitLen::from_u64(24).mul_u64(m).add_ref(&BitLen::from_u64(13));
+    assert_eq!(lhs.len_exact(), expected_len);
+    assert_eq!(rhs.len_exact(), expected_len);
     assert!(!expected_len.fits_u64(), "Expected length > u64::MAX");
 
     let alloc0 = b.allocated;
@@ -1647,7 +1658,7 @@ fn test_v35_transport_conjugate_power_2_60_and_u256_scale() {
     for _ in 0..160 {
         sq = b.cat(sq.clone(), sq);
     }
-    assert_eq!(sq.len_u256().bit_len(), 165); // 16 * 2^160 = 2^164
+    assert_eq!(sq.len_exact().bit_len(), 165); // 16 * 2^160 = 2^164
     // Prepend 7 bits and drop 7 bits on a 2^164-bit string in O(1)!
     let p7 = b.from_str("1011001");
     let sq_p = b.cat(p7, sq.clone());
@@ -1661,7 +1672,8 @@ fn test_v35_transport_conjugate_power_2_60_and_u256_scale() {
     assert_eq!(b.transport_fallbacks, 0);
 
     drop((u, v, uv, vu, rep_uv, rep_vu, lhs, rhs, rhs_bad1, lhs_bad2, rhs_bad3, u_big, v_big, lhs_big, rhs_big, sq, sq_p, sq_back, d13, d20, d20_direct));
-    assert_eq!(live_bits_count(), 0, "BitNode leak in conjugate/U256 test!");
+    assert_eq!(live_bits_count(), 0, "BitNode leak in conjugate/BitLen test!");
+    assert_eq!(live_bigs_count(), 0, "BigUInt leak in conjugate/BitLen test!");
 }
 
 #[test]
@@ -1859,4 +1871,323 @@ fn test_v35_mechanism_b_zero_fallback_parity() {
     }
     assert_eq!(live_ropes_count(), 0);
     assert_eq!(live_bits_count(), 0);
+    assert_eq!(live_bigs_count(), 0);
+}
+
+#[test]
+fn test_v36_arbitrary_bitlen_over_1024_bits_and_zero_bigs_leak() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    fn hash_of<T: Hash>(v: &T) -> u64 {
+        let mut h = DefaultHasher::new();
+        v.hash(&mut h);
+        h.finish()
+    }
+
+    // 1. Boundary arithmetic around 2^64, 2^127 (Inline127 <-> BigUInt), 2^256, 2^512, 2^608, 2^768 (12-limb <-> Vec), 2^1024!
+    let mut p = BitLen::ONE;
+    for exp in 0..=1050u32 {
+        assert_eq!(p.bit_len(), exp + 1, "2^{} bit_len mismatch", exp);
+        let p_minus_1 = p.sub_ref(&BitLen::ONE);
+        let back = p_minus_1.add_ref(&BitLen::ONE);
+        assert_eq!(back, p, "add/sub roundtrip failed at 2^{}", exp);
+        assert_eq!(hash_of(&back), hash_of(&p), "hash mismatch at 2^{}", exp);
+        if exp == 127 {
+            // `p_minus_1` = 2^127 - 1 must normalize back to Inline127 with exact Eq/Hash!
+            assert_eq!(p_minus_1.bit_len(), 127);
+        }
+        if exp == 608 {
+            // 2^608 has 184 decimal digits (> 10^183)
+            let dec = p.to_decimal_string();
+            assert_eq!(dec.len(), 184, "2^608 decimal length mismatch: {}", dec);
+        }
+        p = p.add_ref(&p);
+    }
+
+    // 2. Exact div_rem and BitOff euclid_rem across > 600-bit operands!
+    let mut big_a = BitLen::from_u64(0xDEAD_BEEF_CAFE_BABEu64);
+    for _ in 0..15 {
+        big_a = big_a.mul_u64(1_000_000_007).add_ref(&BitLen::from_u64(1337));
+    }
+    let mut big_d = BitLen::from_u64(0x1234_5678_9ABC_DEF1u64);
+    for _ in 0..6 {
+        big_d = big_d.mul_u64(998_244_353).add_ref(&BitLen::from_u64(42));
+    }
+    assert!(big_a.bit_len() > 450);
+    assert!(big_d.bit_len() > 200);
+    let (q, r) = big_a.div_rem(&big_d);
+    assert!(r < big_d);
+    // Verify `big_a == q * big_d + r` by binary doubling!
+    let mut prod = BitLen::ZERO;
+    let mut cur = big_d.clone();
+    for wi in 0..q.num_limbs() {
+        let w = q.limb(wi);
+        for bi in 0..64 {
+            if ((w >> bi) & 1) != 0 {
+                prod = prod.add_ref(&cur);
+            }
+            cur = cur.add_ref(&cur);
+        }
+    }
+    assert_eq!(prod.add_ref(&r), big_a, "div_rem identity failed on >450-bit BigUInt!");
+
+    // Negative BitOff euclid_rem: (-big_a) mod big_d == big_d - r
+    let neg_off = BitOff::from_len(big_a.clone()).negate();
+    let er = neg_off.euclid_rem(&big_d);
+    assert_eq!(er, big_d.sub_ref(&r));
+    assert_eq!(neg_off.add_len(&big_a), BitOff::ZERO);
+
+    drop((p, big_a, big_d, q, r, prod, cur, neg_off, er));
+    assert_eq!(live_bigs_count(), 0, "BitLen/BigUInt leak detected!");
+}
+
+#[test]
+fn test_v36_bitslp_over_600_bits_zerosnode_prefix_hash_and_forged_kr() {
+    {
+        let mut b = LocalBitOps::new();
+
+        // 1. O(1)-height arbitrary-precision ZerosNode(2^600 + 137) (> 10^180 bits!)
+        let mut zlen = BitLen::ONE;
+        for _ in 0..600 {
+            zlen = zlen.add_ref(&zlen);
+        }
+        let zlen = zlen.add_ref(&BitLen::from_u64(137));
+        let znode = b.mk_zeros_exact(&zlen);
+        assert_eq!(znode.len_exact(), zlen);
+        assert_eq!(znode.lead_zeros_exact(), zlen);
+        match znode.view() {
+            BitView::Node(n) => {
+                assert_eq!(n.height(), 1, "ZerosNode(2^600+137) must have height == 1!");
+                assert_eq!(n.leaf_bit, 12);
+            }
+            _ => panic!("Expected heap ZerosNode for > 2^600 bits"),
+        }
+
+        // 2. Build two differently-parenthesized > 2^605-bit strings (`> 10^182` bits!):
+        let seed_a = b.from_str("1011001011100101101100101110010110110010111001011011001011100101"); // 64b
+        let mut sq = seed_a.clone();
+        for _ in 0..602 {
+            sq = b.cat(sq.clone(), sq);
+        }
+        assert_eq!(sq.len_exact().bit_len(), 609); // 2^608 bits (> 10^183 bits!)
+        let pref_bits = b.from_str("1101001");
+        let suf_bits = b.from_str("00111");
+        let sq_suf = b.cat(sq.clone(), suf_bits.clone());
+        let s1 = b.cat(pref_bits.clone(), sq_suf);
+        let pref_sq = b.cat(pref_bits.clone(), sq.clone());
+        let s2 = b.cat(pref_sq, suf_bits.clone());
+        assert!(b.eq(&s1, &s2), "2^608-bit differently-parenthesized equality failed!");
+
+        // Prefix checks: true prefix + 1-bit flipped false prefix past offset 2^608!
+        let true_pref = b.cat(pref_bits.clone(), sq.clone());
+        assert!(b.is_prefix_of(&true_pref, &s1));
+        assert!(b.is_prefix_of(&true_pref, &s2));
+        let bad_tail = b.from_str("00110");
+        let bad_suf = b.cat(true_pref.clone(), bad_tail);
+        assert!(!b.eq(&s1, &bad_suf));
+        let long_s1 = b.cat(s1.clone(), znode.clone());
+        assert!(b.is_prefix_of(&s1, &long_s1));
+        assert!(!b.is_prefix_of(&bad_suf, &long_s1));
+
+        // Exact drop/take at > 2^600 offset!
+        let dropped = b.drop_bits_exact(&s1, &BitLen::from_u64(7));
+        let taken_sq = b.take_bits_exact(&dropped, &sq.len_exact());
+        assert!(b.eq(&taken_sq, &sq));
+
+        // 3. 50 forged 128-bit KR collisions at > 2^300-bit scale -> strictly 0/50 false positives!
+        let mut sq300 = b.from_str("1010110011100010101011001110001010101100111000101010110011100010");
+        for _ in 0..300 {
+            sq300 = b.cat(sq300.clone(), sq300);
+        }
+        let t_tail = b.from_str("10101");
+        let target300 = b.cat(sq300.clone(), t_tail);
+        let (th1, th2) = match target300.view() {
+            BitView::Node(n) => (n.h1, n.h2),
+            _ => unreachable!(),
+        };
+        let mut false_pos = 0usize;
+        let ext_bits = b.from_str("010101");
+        for i in 0..50usize {
+            let tail = if i % 2 == 1 { "10111" } else { "10100" };
+            let w_tail = b.from_str(tail);
+            let wrong = b.cat(sq300.clone(), w_tail);
+            let forged = b.forge_hash_collision_clone(&wrong, th1, th2);
+            if b.eq(&target300, &forged) {
+                false_pos += 1;
+            }
+            let long_t = b.cat(target300.clone(), ext_bits.clone());
+            if b.is_prefix_of(&forged, &long_t) {
+                false_pos += 1;
+            }
+        }
+        assert_eq!(false_pos, 0, "Forged 128-bit KR collision at >2^300 bits accepted!");
+        assert_eq!(b.transport_fallbacks, 0, "Expected trans_fb == 0 at >2^608 bits!");
+    }
+    assert_eq!(live_bits_count(), 0);
+    assert_eq!(live_bigs_count(), 0);
+}
+
+#[test]
+fn test_v36_thompson_forward_shift_and_omega_staircase_parity() {
+    let mut bits = LocalBitOps::new();
+    // Build a test harness comparing `enable_local_bg_absorb = true` (with Thompson Forward Shift)
+    // vs `enable_local_bg_absorb = false` (raw unreduced POL_MIX reference) on 60 dyadic points!
+    let mut ops_opt = LSSafeRopeOps::new(LSRopeConfig {
+        fast_max_len: 4,
+        enable_local_bg_absorb: true,
+        ..LSRopeConfig::default()
+    });
+    let mut ops_raw = LSSafeRopeOps::new(LSRopeConfig {
+        fast_max_len: 4,
+        enable_local_bg_absorb: false,
+        enable_single_owner_avl: false,
+        enable_pow: false,
+        ..LSRopeConfig::default()
+    });
+    let mut ev_opt = LSRopeEval::new(8);
+    let mut ev_raw = LSRopeEval::new(8);
+
+    // Helper: build a deep POL_MIX rope `A` with `A.lo >= 1`
+    let build_a = |ops: &mut LSSafeRopeOps| -> LSRope {
+        let g1 = ops.mk_bshift(1, 2, false, true);
+        let g2 = ops.mk_bshift(2, 1, true, true);
+        let g3 = ops.mk_bshift(1, 1, true, true);
+        let g4 = ops.mk_bshift(3, 2, false, true);
+        let c1 = ops.cat(g1, g2);
+        let c2 = ops.cat(g3, g4);
+        ops.cat(c1, c2)
+    };
+
+    let sample_pts = |b: &mut LocalBitOps| -> Vec<LSDyadicPoint> {
+        let bit_strs = ["", "0", "10", "00", "010", "110", "000", "1010", "01100", "1110"];
+        let mut pts = Vec::new();
+        for slot in 0..6u64 {
+            for &bs in &bit_strs {
+                pts.push(LSDyadicPoint::new(slot, b.from_str(bs)));
+            }
+        }
+        pts
+    };
+    let pts = sample_pts(&mut bits);
+
+    let assert_same_semantics = |b: &mut LocalBitOps,
+                                 eo: &mut LSRopeEval,
+                                 er: &mut LSRopeEval,
+                                 r_opt: &LSRope,
+                                 r_raw: &LSRope,
+                                 label: &str| {
+        for pt in &pts {
+            let p1 = eo.eval_point(b, r_opt, pt).unwrap();
+            let p2 = er.eval_point(b, r_raw, pt).unwrap();
+            assert_eq!(p1.slot, p2.slot, "{} slot mismatch on slot={}", label, pt.slot);
+            assert!(
+                b.eq(&p1.bits, &p2.bits),
+                "{} bits mismatch on slot={}: {} vs {}",
+                label,
+                pt.slot,
+                b.to_string(&p1.bits),
+                b.to_string(&p2.bits)
+            );
+        }
+    };
+
+    // 1. T1: `lift(A, d) · x_0^{-d}` for d = 1, 2, 3
+    for d in 1..=3u64 {
+        let a_opt = build_a(&mut ops_opt);
+        let a_raw = build_a(&mut ops_raw);
+        let la_opt = ops_opt.lift(a_opt, d);
+        let la_raw = ops_raw.lift(a_raw, d);
+        let x0_opt = ops_opt.mk_bshift(0, d, true, true);
+        let x0_raw = ops_raw.mk_bshift(0, d, true, true);
+        let r_opt = ops_opt.cat(la_opt, x0_opt);
+        let r_raw = ops_raw.cat(la_raw, x0_raw);
+        assert_same_semantics(&mut bits, &mut ev_opt, &mut ev_raw, &r_opt, &r_raw, "T1");
+    }
+
+    // 2. T2: `x_0^{+d} · lift(A, d)` for d = 1, 2, 3
+    for d in 1..=3u64 {
+        let a_opt = build_a(&mut ops_opt);
+        let a_raw = build_a(&mut ops_raw);
+        let la_opt = ops_opt.lift(a_opt, d);
+        let la_raw = ops_raw.lift(a_raw, d);
+        let x0_opt = ops_opt.mk_bshift(0, d, false, true);
+        let x0_raw = ops_raw.mk_bshift(0, d, false, true);
+        let r_opt = ops_opt.cat(x0_opt, la_opt);
+        let r_raw = ops_raw.cat(x0_raw, la_raw);
+        assert_same_semantics(&mut bits, &mut ev_opt, &mut ev_raw, &r_opt, &r_raw, "T2");
+    }
+
+    // 3. Generalized OMEGA_STAIRCASE_COLLAPSE: `lift(w^{-1}, 1) · x_0^{-1} · w == x_1^{+b} · x_0^{-(b+1)}`
+    //    for arbitrary `POL_MIX` `A` (`A.lo >= 1`) and `w = A · x_0^{-b}` under BOTH parenthesizations!
+    for b_exp in 1..=4u64 {
+        let a_opt = build_a(&mut ops_opt);
+        let x0b_opt = ops_opt.mk_bshift(0, b_exp, true, true);
+        let w_opt = ops_opt.cat(a_opt, x0b_opt);
+        let rev_w_opt = ops_opt.rev(&w_opt);
+        let lrw_opt = ops_opt.lift(rev_w_opt, 1);
+        let x01_opt = ops_opt.mk_bshift(0, 1, true, true);
+
+        // Left-associated: `(lift(w^{-1}, 1) · x_0^{-1}) · w`
+        let left_mid = ops_opt.cat(lrw_opt.clone(), x01_opt.clone());
+        let lhs_assoc = ops_opt.cat(left_mid, w_opt.clone());
+        // Right-associated: `lift(w^{-1}, 1) · (x_0^{-1} · w)`
+        let right_mid = ops_opt.cat(x01_opt, w_opt);
+        let rhs_assoc = ops_opt.cat(lrw_opt, right_mid);
+
+        // Expected closed-form collapse: `x_1^{+b} · x_0^{-(b+1)}`
+        let exp_l = ops_raw.mk_bshift(1, b_exp, false, true);
+        let exp_r = ops_raw.mk_bshift(0, b_exp + 1, true, true);
+        let expected = ops_raw.cat(exp_l, exp_r);
+
+        assert_same_semantics(&mut bits, &mut ev_opt, &mut ev_raw, &lhs_assoc, &expected, "OmegaLeft");
+        assert_same_semantics(&mut bits, &mut ev_opt, &mut ev_raw, &rhs_assoc, &expected, "OmegaRight");
+    }
+
+    assert!(
+        ops_opt.thompson_shifts >= 8,
+        "Expected Thompson Forward Shift to fire >= 8 times, got {}",
+        ops_opt.thompson_shifts
+    );
+
+    // 4. Soundness boundary guard (`A.lo == 0`): `lift(x_0^{+1}, 1) · x_0^{-1} != Id` on `(1, "0")`!
+    let shifts_before = ops_opt.thompson_shifts;
+    let x0p_opt = ops_opt.mk_bshift(0, 1, false, true);
+    let x0p_raw = ops_raw.mk_bshift(0, 1, false, true);
+    let l0_opt = ops_opt.lift(x0p_opt, 1);
+    let l0_raw = ops_raw.lift(x0p_raw, 1);
+    let x0m_opt = ops_opt.mk_bshift(0, 1, true, true);
+    let x0m_raw = ops_raw.mk_bshift(0, 1, true, true);
+    let guard_opt = ops_opt.cat(l0_opt, x0m_opt);
+    let guard_raw = ops_raw.cat(l0_raw, x0m_raw);
+    assert_eq!(ops_opt.thompson_shifts, shifts_before, "T1 MUST NOT fire when A.lo == 0!");
+    assert_same_semantics(&mut bits, &mut ev_opt, &mut ev_raw, &guard_opt, &guard_raw, "LoZeroGuard");
+
+    drop((pts, guard_opt, guard_raw, ops_opt, ops_raw, ev_opt, ev_raw, bits));
+    assert_eq!(live_ropes_count(), 0);
+    assert_eq!(live_bits_count(), 0);
+    assert_eq!(live_bigs_count(), 0);
+}
+
+#[test]
+fn test_v36_iterative_bitnode_drop_depth_5000_no_stack_overflow() {
+    let mut b = LocalBitOps::new();
+    let chunk = b.from_str("10110010111001011011001011100101101100101110010110110010111001011"); // 65b
+    let mut cur = chunk.clone();
+    // Alternate prepend and append of 65-bit nodes to force deep spine height > 3,000!
+    for i in 0..3500usize {
+        if i % 2 == 0 {
+            cur = b.cat(chunk.clone(), cur);
+        } else {
+            cur = b.cat(cur, chunk.clone());
+        }
+    }
+    let h = match cur.view() {
+        BitView::Node(n) => n.height(),
+        _ => 0,
+    };
+    assert!(h > 1000, "Expected deep spine height > 1000, got {}", h);
+    drop((cur, chunk, b));
+    assert_eq!(live_bits_count(), 0);
+    assert_eq!(live_bigs_count(), 0);
 }

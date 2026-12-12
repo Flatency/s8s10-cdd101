@@ -61,7 +61,14 @@ $modules = @(
     "TransportCertKernel",
     "CertifiedTraceWitnesses",
     "BidirectionalApartAndDeque",
-    "SnapshotCutWidthBounds"
+    "SnapshotCutWidthBounds",
+    "PolySatSoundnessAndAllLAPP",
+    "Wave4AllLappPolyRAM",
+    "Wave4PolySatComplexity",
+    "Wave4MonoInjBounds",
+    "SLPEqAndTransportBounds",
+    "S0WordWidthAndLengthBarrier",
+    "SLPEqPITAndRecompressionBounds"
 )
 if ($includeBridge) {
     $modules += "RAMCostCertificate"
@@ -70,9 +77,9 @@ if ($includeBridge) {
 $leanVer = (& $LeanExe --version 2>&1 | Out-String).Trim()
 Write-Host "Lean compiler: $leanVer"
 if ($includeBridge) {
-    Write-Host "=== Compiling ALL 28/28 Lean 4 modules (27 standalone + RAMCostCertificate bridge) ==="
+    Write-Host "=== Compiling ALL 35/35 Lean 4 modules (34 standalone + RAMCostCertificate bridge) ==="
 } else {
-    Write-Host "=== Compiling 27/27 standalone Lean 4 modules (pass -UpstreamS8S10Lib <path> to also compile RAMCostCertificate) ==="
+    Write-Host "=== Compiling 34/34 standalone Lean 4 modules (pass -UpstreamS8S10Lib <path> to also compile RAMCostCertificate) ==="
 }
 
 $totalLines = 0
