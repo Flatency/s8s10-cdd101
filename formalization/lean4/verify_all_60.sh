@@ -8,12 +8,22 @@ OUT_LIB="$PKG_DIR/build"
 
 rm -rf "$OUT_LIB"
 mkdir -p "$OUT_LIB"
+INCLUDE_BRIDGE=0
+INCLUDE_LAMPING=0
 if [[ -n "${S8S10_UPSTREAM_LIB:-}" && -d "${S8S10_UPSTREAM_LIB}" ]]; then
-  export LEAN_PATH="${S8S10_UPSTREAM_LIB}:$OUT_LIB"
   INCLUDE_BRIDGE=1
+  if [[ -z "${S8S10_LAMPING_LIB:-}" ]]; then
+    AUTO_LAMP="$(cd "$S8S10_UPSTREAM_LIB/../../.." && pwd)/packages/lamping/.lake/build/lib/lean"
+    [[ -d "$AUTO_LAMP" ]] && S8S10_LAMPING_LIB="$AUTO_LAMP"
+  fi
+  if [[ -n "${S8S10_LAMPING_LIB:-}" && -d "${S8S10_LAMPING_LIB}" ]]; then
+    export LEAN_PATH="${S8S10_UPSTREAM_LIB}:${S8S10_LAMPING_LIB}:$OUT_LIB"
+    INCLUDE_LAMPING=1
+  else
+    export LEAN_PATH="${S8S10_UPSTREAM_LIB}:$OUT_LIB"
+  fi
 else
   export LEAN_PATH="$OUT_LIB"
-  INCLUDE_BRIDGE=0
 fi
 
 MODULES=(
@@ -51,9 +61,35 @@ MODULES=(
   SLPEqAndTransportBounds
   S0WordWidthAndLengthBarrier
   SLPEqPITAndRecompressionBounds
+  PolarityFlipParametricBounds
+  AbsorbingCompAndLineageBounds
+  FPlusReachableSLPBounds
+  WeightedUFAndCertDAGBounds
+  StratifiedBKHierarchy
+  ClosedUTLCCutConcentration
+  CellProbeChronogramAndRouting
+  FPlusComplexityReductions
+  MyhillNerodeBKQuotient
+  FourLayerBoundsMaster
+  ConcurrentIN4INSemantics
+  NonAbelianFindHalveAlpha
+  UTLCCatType3Boundary
+  NonPeriodicSpineLaw
+  NonUniformUpRayW3
+  BRGOneBitAndUTLC
+  PolyReconvergentWidthTheory
+  CertSizeBypassBTotal
+  BinSelInKernelW3
+  UTLCCellProbeEscape
+  UTLCAlgebraicClosure
+  FlatSlabCTLIOIn4In
+  BoxBoundaryDichotomy
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
-  MODULES+=(RAMCostCertificate)
+  MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)
+fi
+if [[ "$INCLUDE_LAMPING" -eq 1 ]]; then
+  MODULES+=(UpstreamW2AndB3Advance)
 fi
 
 echo "Lean compiler: $("$LEAN_EXE" --version)"

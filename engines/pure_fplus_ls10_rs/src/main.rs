@@ -1,4 +1,4 @@
-//! CLI driver & benchmark harness for `ls10_bk_rs_v36` (Sprint 23 Track 23B — Candidate 101 / `s8s10-cdd101` Pure-$F^+$ LS10 v3.6).
+//! CLI driver & benchmark harness for `ls10_bk_rs_v37` (Sprint 27 Track 27G — Candidate 101 / `s8s10-cdd101` Pure-$F^+$ LS10 v3.7 + Period-Modulo `RepMod`).
 
 use std::env;
 use std::fs;
@@ -8,23 +8,24 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ls10_bk_rs_v36::benchmarks::{
-    make_barrington_4wire_cvp, make_c2_tower, make_comm4_sq, make_dist_k, make_evo_1034,
-    make_evo_cubic_chain, make_g_l, make_lm_b, make_ls_btree, make_mixed_barr_c2, make_multiquery,
-    make_omega, make_rc2_not_c2g, make_sq_alt_f0f1, make_unsafe_ls_btree_v1,
+use ls10_bk_rs_v37::benchmarks::{
+    make_barrington_4wire_cvp, make_c2_tower, make_comm4_sq, make_dead_fan, make_dist_k,
+    make_evo_1034, make_evo_cubic_chain, make_fc_4step, make_g_l, make_lm_b, make_ls_btree,
+    make_mixed_barr_c2, make_multiquery, make_omega, make_rc2_not_c2g, make_sq_alt_f0f1,
+    make_unsafe_ls_btree_v1,
 };
-use ls10_bk_rs_v36::bits::{
+use ls10_bk_rs_v37::bits::{
     live_bigs_count, live_bits_count, BitLen, BitNode, BitOff, BitSlp, LSDyadicPoint, LocalBitOps,
 };
-use ls10_bk_rs_v36::layer0::{AccelConfig, Layer0Cell, Placement, PortId, RootDemand, Schedule};
-use ls10_bk_rs_v36::layer1::{
+use ls10_bk_rs_v37::layer0::{AccelConfig, Layer0Cell, Placement, PortId, RootDemand, Schedule};
+use ls10_bk_rs_v37::layer1::{
     reduce_term, reduce_term_with_trace, EngineConfig, LS10Cell, LS10Net, RunStats,
 };
-use ls10_bk_rs_v36::rope::{
+use ls10_bk_rs_v37::rope::{
     live_ropes_count, BShiftOp, CacheSlot, CatCache16, CatCache8, InlineBShift, LSRope,
     LSRopeConfig, LSRopeEval, LSSafeRope, LSSafeRopeOps, TarjanMode,
 };
-use ls10_bk_rs_v36::term::{parse_test_file, towerify_blc, TermArena, TermId, TestCase};
+use ls10_bk_rs_v37::term::{parse_test_file, towerify_blc, TermArena, TermId, TestCase};
 
 #[derive(Clone, Debug)]
 struct SuiteSummary {
@@ -1027,6 +1028,9 @@ fn main() {
     let mut comm4_timeout_s = 90.0f64;
     let mut comm4_max_steps = 3_000_000u64;
     let mut inspect_idx: Option<usize> = None;
+    let mut single_case: Option<String> = None;
+    let mut case_max_steps: Option<u64> = None;
+    let mut case_timeout_s: Option<f64> = None;
     let mut suite_threads = 1usize;
     let mut timeout_s = 5.0f64;
 
@@ -1121,6 +1125,18 @@ fn main() {
                 i += 1;
                 inspect_idx = Some(args[i].parse().unwrap());
             }
+            "--case" => {
+                i += 1;
+                single_case = Some(args[i].clone());
+            }
+            "--max-steps" => {
+                i += 1;
+                case_max_steps = Some(args[i].parse().unwrap());
+            }
+            "--case-timeout" => {
+                i += 1;
+                case_timeout_s = Some(args[i].parse().unwrap());
+            }
             "--all" => run_all = true,
             other => {
                 eprintln!("Unknown arg: {}", other);
@@ -1146,6 +1162,7 @@ fn main() {
         && !run_torture
         && !run_probe_comm4_4
         && inspect_idx.is_none()
+        && single_case.is_none()
         && trace_out.is_empty()
     {
         run_mem = true;
@@ -1261,6 +1278,112 @@ fn main() {
     } else {
         "default"
     };
+
+    if let Some(cname) = single_case {
+        let mut a = TermArena::new();
+        let (root, def_steps, def_to, use_l0_fs) = match cname.as_str() {
+            "SqAltF0F1(6)" => (make_sq_alt_f0f1(&mut a, 6), 5_000_000u64, Some(30.0), false),
+            "Comm4_Sq(3)" => (make_comm4_sq(&mut a, 3), 5_000_000u64, Some(30.0), false),
+            "Comm4_Sq(4)" => (make_comm4_sq(&mut a, 4), 1_000_000u64, Some(30.0), false),
+            "Omega_100k" => (make_omega(&mut a), 99_998u64, None, false),
+            "RC2^40" => (make_rc2_not_c2g(&mut a, 40), 100_000u64, None, false),
+            "MultiQuery(24)" => (make_multiquery(&mut a, 24), 200_000u64, None, false),
+            s if s.starts_with("FC") && s.ends_with("_4step") => {
+                let r: usize = s["FC".len()..s.len() - "_4step".len()].parse().unwrap();
+                (make_fc_4step(&mut a, r), 5_000_000u64, Some(30.0), false)
+            }
+            s if s.starts_with("DeadFan(") && s.ends_with(')') => {
+                let k: usize = s["DeadFan(".len()..s.len() - 1].parse().unwrap();
+                (make_dead_fan(&mut a, k), 5_000_000u64, Some(30.0), false)
+            }
+            s if s.starts_with("SqAltF0F1(") && s.ends_with(')') => {
+                let d: usize = s["SqAltF0F1(".len()..s.len() - 1].parse().unwrap();
+                (make_sq_alt_f0f1(&mut a, d), 5_000_000u64, Some(30.0), false)
+            }
+            s if s.starts_with("Comm4_Sq(") && s.ends_with(')') => {
+                let d: usize = s["Comm4_Sq(".len()..s.len() - 1].parse().unwrap();
+                (make_comm4_sq(&mut a, d), 5_000_000u64, Some(30.0), false)
+            }
+            other => panic!("Unknown --case {}", other),
+        };
+        let mut r_cfg = rope_cfg.clone();
+        r_cfg.fast_max_len = 8;
+        r_cfg.cache_k = cache_k;
+        let max_s = case_max_steps.unwrap_or(def_steps);
+        let to = case_timeout_s.or(def_to);
+        let dl = to.map(|s| Instant::now() + Duration::from_secs_f64(s));
+        let c_cfg = EngineConfig {
+            rope: r_cfg,
+            accel: if torture_accel_disabled { AccelConfig::disabled() } else { accel },
+            enable_cert_cache,
+            closed_lam_opt: if cname == "Omega_100k" { false } else { closed_lam_opt },
+            enable_orig_fast_start: use_l0_fs,
+            enable_orig_bypass: true,
+            enable_safe_eta: safe_eta,
+            mirrored_eta: true,
+            schedule: Schedule::Fifo,
+        };
+        let (st, _) = reduce_term(
+            &a,
+            root,
+            Placement::AllApp,
+            RootDemand::Nfrc,
+            c_cfg,
+            max_s,
+            dl,
+            false,
+        )
+        .unwrap();
+        let ms = (st.wall_ns as f64) / 1e6;
+        let b_dec = st.max_bit_len_exact.to_decimal_string();
+        let b_bits = st.max_bit_len_exact.bit_len();
+        let u_commits = st.u_commits;
+        let dup_ann = st.dup_ann;
+        let dup_comm = st.dup_comm;
+        let strict_ram_ops = st.strict_ram_ops;
+        let t_bk_u = st.t_bk_per_u();
+        let t_bk_u_lg2 = st.t_bk_per_u_log2_sq();
+        let transport_calls = st.transport_calls;
+        let transport_ops = st.transport_ops;
+        let transport_hits = st.transport_hits;
+        let transport_conj_hits = st.transport_conj_hits;
+        let transport_fallbacks = st.transport_fallbacks;
+        let max_bit_height = st.max_bit_height;
+        let live_cells_end = st.live_cells_end;
+        let a3p_evals = st.a3p_evals;
+        let halted = st.halted;
+        let timed_out = st.timed_out;
+        drop(st);
+        let lr = live_ropes_count();
+        let lb = live_bits_count();
+        let lbig = live_bigs_count();
+        println!(
+            "{{\"engine\":\"ls10_bk_rs_v37\",\"name\":\"{}\",\"u_commits\":{},\"dup_ann\":{},\"dup_comm\":{},\"wall_ms\":{:.4},\"strict_ram_ops\":{},\"t_bk_per_u\":{:.4},\"t_bk_per_u_log2_sq\":{:.4},\"transport_calls\":{},\"transport_ops\":{},\"transport_hits\":{},\"transport_conj_hits\":{},\"transport_fallbacks\":{},\"max_bit_height\":{},\"max_bit_len_bits\":{},\"max_bit_len_digits\":{},\"max_bit_len\":\"{}\",\"live_cells_end\":{},\"a3p_evals\":{},\"halted\":{},\"timed_out\":{},\"leak_free\":{}}}",
+            json_escape(&cname),
+            u_commits,
+            dup_ann,
+            dup_comm,
+            ms,
+            strict_ram_ops,
+            t_bk_u,
+            t_bk_u_lg2,
+            transport_calls,
+            transport_ops,
+            transport_hits,
+            transport_conj_hits,
+            transport_fallbacks,
+            max_bit_height,
+            b_bits,
+            b_dec.len(),
+            b_dec,
+            live_cells_end,
+            a3p_evals,
+            halted,
+            timed_out,
+            lr == 0 && lb == 0 && lbig == 0,
+        );
+        return;
+    }
 
     if let Some(tidx) = inspect_idx {
         let tests_path = Path::new(&suites_dir).join("tests");

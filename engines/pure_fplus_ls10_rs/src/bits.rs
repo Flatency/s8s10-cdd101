@@ -832,6 +832,30 @@ impl BitOff {
     }
 
     #[inline(always)]
+    pub fn from_neg_len(mag: BitLen) -> Self {
+        if mag.is_zero() {
+            Self::ZERO
+        } else {
+            Self { neg: true, mag }
+        }
+    }
+
+    #[inline(always)]
+    pub fn from_diff(a: &BitLen, b: &BitLen) -> Self {
+        if a >= b {
+            Self {
+                neg: false,
+                mag: a.sub_ref(b),
+            }
+        } else {
+            Self {
+                neg: true,
+                mag: b.sub_ref(a),
+            }
+        }
+    }
+
+    #[inline(always)]
     pub const fn from_i64(v: i64) -> Self {
         if v < 0 {
             Self {
@@ -4660,36 +4684,36 @@ impl LocalBitOps {
                 return Some(false);
             }
             if ov_len <= *pa {
-                let (c0, _) = ov_lo.div_rem(pa);
-                let (c1, _) = ov_hi.sub_ref(&BitLen::ONE).div_rem(pa);
-                let mut ok =
-                    self.verify_overlap(ba_r, b, off.sub_len(&pa.mul_u64(c0.as_u64())), budget)?;
-                if ok && c1 > c0 {
-                    ok = self.verify_overlap(
-                        ba_r,
-                        b,
-                        off.sub_len(&pa.mul_u64(c1.as_u64())),
-                        budget,
-                    )?;
-                }
+                let (c0, in_a) = ov_lo.div_rem(pa);
+                let ok = if in_a.add_ref(&ov_len) <= *pa {
+                    self.verify_overlap(ba_r, b, off.sub_len(&pa.mul_u64(c0.as_u64())), budget)?
+                } else {
+                    let off1 = BitOff::from_len(in_a);
+                    let ok1 = self.verify_overlap(ba_r, b, off1.clone(), budget)?;
+                    if ok1 {
+                        self.verify_overlap(ba_r, b, off1.sub_len(pa), budget)?
+                    } else {
+                        false
+                    }
+                };
                 if ok {
                     self.record_transport_verified(cache_key, a.uid, b.uid, &off, la, lb);
                 }
                 return Some(ok);
             }
             if ov_len <= *pb {
-                let (c0, _) = b_start.div_rem(pb);
-                let (c1, _) = b_end.sub_ref(&BitLen::ONE).div_rem(pb);
-                let mut ok =
-                    self.verify_overlap(a, bb_r, off.add_len(&pb.mul_u64(c0.as_u64())), budget)?;
-                if ok && c1 > c0 {
-                    ok = self.verify_overlap(
-                        a,
-                        bb_r,
-                        off.add_len(&pb.mul_u64(c1.as_u64())),
-                        budget,
-                    )?;
-                }
+                let (c0, in_b) = b_start.div_rem(pb);
+                let ok = if in_b.add_ref(&ov_len) <= *pb {
+                    self.verify_overlap(a, bb_r, off.add_len(&pb.mul_u64(c0.as_u64())), budget)?
+                } else {
+                    let off1 = BitOff::from_diff(&ov_lo, &in_b);
+                    let ok1 = self.verify_overlap(a, bb_r, off1.clone(), budget)?;
+                    if ok1 {
+                        self.verify_overlap(a, bb_r, off1.add_len(pb), budget)?
+                    } else {
+                        false
+                    }
+                };
                 if ok {
                     self.record_transport_verified(cache_key, a.uid, b.uid, &off, la, lb);
                 }
@@ -4761,6 +4785,81 @@ impl LocalBitOps {
             }
             if b_start >= bl_r.length {
                 let ok = self.verify_overlap(a, br_r, off.add_len(&bl_r.length), budget)?;
+                if ok {
+                    self.record_transport_verified(cache_key, a.uid, b.uid, &off, la, lb);
+                }
+                return Some(ok);
+            }
+        }
+
+        // 8a-rep. Period-Modulo `RepMod` canonicalization + 1-copy / 2-copy `RMOD` reduction (Track 26E / v3.7):
+        // Eliminates exponential splits when non-unary `Repeat(P, c)` meets shifted `Cat` trees (`FC{r}_4step`).
+        if a.leaf_bit == 6 {
+            let (ba_r, _) = a.repeat_parts();
+            let pa = &ba_r.length;
+            let (c0, in_a) = ov_lo.div_rem(pa);
+            if in_a.add_ref(&ov_len) <= *pa {
+                let ok =
+                    self.verify_overlap(ba_r, b, off.sub_len(&pa.mul_u64(c0.as_u64())), budget)?;
+                if ok {
+                    self.record_transport_verified(cache_key, a.uid, b.uid, &off, la, lb);
+                }
+                return Some(ok);
+            }
+            if ov_len <= *pa {
+                // `in_a + ov_len > pa && ov_len <= pa` implies `b_start == 0` and `b_end == lb == ov_len`:
+                // Split `b` cleanly across two adjacent copies of `P` using ONLY `in_a = off % pa`!
+                let off1 = BitOff::from_len(in_a);
+                let ok1 = self.verify_overlap(ba_r, b, off1.clone(), budget)?;
+                let ok = if ok1 {
+                    self.verify_overlap(ba_r, b, off1.sub_len(pa), budget)?
+                } else {
+                    false
+                };
+                if ok {
+                    self.record_transport_verified(cache_key, a.uid, b.uid, &off, la, lb);
+                }
+                return Some(ok);
+            }
+            if !c0.is_zero() && b_end == *lb {
+                // `ov_lo >= pa` (`b_start == 0`) and `a` covers all of `b`: canonicalize `off -> +in_a`!
+                let ok = self.verify_overlap(a, b, BitOff::from_len(in_a), budget)?;
+                if ok {
+                    self.record_transport_verified(cache_key, a.uid, b.uid, &off, la, lb);
+                }
+                return Some(ok);
+            }
+        }
+        if b.leaf_bit == 6 {
+            let (bb_r, _) = b.repeat_parts();
+            let pb = &bb_r.length;
+            let (c0, in_b) = b_start.div_rem(pb);
+            if in_b.add_ref(&ov_len) <= *pb {
+                let ok =
+                    self.verify_overlap(a, bb_r, off.add_len(&pb.mul_u64(c0.as_u64())), budget)?;
+                if ok {
+                    self.record_transport_verified(cache_key, a.uid, b.uid, &off, la, lb);
+                }
+                return Some(ok);
+            }
+            if ov_len <= *pb {
+                // `in_b + ov_len > pb && ov_len <= pb` implies `ov_lo == 0` and `ov_hi == la == ov_len`:
+                // Split `a` cleanly across two adjacent copies of `P` using ONLY `-in_b = (-off) % pb`!
+                let off1 = BitOff::from_diff(&ov_lo, &in_b);
+                let ok1 = self.verify_overlap(a, bb_r, off1.clone(), budget)?;
+                let ok = if ok1 {
+                    self.verify_overlap(a, bb_r, off1.add_len(pb), budget)?
+                } else {
+                    false
+                };
+                if ok {
+                    self.record_transport_verified(cache_key, a.uid, b.uid, &off, la, lb);
+                }
+                return Some(ok);
+            }
+            if !c0.is_zero() && ov_hi == *la {
+                // `b_start >= pb` (`ov_lo == 0`) and `b` covers all of `a`: canonicalize `off -> -in_b`!
+                let ok = self.verify_overlap(a, b, BitOff::from_neg_len(in_b), budget)?;
                 if ok {
                     self.record_transport_verified(cache_key, a.uid, b.uid, &off, la, lb);
                 }

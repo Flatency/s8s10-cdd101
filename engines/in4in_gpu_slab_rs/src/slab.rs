@@ -1,0 +1,846 @@
+//! S8S-Style Lock-Free CTL-IO & IO-Ring Subsystems (`slab.rs`) for `IN4IN-HW` (`in4in_gpu_slab_rs`).
+//!
+//! 100% Safe (`#![forbid(unsafe_code)]`), ZERO `Mutex`, ZERO `RwLock`, ZERO `Condvar`,
+//! ZERO `HashMap`, ZERO `Arc` per node, ZERO heap allocation after slab initialization!
+//!
+//! Components:
+//! - `IOMsg` (`#[repr(C)]`, 32B POD): explicit S8S-IO request/ack packets (`IO_PAIR` / `IO_BETA`).
+//! - `FlatRingBuf`: lock-free Vyukov bounded MPMC ring buffer of `IOMsg`.
+//! - `CtlMemoTable`: lock-free open-addressed CAS interning table (`Vec<AtomicU64>`).
+//! - `CtlTransTable`: lock-free seqlock-verified flat Transport cache (up to 768-bit offsets, keyed by monotonic UIDs).
+//! - `CtlDropCache`: lock-free seqlock-verified flat deque drop-refill cache (keyed by monotonic UIDs).
+//! - `FlatEraRing`: fixed-capacity preallocated flat `u64` ring buffer for iterative `CTL_ERA`.
+
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+use crate::bigint::{mix64, FlatOff};
+
+pub const IO_OP_EMPTY: u32 = 0;
+pub const IO_OP_PAIR_REQ: u32 = 1;
+pub const IO_OP_BETA_REQ: u32 = 2;
+pub const IO_OP_ACK_TRUE: u32 = 3;
+pub const IO_OP_ACK_FALSE: u32 = 4;
+pub const IO_OP_SHUTDOWN: u32 = 5;
+
+/// Explicit S8S-IO request/ack message packet (`#[repr(C)]`, EXACTLY 32 bytes = 8 x u32 POD).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct IOMsg {
+    pub op_flags: u32,
+    pub wait_slot: u32,
+    pub arg0_rope: u32,
+    pub arg1_rope: u32,
+    pub epoch_seq: u32,
+    pub src_lane: u32,
+    pub aux0: u32,
+    pub aux1: u32,
+}
+
+impl IOMsg {
+    #[inline(always)]
+    pub const fn pair_req(wait_slot: u32, p_ja: u32, p_b: u32, epoch_seq: u32, lane: u32) -> Self {
+        Self {
+            op_flags: IO_OP_PAIR_REQ,
+            wait_slot,
+            arg0_rope: p_ja,
+            arg1_rope: p_b,
+            epoch_seq,
+            src_lane: lane,
+            aux0: 0,
+            aux1: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn beta_req(wait_slot: u32, w_ab: u32, epoch_seq: u32, lane: u32) -> Self {
+        Self {
+            op_flags: IO_OP_BETA_REQ,
+            wait_slot,
+            arg0_rope: w_ab,
+            arg1_rope: 0,
+            epoch_seq,
+            src_lane: lane,
+            aux0: 0,
+            aux1: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn ack(wait_slot: u32, ans: bool, epoch_seq: u32, worker_id: u32) -> Self {
+        Self {
+            op_flags: if ans { IO_OP_ACK_TRUE } else { IO_OP_ACK_FALSE },
+            wait_slot,
+            arg0_rope: 0,
+            arg1_rope: 0,
+            epoch_seq,
+            src_lane: worker_id,
+            aux0: 0,
+            aux1: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn shutdown() -> Self {
+        Self {
+            op_flags: IO_OP_SHUTDOWN,
+            wait_slot: 0,
+            arg0_rope: 0,
+            arg1_rope: 0,
+            epoch_seq: 0,
+            src_lane: 0,
+            aux0: 0,
+            aux1: 0,
+        }
+    }
+}
+
+// =============================================================================
+// Lock-Free Bounded MPMC Ring Buffer (`FlatRingBuf`, Vyukov Algorithm)
+// =============================================================================
+
+struct RingCell {
+    seq: AtomicU64,
+    w: [AtomicU32; 8],
+}
+
+/// Lock-free bounded MPMC ring buffer of 32-byte `IOMsg` packets (ZERO Mutex, ZERO Condvar, ZERO heap growth).
+pub struct FlatRingBuf {
+    cells: Vec<RingCell>,
+    mask: u64,
+    enqueue_pos: AtomicU64,
+    dequeue_pos: AtomicU64,
+}
+
+impl FlatRingBuf {
+    pub fn new(capacity_pow2: usize) -> Self {
+        let cap = capacity_pow2.max(64).next_power_of_two();
+        let mut cells = Vec::with_capacity(cap);
+        for i in 0..cap {
+            cells.push(RingCell {
+                seq: AtomicU64::new(i as u64),
+                w: [
+                    AtomicU32::new(0),
+                    AtomicU32::new(0),
+                    AtomicU32::new(0),
+                    AtomicU32::new(0),
+                    AtomicU32::new(0),
+                    AtomicU32::new(0),
+                    AtomicU32::new(0),
+                    AtomicU32::new(0),
+                ],
+            });
+        }
+        Self {
+            cells,
+            mask: (cap as u64) - 1,
+            enqueue_pos: AtomicU64::new(0),
+            dequeue_pos: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.cells.capacity()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.enqueue_pos.load(Ordering::Acquire) == self.dequeue_pos.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn try_push(&self, msg: IOMsg) -> bool {
+        let mut pos = self.enqueue_pos.load(Ordering::Relaxed);
+        loop {
+            let cell = &self.cells[(pos & self.mask) as usize];
+            let seq = cell.seq.load(Ordering::Acquire);
+            let dif = (seq as i64).wrapping_sub(pos as i64);
+            if dif == 0 {
+                match self.enqueue_pos.compare_exchange_weak(
+                    pos,
+                    pos.wrapping_add(1),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        cell.w[0].store(msg.op_flags, Ordering::Relaxed);
+                        cell.w[1].store(msg.wait_slot, Ordering::Relaxed);
+                        cell.w[2].store(msg.arg0_rope, Ordering::Relaxed);
+                        cell.w[3].store(msg.arg1_rope, Ordering::Relaxed);
+                        cell.w[4].store(msg.epoch_seq, Ordering::Relaxed);
+                        cell.w[5].store(msg.src_lane, Ordering::Relaxed);
+                        cell.w[6].store(msg.aux0, Ordering::Relaxed);
+                        cell.w[7].store(msg.aux1, Ordering::Relaxed);
+                        cell.seq.store(pos.wrapping_add(1), Ordering::Release);
+                        return true;
+                    }
+                    Err(p) => pos = p,
+                }
+            } else if dif < 0 {
+                return false;
+            } else {
+                pos = self.enqueue_pos.load(Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn try_pop(&self) -> Option<IOMsg> {
+        let mut pos = self.dequeue_pos.load(Ordering::Relaxed);
+        loop {
+            let cell = &self.cells[(pos & self.mask) as usize];
+            let seq = cell.seq.load(Ordering::Acquire);
+            let dif = (seq as i64).wrapping_sub(pos.wrapping_add(1) as i64);
+            if dif == 0 {
+                match self.dequeue_pos.compare_exchange_weak(
+                    pos,
+                    pos.wrapping_add(1),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        let msg = IOMsg {
+                            op_flags: cell.w[0].load(Ordering::Relaxed),
+                            wait_slot: cell.w[1].load(Ordering::Relaxed),
+                            arg0_rope: cell.w[2].load(Ordering::Relaxed),
+                            arg1_rope: cell.w[3].load(Ordering::Relaxed),
+                            epoch_seq: cell.w[4].load(Ordering::Relaxed),
+                            src_lane: cell.w[5].load(Ordering::Relaxed),
+                            aux0: cell.w[6].load(Ordering::Relaxed),
+                            aux1: cell.w[7].load(Ordering::Relaxed),
+                        };
+                        cell.seq
+                            .store(pos.wrapping_add(self.mask + 1), Ordering::Release);
+                        return Some(msg);
+                    }
+                    Err(p) => pos = p,
+                }
+            } else if dif < 0 {
+                return None;
+            } else {
+                pos = self.dequeue_pos.load(Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+// =============================================================================
+// `CTL_MEMO`: Lock-Free Open-Addressed CAS Interning Table (GPU-Compatible!)
+// =============================================================================
+
+const MEMO_EMPTY: u64 = 0;
+const MEMO_TOMB: u64 = 1;
+const MEMO_MAX_PROBE: usize = 64;
+pub const MEMO_UNINTERNED: u32 = u32::MAX;
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum MemoProbeMatch {
+    /// Slot is live, retained (+1 RC), and matches key!
+    Hit(u32),
+    /// Slot is dead (`rc == 0`), bucket can be reclaimed.
+    Dead,
+    /// Slot is live (or recycled to another key) and does NOT match key.
+    Mismatch,
+}
+
+/// Lock-free power-of-two open-addressed CAS interning table (`Vec<AtomicU64>`, ZERO Mutex/HashMap).
+pub struct CtlMemoTable {
+    buckets: Vec<AtomicU64>,
+    mask: usize,
+}
+
+impl CtlMemoTable {
+    pub fn new(capacity_pow2: usize) -> Self {
+        let cap = capacity_pow2.max(256).next_power_of_two();
+        let mut buckets = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            buckets.push(AtomicU64::new(MEMO_EMPTY));
+        }
+        Self {
+            buckets,
+            mask: cap - 1,
+        }
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.buckets.capacity()
+    }
+
+    #[inline(always)]
+    fn pack_entry(hash: u64, slot_idx: u32) -> u64 {
+        let fp = ((hash >> 32) as u32) | 2;
+        ((fp as u64) << 32) | (slot_idx as u64)
+    }
+
+    #[inline(always)]
+    fn entry_fp(hash: u64) -> u32 {
+        ((hash >> 32) as u32) | 2
+    }
+
+    /// Lock-free lookup: returns `Some(retained_slot_idx)` if found.
+    #[inline]
+    pub fn lookup<F>(&self, hash: u64, mut check_slot: F) -> Option<u32>
+    where
+        F: FnMut(u32) -> MemoProbeMatch,
+    {
+        let start = (hash as usize) & self.mask;
+        let fp = Self::entry_fp(hash);
+        for step in 0..MEMO_MAX_PROBE {
+            let bidx = (start + step) & self.mask;
+            let raw = self.buckets[bidx].load(Ordering::Acquire);
+            if raw == MEMO_EMPTY {
+                return None;
+            }
+            if raw == MEMO_TOMB {
+                continue;
+            }
+            let rfp = (raw >> 32) as u32;
+            if rfp != fp {
+                continue;
+            }
+            let sidx = raw as u32;
+            match check_slot(sidx) {
+                MemoProbeMatch::Hit(hit) => return Some(hit),
+                MemoProbeMatch::Dead => {
+                    let _ = self.buckets[bidx].compare_exchange(
+                        raw,
+                        MEMO_TOMB,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    );
+                }
+                MemoProbeMatch::Mismatch => {}
+            }
+        }
+        None
+    }
+
+    /// Lock-free CAS insert of freshly initialized `new_slot_idx` (`rc == 1`).
+    /// Returns `Ok(bucket_idx)` if inserted (or `Ok(MEMO_UNINTERNED)` if probe window saturated),
+    /// or `Err(existing_retained_idx)` if another thread concurrently interned an identical key.
+    pub fn insert_or_get<F>(&self, hash: u64, new_slot_idx: u32, mut check_slot: F) -> Result<u32, u32>
+    where
+        F: FnMut(u32) -> MemoProbeMatch,
+    {
+        let start = (hash as usize) & self.mask;
+        let fp = Self::entry_fp(hash);
+        let packed = Self::pack_entry(hash, new_slot_idx);
+
+        for _retry in 0..4 {
+            let mut first_free: Option<(usize, u64)> = None;
+            for step in 0..MEMO_MAX_PROBE {
+                let bidx = (start + step) & self.mask;
+                let raw = self.buckets[bidx].load(Ordering::Acquire);
+                if raw == MEMO_EMPTY {
+                    let (tidx, old_v) = first_free.unwrap_or((bidx, MEMO_EMPTY));
+                    match self.buckets[tidx].compare_exchange(
+                        old_v,
+                        packed,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return Ok(tidx as u32),
+                        Err(_) => {
+                            first_free = None;
+                            break;
+                        }
+                    }
+                }
+                if raw == MEMO_TOMB {
+                    if first_free.is_none() {
+                        first_free = Some((bidx, MEMO_TOMB));
+                    }
+                    continue;
+                }
+                let rfp = (raw >> 32) as u32;
+                let sidx = raw as u32;
+                if rfp == fp {
+                    match check_slot(sidx) {
+                        MemoProbeMatch::Hit(winner) => return Err(winner),
+                        MemoProbeMatch::Dead => {
+                            if self.buckets[bidx]
+                                .compare_exchange(raw, MEMO_TOMB, Ordering::Relaxed, Ordering::Relaxed)
+                                .is_ok()
+                                && first_free.is_none()
+                            {
+                                first_free = Some((bidx, MEMO_TOMB));
+                            }
+                        }
+                        MemoProbeMatch::Mismatch => {}
+                    }
+                }
+            }
+            if let Some((tidx, old_v)) = first_free {
+                if self.buckets[tidx]
+                    .compare_exchange(old_v, packed, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return Ok(tidx as u32);
+                }
+            } else {
+                // Probe window full: still 100% sound to run un-interned!
+                return Ok(MEMO_UNINTERNED);
+            }
+        }
+        Ok(MEMO_UNINTERNED)
+    }
+
+    /// Clear bucket on slot death (`CTL_ERA`) in O(1) via lock-free CAS.
+    #[inline]
+    pub fn clear_bucket(&self, bucket_idx: u32, hash: u64, slot_idx: u32) {
+        if bucket_idx == MEMO_UNINTERNED {
+            return;
+        }
+        let bidx = bucket_idx as usize;
+        if bidx < self.buckets.len() {
+            let expected = Self::pack_entry(hash, slot_idx);
+            let _ = self.buckets[bidx].compare_exchange(
+                expected,
+                MEMO_TOMB,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    pub fn live_entries_hint(&self) -> usize {
+        let mut c = 0;
+        for b in &self.buckets {
+            let v = b.load(Ordering::Relaxed);
+            if v != MEMO_EMPTY && v != MEMO_TOMB {
+                c += 1;
+            }
+        }
+        c
+    }
+}
+
+// =============================================================================
+// `CTL_TRANS`: Lock-Free Flat Seqlock-Verified Transport Cache (up to 768b off!)
+// =============================================================================
+
+const TRANS_MAX_LIMBS: usize = 12;
+
+struct TransSlot {
+    seq: AtomicU32,
+    meta: AtomicU32, // bit 31 = neg, low 8b = len (0..=12)
+    ua_uid: AtomicU64,
+    ub_uid: AtomicU64,
+    limbs: [AtomicU64; TRANS_MAX_LIMBS],
+}
+
+impl TransSlot {
+    fn new_empty() -> Self {
+        Self {
+            seq: AtomicU32::new(0),
+            meta: AtomicU32::new(0),
+            ua_uid: AtomicU64::new(0),
+            ub_uid: AtomicU64::new(0),
+            limbs: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+        }
+    }
+}
+
+/// Lock-free flat 2-way associative seqlock-verified Transport cache (ZERO RwLock, ZERO HashMap, ZERO RC cycles).
+pub struct CtlTransTable {
+    slots: Vec<TransSlot>,
+    mask: usize,
+}
+
+impl CtlTransTable {
+    pub fn new(capacity_pow2: usize) -> Self {
+        let cap = capacity_pow2.max(256).next_power_of_two();
+        let mut slots = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            slots.push(TransSlot::new_empty());
+        }
+        Self {
+            slots,
+            mask: cap - 1,
+        }
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.slots.capacity()
+    }
+
+    #[inline]
+    pub fn canonical_key(ua: u64, ub: u64, off: &FlatOff) -> (u64, u64, FlatOff) {
+        if ua < ub {
+            (ua, ub, *off)
+        } else if ua > ub {
+            (ub, ua, off.negate())
+        } else {
+            (ua, ub, if off.is_neg() { off.negate() } else { *off })
+        }
+    }
+
+    #[inline]
+    fn key_hash(&self, ua: u64, ub: u64, off: &FlatOff) -> usize {
+        let h = mix64(ua.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ ub ^ off.hash64());
+        (h as usize) & self.mask
+    }
+
+    #[inline]
+    pub fn contains(&self, ua: u64, ub: u64, off: &FlatOff) -> bool {
+        if (off.mag.len as usize) > TRANS_MAX_LIMBS {
+            return false;
+        }
+        let base = self.key_hash(ua, ub, off);
+        let want_meta = (u32::from(off.neg) << 31) | (off.mag.len as u32);
+        for way in 0..2 {
+            let s = &self.slots[(base + way) & self.mask];
+            let s1 = s.seq.load(Ordering::Acquire);
+            if s1 == 0 || (s1 & 1) != 0 {
+                continue;
+            }
+            let sua = s.ua_uid.load(Ordering::Relaxed);
+            let sub = s.ub_uid.load(Ordering::Relaxed);
+            let smeta = s.meta.load(Ordering::Relaxed);
+            if sua != ua || sub != ub || smeta != want_meta {
+                continue;
+            }
+            let n = off.mag.len as usize;
+            let mut eq = true;
+            for i in 0..n {
+                if s.limbs[i].load(Ordering::Relaxed) != off.mag.limbs[i] {
+                    eq = false;
+                    break;
+                }
+            }
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = s.seq.load(Ordering::Acquire);
+            if eq && s1 == s2 {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    pub fn insert(&self, ua: u64, ub: u64, off: &FlatOff) {
+        if (off.mag.len as usize) > TRANS_MAX_LIMBS {
+            return;
+        }
+        let base = self.key_hash(ua, ub, off);
+        let want_meta = (u32::from(off.neg) << 31) | (off.mag.len as u32);
+        // Pick empty way if available, else way = (ua ^ ub) & 1
+        let s0 = &self.slots[base];
+        let way = if s0.seq.load(Ordering::Relaxed) == 0 {
+            0
+        } else {
+            let s1 = &self.slots[(base + 1) & self.mask];
+            if s1.seq.load(Ordering::Relaxed) == 0 {
+                1
+            } else {
+                ((ua ^ ub) as usize) & 1
+            }
+        };
+        let slot = &self.slots[(base + way) & self.mask];
+        let s = slot.seq.load(Ordering::Relaxed);
+        if (s & 1) != 0 {
+            return;
+        }
+        if slot
+            .seq
+            .compare_exchange(s, s.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        slot.ua_uid.store(ua, Ordering::Relaxed);
+        slot.ub_uid.store(ub, Ordering::Relaxed);
+        slot.meta.store(want_meta, Ordering::Relaxed);
+        let n = off.mag.len as usize;
+        for i in 0..n {
+            slot.limbs[i].store(off.mag.limbs[i], Ordering::Relaxed);
+        }
+        slot.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    pub fn clear(&self) {
+        for s in &self.slots {
+            s.seq.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+// =============================================================================
+// `CTL_DROP`: Lock-Free Flat Seqlock-Verified Drop-Refill Cache (Monotonic UID!)
+// =============================================================================
+
+struct DropSlot {
+    seq: AtomicU32,
+    k: AtomicU32,
+    dst_idx: AtomicU32,
+    src_uid: AtomicU64,
+    dst_uid: AtomicU64,
+}
+
+impl DropSlot {
+    fn new_empty() -> Self {
+        Self {
+            seq: AtomicU32::new(0),
+            k: AtomicU32::new(0),
+            dst_idx: AtomicU32::new(0),
+            src_uid: AtomicU64::new(0),
+            dst_uid: AtomicU64::new(0),
+        }
+    }
+}
+
+pub struct CtlDropCache {
+    slots: Vec<DropSlot>,
+    mask: usize,
+}
+
+impl CtlDropCache {
+    pub fn new(capacity_pow2: usize) -> Self {
+        let cap = capacity_pow2.max(256).next_power_of_two();
+        let mut slots = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            slots.push(DropSlot::new_empty());
+        }
+        Self {
+            slots,
+            mask: cap - 1,
+        }
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.slots.capacity()
+    }
+
+    #[inline]
+    fn idx(src_uid: u64, k: u8) -> usize {
+        mix64(src_uid ^ ((k as u64) << 56)) as usize
+    }
+
+    #[inline]
+    pub fn get(&self, src_uid: u64, k: u8) -> Option<(u32, u64)> {
+        let slot = &self.slots[Self::idx(src_uid, k) & self.mask];
+        let s1 = slot.seq.load(Ordering::Acquire);
+        if s1 == 0 || (s1 & 1) != 0 {
+            return None;
+        }
+        let su = slot.src_uid.load(Ordering::Relaxed);
+        let sk = slot.k.load(Ordering::Relaxed);
+        let didx = slot.dst_idx.load(Ordering::Relaxed);
+        let du = slot.dst_uid.load(Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Acquire);
+        let s2 = slot.seq.load(Ordering::Acquire);
+        if s1 == s2 && su == src_uid && sk == (k as u32) && didx != 0 {
+            Some((didx, du))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn insert(&self, src_uid: u64, k: u8, dst_idx: u32, dst_uid: u64) {
+        let slot = &self.slots[Self::idx(src_uid, k) & self.mask];
+        let s = slot.seq.load(Ordering::Relaxed);
+        if (s & 1) != 0 {
+            return;
+        }
+        if slot
+            .seq
+            .compare_exchange(s, s.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        slot.src_uid.store(src_uid, Ordering::Relaxed);
+        slot.k.store(k as u32, Ordering::Relaxed);
+        slot.dst_idx.store(dst_idx, Ordering::Relaxed);
+        slot.dst_uid.store(dst_uid, Ordering::Relaxed);
+        slot.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    pub fn clear(&self) {
+        for s in &self.slots {
+            s.seq.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+// =============================================================================
+// `FlatEraRing`: Fixed-Capacity Preallocated Ring Buffer for Iterative `CTL_ERA`
+// =============================================================================
+
+pub const ERA_TAG_ROPE: u64 = 1;
+pub const ERA_TAG_BIT: u64 = 2;
+
+/// Fixed-capacity flat `u64` ring buffer for iterative `CTL_ERA` reclamation (ZERO heap growth!).
+pub struct FlatEraRing {
+    buf: Vec<u64>,
+    mask: usize,
+    head: usize,
+    tail: usize,
+}
+
+impl FlatEraRing {
+    pub fn new(capacity_pow2: usize) -> Self {
+        let cap = capacity_pow2.max(1024).next_power_of_two();
+        Self {
+            buf: vec![0u64; cap],
+            mask: cap - 1,
+            head: 0,
+            tail: 0,
+        }
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.tail.wrapping_sub(self.head)
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.head == self.tail
+    }
+
+    #[inline(always)]
+    pub fn push_rope(&mut self, idx: u32) {
+        if idx >= 3 {
+            // 0 = Id, 1 = X0_CONST, 2 = DEL0_FWD_CONST (immortal constants, zero RC!)
+            self.push_raw((ERA_TAG_ROPE << 32) | (idx as u64));
+        }
+    }
+
+    #[inline(always)]
+    pub fn push_bit(&mut self, idx: u32) {
+        if idx >= 3 {
+            // 0 = Empty, 1 = Zero, 2 = One (immortal constants, zero RC!)
+            self.push_raw((ERA_TAG_BIT << 32) | (idx as u64));
+        }
+    }
+
+    #[inline(always)]
+    fn push_raw(&mut self, item: u64) {
+        let len = self.len();
+        assert!(
+            len <= self.mask,
+            "FlatEraRing capacity exhausted (cap={})",
+            self.buf.len()
+        );
+        self.buf[self.tail & self.mask] = item;
+        self.tail = self.tail.wrapping_add(1);
+    }
+
+    #[inline(always)]
+    pub fn pop(&mut self) -> Option<(u64, u32)> {
+        if self.head == self.tail {
+            return None;
+        }
+        let item = self.buf[self.head & self.mask];
+        self.head = self.head.wrapping_add(1);
+        Some((item >> 32, item as u32))
+    }
+}
+
+// =============================================================================
+// Slab Configuration & Zero-Heap-Growth Audit Snapshot
+// =============================================================================
+
+#[derive(Copy, Clone, Debug)]
+pub struct SlabConfig {
+    pub l0_cap: usize,
+    pub l0_bk_cap: usize,
+    pub rope_cap: usize,
+    pub bit_cap: usize,
+    pub big_limb_cap: usize,
+    pub base_pt_cap: usize,
+    pub zentry_cap: usize,
+    pub rope_memo_cap: usize,
+    pub bit_memo_cap: usize,
+    pub trans_cap: usize,
+    pub drop_cache_cap: usize,
+    pub io_ring_cap: usize,
+    pub era_ring_cap: usize,
+    pub active_ring_cap: usize,
+}
+
+impl Default for SlabConfig {
+    fn default() -> Self {
+        Self {
+            l0_cap: 1 << 17,         // 131,072 L0 slots (4 MB)
+            l0_bk_cap: 1 << 16,      // 65,536 L0 BK side slots (2 MB)
+            rope_cap: 1 << 17,       // 131,072 L1 rope slots (8 MB)
+            bit_cap: 1 << 17,        // 131,072 L1 bit slots (8 MB hot + 8 MB aux)
+            big_limb_cap: 1 << 15,   // 32,768 BigLimb slots (2 MB)
+            base_pt_cap: 1 << 16,    // 65,536 BasePt slots (0.5 MB)
+            zentry_cap: 1 << 18,     // 262,144 ZEntry slots (8 MB)
+            rope_memo_cap: 1 << 18,  // 262,144 CAS buckets (2 MB)
+            bit_memo_cap: 1 << 18,   // 262,144 CAS buckets (2 MB)
+            trans_cap: 1 << 15,      // 32,768 Transport cache slots (~3.5 MB)
+            drop_cache_cap: 1 << 14, // 16,384 Drop cache slots (0.5 MB)
+            io_ring_cap: 1 << 14,    // 16,384 IOMsg slots per ring (0.5 MB)
+            era_ring_cap: 1 << 17,   // 131,072 ERA ring slots (1 MB)
+            active_ring_cap: 1 << 17,// 131,072 Active L0 pairs (1 MB)
+        }
+    }
+}
+
+impl SlabConfig {
+    /// Compact preset for small suites (`tests_eal` 532 cases) — fast zero-overhead init!
+    pub fn compact() -> Self {
+        Self {
+            l0_cap: 1 << 14,
+            l0_bk_cap: 1 << 13,
+            rope_cap: 1 << 14,
+            bit_cap: 1 << 14,
+            big_limb_cap: 1 << 11,
+            base_pt_cap: 1 << 13,
+            zentry_cap: 1 << 14,
+            rope_memo_cap: 1 << 15,
+            bit_memo_cap: 1 << 15,
+            trans_cap: 1 << 12,
+            drop_cache_cap: 1 << 11,
+            io_ring_cap: 1 << 12,
+            era_ring_cap: 1 << 15,
+            active_ring_cap: 1 << 14,
+        }
+    }
+
+    /// Large preset for torture benchmarks (`SqAltF0F1(5)`, `Comm4_Sq(3)`, `DeadFan(64)`).
+    pub fn large() -> Self {
+        Self {
+            l0_cap: 1 << 19,
+            l0_bk_cap: 1 << 18,
+            rope_cap: 1 << 20,
+            bit_cap: 1 << 20,
+            big_limb_cap: 1 << 17,
+            base_pt_cap: 1 << 19,
+            zentry_cap: 1 << 21,
+            rope_memo_cap: 1 << 21,
+            bit_memo_cap: 1 << 21,
+            trans_cap: 1 << 17,
+            drop_cache_cap: 1 << 16,
+            io_ring_cap: 1 << 16,
+            era_ring_cap: 1 << 19,
+            active_ring_cap: 1 << 19,
+        }
+    }
+}

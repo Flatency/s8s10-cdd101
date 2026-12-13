@@ -197,6 +197,202 @@ impl TermArena {
         }
         true
     }
+
+    /// Strictly O(N) iterative DAG-safe post-order prepass computing which `TermId`s are
+    /// statically closed `Lam` subterms (and additionally β-normal-form when `nf_only == true`).
+    pub fn compute_boxable_lams(&self, root: TermId, nf_only: bool) -> Vec<u8> {
+        let n = self.nodes.len();
+        let mut req: Vec<i32> = vec![i32::MIN; n];
+        let mut nf_ok: Vec<u8> = vec![0; n];
+        let mut boxable: Vec<u8> = vec![0; n];
+        let mut stack: Vec<(TermId, bool)> = Vec::with_capacity(64);
+        stack.push((root, false));
+
+        while let Some((tid, vis)) = stack.pop() {
+            let idx = tid.0 as usize;
+            if req[idx] != i32::MIN {
+                continue;
+            }
+            if !vis {
+                stack.push((tid, true));
+                match self.get(tid) {
+                    TermNode::Var(_) => {}
+                    TermNode::Lam(b) => {
+                        if req[b.0 as usize] == i32::MIN {
+                            stack.push((b, false));
+                        }
+                    }
+                    TermNode::App(f, a) => {
+                        if req[a.0 as usize] == i32::MIN {
+                            stack.push((a, false));
+                        }
+                        if req[f.0 as usize] == i32::MIN {
+                            stack.push((f, false));
+                        }
+                    }
+                }
+            } else {
+                match self.get(tid) {
+                    TermNode::Var(v) => {
+                        req[idx] = v as i32;
+                        nf_ok[idx] = 1;
+                    }
+                    TermNode::Lam(b) => {
+                        let r = req[b.0 as usize];
+                        let nr = if r >= 0 { r - 1 } else { -1 };
+                        let is_nf = nf_ok[b.0 as usize];
+                        req[idx] = nr;
+                        nf_ok[idx] = is_nf;
+                        if nr < 0 && (!nf_only || is_nf != 0) {
+                            boxable[idx] = 1;
+                        }
+                    }
+                    TermNode::App(f, a) => {
+                        let rf = req[f.0 as usize];
+                        let ra = req[a.0 as usize];
+                        req[idx] = rf.max(ra);
+                        let fn_is_lam = matches!(self.get(f), TermNode::Lam(_));
+                        nf_ok[idx] = u8::from(
+                            !fn_is_lam && nf_ok[f.0 as usize] != 0 && nf_ok[a.0 as usize] != 0,
+                        );
+                    }
+                }
+            }
+        }
+        boxable
+    }
+
+    fn contains_bound_var(&self, root: TermId, target_depth: u32) -> bool {
+        let mut stack = vec![(root, target_depth)];
+        while let Some((id, d)) = stack.pop() {
+            match self.get(id) {
+                TermNode::Var(v) => {
+                    if v == d {
+                        return true;
+                    }
+                }
+                TermNode::Lam(b) => stack.push((b, d + 1)),
+                TermNode::App(f, a) => {
+                    stack.push((a, d));
+                    stack.push((f, d));
+                }
+            }
+        }
+        false
+    }
+
+    fn drop_binder(&mut self, root: TermId, target_depth: u32) -> TermId {
+        enum Frame {
+            Enter(TermId, u32),
+            BuildLam,
+            BuildApp,
+        }
+        let mut stack = vec![Frame::Enter(root, target_depth)];
+        let mut results: Vec<TermId> = Vec::new();
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter(id, d) => match self.get(id) {
+                    TermNode::Var(v) => {
+                        let nv = if v > d { v - 1 } else { v };
+                        results.push(self.var(nv));
+                    }
+                    TermNode::Lam(b) => {
+                        stack.push(Frame::BuildLam);
+                        stack.push(Frame::Enter(b, d + 1));
+                    }
+                    TermNode::App(f, a) => {
+                        stack.push(Frame::BuildApp);
+                        stack.push(Frame::Enter(a, d));
+                        stack.push(Frame::Enter(f, d));
+                    }
+                },
+                Frame::BuildLam => {
+                    let b = results.pop().unwrap();
+                    results.push(self.lam(b));
+                }
+                Frame::BuildApp => {
+                    let a = results.pop().unwrap();
+                    let f = results.pop().unwrap();
+                    results.push(self.app(f, a));
+                }
+            }
+        }
+        results.pop().unwrap()
+    }
+
+    pub fn eta_normal_form(&mut self, root: TermId) -> TermId {
+        enum Frame {
+            Enter(TermId),
+            BuildLam,
+            BuildApp,
+        }
+        let mut stack = vec![Frame::Enter(root)];
+        let mut results: Vec<TermId> = Vec::new();
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter(id) => match self.get(id) {
+                    TermNode::Var(v) => results.push(self.var(v)),
+                    TermNode::Lam(b) => {
+                        stack.push(Frame::BuildLam);
+                        stack.push(Frame::Enter(b));
+                    }
+                    TermNode::App(f, a) => {
+                        stack.push(Frame::BuildApp);
+                        stack.push(Frame::Enter(a));
+                        stack.push(Frame::Enter(f));
+                    }
+                },
+                Frame::BuildLam => {
+                    let body = results.pop().unwrap();
+                    if let TermNode::App(func, arg) = self.get(body) {
+                        if let TermNode::Var(0) = self.get(arg) {
+                            if !self.contains_bound_var(func, 0) {
+                                let dropped = self.drop_binder(func, 0);
+                                results.push(dropped);
+                                continue;
+                            }
+                        }
+                    }
+                    results.push(self.lam(body));
+                }
+                Frame::BuildApp => {
+                    let a = results.pop().unwrap();
+                    let f = results.pop().unwrap();
+                    results.push(self.app(f, a));
+                }
+            }
+        }
+        results.pop().unwrap()
+    }
+
+    pub fn eta_eq_blc(a: &str, b: &str) -> Result<bool, String> {
+        let (mut a1, r1) = Self::parse_blc(a)?;
+        let (mut a2, r2) = Self::parse_blc(b)?;
+        let e1 = a1.eta_normal_form(r1);
+        let e2 = a2.eta_normal_form(r2);
+        Ok(Self::alpha_eq(&a1, e1, &a2, e2))
+    }
+}
+
+pub fn towerify_blc(source: &str, uni: &str, height: usize) -> String {
+    const CHURCH_TRUE: &str = "0000110";
+    const CHURCH_FALSE: &str = "000010";
+    const LIST_NIL: &str = "000010";
+    const CONS_PREFIX: &str = "00010110";
+
+    let mut current = source.to_string();
+    for _ in 0..height {
+        let mut next = String::with_capacity(2 + uni.len() + (current.len() + 2) * 16 + 8);
+        next.push_str("01");
+        next.push_str(uni);
+        for &b in b"00".iter().chain(current.as_bytes().iter()) {
+            next.push_str(CONS_PREFIX);
+            next.push_str(if b == b'0' { CHURCH_TRUE } else { CHURCH_FALSE });
+        }
+        next.push_str(LIST_NIL);
+        current = next;
+    }
+    current
 }
 
 #[derive(Clone, Debug)]

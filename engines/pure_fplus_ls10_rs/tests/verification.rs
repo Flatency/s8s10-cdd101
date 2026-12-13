@@ -1,22 +1,23 @@
 use std::cmp::Ordering;
 use std::mem::size_of;
 
-use ls10_bk_rs_v36::benchmarks::{
-    make_barrington_4wire_cvp, make_c2_tower, make_comm4_sq, make_dist_k, make_evo_1034,
-    make_evo_cubic_chain, make_lm_b, make_mixed_barr_c2, make_multiquery, make_omega,
-    make_rc2_not_c2g, make_sq_alt_f0f1, make_unsafe_ls_btree_v1, std_env,
+use ls10_bk_rs_v37::benchmarks::{
+    make_barrington_4wire_cvp, make_c2_tower, make_comm4_sq, make_dead_fan, make_dist_k,
+    make_evo_1034, make_evo_cubic_chain, make_fc_4step, make_lm_b, make_mixed_barr_c2,
+    make_multiquery, make_omega, make_rc2_not_c2g, make_sq_alt_f0f1, make_unsafe_ls_btree_v1,
+    std_env,
 };
-use ls10_bk_rs_v36::bits::{
+use ls10_bk_rs_v37::bits::{
     fast_is_prefix, live_bigs_count, live_bits_count, BitLen, BitNode, BitOff, BitSlp, BitView,
     LSDyadicPoint, LocalBitOps, INLINE_MAX_LEN,
 };
-use ls10_bk_rs_v36::layer0::{AccelConfig, Layer0Cell, Placement, PortId, RootDemand, Schedule};
-use ls10_bk_rs_v36::layer1::{reduce_term, EngineConfig, LS10Cell};
-use ls10_bk_rs_v36::rope::{
+use ls10_bk_rs_v37::layer0::{AccelConfig, Layer0Cell, Placement, PortId, RootDemand, Schedule};
+use ls10_bk_rs_v37::layer1::{reduce_term, EngineConfig, LS10Cell};
+use ls10_bk_rs_v37::rope::{
     live_ropes_count, BShiftOp, CacheSlot, CatCache16, CatCache8, InlineBShift, LSRope,
     LSRopeConfig, LSRopeEval, LSSafeRope, LSSafeRopeOps, TarjanMode,
 };
-use ls10_bk_rs_v36::term::{parse_named, TermArena, TermId};
+use ls10_bk_rs_v37::term::{parse_named, TermArena, TermId};
 
 #[test]
 fn test_memory_layouts() {
@@ -2188,6 +2189,154 @@ fn test_v36_iterative_bitnode_drop_depth_5000_no_stack_overflow() {
     };
     assert!(h > 1000, "Expected deep spine height > 1000, got {}", h);
     drop((cur, chunk, b));
+    assert_eq!(live_bits_count(), 0);
+    assert_eq!(live_bigs_count(), 0);
+}
+
+#[test]
+fn test_v37_repmod_fc6_fc10_fc20_and_nested_non_unary_rep_soundness() {
+    // 1. FC6_4step, FC10_4step, FC20_4step (2^80 bits!) must halt fast with trans_fb == 0 and 0 leaks!
+    let cfg = EngineConfig {
+        rope: LSRopeConfig {
+            fast_max_len: 8,
+            cache_k: 8,
+            ..LSRopeConfig::default()
+        },
+        accel: AccelConfig::disabled(),
+        enable_cert_cache: false,
+        closed_lam_opt: true,
+        enable_orig_fast_start: false,
+        enable_orig_bypass: true,
+        enable_safe_eta: false,
+        mirrored_eta: true,
+        schedule: Schedule::Fifo,
+    };
+    for &r in &[6usize, 10usize, 20usize] {
+        let mut a = TermArena::new();
+        let root = make_fc_4step(&mut a, r);
+        let (st, _) = reduce_term(
+            &a,
+            root,
+            Placement::AllApp,
+            RootDemand::Nfrc,
+            cfg.clone(),
+            500_000,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(st.halted, "FC{}_4step did not halt!", r);
+        assert_eq!(st.transport_fallbacks, 0, "FC{}_4step had trans_fb > 0!", r);
+        assert!(
+            st.transport_ops < 200_000,
+            "FC{}_4step exploded transport_ops={} without RepMod!",
+            r,
+            st.transport_ops
+        );
+    }
+
+    // 2. Direct nested non-unary Rep vs shifted Cat tree soundness:
+    //    true periodic overlaps, single-bit flip negative tests across period boundaries,
+    //    AND forged 128-bit KR collisions -> strictly 0 false positives, trans_fb == 0!
+    {
+        let mut b = LocalBitOps::new();
+        // Non-unary 73-bit aperiodic pattern P (prime length 73 > 64)
+        let pat_str = "1011001011101001010110011010010110101100101011100101001101011001011010011";
+        assert_eq!(pat_str.len(), 73);
+        let pat = b.from_str(pat_str);
+        // Inner Rep(P, 1000) and nested outer Rep(Rep(P, 1000) · "11010", 1_000_000)
+        let rep_in = b.mk_repeat(pat.clone(), 1_000);
+        let sep = b.from_str("11010");
+        let outer_unit = b.cat(rep_in.clone(), sep.clone());
+        let nested_rep = b.mk_repeat(outer_unit.clone(), 1_000_000);
+
+        // Positive test: build a shifted Cat tree spanning period boundaries of `nested_rep`!
+        let pre = b.from_str("0010110101"); // 10 bits
+        let shift_k = BitLen::from_u64(73 * 437 + 29); // deep inside outer_unit copy 0, mid-period of P
+        let slice_len = BitLen::from_u64(73 * 5 + 17); // spans 5+ inner periods
+        let mid_slice = {
+            let d = b.drop_bits_exact(&nested_rep, &shift_k);
+            b.take_bits_exact(&d, &slice_len)
+        };
+        let shifted_cat = b.cat(pre.clone(), mid_slice.clone());
+        let target_from_rep = {
+            let d = b.drop_bits_exact(&nested_rep, &shift_k);
+            let t = b.take_bits_exact(&d, &slice_len);
+            b.cat(pre.clone(), t)
+        };
+        assert!(b.eq(&shifted_cat, &target_from_rep));
+
+        // Direct Rep vs shifted Cat overlap via `is_prefix_of`:
+        // Take a multi-period window starting at copy 123_456 + shift_k (testing `c0 > 0` canonicalization!)
+        let big_off = outer_unit.len_exact().mul_u64(123_456).add_ref(&shift_k);
+        let big_win_len = outer_unit.len_exact().mul_u64(2).add_ref(&BitLen::from_u64(137));
+        let shifted_from_big = {
+            let d = b.drop_bits_exact(&nested_rep, &big_off);
+            b.take_bits_exact(&d, &big_win_len)
+        };
+        let rep_tail_from_big = b.drop_bits_exact(&nested_rep, &big_off);
+        assert!(b.is_prefix_of(&shifted_from_big, &rep_tail_from_big));
+
+        // Negative test: single-bit flip at EVERY critical offset (start, across 1st period boundary,
+        // middle of 2nd outer period, last bit) MUST return false!
+        for &flip_pos in &[0u64, 44, 72, 73, 74, 150, 73_004, 73_005, 73_006] {
+            let fp = BitLen::from_u64(flip_pos);
+            let left = b.take_bits_exact(&shifted_from_big, &fp);
+            let orig_bit = b.bit_at_exact(&shifted_from_big, &fp);
+            let flipped_bit = if orig_bit == 0 { BitSlp::ONE } else { BitSlp::ZERO };
+            let right = b.drop_bits_exact(&shifted_from_big, &fp.add_ref(&BitLen::ONE));
+            let c1 = b.cat(left, flipped_bit);
+            let corrupted = b.cat(c1, right);
+            assert!(
+                !b.eq(&corrupted, &shifted_from_big),
+                "Single-bit flip at {} NOT rejected by eq!",
+                flip_pos
+            );
+            assert!(
+                !b.is_prefix_of(&corrupted, &rep_tail_from_big),
+                "Single-bit flip at {} NOT rejected by is_prefix_of!",
+                flip_pos
+            );
+
+            // Adversarial forged 128-bit KR collision on corrupted nested Rep slice -> MUST reject!
+            if let BitView::Node(tn) = shifted_from_big.view() {
+                let (th1, th2) = (tn.h1, tn.h2);
+                let forged = b.forge_hash_collision_clone(&corrupted, th1, th2);
+                assert!(
+                    !b.eq(&forged, &shifted_from_big),
+                    "Forged 128-bit KR collision at flip {} accepted by eq!",
+                    flip_pos
+                );
+                assert!(
+                    !b.is_prefix_of(&forged, &rep_tail_from_big),
+                    "Forged 128-bit KR collision at flip {} accepted by is_prefix_of!",
+                    flip_pos
+                );
+            }
+        }
+
+        // Also test `DeadFan(4)` produces exact NF `λv a. v (λb. a (λc. b c))` (`0000011100001110000111010`)
+        let mut da = TermArena::new();
+        let dr = make_dead_fan(&mut da, 4);
+        let (dst, drb) = reduce_term(
+            &da,
+            dr,
+            Placement::AllApp,
+            RootDemand::Nfrc,
+            cfg.clone(),
+            500_000,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(dst.halted);
+        assert_eq!(dst.transport_fallbacks, 0);
+        let (dra, drr) = drb.unwrap();
+        assert_eq!(dra.to_blc(drr), "0000011100001110000111010");
+
+        assert_eq!(b.transport_fallbacks, 0, "Expected trans_fb == 0 in RepMod tests!");
+    }
+    assert_eq!(live_ropes_count(), 0);
     assert_eq!(live_bits_count(), 0);
     assert_eq!(live_bigs_count(), 0);
 }

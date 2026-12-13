@@ -1,0 +1,12 @@
+[package]
+name = "in4in_gpu_slab_rs"
+version = "0.1.0"
+edition = "2021"
+description = "Candidate 101 (s8s10-cdd101) Track 27H: 100% Safe, Zero-Dependency, Zero-Heap-Per-Node, GPU/ASIC-Friendly Flat-Slab S8S-IO/CTL-IO IN4IN-HW Engine"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

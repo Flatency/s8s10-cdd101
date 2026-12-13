@@ -1,4 +1,4 @@
-//! Canonical torture benchmark term constructors for Candidate 101 (`s8s10-cdd101`).
+//! Canonical torture benchmark term constructors + `DeadFan_k` (Lazy-vs-Eager) for Candidate 101 (`s8s10-cdd101`).
 
 use std::collections::HashMap;
 
@@ -174,4 +174,97 @@ pub fn make_comm4_sq(arena: &mut TermArena, d: usize) -> TermId {
     }
     s = format!("(λh0. {}) F0", s);
     parse_named(arena, &s, &env).unwrap()
+}
+
+/// Closed-λ Dead-Fan Lazy-vs-Eager Benchmark Family (`DeadFan_k`).
+///
+/// Routes an open `L = 2*k`-lambda/app chain through a genuine `PolClass::Mix` wire built by
+/// `SqAltF0F1(2)` (`F0`/`F1` alternating mixed-polarity context, defeating `use_push` AND
+/// `closed_lam_opt` even under `--no-accel` pure optimal sharing!), where every shared step
+/// duplicates the `L`-lambda chain via `(λp. K (p I ... I) (p I ... I))` and immediately
+/// erases the second copy via `K = λx y. x` WITHOUT colliding in `dup >< dup` on the dead chain!
+///
+/// Exact normal form for every `k >= 1`: `λv. v` (BLC `"0010"`).
+///
+/// - Eager monolithic engines (`ls10_bk_rs_v36`, even with `--no-accel`) MUST eagerly evaluate
+///   `eval_pt` (`a3p_evals`) on EVERY `lam >< dupNeg` and `dupPos >< app` crossing along the
+///   `PolClass::Mix` wire (`O(L * polylog(|W|))`).
+/// - Lazy Two-Layer IN4IN (`in4in_fused_rs_v02`) composes symbolic Layer-0 trajectories in `O(1)`
+///   per `dup >< lam/app` with ZERO Layer-1 evaluations on dead fan crossings!
+pub fn make_dead_fan(arena: &mut TermArena, k: usize) -> TermId {
+    let empty = HashMap::new();
+    let chain_len = 2 * k.max(1);
+
+    let mut lam_binders = String::new();
+    let mut app_args = String::new();
+    let mut chain_body_v = String::from("v");
+    let mut chain_body_res = String::from("((λp. K (p");
+    for i in 0..chain_len {
+        lam_binders.push_str(&format!("u{} ", i));
+        app_args.push_str(" I");
+        chain_body_v = format!("(u{} {})", i, chain_body_v);
+    }
+    chain_body_res.push_str(&app_args);
+    chain_body_res.push_str(") (p");
+    chain_body_res.push_str(&app_args);
+    chain_body_res.push_str(")) t)");
+    for i in (0..chain_len).rev() {
+        chain_body_res = format!("(u{} {})", i, chain_body_res);
+    }
+
+    let mut env = HashMap::new();
+    env.insert("I".into(), parse_named(arena, "λx. x", &empty).unwrap());
+    env.insert("K".into(), parse_named(arena, "λx y. x", &empty).unwrap());
+    env.insert("C2".into(), arena.church(2));
+    env.insert(
+        "F0".into(),
+        parse_named(arena, "λf x y. (λg. g (g x) (λz. g y z)) (λa b. f a b)", &empty).unwrap(),
+    );
+    env.insert(
+        "F1".into(),
+        parse_named(arena, "λf x y. (λg. g (λz. g x z) (g y)) (λa b. f a b)", &empty).unwrap(),
+    );
+    env.insert("BASE".into(), parse_named(arena, "λa b. a b", &empty).unwrap());
+
+    let f_step_src = format!(
+        "λt. λ{binders}. {body}",
+        binders = lam_binders.trim_end(),
+        body = chain_body_res,
+    );
+    let f_step = parse_named(arena, &f_step_src, &env).unwrap();
+    env.insert("FSTEP".into(), f_step);
+
+    // `d = 2` `SqAltF0F1` Church numeral `h2 BASE C2 C2` applied to `FSTEP` & `CHAIN_0(v)`!
+    // Pushes `p`'s `DupNeg` through ALL `L = 2*k` open lambdas & apps across `SqAltF0F1(2)`'s
+    // `PolClass::Mix` wire, then erases the second copy via `K`; exact NF = `λv. v` (`"0010"`)!
+    let term_src = format!(
+        "λv. ((λh0. (λh1. (λh2. h2 BASE C2 C2 FSTEP (λ{binders}. {body_v}){args}) \
+         (λf. h1 (F1 (h1 f)))) (λf. h0 (F1 (h0 f)))) F0)",
+        binders = lam_binders.trim_end(),
+        body_v = chain_body_v,
+        args = app_args,
+    );
+    parse_named(arena, &term_src, &env).unwrap()
+}
+
+/// Track 26E Simply-Typed Non-Unary `Rep` Adversarial Family (`FC{r}_4step`):
+/// `FC_r := λf x y. f (C2^r f x) (λz. f y z)` iterated 4 times on `BASE = λa b. a b` and `C2 C2`.
+/// Creates nested non-unary `Rep(P, 2^r)` compared against shifted `Cat` trees; without `RepMod`
+/// period-modulo canonicalization, legacy `Transport` explodes exponentially (`5.3M` ops at `u=539`).
+pub fn make_fc_4step(arena: &mut TermArena, r: usize) -> TermId {
+    let empty = HashMap::new();
+    let mut env = HashMap::new();
+    env.insert("BASE".into(), parse_named(arena, "λa b. a b", &empty).unwrap());
+    env.insert("C2".into(), arena.church(2));
+    // Build `C2^r` (r-fold application of C2: `C2 (C2 ... C2)` or `C2 C2 ...` = 2^(2^...) — wait:
+    // standard `C2^r f x` is `C2 C2 ... C2 f x` or `r` nested `C2`s on `f`!)
+    // Let's check exact syntax: `C2 (C2 ... (C2 f))` (tower of `r` C2's -> `2^r` applications of `f`!).
+    let mut c2r_f = String::from("f");
+    for _ in 0..r {
+        c2r_f = format!("(C2 {})", c2r_f);
+    }
+    let fc_src = format!("λf x y. f ({} x) (λz. f y z)", c2r_f);
+    let fc_id = parse_named(arena, &fc_src, &env).unwrap();
+    env.insert("FC".into(), fc_id);
+    parse_named(arena, "FC (FC (FC (FC BASE))) C2 C2", &env).unwrap()
 }

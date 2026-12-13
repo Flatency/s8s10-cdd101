@@ -1,6 +1,7 @@
 param(
     [string]$LeanExe = "",
-    [string]$UpstreamS8S10Lib = ""
+    [string]$UpstreamS8S10Lib = "",
+    [string]$UpstreamLampingLib = ""
 )
 $ErrorActionPreference = "Stop"
 
@@ -26,12 +27,23 @@ $outLib = Join-Path $pkgDir "build"
 if (Test-Path $outLib) { Remove-Item -Recurse -Force $outLib }
 New-Item -ItemType Directory -Force -Path $outLib | Out-Null
 
+$includeBridge = $false
+$includeLampingBridge = $false
 if ($UpstreamS8S10Lib -and (Test-Path $UpstreamS8S10Lib)) {
-    $env:LEAN_PATH = $UpstreamS8S10Lib + ";" + $outLib
     $includeBridge = $true
+    if (-not $UpstreamLampingLib) {
+        $lakeDir = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $UpstreamS8S10Lib))
+        $autoLamp = Join-Path $lakeDir "packages\lamping\.lake\build\lib\lean"
+        if (Test-Path $autoLamp) { $UpstreamLampingLib = $autoLamp }
+    }
+    if ($UpstreamLampingLib -and (Test-Path $UpstreamLampingLib)) {
+        $env:LEAN_PATH = $UpstreamS8S10Lib + ";" + $UpstreamLampingLib + ";" + $outLib
+        $includeLampingBridge = $true
+    } else {
+        $env:LEAN_PATH = $UpstreamS8S10Lib + ";" + $outLib
+    }
 } else {
     $env:LEAN_PATH = $outLib
-    $includeBridge = $false
 }
 
 $modules = @(
@@ -68,18 +80,47 @@ $modules = @(
     "Wave4MonoInjBounds",
     "SLPEqAndTransportBounds",
     "S0WordWidthAndLengthBarrier",
-    "SLPEqPITAndRecompressionBounds"
+    "SLPEqPITAndRecompressionBounds",
+    "PolarityFlipParametricBounds",
+    "AbsorbingCompAndLineageBounds",
+    "FPlusReachableSLPBounds",
+    "WeightedUFAndCertDAGBounds",
+    "StratifiedBKHierarchy",
+    "ClosedUTLCCutConcentration",
+    "CellProbeChronogramAndRouting",
+    "FPlusComplexityReductions",
+    "MyhillNerodeBKQuotient",
+    "FourLayerBoundsMaster",
+    "ConcurrentIN4INSemantics",
+    "NonAbelianFindHalveAlpha",
+    "UTLCCatType3Boundary",
+    "NonPeriodicSpineLaw",
+    "NonUniformUpRayW3",
+    "BRGOneBitAndUTLC",
+    "PolyReconvergentWidthTheory",
+    "CertSizeBypassBTotal",
+    "BinSelInKernelW3",
+    "UTLCCellProbeEscape",
+    "UTLCAlgebraicClosure",
+    "FlatSlabCTLIOIn4In",
+    "BoxBoundaryDichotomy"
 )
 if ($includeBridge) {
     $modules += "RAMCostCertificate"
+    $modules += "Candidate101UpstreamBridge"
+}
+if ($includeLampingBridge) {
+    $modules += "UpstreamW2AndB3Advance"
 }
 
 $leanVer = (& $LeanExe --version 2>&1 | Out-String).Trim()
 Write-Host "Lean compiler: $leanVer"
-if ($includeBridge) {
-    Write-Host "=== Compiling ALL 35/35 Lean 4 modules (34 standalone + RAMCostCertificate bridge) ==="
+if ($includeLampingBridge) {
+    Write-Host "=== Compiling ALL 60/60 Lean 4 modules (57 standalone + 3 upstream bridges) ==="
+} elseif ($includeBridge) {
+    Write-Host "=== Compiling 59/60 Lean 4 modules (57 standalone + 2 upstream bridges; pass -UpstreamLampingLib for 60/60) ==="
 } else {
-    Write-Host "=== Compiling 34/34 standalone Lean 4 modules (pass -UpstreamS8S10Lib <path> to also compile RAMCostCertificate) ==="
+    Write-Host "=== Compiling 57/57 standalone Lean 4 modules (pass -UpstreamS8S10Lib <path> for all 60/60) ==="
 }
 
 $totalLines = 0
@@ -98,9 +139,10 @@ foreach ($mod in $modules) {
     $noLine = [System.Text.RegularExpressions.Regex]::Replace($noBlock, "--[^\r\n]*", "")
     $axioms = ([System.Text.RegularExpressions.Regex]::Matches($noLine, "(?m)^\s*axiom\s+")).Count
     $sorries = ([System.Text.RegularExpressions.Regex]::Matches($noLine, "\bsorry\b")).Count
+    $natDec = ([System.Text.RegularExpressions.Regex]::Matches($noLine, "\bnative_decide\b")).Count
 
-    if ($axioms -gt 0 -or $sorries -gt 0) {
-        throw "Audit failed on ${mod}: axioms=$axioms, sorry=$sorries"
+    if ($axioms -gt 0 -or $sorries -gt 0 -or $natDec -gt 0) {
+        throw "Audit failed on ${mod}: axioms=$axioms, sorry=$sorries, native_decide=$natDec"
     }
 
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -118,8 +160,8 @@ foreach ($mod in $modules) {
     $totalPub += $pub
     $totalPriv += $priv
     $totalSec += $sec
-    Write-Host ("  [PASS] {0,-34} | {1,5} lines | {2,3} pub (+{3,2} priv) | {4,5}s" -f $mod, $lines, $pub, $priv, $sec)
+    Write-Host ("  [PASS] {0,-36} | {1,5} lines | {2,3} pub (+{3,2} priv) | {4,6}s" -f $mod, $lines, $pub, $priv, $sec)
 }
 
 Write-Host ""
-Write-Host ("ALL {0}/{0} MODULES VERIFIED CLEAN: {1} lines, {2} public theorems ({3} total), 0 errors, 0 warnings, 0 sorry, 0 custom axioms ({4}s)." -f $modules.Count, $totalLines, $totalPub, ($totalPub + $totalPriv), [math]::Round($totalSec, 2))
+Write-Host ("ALL {0}/{0} MODULES VERIFIED CLEAN: {1} lines, {2} public theorems ({3} total), 0 errors, 0 warnings, 0 sorry, 0 custom axioms, 0 native_decide ({4}s)." -f $modules.Count, $totalLines, $totalPub, ($totalPub + $totalPriv), [math]::Round($totalSec, 2))

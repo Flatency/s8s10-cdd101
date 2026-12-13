@@ -15,14 +15,15 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::bits::{BitCell, BitRef, LocalL1Stats, Pass};
+use crate::fast_layer0::{AccelConfig, Layer0Net, Placement, RootDemand, Schedule as FastSchedule};
 use crate::layer1::{
     L1Config, L1Net1T, L1Order, L1Result, L1Worker, RopeCell, RopeCtx, RopeRef, SharedL1Store,
     ZNode, ZTrieMap,
 };
-use crate::num256::{FxHashMap, FxHashSet, Rng64};
+use crate::bigint::{live_bigs_count, BitLen, FxHashMap, FxHashSet, Rng64};
 use crate::term::{TermArena, TermId, TermNode};
 
 pub const POS: bool = true;
@@ -40,6 +41,7 @@ pub enum CoreTag {
     EraNeg,
     DupPos,
     DupNeg,
+    ClosedBox,
 }
 
 impl CoreTag {
@@ -50,7 +52,8 @@ impl CoreTag {
             | CoreTag::LApp
             | CoreTag::NfrcPos
             | CoreTag::EraPos
-            | CoreTag::DupPos => POS,
+            | CoreTag::DupPos
+            | CoreTag::ClosedBox => POS,
             CoreTag::App
             | CoreTag::Frc
             | CoreTag::NfrcNeg
@@ -62,7 +65,7 @@ impl CoreTag {
     #[inline(always)]
     pub const fn aux_arity(self) -> usize {
         match self {
-            CoreTag::EraPos | CoreTag::EraNeg => 0,
+            CoreTag::EraPos | CoreTag::EraNeg | CoreTag::ClosedBox => 0,
             CoreTag::Frc | CoreTag::NfrcPos | CoreTag::NfrcNeg => 1,
             CoreTag::Lam | CoreTag::App | CoreTag::LApp | CoreTag::DupPos | CoreTag::DupNeg => 2,
         }
@@ -114,6 +117,7 @@ pub enum CellKind {
         accs: [RopeRef; 2],
         traj: Option<RopeRef>,
         orig_id: i64,
+        solo: bool,
     },
     Mgr {
         orient: bool,
@@ -211,6 +215,15 @@ pub struct IN4INStats {
     pub mt_dispatched_queries: u64,
     pub mt_worker_executed_queries: u64,
     pub mt_inline_fast_queries: u64,
+    pub box_dups: u64,
+    pub box_eras: u64,
+    pub box_unboxes: u64,
+    pub dyn_clones: u64,
+    pub solo_shortcuts: u64,
+    pub dead_app_eras: u64,
+    pub layer0_completed: bool,
+    pub layer0_fallback: bool,
+    pub timed_out: bool,
     pub halted: bool,
     pub wall_ms: f64,
 }
@@ -235,6 +248,7 @@ pub struct TeardownAudit {
     pub live_rope_cells_after_teardown: usize,
     pub live_bit_cells_after_teardown: usize,
     pub live_l1_agents_after_teardown: usize,
+    pub live_bigs_after_teardown: isize,
     pub rope_dir_size: usize,
     pub bit_dir_size: usize,
     pub max_live_memo_cells: usize,
@@ -407,6 +421,14 @@ impl MtSharedQueue {
     }
 }
 
+#[derive(Copy, Clone, Debug)]
+enum L0EraTask {
+    Pair(u32, u32),
+    DeadApp(u32, u32),
+    Solo(u32, u8, u32),
+    DeadMgr(u32, u32),
+}
+
 // =============================================================================
 // Main Unified Fused Two-Layer S8S10-IN4IN Machine (`IN4INMachine`)
 // =============================================================================
@@ -414,6 +436,8 @@ impl MtSharedQueue {
 pub struct IN4INMachine {
     pub l1: L1Net1T,
     pub cells: Vec<Option<L0Cell>>,
+    cell_gen: Vec<u32>,
+    next_gen: u32,
     free_ids: Vec<u32>,
     live_l0: usize,
     next_orig_id: i64,
@@ -421,6 +445,18 @@ pub struct IN4INMachine {
     active_deque: VecDeque<(u32, u32)>,
     prio_buckets: [VecDeque<(u32, u32)>; 4],
     pub use_demand_prio: bool,
+    pub use_demand_walk: bool,
+    pub accel: AccelConfig,
+    placement: Placement,
+    src_arena: Option<Arc<TermArena>>,
+    boxable: Vec<u8>,
+    era_queue: VecDeque<L0EraTask>,
+    in_drain: bool,
+    dirty_origs: FxHashSet<i64>,
+    bfs_vis: Vec<u32>,
+    bfs_mark: Vec<u32>,
+    bfs_o2n: Vec<u32>,
+    bfs_epoch: u32,
     ready_waits: VecDeque<(u32, bool)>,
     pub closed_loops: u64,
     current_potential: i64,
@@ -436,6 +472,8 @@ impl IN4INMachine {
         Self {
             l1: L1Net1T::new(store),
             cells: Vec::with_capacity(256),
+            cell_gen: Vec::with_capacity(256),
+            next_gen: 1,
             free_ids: Vec::with_capacity(64),
             live_l0: 0,
             next_orig_id: 0,
@@ -448,6 +486,18 @@ impl IN4INMachine {
                 VecDeque::new(),
             ],
             use_demand_prio: false,
+            use_demand_walk: false,
+            accel: AccelConfig::disabled(),
+            placement: Placement::AllApp,
+            src_arena: None,
+            boxable: Vec::new(),
+            era_queue: VecDeque::new(),
+            in_drain: false,
+            dirty_origs: FxHashSet::default(),
+            bfs_vis: Vec::with_capacity(64),
+            bfs_mark: Vec::new(),
+            bfs_o2n: Vec::new(),
+            bfs_epoch: 0,
             ready_waits: VecDeque::with_capacity(64),
             closed_loops: 0,
             current_potential: 0,
@@ -469,12 +519,16 @@ impl IN4INMachine {
     }
 
     fn alloc_slot(&mut self, cell: L0Cell) -> u32 {
+        let g = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
         let id = if let Some(slot) = self.free_ids.pop() {
             self.cells[slot as usize] = Some(cell);
+            self.cell_gen[slot as usize] = g;
             slot
         } else {
             let slot = self.cells.len() as u32;
             self.cells.push(Some(cell));
+            self.cell_gen.push(g);
             slot
         };
         self.live_l0 += 1;
@@ -490,6 +544,19 @@ impl IN4INMachine {
         traj: Option<RopeRef>,
         lvl: Option<i64>,
         orig_id: Option<i64>,
+    ) -> u32 {
+        self.alloc_core_full(tag, p_acc, accs, traj, lvl, orig_id, false)
+    }
+
+    pub fn alloc_core_full(
+        &mut self,
+        tag: CoreTag,
+        p_acc: RopeRef,
+        accs: [RopeRef; 2],
+        traj: Option<RopeRef>,
+        lvl: Option<i64>,
+        orig_id: Option<i64>,
+        solo: bool,
     ) -> u32 {
         let own_traj = if tag.is_dup() {
             if let Some(t) = traj {
@@ -515,6 +582,8 @@ impl IN4INMachine {
                     v
                 }
             }
+        } else if tag == CoreTag::ClosedBox {
+            orig_id.unwrap_or(-1)
         } else {
             -1
         };
@@ -525,6 +594,7 @@ impl IN4INMachine {
                 accs,
                 traj: own_traj,
                 orig_id: oid,
+                solo: tag == CoreTag::DupNeg && solo,
             },
             ports: [Endpoint::Unlinked; 5],
         })
@@ -639,10 +709,13 @@ impl IN4INMachine {
                 (CoreTag::EraPos, _) | (_, CoreTag::EraNeg) => 0,
                 (CoreTag::NfrcPos, CoreTag::NfrcNeg) | (CoreTag::Lam, CoreTag::Frc) => 0,
                 (CoreTag::Lam, CoreTag::App)
+                | (CoreTag::ClosedBox, CoreTag::App)
                 | (CoreTag::LApp, CoreTag::App)
                 | (CoreTag::LApp, CoreTag::Frc)
                 | (CoreTag::LApp, CoreTag::NfrcNeg) => 1,
                 (CoreTag::Lam, CoreTag::NfrcNeg)
+                | (CoreTag::ClosedBox, CoreTag::NfrcNeg)
+                | (CoreTag::ClosedBox, CoreTag::Frc)
                 | (CoreTag::NfrcPos, CoreTag::App)
                 | (CoreTag::NfrcPos, CoreTag::Frc) => 2,
                 _ => 3,
@@ -678,23 +751,107 @@ impl IN4INMachine {
     }
 
     #[inline]
+    fn pop_active_l0_lifo(&mut self) -> (u32, u32) {
+        if self.use_demand_prio {
+            for b in 0..4 {
+                if let Some(p) = self.prio_buckets[b].pop_back() {
+                    return p;
+                }
+            }
+            unreachable!()
+        } else {
+            self.active_deque.pop_back().unwrap()
+        }
+    }
+
+    #[inline]
     pub fn link(&mut self, a: Endpoint, b: Endpoint) {
+        self.link_inner(a, b, true);
+    }
+
+    #[inline]
+    fn link_inner(&mut self, a: Endpoint, b: Endpoint, enqueue: bool) {
         if a == b {
             self.closed_loops += 1;
             return;
         }
         self.set_mate(a, b);
         self.set_mate(b, a);
-        if let (Endpoint::Port(na, 0), Endpoint::Port(nb, 0)) = (a, b) {
-            let pa = self.cells[na as usize].as_ref().unwrap().principal_pol();
-            let pb = self.cells[nb as usize].as_ref().unwrap().principal_pol();
-            debug_assert!(pa != pb, "Same polarity principal link: {:?} -- {:?}", a, b);
-            let pair = if pa == POS { (na, nb) } else { (nb, na) };
-            if self.use_demand_prio {
-                let bk = self.pair_bucket(pair.0, pair.1);
-                self.prio_buckets[bk].push_back(pair);
-            } else {
-                self.active_deque.push_back(pair);
+        if let (Endpoint::Port(na, sa), Endpoint::Port(nb, sb)) = (a, b) {
+            if sa == 0 && sb == 0 {
+                let pa = self.cells[na as usize].as_ref().unwrap().principal_pol();
+                let pb = self.cells[nb as usize].as_ref().unwrap().principal_pol();
+                debug_assert!(pa != pb, "Same polarity principal link: {:?} -- {:?}", a, b);
+                let pair = if pa == POS { (na, nb) } else { (nb, na) };
+                if enqueue && !self.use_demand_walk {
+                    if self.use_demand_prio {
+                        let bk = self.pair_bucket(pair.0, pair.1);
+                        self.prio_buckets[bk].push_back(pair);
+                    } else {
+                        self.active_deque.push_back(pair);
+                    }
+                }
+                if self.accel.enable_eager_era {
+                    let is_era_p = matches!(
+                        self.cells[pair.0 as usize].as_ref().unwrap().kind,
+                        CellKind::Core { tag: CoreTag::EraPos, .. }
+                    );
+                    let is_era_n = matches!(
+                        self.cells[pair.1 as usize].as_ref().unwrap().kind,
+                        CellKind::Core { tag: CoreTag::EraNeg, .. }
+                    );
+                    if is_era_p || is_era_n {
+                        self.era_queue.push_back(L0EraTask::Pair(pair.0, pair.1));
+                    }
+                }
+            } else if self.accel.enable_eager_era {
+                let ka = &self.cells[na as usize].as_ref().unwrap().kind;
+                let kb = &self.cells[nb as usize].as_ref().unwrap().kind;
+                // DeadMgr: Era.0 linked to Mgr.1 -> erase Mgr immediately!
+                if sa == 0
+                    && matches!(ka, CellKind::Core { tag: CoreTag::EraPos | CoreTag::EraNeg, .. })
+                    && sb == 1
+                    && matches!(kb, CellKind::Mgr { .. })
+                {
+                    self.era_queue.push_back(L0EraTask::DeadMgr(nb, na));
+                } else if sb == 0
+                    && matches!(kb, CellKind::Core { tag: CoreTag::EraPos | CoreTag::EraNeg, .. })
+                    && sa == 1
+                    && matches!(ka, CellKind::Mgr { .. })
+                {
+                    self.era_queue.push_back(L0EraTask::DeadMgr(na, nb));
+                } else {
+                    if self.accel.enable_solo {
+                        if sa == 0
+                            && matches!(ka, CellKind::Core { tag: CoreTag::EraNeg, .. })
+                            && (sb == 1 || sb == 2)
+                            && matches!(kb, CellKind::Core { tag: CoreTag::DupNeg, solo: true, .. })
+                        {
+                            self.era_queue.push_back(L0EraTask::Solo(nb, sb, na));
+                        } else if sb == 0
+                            && matches!(kb, CellKind::Core { tag: CoreTag::EraNeg, .. })
+                            && (sa == 1 || sa == 2)
+                            && matches!(ka, CellKind::Core { tag: CoreTag::DupNeg, solo: true, .. })
+                        {
+                            self.era_queue.push_back(L0EraTask::Solo(na, sa, nb));
+                        }
+                    }
+                    if self.accel.enable_dead_app {
+                        if sa == 0
+                            && matches!(ka, CellKind::Core { tag: CoreTag::EraNeg, .. })
+                            && sb == 2
+                            && matches!(kb, CellKind::Core { tag: CoreTag::App, .. })
+                        {
+                            self.era_queue.push_back(L0EraTask::DeadApp(nb, na));
+                        } else if sb == 0
+                            && matches!(kb, CellKind::Core { tag: CoreTag::EraNeg, .. })
+                            && sa == 2
+                            && matches!(ka, CellKind::Core { tag: CoreTag::App, .. })
+                        {
+                            self.era_queue.push_back(L0EraTask::DeadApp(na, nb));
+                        }
+                    }
+                }
             }
         }
     }
@@ -945,6 +1102,280 @@ impl IN4INMachine {
     }
 
     // =========================================================================
+    // O(N) Iterative Converged Compiler (ClosedBox + Solo DupNeg + DemandWalk)
+    // =========================================================================
+
+    fn bind_tree_converged(
+        &mut self,
+        src: Endpoint,
+        uses: &[(Endpoint, u32)],
+        binder_inner_depth: u32,
+    ) {
+        match uses.len() {
+            0 => {
+                let e = self.alloc_core_full(
+                    CoreTag::EraNeg,
+                    RopeRef::Id,
+                    [RopeRef::Id, RopeRef::Id],
+                    None,
+                    None,
+                    None,
+                    false,
+                );
+                self.link(src, Endpoint::Port(e, 0));
+            }
+            1 => {
+                let (u_port, u_depth) = uses[0];
+                let cnt = (u_depth - binder_inner_depth) as i64;
+                if cnt > 0 {
+                    let w = self.l1.ctx().mk_bshift(0, cnt, false);
+                    if let Endpoint::Port(sn, ss) = src {
+                        debug_assert!(ss == 1 || ss == 2);
+                        if let CellKind::Core { accs, .. } =
+                            &mut self.cells[sn as usize].as_mut().unwrap().kind
+                        {
+                            accs[(ss - 1) as usize] = w;
+                        }
+                    } else {
+                        unreachable!("bind_tree src must be aux port");
+                    }
+                }
+                self.link(src, u_port);
+            }
+            n => {
+                let mid = n / 2;
+                let fk = self.alloc_core_full(
+                    CoreTag::DupNeg,
+                    RopeRef::Id,
+                    [RopeRef::Id, RopeRef::Id],
+                    Some(RopeRef::Id),
+                    None,
+                    None,
+                    true,
+                );
+                self.link(src, Endpoint::Port(fk, 0));
+                self.bind_tree_converged(
+                    Endpoint::Port(fk, 1),
+                    &uses[..mid],
+                    binder_inner_depth,
+                );
+                self.bind_tree_converged(
+                    Endpoint::Port(fk, 2),
+                    &uses[mid..],
+                    binder_inner_depth,
+                );
+            }
+        }
+    }
+
+    /// Emit a closed subterm iteratively; `root_p_acc` is placed directly on the root node's `p_acc`
+    /// (zero extra `Mgr` allocation, strictly level-invariant for `ClosedBox` unboxing!).
+    /// Returns the `u32` node ID of the emitted root `Core` node.
+    fn emit_subterm_converged(
+        &mut self,
+        arena: &TermArena,
+        root: TermId,
+        root_sink: Endpoint,
+        root_p_acc: RopeRef,
+        box_root: bool,
+        enqueue_root: bool,
+    ) -> u32 {
+        enum Frame {
+            Enter(TermId, Endpoint, RopeRef, usize, bool, bool),
+            ExitLam(u32, usize),
+        }
+
+        let mut env: Vec<Vec<(Endpoint, u32)>> = Vec::new();
+        let mut stack = vec![Frame::Enter(
+            root,
+            root_sink,
+            root_p_acc,
+            0,
+            box_root,
+            enqueue_root,
+        )];
+        let mut root_node_id = u32::MAX;
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter(tid, sink, p_acc, path_len, allow_box, enq) => match arena.get(tid) {
+                    TermNode::Var(idx) => {
+                        debug_assert!(p_acc.is_id());
+                        let depth = env.len();
+                        let slot = depth - 1 - (idx as usize);
+                        env[slot].push((sink, depth as u32));
+                    }
+                    TermNode::Lam(body) => {
+                        if self.accel.enable_closed_box
+                            && allow_box
+                            && (tid.0 as usize) < self.boxable.len()
+                            && self.boxable[tid.0 as usize] != 0
+                        {
+                            let bid = self.alloc_core_full(
+                                CoreTag::ClosedBox,
+                                p_acc,
+                                [RopeRef::Id, RopeRef::Id],
+                                None,
+                                None,
+                                Some(tid.0 as i64),
+                                false,
+                            );
+                            if root_node_id == u32::MAX {
+                                root_node_id = bid;
+                            }
+                            self.link_inner(Endpoint::Port(bid, 0), sink, enq);
+                        } else {
+                            let d = env.len();
+                            let nid = self.alloc_core_full(
+                                CoreTag::Lam,
+                                p_acc,
+                                [RopeRef::Id, RopeRef::Id],
+                                None,
+                                None,
+                                None,
+                                false,
+                            );
+                            if root_node_id == u32::MAX {
+                                root_node_id = nid;
+                            }
+                            self.link_inner(Endpoint::Port(nid, 0), sink, enq);
+                            env.push(Vec::new());
+                            stack.push(Frame::ExitLam(nid, d));
+                            stack.push(Frame::Enter(
+                                body,
+                                Endpoint::Port(nid, 2),
+                                RopeRef::Id,
+                                path_len + 1,
+                                true,
+                                true,
+                            ));
+                        }
+                    }
+                    TermNode::App(func, arg) => {
+                        let active = match self.placement {
+                            Placement::AllApp => true,
+                            Placement::AllLapp => false,
+                            Placement::Alt => path_len % 2 == 1,
+                        };
+                        let (tag, out_slot, fn_slot, pa, a1) = if active {
+                            (CoreTag::App, 2u8, 0u8, RopeRef::Id, p_acc)
+                        } else {
+                            (CoreTag::LApp, 0u8, 2u8, p_acc, RopeRef::Id)
+                        };
+                        let nid = self.alloc_core_full(
+                            tag,
+                            pa,
+                            [RopeRef::Id, a1],
+                            None,
+                            None,
+                            None,
+                            false,
+                        );
+                        if root_node_id == u32::MAX {
+                            root_node_id = nid;
+                        }
+                        self.link_inner(Endpoint::Port(nid, out_slot), sink, enq);
+                        stack.push(Frame::Enter(
+                            arg,
+                            Endpoint::Port(nid, 1),
+                            RopeRef::Id,
+                            path_len + 1,
+                            true,
+                            true,
+                        ));
+                        stack.push(Frame::Enter(
+                            func,
+                            Endpoint::Port(nid, fn_slot),
+                            RopeRef::Id,
+                            path_len + 1,
+                            true,
+                            true,
+                        ));
+                    }
+                },
+                Frame::ExitLam(nid, d) => {
+                    let uses = env.pop().unwrap();
+                    self.bind_tree_converged(Endpoint::Port(nid, 1), &uses, (d + 1) as u32);
+                }
+            }
+        }
+        root_node_id
+    }
+
+    pub fn compile_term_converged(
+        &mut self,
+        arena: Arc<TermArena>,
+        root: TermId,
+        placement: Placement,
+        root_demand: RootDemand,
+        accel: AccelConfig,
+    ) -> usize {
+        assert!(arena.is_closed(root), "IN4INMachine requires a closed lambda-term");
+        self.placement = placement;
+        self.accel = accel;
+        if accel.enable_closed_box {
+            self.boxable = arena.compute_boxable_lams(root, accel.closed_nf_only);
+            self.src_arena = Some(arena.clone());
+        } else {
+            self.boxable.clear();
+            self.src_arena = None;
+        }
+        let root_sink = match root_demand {
+            RootDemand::Nfrc => {
+                let rd = self.alloc_core(
+                    CoreTag::NfrcNeg,
+                    RopeRef::Id,
+                    [RopeRef::Id, RopeRef::Id],
+                    None,
+                    None,
+                    None,
+                );
+                self.link(Endpoint::Root, Endpoint::Port(rd, 1));
+                Endpoint::Port(rd, 0)
+            }
+            RootDemand::Frc => {
+                let rd = self.alloc_core(
+                    CoreTag::Frc,
+                    RopeRef::Id,
+                    [RopeRef::Id, RopeRef::Id],
+                    None,
+                    None,
+                    None,
+                );
+                self.link(Endpoint::Root, Endpoint::Port(rd, 1));
+                Endpoint::Port(rd, 0)
+            }
+            RootDemand::None => Endpoint::Root,
+        };
+        self.emit_subterm_converged(&arena, root, root_sink, RopeRef::Id, false, true);
+        self.live_l0
+    }
+
+    fn unbox_closed_box(&mut self, bid: u32, enqueue_root: bool) -> u32 {
+        let cell = self.pop_node(bid);
+        let other = cell.ports[0];
+        let (tid, p_acc, [a0, a1]) = match cell.kind {
+            CellKind::Core {
+                tag: CoreTag::ClosedBox,
+                p_acc,
+                accs,
+                orig_id,
+                ..
+            } => (TermId(orig_id as u32), p_acc, accs),
+            _ => unreachable!("unbox_closed_box on non-ClosedBox"),
+        };
+        self.l1.era.push_rope_era(a0);
+        self.l1.era.push_rope_era(a1);
+        self.stats.box_unboxes += 1;
+        let arena = self
+            .src_arena
+            .as_ref()
+            .expect("IN4IN ClosedBox without src_arena")
+            .clone();
+        self.emit_subterm_converged(&arena, tid, other, p_acc, false, enqueue_root)
+    }
+
+    // =========================================================================
     // Zero-Allocation Stack Contraction Helpers (`begin_contract` / `end_contract`)
     // =========================================================================
 
@@ -1175,14 +1606,15 @@ impl IN4INMachine {
             CellKind::Mgr { orient, fwd, bwd } => (orient, fwd, bwd),
             _ => unreachable!(),
         };
-        let (tag, p_acc, accs, traj, orig_id) = match core.kind {
+        let (tag, p_acc, accs, traj, orig_id, solo) = match core.kind {
             CellKind::Core {
                 tag,
                 p_acc,
                 accs,
                 traj,
                 orig_id,
-            } => (tag, p_acc, accs, traj, orig_id),
+                solo,
+            } => (tag, p_acc, accs, traj, orig_id, solo),
             _ => unreachable!(),
         };
         if tag.is_era() {
@@ -1211,13 +1643,14 @@ impl IN4INMachine {
         if let Some(ref t) = traj {
             self.l1.ctx().note_move_rope(t);
         }
-        let nc = self.alloc_core(
+        let nc = self.alloc_core_full(
             tag,
             new_p_acc,
             accs,
             traj,
             None,
             if orig_id >= 0 { Some(orig_id) } else { None },
+            solo,
         );
         if bwd.is_id() {
             buf.patch(ext_m, Endpoint::Port(nc, 0));
@@ -1496,10 +1929,238 @@ impl IN4INMachine {
         }
     }
 
+    fn try_dyn_clone(&mut self, lam_id: u32, dup_id: u32) -> bool {
+        let max_k = self.accel.max_dyn_clone;
+        if max_k == 0 {
+            return false;
+        }
+        if self.bfs_mark.len() < self.cells.len() {
+            self.bfs_mark.resize(self.cells.len(), 0);
+        }
+        self.bfs_epoch = self.bfs_epoch.wrapping_add(1);
+        if self.bfs_epoch == 0 {
+            self.bfs_mark.fill(0);
+            self.bfs_epoch = 1;
+        }
+        let ep = self.bfs_epoch;
+        self.bfs_vis.clear();
+        self.bfs_vis.push(lam_id);
+        self.bfs_mark[lam_id as usize] = ep;
+
+        let mut idx = 0usize;
+        while idx < self.bfs_vis.len() {
+            let u = self.bfs_vis[idx];
+            idx += 1;
+            let cu = match self.cells[u as usize].as_ref() {
+                Some(c) => c,
+                None => return false,
+            };
+            let arity = match &cu.kind {
+                CellKind::WaitBeta { .. } | CellKind::WaitPair { .. } => return false,
+                CellKind::Core { tag: CoreTag::DupPos, .. } => return false,
+                CellKind::Core {
+                    tag: CoreTag::DupNeg,
+                    solo: false,
+                    ..
+                } => return false,
+                CellKind::Core { tag, .. } => tag.aux_arity(),
+                CellKind::Mgr { .. } => 1,
+            };
+            let start_s = if u == lam_id { 1 } else { 0 };
+            for s in start_s..=arity {
+                let nb = cu.ports[s];
+                let (v, vs) = match nb {
+                    Endpoint::Port(vn, vs) => (vn, vs),
+                    _ => return false,
+                };
+                if v == dup_id || (v == lam_id && vs == 0) {
+                    return false;
+                }
+                if self.bfs_mark[v as usize] != ep {
+                    if self.bfs_vis.len() >= max_k {
+                        return false;
+                    }
+                    self.bfs_mark[v as usize] = ep;
+                    self.bfs_vis.push(v);
+                }
+            }
+        }
+
+        // Closed component verified! Clone in place and eliminate `dup_id`.
+        let dup = self.pop_node(dup_id);
+        let e1 = dup.ports[1];
+        let e2 = dup.ports[2];
+        let (pb_acc, [ba0, ba1], b_traj) = match dup.kind {
+            CellKind::Core {
+                p_acc, accs, traj, ..
+            } => (p_acc, accs, traj),
+            _ => unreachable!(),
+        };
+        if let Some(t) = b_traj {
+            self.l1.era.push_rope_era(t);
+        }
+        let pa_acc = match &mut self.cells[lam_id as usize].as_mut().unwrap().kind {
+            CellKind::Core { p_acc, .. } => std::mem::replace(p_acc, RopeRef::Id),
+            _ => unreachable!(),
+        };
+        let w_ab = {
+            let mut ctx = self.l1.ctx();
+            let rev_pb = ctx.mk_rev(Pass::Move(pb_acc));
+            ctx.mk_cat(Pass::Move(pa_acc), Pass::Move(rev_pb), 0)
+        };
+        if let CellKind::Core { p_acc, .. } =
+            &mut self.cells[lam_id as usize].as_mut().unwrap().kind
+        {
+            *p_acc = w_ab.clone();
+        }
+
+        let comp = std::mem::take(&mut self.bfs_vis);
+        if self.bfs_o2n.len() < self.cells.len() {
+            self.bfs_o2n.resize(self.cells.len(), u32::MAX);
+        }
+        let mut ormp: Vec<(i64, i64)> = Vec::new();
+        for &u in &comp {
+            let nu = match &self.cells[u as usize].as_ref().unwrap().kind {
+                CellKind::Core {
+                    tag,
+                    p_acc,
+                    accs,
+                    traj,
+                    orig_id,
+                    solo,
+                } => {
+                    let tag = *tag;
+                    let solo = *solo;
+                    let p_clone = if u == lam_id {
+                        w_ab.clone()
+                    } else {
+                        p_acc.clone()
+                    };
+                    let a_clone = [accs[0].clone(), accs[1].clone()];
+                    let t_clone = traj.clone();
+                    let oid = *orig_id;
+                    let noid = if tag.is_dup() {
+                        if let Some(&(_, mapped)) = ormp.iter().find(|&&(k, _)| k == oid) {
+                            Some(mapped)
+                        } else {
+                            let fresh = self.next_orig_id;
+                            self.next_orig_id += 1;
+                            ormp.push((oid, fresh));
+                            Some(fresh)
+                        }
+                    } else if tag == CoreTag::ClosedBox {
+                        Some(oid)
+                    } else {
+                        None
+                    };
+                    self.alloc_core_full(tag, p_clone, a_clone, t_clone, None, noid, solo)
+                }
+                CellKind::Mgr { orient, fwd, bwd } => {
+                    let orient = *orient;
+                    let f = fwd.clone();
+                    let b = bwd.clone();
+                    self.alloc_mgr(orient, f, b)
+                }
+                _ => unreachable!(),
+            };
+            self.bfs_o2n[u as usize] = nu;
+        }
+        self.l1.era.push_rope_era(w_ab);
+        let clone_root = self.bfs_o2n[lam_id as usize];
+        for &u in &comp {
+            let arity = self.cells[u as usize].as_ref().unwrap().aux_arity();
+            let start_s = if u == lam_id { 1 } else { 0 };
+            for s in start_s..=arity {
+                let nb = self.cells[u as usize].as_ref().unwrap().ports[s];
+                if let Endpoint::Port(vn, vs) = nb {
+                    if (u, s as u8) < (vn, vs) {
+                        let nu = self.bfs_o2n[u as usize];
+                        let nv = self.bfs_o2n[vn as usize];
+                        self.link(Endpoint::Port(nu, s as u8), Endpoint::Port(nv, vs));
+                    }
+                }
+            }
+        }
+        // Connect `lam_id.0 --(ba0)--> e1` and `clone_root.0 --(ba1)--> e2`
+        if ba0.is_id() {
+            self.link(Endpoint::Port(lam_id, 0), e1);
+        } else {
+            let m0 = self.alloc_mgr(POS, ba0, RopeRef::Id);
+            self.stats.born_managers += 1;
+            self.link(Endpoint::Port(lam_id, 0), Endpoint::Port(m0, 1));
+            self.link(Endpoint::Port(m0, 0), e1);
+        }
+        if ba1.is_id() {
+            self.link(Endpoint::Port(clone_root, 0), e2);
+        } else {
+            let m1 = self.alloc_mgr(POS, ba1, RopeRef::Id);
+            self.stats.born_managers += 1;
+            self.link(Endpoint::Port(clone_root, 0), Endpoint::Port(m1, 1));
+            self.link(Endpoint::Port(m1, 0), e2);
+        }
+        self.stats.u_commits += 1;
+        self.stats.dyn_clones += 1;
+        self.bfs_vis = comp;
+        true
+    }
+
     fn step_pair_l0(&mut self, pos_id: u32, neg_id: u32) {
+        self.step_pair_l0_impl(pos_id, neg_id, None);
+    }
+
+    fn step_pair_l0_impl(&mut self, pos_id: u32, neg_id: u32, mut sync_worker: Option<&mut L1Worker>) {
         if self.live_waits > 0 {
             self.stats.l0_steps_while_query_in_flight += 1;
         }
+        // Accelerator A1: ClosedBox >< {App, Frc, NfrcNeg} unboxes ClosedBox in place!
+        if let (
+            Some(L0Cell {
+                kind: CellKind::Core {
+                    tag: CoreTag::ClosedBox,
+                    ..
+                },
+                ..
+            }),
+            Some(L0Cell {
+                kind: CellKind::Core { tag: tb, .. },
+                ..
+            }),
+        ) = (
+            self.cells[pos_id as usize].as_ref(),
+            self.cells[neg_id as usize].as_ref(),
+        ) {
+            if !matches!(tb, CoreTag::EraNeg | CoreTag::DupNeg) {
+                let new_lam = self.unbox_closed_box(pos_id, false);
+                self.step_pair_l0_impl(new_lam, neg_id, sync_worker);
+                return;
+            }
+        }
+        // Accelerator A2: Bounded dynamic closed-component clone (`Lam >< DupNeg`)
+        if self.accel.max_dyn_clone > 0 {
+            if let (
+                Some(L0Cell {
+                    kind: CellKind::Core {
+                        tag: CoreTag::Lam, ..
+                    },
+                    ..
+                }),
+                Some(L0Cell {
+                    kind: CellKind::Core {
+                        tag: CoreTag::DupNeg,
+                        ..
+                    },
+                    ..
+                }),
+            ) = (
+                self.cells[pos_id as usize].as_ref(),
+                self.cells[neg_id as usize].as_ref(),
+            ) {
+                if self.try_dyn_clone(pos_id, neg_id) {
+                    return;
+                }
+            }
+        }
+
         let phi_before = self.current_potential;
         let (a, b, mut buf, ka, kb) = self.begin_contract(pos_id, neg_id);
         let mut born = 0u64;
@@ -1540,26 +2201,28 @@ impl IN4INMachine {
                 self.end_contract(&buf);
             }
 
-            // Native Core_pos >< Core_neg (C1–C26)
+            // Native Core_pos >< Core_neg (C1–C26 + ClosedBox)
             (CellKind::Core { .. }, CellKind::Core { .. }) => {
-                let (ta, pa_acc, [aa0, aa1], a_traj, a_orig) = match a.kind {
+                let (ta, pa_acc, [aa0, aa1], a_traj, a_orig, _a_solo) = match a.kind {
                     CellKind::Core {
                         tag,
                         p_acc,
                         accs,
                         traj,
                         orig_id,
-                    } => (tag, p_acc, accs, traj, orig_id),
+                        solo,
+                    } => (tag, p_acc, accs, traj, orig_id, solo),
                     _ => unreachable!(),
                 };
-                let (tb, pb_acc, [ba0, ba1], b_traj, b_orig) = match b.kind {
+                let (tb, pb_acc, [ba0, ba1], b_traj, b_orig, b_solo) = match b.kind {
                     CellKind::Core {
                         tag,
                         p_acc,
                         accs,
                         traj,
                         orig_id,
-                    } => (tag, p_acc, accs, traj, orig_id),
+                        solo,
+                    } => (tag, p_acc, accs, traj, orig_id, solo),
                     _ => unreachable!(),
                 };
 
@@ -1567,6 +2230,9 @@ impl IN4INMachine {
                 if ta == CoreTag::EraPos || tb == CoreTag::EraNeg {
                     is_commit = true;
                     self.stats.era_commits += 1;
+                    if ta == CoreTag::ClosedBox {
+                        self.stats.box_eras += 1;
+                    }
                     self.l1.era.push_rope_era(pa_acc);
                     self.l1.era.push_rope_era(aa0);
                     self.l1.era.push_rope_era(aa1);
@@ -1601,6 +2267,53 @@ impl IN4INMachine {
                         ctx.mk_cat(Pass::Move(pa_acc), Pass::Move(rev_pb), 0)
                     };
                     match (ta, tb) {
+                        // ClosedBox >< DupNeg: O(1) level-invariant box duplication!
+                        (CoreTag::ClosedBox, CoreTag::DupNeg) => {
+                            is_commit = true;
+                            self.stats.box_dups += 1;
+                            self.l1.era.push_rope_era(aa0);
+                            self.l1.era.push_rope_era(aa1);
+                            if let Some(t) = b_traj {
+                                self.l1.era.push_rope_era(t);
+                            }
+                            let b0 = self.alloc_core_full(
+                                CoreTag::ClosedBox,
+                                w_ab.clone(),
+                                [RopeRef::Id, RopeRef::Id],
+                                None,
+                                None,
+                                Some(a_orig),
+                                false,
+                            );
+                            self.l1.ctx().note_move_rope(&w_ab);
+                            let b1 = self.alloc_core_full(
+                                CoreTag::ClosedBox,
+                                w_ab,
+                                [RopeRef::Id, RopeRef::Id],
+                                None,
+                                None,
+                                Some(a_orig),
+                                false,
+                            );
+                            self.emit_wire_pure(
+                                &mut buf,
+                                Endpoint::Port(b0, 0),
+                                POS,
+                                Endpoint::Sock(0),
+                                ba0,
+                                &mut born,
+                            );
+                            self.emit_wire_pure(
+                                &mut buf,
+                                Endpoint::Port(b1, 0),
+                                POS,
+                                Endpoint::Sock(1),
+                                ba1,
+                                &mut born,
+                            );
+                            self.end_contract(&buf);
+                        }
+
                         // C10–C12: lapp >< {app, frc, nfrcNeg}
                         (CoreTag::LApp, CoreTag::App | CoreTag::Frc | CoreTag::NfrcNeg) => {
                             is_commit = true;
@@ -1679,13 +2392,14 @@ impl IN4INMachine {
                             if let Some(ref t) = b_traj {
                                 self.l1.ctx().note_move_rope(t);
                             }
-                            let c0 = self.alloc_core(
+                            let c0 = self.alloc_core_full(
                                 tb,
                                 rev_w,
                                 [RopeRef::Id, RopeRef::Id],
                                 b_traj,
                                 None,
                                 if tb == CoreTag::DupNeg { Some(b_orig) } else { None },
+                                tb == CoreTag::DupNeg && b_solo,
                             );
                             let ra0 = self.l1.ctx().mk_rev(Pass::Move(aa0));
                             self.emit_wire_pure(&mut buf, Endpoint::Sock(0), POS, Endpoint::Port(c0, 0), ra0, &mut born);
@@ -1746,73 +2460,310 @@ impl IN4INMachine {
                             self.end_contract(&buf);
                         }
 
-                        // C16: lam >< app (NON-BLOCKING `WaitBeta` -> Layer-1 `QueryBeta`!)
+                        // C16: lam >< app (Inline O(1) in DemandWalk; NON-BLOCKING `WaitBeta` in async/MT!)
                         (CoreTag::Lam, CoreTag::App) => {
-                            is_wait_spawn = true;
-                            self.l1.ctx().note_move_rope(&w_ab);
-                            self.l1.ctx().note_move_rope(&aa0);
-                            self.l1.ctx().note_move_rope(&aa1);
-                            self.l1.ctx().note_move_rope(&ba0);
-                            self.l1.ctx().note_move_rope(&ba1);
-                            let w_for_query = w_ab.clone();
-                            let wid = self.alloc_slot(L0Cell {
-                                kind: CellKind::WaitBeta {
-                                    w_ab,
-                                    accs_a: [aa0, aa1],
-                                    accs_b: [ba0, ba1],
-                                },
-                                ports: [Endpoint::Unlinked; 5],
-                            });
-                            self.live_waits += 1;
-                            self.stats.l0_wait_spawns += 1;
-                            if self.live_waits > self.stats.max_concurrent_wait_nodes {
-                                self.stats.max_concurrent_wait_nodes = self.live_waits;
+                            if let Some(worker) = sync_worker.take() {
+                                is_commit = true;
+                                self.stats.beta_commits += 1;
+                                let ans = if w_ab.is_id() || w_ab.lo() > 0 {
+                                    self.l1.stats.l1_steps += 1;
+                                    self.l1.stats.query_beta_steps += 1;
+                                    self.l1.stats.beta_o1_skips += 1;
+                                    true
+                                } else if w_ab.ts() == 0 {
+                                    self.l1.stats.l1_steps += 1;
+                                    self.l1.stats.query_beta_steps += 1;
+                                    self.l1.stats.beta_o1_skips += 1;
+                                    w_ab.sh() == 0
+                                } else if let Some(rc) = w_ab.as_cell() {
+                                    if let Some((s_c, _)) = rc.base_pt.get() {
+                                        self.l1.stats.l1_steps += 3;
+                                        self.l1.stats.query_beta_steps += 2;
+                                        self.l1.stats.memo_base_hits += 1;
+                                        *s_c == 0
+                                    } else {
+                                        worker.eval_query_beta(w_ab.clone())
+                                    }
+                                } else {
+                                    worker.eval_query_beta(w_ab.clone())
+                                };
+                                let d0 = self.l1.store.del0_fwd_clone();
+                                let w_beta = if ans {
+                                    self.l1.ctx().mk_cat(Pass::Move(d0), Pass::Move(w_ab), 0)
+                                } else {
+                                    let mut ctx = self.l1.ctx();
+                                    let lifted = ctx.mk_lift(Pass::Move(w_ab), 1);
+                                    ctx.mk_cat(Pass::Move(lifted), Pass::Move(d0), 0)
+                                };
+                                self.emit_wire_fused(
+                                    &mut buf,
+                                    Endpoint::Sock(0),
+                                    NEG,
+                                    aa0,
+                                    Pass::Share(&w_beta),
+                                    Endpoint::Sock(2),
+                                    ba0,
+                                    &mut born,
+                                );
+                                self.emit_wire_fused(
+                                    &mut buf,
+                                    Endpoint::Sock(1),
+                                    POS,
+                                    aa1,
+                                    Pass::Move(w_beta),
+                                    Endpoint::Sock(3),
+                                    ba1,
+                                    &mut born,
+                                );
+                                self.end_contract(&buf);
+                            } else {
+                                is_wait_spawn = true;
+                                self.l1.ctx().note_move_rope(&w_ab);
+                                self.l1.ctx().note_move_rope(&aa0);
+                                self.l1.ctx().note_move_rope(&aa1);
+                                self.l1.ctx().note_move_rope(&ba0);
+                                self.l1.ctx().note_move_rope(&ba1);
+                                let w_for_query = w_ab.clone();
+                                let wid = self.alloc_slot(L0Cell {
+                                    kind: CellKind::WaitBeta {
+                                        w_ab,
+                                        accs_a: [aa0, aa1],
+                                        accs_b: [ba0, ba1],
+                                    },
+                                    ports: [Endpoint::Unlinked; 5],
+                                });
+                                self.live_waits += 1;
+                                self.stats.l0_wait_spawns += 1;
+                                if self.live_waits > self.stats.max_concurrent_wait_nodes {
+                                    self.stats.max_concurrent_wait_nodes = self.live_waits;
+                                }
+                                buf.patch(Endpoint::Sock(0), Endpoint::Port(wid, 1));
+                                buf.patch(Endpoint::Sock(1), Endpoint::Port(wid, 2));
+                                buf.patch(Endpoint::Sock(2), Endpoint::Port(wid, 3));
+                                buf.patch(Endpoint::Sock(3), Endpoint::Port(wid, 4));
+                                self.end_contract(&buf);
+                                self.dispatch_query_beta(w_for_query, wid);
                             }
-                            buf.patch(Endpoint::Sock(0), Endpoint::Port(wid, 1));
-                            buf.patch(Endpoint::Sock(1), Endpoint::Port(wid, 2));
-                            buf.patch(Endpoint::Sock(2), Endpoint::Port(wid, 3));
-                            buf.patch(Endpoint::Sock(3), Endpoint::Port(wid, 4));
-                            self.end_contract(&buf);
-                            self.dispatch_query_beta(w_for_query, wid);
                         }
 
-                        // C17/C23: dupPos >< dupNeg (NON-BLOCKING `WaitPair` -> Layer-1 `QueryPair`!)
+                        // C17/C23: dupPos >< dupNeg (Inline + Per-Origin Rule M in DemandWalk; NON-BLOCKING `WaitPair` in async/MT!)
                         (CoreTag::DupPos, CoreTag::DupNeg) => {
-                            is_wait_spawn = true;
-                            let ta_r = a_traj.unwrap();
-                            let tb_r = b_traj.unwrap();
-                            self.l1.ctx().note_move_rope(&w_ab);
-                            self.l1.ctx().note_move_rope(&ta_r);
-                            self.l1.ctx().note_move_rope(&tb_r);
-                            self.l1.ctx().note_move_rope(&aa0);
-                            self.l1.ctx().note_move_rope(&aa1);
-                            self.l1.ctx().note_move_rope(&ba0);
-                            self.l1.ctx().note_move_rope(&ba1);
-                            let p_ja = self.l1.ctx().mk_cat(Pass::Share(&ta_r), Pass::Share(&w_ab), 0);
-                            let pb_for_q = tb_r.clone();
-                            let wid = self.alloc_slot(L0Cell {
-                                kind: CellKind::WaitPair {
-                                    w_ab,
-                                    traj_a: ta_r,
-                                    traj_b: tb_r,
-                                    accs_a: [aa0, aa1],
-                                    accs_b: [ba0, ba1],
-                                    orig_a: a_orig,
-                                    orig_b: b_orig,
-                                },
-                                ports: [Endpoint::Unlinked; 5],
-                            });
-                            self.live_waits += 1;
-                            self.stats.l0_wait_spawns += 1;
-                            if self.live_waits > self.stats.max_concurrent_wait_nodes {
-                                self.stats.max_concurrent_wait_nodes = self.live_waits;
+                            if let Some(worker) = sync_worker.take() {
+                                is_commit = true;
+                                let ta_r = a_traj.unwrap();
+                                let tb_r = b_traj.unwrap();
+                                // Per-Origin Rule M: clean identical origin => guaranteed annihilation in O(1)!
+                                let ans = if a_orig == b_orig
+                                    && a_orig >= 0
+                                    && !self.dirty_origs.contains(&a_orig)
+                                {
+                                    self.l1.stats.l1_steps += 1;
+                                    self.l1.stats.query_pair_steps += 1;
+                                    self.l1.stats.stab_cancels += 1;
+                                    true
+                                } else {
+                                    let p_ja = self
+                                        .l1
+                                        .ctx()
+                                        .mk_cat(Pass::Share(&ta_r), Pass::Share(&w_ab), 0);
+                                    let eq = if p_ja.ptr_eq(&tb_r) {
+                                        self.l1.stats.l1_steps += 1;
+                                        self.l1.stats.query_pair_steps += 1;
+                                        self.l1.stats.stab_cancels += 1;
+                                        self.l1.era.push_rope_era(p_ja);
+                                        true
+                                    } else {
+                                        let w_loop = {
+                                            let mut ctx = self.l1.ctx();
+                                            let rev_b = ctx.mk_rev(Pass::Share(&tb_r));
+                                            ctx.mk_cat(Pass::Share(&p_ja), Pass::Move(rev_b), 0)
+                                        };
+                                        if w_loop.is_id()
+                                            || w_loop.lo() > 0
+                                            || (w_loop.ts() == 0 && w_loop.sh() == 0)
+                                        {
+                                            self.l1.stats.l1_steps += 1;
+                                            self.l1.stats.query_pair_steps += 1;
+                                            self.l1.stats.stab_cancels += 1;
+                                            self.l1.era.push_rope_era(w_loop);
+                                            self.l1.era.push_rope_era(p_ja);
+                                            true
+                                        } else if w_loop.ts() == 0 && w_loop.sh() != 0 {
+                                            self.l1.stats.l1_steps += 1;
+                                            self.l1.stats.query_pair_steps += 1;
+                                            self.l1.stats.stab_cancels += 1;
+                                            self.l1.era.push_rope_era(w_loop);
+                                            self.l1.era.push_rope_era(p_ja);
+                                            false
+                                        } else {
+                                            self.l1.stats.l1_steps += 1;
+                                            self.l1.stats.query_pair_steps += 1;
+                                            self.l1.era.push_rope_era(w_loop);
+                                            worker.eval_query_pair_post_stab(p_ja, tb_r.clone())
+                                        }
+                                    };
+                                    if !eq {
+                                        if a_orig >= 0 {
+                                            self.dirty_origs.insert(a_orig);
+                                        }
+                                        if b_orig >= 0 {
+                                            self.dirty_origs.insert(b_orig);
+                                        }
+                                    }
+                                    eq
+                                };
+                                if ans {
+                                    self.stats.dup_ann += 1;
+                                    self.l1.era.push_rope_era(ta_r);
+                                    self.l1.era.push_rope_era(tb_r);
+                                    self.emit_wire_fused(
+                                        &mut buf,
+                                        Endpoint::Sock(0),
+                                        POS,
+                                        aa0,
+                                        Pass::Share(&w_ab),
+                                        Endpoint::Sock(2),
+                                        ba0,
+                                        &mut born,
+                                    );
+                                    self.emit_wire_fused(
+                                        &mut buf,
+                                        Endpoint::Sock(1),
+                                        POS,
+                                        aa1,
+                                        Pass::Move(w_ab),
+                                        Endpoint::Sock(3),
+                                        ba1,
+                                        &mut born,
+                                    );
+                                } else {
+                                    self.stats.dup_comm += 1;
+                                    let (p_ja, p_jb) = {
+                                        let mut ctx = self.l1.ctx();
+                                        let p_ja =
+                                            ctx.mk_cat(Pass::Move(ta_r), Pass::Share(&w_ab), 0);
+                                        let rev_w = ctx.mk_rev(Pass::Share(&w_ab));
+                                        let p_jb =
+                                            ctx.mk_cat(Pass::Move(tb_r), Pass::Move(rev_w), 0);
+                                        (p_ja, p_jb)
+                                    };
+                                    let w0 = w_ab.clone();
+                                    let w1 = w_ab.clone();
+                                    let w2 = w_ab.clone();
+                                    self.l1.ctx().note_move_rope(&w_ab);
+                                    let w3 = w_ab;
+                                    let c0 = self.alloc_core(
+                                        CoreTag::DupNeg,
+                                        RopeRef::Id,
+                                        [w0, w1],
+                                        Some(p_jb.clone()),
+                                        None,
+                                        Some(b_orig),
+                                    );
+                                    self.l1.ctx().note_move_rope(&p_jb);
+                                    let c1 = self.alloc_core(
+                                        CoreTag::DupNeg,
+                                        RopeRef::Id,
+                                        [w2, w3],
+                                        Some(p_jb),
+                                        None,
+                                        Some(b_orig),
+                                    );
+                                    let f0 = self.alloc_core(
+                                        CoreTag::DupPos,
+                                        RopeRef::Id,
+                                        [RopeRef::Id, RopeRef::Id],
+                                        Some(p_ja.clone()),
+                                        None,
+                                        Some(a_orig),
+                                    );
+                                    self.l1.ctx().note_move_rope(&p_ja);
+                                    let f1 = self.alloc_core(
+                                        CoreTag::DupPos,
+                                        RopeRef::Id,
+                                        [RopeRef::Id, RopeRef::Id],
+                                        Some(p_ja),
+                                        None,
+                                        Some(a_orig),
+                                    );
+                                    let ra0 = self.l1.ctx().mk_rev(Pass::Move(aa0));
+                                    let ra1 = self.l1.ctx().mk_rev(Pass::Move(aa1));
+                                    self.emit_wire_pure(
+                                        &mut buf,
+                                        Endpoint::Sock(0),
+                                        POS,
+                                        Endpoint::Port(c0, 0),
+                                        ra0,
+                                        &mut born,
+                                    );
+                                    self.emit_wire_pure(
+                                        &mut buf,
+                                        Endpoint::Sock(1),
+                                        POS,
+                                        Endpoint::Port(c1, 0),
+                                        ra1,
+                                        &mut born,
+                                    );
+                                    self.emit_wire_pure(
+                                        &mut buf,
+                                        Endpoint::Port(f0, 0),
+                                        POS,
+                                        Endpoint::Sock(2),
+                                        ba0,
+                                        &mut born,
+                                    );
+                                    self.emit_wire_pure(
+                                        &mut buf,
+                                        Endpoint::Port(f1, 0),
+                                        POS,
+                                        Endpoint::Sock(3),
+                                        ba1,
+                                        &mut born,
+                                    );
+                                    buf.patch(Endpoint::Port(c0, 1), Endpoint::Port(f0, 1));
+                                    buf.patch(Endpoint::Port(c0, 2), Endpoint::Port(f1, 1));
+                                    buf.patch(Endpoint::Port(c1, 1), Endpoint::Port(f0, 2));
+                                    buf.patch(Endpoint::Port(c1, 2), Endpoint::Port(f1, 2));
+                                }
+                                self.end_contract(&buf);
+                            } else {
+                                is_wait_spawn = true;
+                                let ta_r = a_traj.unwrap();
+                                let tb_r = b_traj.unwrap();
+                                self.l1.ctx().note_move_rope(&w_ab);
+                                self.l1.ctx().note_move_rope(&ta_r);
+                                self.l1.ctx().note_move_rope(&tb_r);
+                                self.l1.ctx().note_move_rope(&aa0);
+                                self.l1.ctx().note_move_rope(&aa1);
+                                self.l1.ctx().note_move_rope(&ba0);
+                                self.l1.ctx().note_move_rope(&ba1);
+                                let p_ja =
+                                    self.l1.ctx().mk_cat(Pass::Share(&ta_r), Pass::Share(&w_ab), 0);
+                                let pb_for_q = tb_r.clone();
+                                let wid = self.alloc_slot(L0Cell {
+                                    kind: CellKind::WaitPair {
+                                        w_ab,
+                                        traj_a: ta_r,
+                                        traj_b: tb_r,
+                                        accs_a: [aa0, aa1],
+                                        accs_b: [ba0, ba1],
+                                        orig_a: a_orig,
+                                        orig_b: b_orig,
+                                    },
+                                    ports: [Endpoint::Unlinked; 5],
+                                });
+                                self.live_waits += 1;
+                                self.stats.l0_wait_spawns += 1;
+                                if self.live_waits > self.stats.max_concurrent_wait_nodes {
+                                    self.stats.max_concurrent_wait_nodes = self.live_waits;
+                                }
+                                buf.patch(Endpoint::Sock(0), Endpoint::Port(wid, 1));
+                                buf.patch(Endpoint::Sock(1), Endpoint::Port(wid, 2));
+                                buf.patch(Endpoint::Sock(2), Endpoint::Port(wid, 3));
+                                buf.patch(Endpoint::Sock(3), Endpoint::Port(wid, 4));
+                                self.end_contract(&buf);
+                                self.dispatch_query_pair(p_ja, pb_for_q, wid);
                             }
-                            buf.patch(Endpoint::Sock(0), Endpoint::Port(wid, 1));
-                            buf.patch(Endpoint::Sock(1), Endpoint::Port(wid, 2));
-                            buf.patch(Endpoint::Sock(2), Endpoint::Port(wid, 3));
-                            buf.patch(Endpoint::Sock(3), Endpoint::Port(wid, 4));
-                            self.end_contract(&buf);
-                            self.dispatch_query_pair(p_ja, pb_for_q, wid);
                         }
 
                         // C24: dupPos >< app (ZERO evals!)
@@ -1890,9 +2841,25 @@ impl IN4INMachine {
                             let c0 = self.alloc_core(CoreTag::LApp, w_ab.clone(), [RopeRef::Id, RopeRef::Id], None, None, None);
                             self.l1.ctx().note_move_rope(&w_ab);
                             let c1 = self.alloc_core(CoreTag::LApp, w_ab, [RopeRef::Id, RopeRef::Id], None, None, None);
-                            let f0 = self.alloc_core(CoreTag::DupNeg, RopeRef::Id, [RopeRef::Id, RopeRef::Id], Some(p_jb.clone()), None, Some(b_orig));
+                            let f0 = self.alloc_core_full(
+                                CoreTag::DupNeg,
+                                RopeRef::Id,
+                                [RopeRef::Id, RopeRef::Id],
+                                Some(p_jb.clone()),
+                                None,
+                                Some(b_orig),
+                                b_solo,
+                            );
                             self.l1.ctx().note_move_rope(&p_jb);
-                            let f1 = self.alloc_core(CoreTag::DupNeg, RopeRef::Id, [RopeRef::Id, RopeRef::Id], Some(p_jb), None, Some(b_orig));
+                            let f1 = self.alloc_core_full(
+                                CoreTag::DupNeg,
+                                RopeRef::Id,
+                                [RopeRef::Id, RopeRef::Id],
+                                Some(p_jb),
+                                None,
+                                Some(b_orig),
+                                b_solo,
+                            );
                             self.emit_wire_pure(&mut buf, Endpoint::Port(c0, 0), POS, Endpoint::Sock(2), ba0, &mut born);
                             self.emit_wire_pure(&mut buf, Endpoint::Port(c1, 0), POS, Endpoint::Sock(3), ba1, &mut born);
                             let ra0 = self.l1.ctx().mk_rev(Pass::Move(aa0));
@@ -2098,7 +3065,7 @@ impl IN4INMachine {
         self.l1.drain_era();
         self.stats.wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.stats.halted =
-            self.active_deque.is_empty() && self.ready_waits.is_empty() && self.live_waits == 0;
+            !self.has_active_l0() && self.ready_waits.is_empty() && self.live_waits == 0;
     }
 
     // =========================================================================
@@ -2108,6 +3075,10 @@ impl IN4INMachine {
     /// Apples-to-apples single-threaded execution using the same `L1Worker` evaluator as `run_mt`,
     /// with zero thread-spawn or mutex queue overhead (exact 1T baseline for 1T vs 2T vs 4T scaling!).
     pub fn run_fast_1t(&mut self, max_commits: u64, max_wall_s: f64) {
+        self.run_fast_1t_sched(false, max_commits, max_wall_s);
+    }
+
+    pub fn run_fast_1t_sched(&mut self, use_lifo: bool, max_commits: u64, max_wall_s: f64) {
         let t0 = Instant::now();
         let queue = MtSharedQueue::new();
         self.mt_dispatch_sink = Some(queue.clone());
@@ -2125,11 +3096,19 @@ impl IN4INMachine {
             tick += 1;
 
             if !self.ready_waits.is_empty() {
-                let (wid, ans) = self.ready_waits.pop_front().unwrap();
+                let (wid, ans) = if use_lifo {
+                    self.ready_waits.pop_back().unwrap()
+                } else {
+                    self.ready_waits.pop_front().unwrap()
+                };
                 self.step_wait_wake(wid, ans);
             } else if self.has_active_l0() {
                 self.sample_concurrency();
-                let (p, n) = self.pop_active_l0_fifo();
+                let (p, n) = if use_lifo {
+                    self.pop_active_l0_lifo()
+                } else {
+                    self.pop_active_l0_fifo()
+                };
                 self.step_pair_l0(p, n);
             } else if let Some(task) = queue.try_pop_task() {
                 match task {
@@ -2177,8 +3156,18 @@ impl IN4INMachine {
     }
 
     pub fn run_mt(&mut self, num_threads: usize, max_commits: u64, max_wall_s: f64) {
+        self.run_mt_sched(num_threads, false, max_commits, max_wall_s);
+    }
+
+    pub fn run_mt_sched(
+        &mut self,
+        num_threads: usize,
+        use_lifo: bool,
+        max_commits: u64,
+        max_wall_s: f64,
+    ) {
         if num_threads <= 1 {
-            self.run_fast_1t(max_commits, max_wall_s);
+            self.run_fast_1t_sched(use_lifo, max_commits, max_wall_s);
             return;
         }
         let t0 = Instant::now();
@@ -2187,30 +3176,34 @@ impl IN4INMachine {
         self.mt_dispatch_sink = Some(queue.clone());
 
         let worker_handles: Vec<thread::JoinHandle<(LocalL1Stats, u64)>> = (0..num_workers)
-            .map(|_| {
+            .map(|wid| {
                 let q = queue.clone();
                 let store = self.l1.store.clone();
-                thread::spawn(move || {
-                    let mut worker = L1Worker::new(store);
-                    let mut executed = 0u64;
-                    loop {
-                        match q.pop_task_blocking() {
-                            MtTask::Pair { p_ja, p_b, wait_id } => {
-                                let eq = worker.eval_query_pair_post_stab(p_ja, p_b);
-                                executed += 1;
-                                q.push_result(L1Result::Pair(wait_id, eq));
+                thread::Builder::new()
+                    .name(format!("in4in-l1-{}", wid))
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn(move || {
+                        let mut worker = L1Worker::new(store);
+                        let mut executed = 0u64;
+                        loop {
+                            match q.pop_task_blocking() {
+                                MtTask::Pair { p_ja, p_b, wait_id } => {
+                                    let eq = worker.eval_query_pair_post_stab(p_ja, p_b);
+                                    executed += 1;
+                                    q.push_result(L1Result::Pair(wait_id, eq));
+                                }
+                                MtTask::Beta { w_ab, wait_id } => {
+                                    let is_s0 = worker.eval_query_beta(w_ab);
+                                    executed += 1;
+                                    q.push_result(L1Result::Beta(wait_id, is_s0));
+                                }
+                                MtTask::Shutdown => break,
                             }
-                            MtTask::Beta { w_ab, wait_id } => {
-                                let is_s0 = worker.eval_query_beta(w_ab);
-                                executed += 1;
-                                q.push_result(L1Result::Beta(wait_id, is_s0));
-                            }
-                            MtTask::Shutdown => break,
                         }
-                    }
-                    worker.drain_era();
-                    (worker.stats, executed)
-                })
+                        worker.drain_era();
+                        (worker.stats, executed)
+                    })
+                    .expect("spawn L1 worker thread")
             })
             .collect();
 
@@ -2219,7 +3212,7 @@ impl IN4INMachine {
         let mut res_buf: Vec<L1Result> = Vec::with_capacity(128);
         let mut tick = 0u64;
 
-        while (!self.active_deque.is_empty()
+        while (self.has_active_l0()
             || !self.ready_waits.is_empty()
             || self.l1.in_flight_queries > 0)
             && self.stats.u_commits < max_commits
@@ -2241,11 +3234,19 @@ impl IN4INMachine {
             }
 
             if !self.ready_waits.is_empty() {
-                let (wid, ans) = self.ready_waits.pop_front().unwrap();
+                let (wid, ans) = if use_lifo {
+                    self.ready_waits.pop_back().unwrap()
+                } else {
+                    self.ready_waits.pop_front().unwrap()
+                };
                 self.step_wait_wake(wid, ans);
-            } else if !self.active_deque.is_empty() {
+            } else if self.has_active_l0() {
                 self.sample_concurrency();
-                let (p, n) = self.active_deque.pop_front().unwrap();
+                let (p, n) = if use_lifo {
+                    self.pop_active_l0_lifo()
+                } else {
+                    self.pop_active_l0_fifo()
+                };
                 self.step_pair_l0(p, n);
             } else if self.l1.in_flight_queries > 0 {
                 // No ready L0 redexes: steal a queued L1 task on Thread 0, or wait for workers!
@@ -2277,7 +3278,7 @@ impl IN4INMachine {
             }
 
             // Periodically drain local L0 ERA queue to keep live MemoCells tight (critical for Omega!)
-            if !self.l1.era.is_empty() && (self.l1.era.len() >= 4 || self.active_deque.is_empty()) {
+            if !self.l1.era.is_empty() && (self.l1.era.len() >= 4 || !self.has_active_l0()) {
                 self.l1.drain_era();
             }
         }
@@ -2331,7 +3332,7 @@ impl IN4INMachine {
         self.l1.drain_era();
         self.stats.wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.stats.halted =
-            self.active_deque.is_empty() && self.ready_waits.is_empty() && self.live_waits == 0;
+            !self.has_active_l0() && self.ready_waits.is_empty() && self.live_waits == 0;
     }
 
     // =========================================================================
@@ -2411,6 +3412,9 @@ impl IN4INMachine {
             }
             if let Some(ref r2) = c.right {
                 walk_rope(r2, seen_ropes, seen_bits);
+            }
+            if let Some(Some(ref sc)) = c.shortcut.get() {
+                walk_rope(sc, seen_ropes, seen_bits);
             }
             if let Some((_, ref b)) = c.base_pt.get() {
                 walk_bit(b, seen_bits);
@@ -2513,12 +3517,17 @@ impl IN4INMachine {
         for b in &mut self.prio_buckets {
             b.clear();
         }
+        self.era_queue.clear();
+        self.dirty_origs.clear();
         self.ready_waits.clear();
+        self.src_arena = None;
+        self.boxable.clear();
         self.root_mate = Endpoint::Unlinked;
         self.l1.drain_era();
         self.l1
             .store
             .teardown_constants(&mut self.l1.stats, &mut self.l1.era);
+        self.l1.stats.max_bit_len = BitLen::ZERO;
 
         let alloc_r = self.l1.store.counters.rope_allocated.load(Ordering::Relaxed);
         let alloc_b = self.l1.store.counters.bit_allocated.load(Ordering::Relaxed);
@@ -2529,6 +3538,7 @@ impl IN4INMachine {
         let rope_dir_sz = self.l1.store.rope_dir.total_entries();
         let bit_dir_sz = self.l1.store.bit_dir.total_entries();
         let live_ag = self.l1.live_l1_agents();
+        let live_bigs = live_bigs_count();
         TeardownAudit {
             allocated_memo_cells: alloc_r + alloc_b,
             reclaimed_memo_cells: recl_r + recl_b,
@@ -2536,6 +3546,7 @@ impl IN4INMachine {
             live_rope_cells_after_teardown: live_r,
             live_bit_cells_after_teardown: live_b,
             live_l1_agents_after_teardown: live_ag,
+            live_bigs_after_teardown: live_bigs,
             rope_dir_size: rope_dir_sz,
             bit_dir_size: bit_dir_sz,
             max_live_memo_cells: self
@@ -2562,12 +3573,11 @@ impl IN4INMachine {
     // =========================================================================
 
     pub fn readback(&mut self, fuel: usize) -> Result<(TermArena, TermId), String> {
-        use crate::num256::U256;
         type Ctx = Vec<((i64, u32), Vec<u8>)>;
 
         struct BitCanon {
             reps: Vec<BitRef>,
-            buckets: FxHashMap<(U256, u64, u64), Vec<u32>>,
+            buckets: FxHashMap<(BitLen, u64, u64), Vec<u32>>,
         }
 
         impl BitCanon {
@@ -2578,7 +3588,7 @@ impl IN4INMachine {
                 };
                 bc.reps.push(BitRef::Empty);
                 bc.buckets
-                    .entry((U256::ZERO, 0, 0))
+                    .entry((BitLen::ZERO, 0, 0))
                     .or_default()
                     .push(0);
                 bc
@@ -2744,6 +3754,14 @@ impl IN4INMachine {
                 CellKind::Core { tag, traj, .. } => (*tag, traj.clone()),
                 _ => return Err("Readback hit non-core cell".into()),
             };
+            if tag == CoreTag::ClosedBox && slot == 0 {
+                if let Some(t) = traj_opt {
+                    m.l1.era.push_rope_era(t);
+                    m.l1.drain_era();
+                }
+                m.unbox_closed_box(nid, false);
+                return go(m, arena, canon, rb_cache, ep, env, ctx, rem - 1);
+            }
 
             let res = match (tag, slot) {
                 (CoreTag::NfrcPos | CoreTag::NfrcNeg | CoreTag::Frc, s) => {
@@ -2839,5 +3857,1101 @@ impl IN4INMachine {
         );
         canon.release_all(self);
         res.map(|root_id| (arena, root_id))
+    }
+
+    // =========================================================================
+    // DemandWalk + EagerEra + In-Place LApp Forcing on Two-Layer Fused IN4IN
+    // =========================================================================
+
+    #[inline]
+    fn is_live_gen(&self, ep: Endpoint, g: u32) -> bool {
+        match ep {
+            Endpoint::Root => true,
+            Endpoint::Port(nid, _) => {
+                let id = nid as usize;
+                id < self.cells.len() && self.cells[id].is_some() && self.cell_gen[id] == g
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn is_reducible_aux(&self, nid: u32, slot: u8) -> bool {
+        match &self.cells[nid as usize].as_ref().unwrap().kind {
+            CellKind::Core {
+                tag: CoreTag::App, ..
+            } => slot == 2,
+            CellKind::Core {
+                tag: CoreTag::DupNeg,
+                ..
+            } => slot == 1 || slot == 2,
+            CellKind::Mgr { .. } => slot == 1,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn force_lapp_in_place(&mut self, nid: u32) {
+        let (out_m, fn_m) = {
+            let cell = self.cells[nid as usize].as_mut().unwrap();
+            match &mut cell.kind {
+                CellKind::Core {
+                    tag, p_acc, accs, ..
+                } => {
+                    debug_assert_eq!(*tag, CoreTag::LApp);
+                    *tag = CoreTag::App;
+                    std::mem::swap(p_acc, &mut accs[1]);
+                }
+                _ => unreachable!("force_lapp_in_place on non-LApp"),
+            }
+            let out_m = cell.ports[0];
+            let fn_m = cell.ports[2];
+            cell.ports[0] = fn_m;
+            cell.ports[2] = out_m;
+            (out_m, fn_m)
+        };
+        self.set_mate(out_m, Endpoint::Port(nid, 2));
+        self.set_mate(fn_m, Endpoint::Port(nid, 0));
+        if self.accel.enable_eager_era {
+            if let Endpoint::Port(fn_id, 0) = fn_m {
+                if matches!(
+                    self.cells[fn_id as usize].as_ref().unwrap().kind,
+                    CellKind::Core {
+                        tag: CoreTag::EraPos,
+                        ..
+                    }
+                ) {
+                    self.era_queue.push_back(L0EraTask::Pair(fn_id, nid));
+                }
+            }
+            if self.accel.enable_dead_app {
+                if let Endpoint::Port(out_id, 0) = out_m {
+                    if matches!(
+                        self.cells[out_id as usize].as_ref().unwrap().kind,
+                        CellKind::Core {
+                            tag: CoreTag::EraNeg,
+                            ..
+                        }
+                    ) {
+                        self.era_queue.push_back(L0EraTask::DeadApp(nid, out_id));
+                    }
+                }
+            }
+        }
+    }
+
+    fn step_pair_sync(
+        &mut self,
+        pos_id: u32,
+        neg_id: u32,
+        _queue: &MtSharedQueue,
+        worker: &mut L1Worker,
+    ) {
+        self.step_pair_l0_impl(pos_id, neg_id, Some(worker));
+        if !self.l1.era.is_empty() && self.l1.era.len() >= 16 {
+            self.l1.drain_era();
+        }
+        if !worker.era.is_empty() && worker.era.len() >= 16 {
+            worker.drain_era();
+        }
+    }
+
+    fn drain_era_l0(
+        &mut self,
+        steps: &mut u64,
+        max_steps: u64,
+        deadline: Option<Instant>,
+        queue: &MtSharedQueue,
+        worker: &mut L1Worker,
+    ) -> bool {
+        if !self.accel.enable_eager_era || self.in_drain || self.era_queue.is_empty() {
+            return true;
+        }
+        self.in_drain = true;
+        let mut ok = true;
+        while let Some(task) = self.era_queue.pop_front() {
+            if *steps >= max_steps {
+                self.stats.halted = false;
+                ok = false;
+                break;
+            }
+            if let Some(dl) = deadline {
+                if (*steps & 255) == 0 && Instant::now() >= dl {
+                    self.stats.timed_out = true;
+                    ok = false;
+                    break;
+                }
+            }
+            match task {
+                L0EraTask::Pair(p, n) => {
+                    let valid = match (
+                        self.cells[p as usize].as_ref(),
+                        self.cells[n as usize].as_ref(),
+                    ) {
+                        (Some(cp), Some(cn)) => {
+                            cp.ports[0] == Endpoint::Port(n, 0)
+                                && cn.ports[0] == Endpoint::Port(p, 0)
+                                && cp.principal_pol() == POS
+                                && cn.principal_pol() == NEG
+                        }
+                        _ => false,
+                    };
+                    if valid {
+                        self.step_pair_sync(p, n, queue, worker);
+                        *steps += 1;
+                    }
+                }
+                L0EraTask::DeadMgr(m_id, e_id) => {
+                    let valid = match (
+                        self.cells[m_id as usize].as_ref(),
+                        self.cells[e_id as usize].as_ref(),
+                    ) {
+                        (
+                            Some(cm @ L0Cell { kind: CellKind::Mgr { .. }, .. }),
+                            Some(L0Cell {
+                                kind:
+                                    CellKind::Core {
+                                        tag: CoreTag::EraPos | CoreTag::EraNeg,
+                                        ..
+                                    },
+                                ..
+                            }),
+                        ) => cm.ports[1] == Endpoint::Port(e_id, 0),
+                        _ => false,
+                    };
+                    if !valid {
+                        continue;
+                    }
+                    let m = self.pop_node(m_id);
+                    let other = m.ports[0];
+                    self.release_cell_ropes(m);
+                    self.link(other, Endpoint::Port(e_id, 0));
+                    self.stats.l0_silent_steps += 1;
+                }
+                L0EraTask::DeadApp(a_id, e_id) => {
+                    let valid = match (
+                        self.cells[a_id as usize].as_ref(),
+                        self.cells[e_id as usize].as_ref(),
+                    ) {
+                        (
+                            Some(ca @ L0Cell {
+                                kind: CellKind::Core { tag: CoreTag::App, .. },
+                                ..
+                            }),
+                            Some(L0Cell {
+                                kind: CellKind::Core { tag: CoreTag::EraNeg, .. },
+                                ..
+                            }),
+                        ) => ca.ports[2] == Endpoint::Port(e_id, 0),
+                        _ => false,
+                    };
+                    if !valid {
+                        continue;
+                    }
+                    let app_cell = self.pop_node(a_id);
+                    let era_cell = self.pop_node(e_id);
+                    let ep0 = app_cell.ports[0];
+                    let ep1 = app_cell.ports[1];
+                    self.release_cell_ropes(app_cell);
+                    self.release_cell_ropes(era_cell);
+                    let e0 = self.alloc_core(
+                        CoreTag::EraNeg,
+                        RopeRef::Id,
+                        [RopeRef::Id, RopeRef::Id],
+                        None,
+                        None,
+                        None,
+                    );
+                    let e1 = self.alloc_core(
+                        CoreTag::EraNeg,
+                        RopeRef::Id,
+                        [RopeRef::Id, RopeRef::Id],
+                        None,
+                        None,
+                        None,
+                    );
+                    self.link(ep0, Endpoint::Port(e0, 0));
+                    self.link(ep1, Endpoint::Port(e1, 0));
+                    self.stats.u_commits += 1;
+                    self.stats.era_commits += 1;
+                    self.stats.dead_app_eras += 1;
+                    *steps += 1;
+                }
+                L0EraTask::Solo(d_id, ds, e_id) => {
+                    let valid = match (
+                        self.cells[d_id as usize].as_ref(),
+                        self.cells[e_id as usize].as_ref(),
+                    ) {
+                        (
+                            Some(cd @ L0Cell {
+                                kind:
+                                    CellKind::Core {
+                                        tag: CoreTag::DupNeg,
+                                        solo: true,
+                                        ..
+                                    },
+                                ..
+                            }),
+                            Some(L0Cell {
+                                kind: CellKind::Core { tag: CoreTag::EraNeg, .. },
+                                ..
+                            }),
+                        ) => cd.ports[ds as usize] == Endpoint::Port(e_id, 0),
+                        _ => false,
+                    };
+                    if !valid {
+                        continue;
+                    }
+                    let ks = if ds == 1 { 2u8 } else { 1u8 };
+                    let (ep0, epk) = {
+                        let cd = self.cells[d_id as usize].as_ref().unwrap();
+                        (cd.ports[0], cd.ports[ks as usize])
+                    };
+                    if matches!(ep0, Endpoint::Port(n, _) if n == d_id)
+                        || matches!(epk, Endpoint::Port(n, _) if n == d_id)
+                    {
+                        continue;
+                    }
+                    let dup_cell = self.pop_node(d_id);
+                    let era_cell = self.pop_node(e_id);
+                    self.release_cell_ropes(era_cell);
+                    let (p_acc, [a0, a1], traj) = match dup_cell.kind {
+                        CellKind::Core {
+                            p_acc, accs, traj, ..
+                        } => (p_acc, accs, traj),
+                        _ => unreachable!(),
+                    };
+                    if let Some(t) = traj {
+                        self.l1.era.push_rope_era(t);
+                    }
+                    let (keep_a, drop_a) = if ks == 1 { (a0, a1) } else { (a1, a0) };
+                    self.l1.era.push_rope_era(drop_a);
+                    let w = {
+                        let mut ctx = self.l1.ctx();
+                        let rp = ctx.mk_rev(Pass::Move(p_acc));
+                        ctx.mk_cat(Pass::Move(rp), Pass::Move(keep_a), 0)
+                    };
+                    if w.is_id() {
+                        self.link(ep0, epk);
+                    } else {
+                        let m = self.alloc_mgr(POS, w, RopeRef::Id);
+                        self.stats.born_managers += 1;
+                        self.link(ep0, Endpoint::Port(m, 1));
+                        self.link(Endpoint::Port(m, 0), epk);
+                    }
+                    self.stats.u_commits += 1;
+                    self.stats.solo_shortcuts += 1;
+                    *steps += 1;
+                }
+            }
+            if !self.l1.era.is_empty() && self.l1.era.len() >= 16 {
+                self.l1.drain_era();
+            }
+        }
+        self.in_drain = false;
+        ok
+    }
+
+    fn whnf_port(
+        &mut self,
+        start_ep: Endpoint,
+        start_gen: u32,
+        steps: &mut u64,
+        max_steps: u64,
+        deadline: Option<Instant>,
+        queue: &MtSharedQueue,
+        worker: &mut L1Worker,
+    ) -> bool {
+        enum WhnfFrame {
+            Enter(Endpoint, u32),
+            AfterChild(Endpoint, u32, u32, u32),
+        }
+        let mut whnf_stack: Vec<WhnfFrame> = Vec::with_capacity(64);
+        whnf_stack.push(WhnfFrame::Enter(start_ep, start_gen));
+
+        while let Some(frame) = whnf_stack.pop() {
+            if !self.drain_era_l0(steps, max_steps, deadline, queue, worker) {
+                return false;
+            }
+            if *steps >= max_steps {
+                self.stats.halted = false;
+                return false;
+            }
+            if let Some(dl) = deadline {
+                if (*steps & 1023) == 0 && Instant::now() >= dl {
+                    self.stats.timed_out = true;
+                    return false;
+                }
+            }
+            match frame {
+                WhnfFrame::Enter(ep, eg) => {
+                    if !self.is_live_gen(ep, eg) {
+                        continue;
+                    }
+                    let target = self.get_mate(ep);
+                    let (nid, slot) = match target {
+                        Endpoint::Port(n, s) => (n, s),
+                        _ => continue,
+                    };
+                    let ngen = self.cell_gen[nid as usize];
+                    let is_mgr = matches!(
+                        self.cells[nid as usize].as_ref().unwrap().kind,
+                        CellKind::Mgr { .. }
+                    );
+                    if is_mgr {
+                        let is_pos_mgr = self.cells[nid as usize]
+                            .as_ref()
+                            .unwrap()
+                            .principal_pol();
+                        if slot == 0 {
+                            if let Endpoint::Port(ep_nid, 0) = ep {
+                                let (p, n) = if is_pos_mgr {
+                                    (nid, ep_nid)
+                                } else {
+                                    (ep_nid, nid)
+                                };
+                                self.step_pair_sync(p, n, queue, worker);
+                                *steps += 1;
+                            } else {
+                                whnf_stack.push(WhnfFrame::Enter(Endpoint::Port(nid, 1), ngen));
+                            }
+                        } else {
+                            let p_ep = Endpoint::Port(nid, 0);
+                            let mm = self.get_mate(p_ep);
+                            if let Endpoint::Port(mid, ms) = mm {
+                                if ms == 0 {
+                                    let (p, n) = if is_pos_mgr {
+                                        (nid, mid)
+                                    } else {
+                                        (mid, nid)
+                                    };
+                                    self.step_pair_sync(p, n, queue, worker);
+                                    *steps += 1;
+                                    whnf_stack.push(WhnfFrame::Enter(ep, eg));
+                                } else if self.is_reducible_aux(mid, ms) {
+                                    whnf_stack.push(WhnfFrame::AfterChild(ep, eg, nid, ngen));
+                                    whnf_stack.push(WhnfFrame::Enter(p_ep, ngen));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    let tag = match &self.cells[nid as usize].as_ref().unwrap().kind {
+                        CellKind::Core { tag, .. } => *tag,
+                        _ => continue,
+                    };
+                    match (tag, slot) {
+                        (CoreTag::LApp, 0) => {
+                            self.force_lapp_in_place(nid);
+                            whnf_stack.push(WhnfFrame::Enter(ep, eg));
+                        }
+                        (CoreTag::App, 2) | (CoreTag::DupNeg, 1 | 2) => {
+                            let p_ep = Endpoint::Port(nid, 0);
+                            let fm = self.get_mate(p_ep);
+                            if let Endpoint::Port(fid, fs) = fm {
+                                if fs == 0 {
+                                    let is_lapp = matches!(
+                                        self.cells[fid as usize].as_ref().unwrap().kind,
+                                        CellKind::Core {
+                                            tag: CoreTag::LApp,
+                                            ..
+                                        }
+                                    );
+                                    if is_lapp {
+                                        self.force_lapp_in_place(fid);
+                                        whnf_stack.push(WhnfFrame::AfterChild(ep, eg, nid, ngen));
+                                        whnf_stack.push(WhnfFrame::Enter(p_ep, ngen));
+                                    } else {
+                                        self.step_pair_sync(fid, nid, queue, worker);
+                                        *steps += 1;
+                                        whnf_stack.push(WhnfFrame::Enter(ep, eg));
+                                    }
+                                } else if self.is_reducible_aux(fid, fs) {
+                                    whnf_stack.push(WhnfFrame::AfterChild(ep, eg, nid, ngen));
+                                    whnf_stack.push(WhnfFrame::Enter(p_ep, ngen));
+                                }
+                            }
+                        }
+                        (CoreTag::DupPos | CoreTag::EraPos, 0) => {
+                            if let Endpoint::Port(ep_nid, 0) = ep {
+                                self.step_pair_sync(nid, ep_nid, queue, worker);
+                                *steps += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                WhnfFrame::AfterChild(ep, eg, child_id, child_gen) => {
+                    if !self.is_live_gen(ep, eg) {
+                        continue;
+                    }
+                    if self.cells[child_id as usize].is_none()
+                        || self.cell_gen[child_id as usize] != child_gen
+                    {
+                        whnf_stack.push(WhnfFrame::Enter(ep, eg));
+                        continue;
+                    }
+                    let c_ep = Endpoint::Port(child_id, 0);
+                    let cm = self.get_mate(c_ep);
+                    if let Endpoint::Port(mid, 0) = cm {
+                        let child_is_mgr = matches!(
+                            self.cells[child_id as usize].as_ref().unwrap().kind,
+                            CellKind::Mgr { .. }
+                        );
+                        let is_lapp = matches!(
+                            self.cells[mid as usize].as_ref().unwrap().kind,
+                            CellKind::Core {
+                                tag: CoreTag::LApp,
+                                ..
+                            }
+                        );
+                        let child_is_pos = self.cells[child_id as usize]
+                            .as_ref()
+                            .unwrap()
+                            .principal_pol();
+                        if is_lapp && !child_is_mgr {
+                            self.force_lapp_in_place(mid);
+                            whnf_stack.push(WhnfFrame::AfterChild(ep, eg, child_id, child_gen));
+                            whnf_stack.push(WhnfFrame::Enter(c_ep, child_gen));
+                        } else {
+                            let (p, n) = if child_is_pos {
+                                (child_id, mid)
+                            } else {
+                                (mid, child_id)
+                            };
+                            self.step_pair_sync(p, n, queue, worker);
+                            *steps += 1;
+                            whnf_stack.push(WhnfFrame::Enter(ep, eg));
+                        }
+                    }
+                }
+            }
+        }
+        self.drain_era_l0(steps, max_steps, deadline, queue, worker)
+    }
+
+    pub fn run_and_readback_demand_walk(
+        &mut self,
+        max_steps: u64,
+        fuel: usize,
+        deadline: Option<Instant>,
+    ) -> Result<Option<(TermArena, TermId)>, String> {
+        type ReadCtx = Vec<((i64, u32), Vec<u8>)>;
+
+        struct BitCanon {
+            reps: Vec<BitRef>,
+            buckets: FxHashMap<(BitLen, u64, u64), Vec<u32>>,
+        }
+
+        impl BitCanon {
+            fn new() -> Self {
+                let mut bc = Self {
+                    reps: Vec::new(),
+                    buckets: FxHashMap::default(),
+                };
+                bc.reps.push(BitRef::Empty);
+                bc.buckets
+                    .entry((BitLen::ZERO, 0, 0))
+                    .or_default()
+                    .push(0);
+                bc
+            }
+
+            fn intern(&mut self, m: &mut IN4INMachine, b: BitRef) -> u32 {
+                if b.is_empty() {
+                    return 0;
+                }
+                let sig = (b.length(), b.h1(), b.h2());
+                if let Some(cands) = self.buckets.get(&sig) {
+                    for &cid in cands {
+                        let rep = &self.reps[cid as usize];
+                        if m.l1.ctx().bits().bit_eq_sync(rep, &b) {
+                            m.l1.era.push_bit_era(b);
+                            m.l1.drain_era();
+                            return cid;
+                        }
+                    }
+                }
+                let id = self.reps.len() as u32;
+                self.reps.push(b);
+                self.buckets.entry(sig).or_default().push(id);
+                id
+            }
+
+            fn release_all(self, m: &mut IN4INMachine) {
+                for b in self.reps {
+                    m.l1.era.push_bit_era(b);
+                }
+                m.l1.drain_era();
+            }
+        }
+
+        fn transport_ctx(
+            m: &mut IN4INMachine,
+            canon: &mut BitCanon,
+            rb_cache: &mut FxHashMap<(u64, i64, u32), (i64, u32)>,
+            ctx: &ReadCtx,
+            w: &RopeRef,
+        ) -> ReadCtx {
+            if ctx.is_empty() || w.is_id() {
+                return ctx.clone();
+            }
+            let mut out: ReadCtx = Vec::with_capacity(ctx.len());
+            for ((slot, bid), stk) in ctx {
+                let ckey = (w.uid(), *slot, *bid);
+                let hit = if let Some(&h) = rb_cache.get(&ckey) {
+                    h
+                } else {
+                    let b_in = canon.reps[*bid as usize].clone();
+                    let (s2, b2) = m.l1.eval_point_sync(w, *slot, &b_in);
+                    m.l1.era.push_bit_era(b_in);
+                    m.l1.drain_era();
+                    let bid2 = canon.intern(m, b2);
+                    let pair = (s2, bid2);
+                    rb_cache.insert(ckey, pair);
+                    pair
+                };
+                out.push((hit, stk.clone()));
+            }
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        }
+
+        fn iv_key(
+            m: &mut IN4INMachine,
+            canon: &mut BitCanon,
+            rb_cache: &mut FxHashMap<(u64, i64, u32), (i64, u32)>,
+            traj: &RopeRef,
+        ) -> (i64, u32) {
+            let ckey = (traj.uid(), 0, 0);
+            if let Some(&h) = rb_cache.get(&ckey) {
+                return h;
+            }
+            let (s2, b2) = m.l1.eval_point_sync(traj, 0, &BitRef::Empty);
+            let bid2 = canon.intern(m, b2);
+            let pair = (s2, bid2);
+            rb_cache.insert(ckey, pair);
+            pair
+        }
+
+        fn step_out_rope(m: &IN4INMachine, ep: Endpoint) -> RopeRef {
+            match ep {
+                Endpoint::Port(nid, s) => match &m.cells[nid as usize].as_ref().unwrap().kind {
+                    CellKind::Core { p_acc, accs, .. } => {
+                        if s == 0 {
+                            p_acc.clone()
+                        } else {
+                            accs[(s - 1) as usize].clone()
+                        }
+                    }
+                    _ => RopeRef::Id,
+                },
+                _ => RopeRef::Id,
+            }
+        }
+
+        let t0 = Instant::now();
+        self.use_demand_walk = true;
+        let queue = MtSharedQueue::new();
+        self.mt_dispatch_sink = Some(queue.clone());
+        let mut worker = L1Worker::new(self.l1.store.clone());
+
+        let mut arena = TermArena::new();
+        let mut canon = BitCanon::new();
+        let mut rb_cache: FxHashMap<(u64, i64, u32), (i64, u32)> = FxHashMap::default();
+        enum Frame {
+            Enter(Endpoint, u32, ReadCtx),
+            ExitLam,
+            BuildApp,
+        }
+        let mut env: Vec<(u32, ReadCtx)> = Vec::new();
+        let mut stack: Vec<Frame> = vec![Frame::Enter(Endpoint::Root, 0, Vec::new())];
+        let mut results: Vec<TermId> = Vec::new();
+        let mut steps = 0u64;
+        let mut rem = fuel;
+        let mut out_res: Result<Option<(TermArena, TermId)>, String> = Ok(None);
+        let mut finished = true;
+
+        'outer: while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::ExitLam => {
+                    env.pop();
+                    let body = results.pop().unwrap();
+                    results.push(arena.lam(body));
+                }
+                Frame::BuildApp => {
+                    let arg = results.pop().unwrap();
+                    let func = results.pop().unwrap();
+                    results.push(arena.app(func, arg));
+                }
+                Frame::Enter(mut ep, mut eg, mut ctx) => loop {
+                    if rem == 0 {
+                        out_res = Err("IN4IN demand-walk readback fuel exhausted".into());
+                        finished = false;
+                        break 'outer;
+                    }
+                    rem -= 1;
+                    if !self.whnf_port(ep, eg, &mut steps, max_steps, deadline, &queue, &mut worker)
+                    {
+                        finished = false;
+                        out_res = Ok(None);
+                        break 'outer;
+                    }
+
+                    // Peek past any passive Mgr chain to detect ClosedBox BEFORE transporting `ctx`!
+                    let mut peek = self.get_mate(ep);
+                    while let Endpoint::Port(mid, ms) = peek {
+                        if matches!(
+                            self.cells[mid as usize].as_ref().unwrap().kind,
+                            CellKind::Mgr { .. }
+                        ) {
+                            peek = self.get_mate(Endpoint::Port(mid, if ms == 0 { 1 } else { 0 }));
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Endpoint::Port(cb_id, 0) = peek {
+                        if matches!(
+                            self.cells[cb_id as usize].as_ref().unwrap().kind,
+                            CellKind::Core {
+                                tag: CoreTag::ClosedBox,
+                                ..
+                            }
+                        ) {
+                            self.unbox_closed_box(cb_id, false);
+                            continue;
+                        }
+                    }
+
+                    // Now transport `ctx` across `w_out(ep)` -> Mgrs -> `rev(w_out(nxt))`!
+                    let w_out = step_out_rope(self, ep);
+                    let mut ctx1 = transport_ctx(self, &mut canon, &mut rb_cache, &ctx, &w_out);
+                    self.l1.era.push_rope_era(w_out);
+                    self.l1.drain_era();
+
+                    let mut nxt = self.get_mate(ep);
+                    while let Endpoint::Port(nid, s_in) = nxt {
+                        let mgr_pair = match &self.cells[nid as usize].as_ref().unwrap().kind {
+                            CellKind::Mgr { fwd, bwd, .. } => Some((fwd.clone(), bwd.clone())),
+                            _ => None,
+                        };
+                        if let Some((fwd, bwd)) = mgr_pair {
+                            if s_in == 1 {
+                                let wm = self.l1.ctx().mk_cat(Pass::Move(bwd), Pass::Move(fwd), 0);
+                                ctx1 = transport_ctx(self, &mut canon, &mut rb_cache, &ctx1, &wm);
+                                self.l1.era.push_rope_era(wm);
+                                nxt = self.get_mate(Endpoint::Port(nid, 0));
+                            } else {
+                                let wm = {
+                                    let mut c = self.l1.ctx();
+                                    let rf = c.mk_rev(Pass::Move(fwd));
+                                    let rb = c.mk_rev(Pass::Move(bwd));
+                                    c.mk_cat(Pass::Move(rf), Pass::Move(rb), 0)
+                                };
+                                ctx1 = transport_ctx(self, &mut canon, &mut rb_cache, &ctx1, &wm);
+                                self.l1.era.push_rope_era(wm);
+                                nxt = self.get_mate(Endpoint::Port(nid, 1));
+                            }
+                            self.l1.drain_era();
+                        } else {
+                            break;
+                        }
+                    }
+
+                    let (nid, slot) = match nxt {
+                        Endpoint::Port(n, s) => (n, s),
+                        other => {
+                            out_res = Err(format!("IN4IN demand-walk hit non-port {:?}", other));
+                            finished = false;
+                            break 'outer;
+                        }
+                    };
+                    let w_out_in = step_out_rope(self, nxt);
+                    let w_in = self.l1.ctx().mk_rev(Pass::Move(w_out_in));
+                    let ctx2 = transport_ctx(self, &mut canon, &mut rb_cache, &ctx1, &w_in);
+                    self.l1.era.push_rope_era(w_in);
+                    self.l1.drain_era();
+
+                    let ng = self.cell_gen[nid as usize];
+                    let (tag, traj_opt) = match &self.cells[nid as usize].as_ref().unwrap().kind {
+                        CellKind::Core { tag, traj, .. } => (*tag, traj.clone()),
+                        _ => {
+                            out_res = Err("IN4IN demand-walk hit non-core cell".into());
+                            finished = false;
+                            break 'outer;
+                        }
+                    };
+                    match (tag, slot) {
+                        (CoreTag::NfrcPos | CoreTag::NfrcNeg | CoreTag::Frc, s) => {
+                            ctx = ctx2;
+                            ep = Endpoint::Port(nid, if s == 0 { 1 } else { 0 });
+                            eg = ng;
+                        }
+                        (CoreTag::Lam, 0) => {
+                            let inner_ctx: ReadCtx = ctx2
+                                .iter()
+                                .map(|((s, bid), stk)| ((*s + 1, *bid), stk.clone()))
+                                .collect();
+                            env.push((nid, ctx2));
+                            stack.push(Frame::ExitLam);
+                            ctx = inner_ctx;
+                            ep = Endpoint::Port(nid, 2);
+                            eg = ng;
+                        }
+                        (CoreTag::Lam, 1) => {
+                            let outer: ReadCtx = ctx2
+                                .iter()
+                                .filter(|((s, _), _)| *s >= 1)
+                                .map(|((s, bid), stk)| ((*s - 1, *bid), stk.clone()))
+                                .collect();
+                            let found = env
+                                .iter()
+                                .rev()
+                                .position(|(bnid, bctx)| *bnid == nid && *bctx == outer);
+                            match found {
+                                Some(rev_i) => {
+                                    results.push(arena.var(rev_i as u32));
+                                    break;
+                                }
+                                None => {
+                                    if let Some(t) = traj_opt {
+                                        self.l1.era.push_rope_era(t);
+                                        self.l1.drain_era();
+                                    }
+                                    out_res =
+                                        Err(format!("Unbound lam {} in IN4IN demand-walk", nid));
+                                    finished = false;
+                                    break 'outer;
+                                }
+                            }
+                        }
+                        (CoreTag::App, 2) => {
+                            stack.push(Frame::BuildApp);
+                            stack.push(Frame::Enter(Endpoint::Port(nid, 1), ng, ctx2.clone()));
+                            ctx = ctx2;
+                            ep = Endpoint::Port(nid, 0);
+                            eg = ng;
+                        }
+                        (CoreTag::DupNeg | CoreTag::DupPos, 1 | 2) => {
+                            let traj = traj_opt.as_ref().unwrap();
+                            let k = iv_key(self, &mut canon, &mut rb_cache, traj);
+                            let mut next_ctx = ctx2;
+                            if let Some((_, stk)) = next_ctx.iter_mut().find(|(ek, _)| *ek == k) {
+                                stk.push(slot);
+                            } else {
+                                next_ctx.push((k, vec![slot]));
+                                next_ctx.sort_by(|a, b| a.0.cmp(&b.0));
+                            }
+                            ctx = next_ctx;
+                            ep = Endpoint::Port(nid, 0);
+                            eg = ng;
+                        }
+                        (CoreTag::DupNeg | CoreTag::DupPos, 0) => {
+                            let traj = traj_opt.as_ref().unwrap();
+                            let k = iv_key(self, &mut canon, &mut rb_cache, traj);
+                            let mut next_ctx = ctx2;
+                            let pos = match next_ctx.iter().position(|(ek, _)| *ek == k) {
+                                Some(p) => p,
+                                None => {
+                                    if let Some(t) = traj_opt {
+                                        self.l1.era.push_rope_era(t);
+                                        self.l1.drain_era();
+                                    }
+                                    out_res =
+                                        Err("Missing dup stack key in IN4IN demand-walk".into());
+                                    finished = false;
+                                    break 'outer;
+                                }
+                            };
+                            let branch = next_ctx[pos].1.pop().unwrap();
+                            if next_ctx[pos].1.is_empty() {
+                                next_ctx.remove(pos);
+                            }
+                            ctx = next_ctx;
+                            ep = Endpoint::Port(nid, branch);
+                            eg = ng;
+                        }
+                        (t, s) => {
+                            if let Some(tr) = traj_opt {
+                                self.l1.era.push_rope_era(tr);
+                                self.l1.drain_era();
+                            }
+                            out_res = Err(format!("IN4IN demand-walk stuck at {:?} slot {}", t, s));
+                            finished = false;
+                            break 'outer;
+                        }
+                    }
+                    if let Some(t) = traj_opt {
+                        self.l1.era.push_rope_era(t);
+                        self.l1.drain_era();
+                    }
+                },
+            }
+        }
+
+        // Clean up worker, canon, and dispatch sink so ZERO MemoCells leak!
+        canon.release_all(self);
+        worker.drain_era();
+        self.l1.stats.merge_from(&worker.stats);
+        self.mt_dispatch_sink = None;
+        self.l1.drain_era();
+        self.stats.wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if finished {
+            self.stats.halted = true;
+            Ok(Some((arena, results.pop().unwrap())))
+        } else {
+            out_res
+        }
+    }
+}
+
+// =============================================================================
+// Converged Two-Stage Reducer: Layer-0 32B Zero-BK Fast-Start -> Two-Layer IN4IN
+// =============================================================================
+
+#[derive(Clone, Debug)]
+pub struct ConvergedConfig {
+    pub l1: L1Config,
+    pub accel: AccelConfig,
+    pub enable_layer0_fast_start: bool,
+    pub placement: Placement,
+    pub root_demand: RootDemand,
+    pub schedule: FastSchedule,
+    pub threads: usize,
+}
+
+impl Default for ConvergedConfig {
+    fn default() -> Self {
+        Self {
+            l1: L1Config::default(),
+            accel: AccelConfig::default(),
+            enable_layer0_fast_start: true,
+            placement: Placement::AllLapp,
+            root_demand: RootDemand::None,
+            schedule: FastSchedule::DemandWalk,
+            threads: 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ConvergedResult {
+    pub stats: IN4INStats,
+    pub l1_stats: LocalL1Stats,
+    pub max_bit_len_bits: u32,
+    pub max_bit_len_dec: String,
+    pub audit: TeardownAudit,
+    pub readback: Option<(TermArena, TermId)>,
+}
+
+/// Converged `in4in_fused_rs v0.3.0` reducer:
+/// 1. Speculatively executes 32-byte `Layer0Net` Zero-BK fast-start (`0` Layer-1 `MemoCell`s!).
+/// 2. If it finishes without `dup_comm` (`orig(a) != orig(b)`), returns immediately with `0` Layer-1 allocs.
+/// 3. On the very first `dup_comm`, seamlessly promotes to Two-Layer Fused `IN4INMachine`
+///    (with `DemandWalk`, `ClosedBox`, `DynClone`, `EagerEra`, `RepMod`, `Deque`, `OnceLock` shortcut,
+///    and 100% iterative `ERA` zero-leak teardown!).
+pub fn reduce_converged(
+    arena: &TermArena,
+    root: TermId,
+    cfg: ConvergedConfig,
+    max_steps: u64,
+    max_wall_s: f64,
+    do_readback: bool,
+) -> Result<ConvergedResult, String> {
+    let t0 = Instant::now();
+    let deadline = if max_wall_s > 0.0 {
+        Some(t0 + Duration::from_secs_f64(max_wall_s))
+    } else {
+        None
+    };
+    let mut l0_fallback = false;
+
+    if cfg.enable_layer0_fast_start {
+        let mut l0 = Layer0Net::new_with_accel(cfg.schedule, cfg.accel);
+        l0.compile_term(arena, root, cfg.placement, cfg.root_demand);
+        if cfg.schedule == FastSchedule::DemandWalk {
+            match l0.run_and_readback_demand_walk(max_steps, 5_000_000, deadline) {
+                Ok(rb_opt) if !l0.hit_first_dup_comm => {
+                    let stats = IN4INStats {
+                        u_commits: l0.u_commits,
+                        beta_commits: l0.beta_commits,
+                        dup_ann: l0.dup_ann,
+                        era_commits: l0.era_commits,
+                        box_dups: l0.box_dups,
+                        box_eras: l0.box_eras,
+                        box_unboxes: l0.box_unboxes,
+                        dyn_clones: l0.dyn_clones,
+                        solo_shortcuts: l0.solo_shortcuts,
+                        dead_app_eras: l0.dead_app_eras,
+                        layer0_completed: true,
+                        layer0_fallback: false,
+                        timed_out: l0.timed_out,
+                        halted: l0.halted,
+                        wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        ..IN4INStats::default()
+                    };
+                    let audit = TeardownAudit {
+                        allocated_memo_cells: 0,
+                        reclaimed_memo_cells: 0,
+                        live_memo_cells_after_teardown: 0,
+                        live_rope_cells_after_teardown: 0,
+                        live_bit_cells_after_teardown: 0,
+                        live_l1_agents_after_teardown: 0,
+                        live_bigs_after_teardown: live_bigs_count(),
+                        rope_dir_size: 0,
+                        bit_dir_size: 0,
+                        max_live_memo_cells: 0,
+                        max_live_l1_agents: 0,
+                        leak_free: true,
+                    };
+                    return Ok(ConvergedResult {
+                        stats,
+                        l1_stats: LocalL1Stats::default(),
+                        max_bit_len_bits: 0,
+                        max_bit_len_dec: "0".to_string(),
+                        audit,
+                        readback: if do_readback { rb_opt } else { None },
+                    });
+                }
+                Ok(_) => {
+                    l0_fallback = true;
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            l0.run(max_steps, deadline);
+            if !l0.hit_first_dup_comm {
+                let mut halted = l0.halted;
+                let mut timed_out = l0.timed_out;
+                let rb = if do_readback && halted && !timed_out {
+                    match l0.readback(5_000_000, deadline) {
+                        Ok(res) => Some(res),
+                        Err(ref e) if e == "TIMEOUT" => {
+                            timed_out = true;
+                            halted = false;
+                            None
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    None
+                };
+                let stats = IN4INStats {
+                    u_commits: l0.u_commits,
+                    beta_commits: l0.beta_commits,
+                    dup_ann: l0.dup_ann,
+                    era_commits: l0.era_commits,
+                    box_dups: l0.box_dups,
+                    box_eras: l0.box_eras,
+                    box_unboxes: l0.box_unboxes,
+                    dyn_clones: l0.dyn_clones,
+                    solo_shortcuts: l0.solo_shortcuts,
+                    dead_app_eras: l0.dead_app_eras,
+                    layer0_completed: true,
+                    layer0_fallback: false,
+                    timed_out,
+                    halted,
+                    wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    ..IN4INStats::default()
+                };
+                let audit = TeardownAudit {
+                    allocated_memo_cells: 0,
+                    reclaimed_memo_cells: 0,
+                    live_memo_cells_after_teardown: 0,
+                    live_rope_cells_after_teardown: 0,
+                    live_bit_cells_after_teardown: 0,
+                    live_l1_agents_after_teardown: 0,
+                    live_bigs_after_teardown: live_bigs_count(),
+                    rope_dir_size: 0,
+                    bit_dir_size: 0,
+                    max_live_memo_cells: 0,
+                    max_live_l1_agents: 0,
+                    leak_free: true,
+                };
+                return Ok(ConvergedResult {
+                    stats,
+                    l1_stats: LocalL1Stats::default(),
+                    max_bit_len_bits: 0,
+                    max_bit_len_dec: "0".to_string(),
+                    audit,
+                    readback: rb,
+                });
+            }
+            l0_fallback = true;
+        }
+    }
+
+    // Stage 1: Promote seamlessly to Two-Layer Fused IN4INMachine!
+    let mut m = IN4INMachine::new(cfg.l1);
+    let shared_arena = Arc::new(arena.clone());
+    if cfg.schedule == FastSchedule::DemandWalk {
+        m.use_demand_walk = true;
+        m.compile_term_converged(
+            shared_arena,
+            root,
+            cfg.placement,
+            cfg.root_demand,
+            cfg.accel,
+        );
+        let rb = m.run_and_readback_demand_walk(max_steps, 5_000_000, deadline)?;
+        let max_bit_len_bits = m.l1.stats.max_bit_len.bit_len();
+        let max_bit_len_dec = m.l1.stats.max_bit_len.to_decimal_string();
+        m.l1.stats.max_bit_len = BitLen::ZERO;
+        let l1_stats = m.l1.stats.clone();
+        let mut stats = m.stats.clone();
+        stats.layer0_completed = false;
+        stats.layer0_fallback = l0_fallback;
+        stats.wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let audit = m.teardown_and_audit_rc();
+        Ok(ConvergedResult {
+            stats,
+            l1_stats,
+            max_bit_len_bits,
+            max_bit_len_dec,
+            audit,
+            readback: if do_readback { rb } else { None },
+        })
+    } else {
+        m.use_demand_prio = cfg.schedule == FastSchedule::DemandPrio;
+        m.compile_term_converged(
+            shared_arena,
+            root,
+            cfg.placement,
+            cfg.root_demand,
+            cfg.accel,
+        );
+        let rem_s = if max_wall_s > 0.0 {
+            (max_wall_s - t0.elapsed().as_secs_f64()).max(0.001)
+        } else {
+            0.0
+        };
+        m.run_mt_sched(
+            cfg.threads.max(1),
+            cfg.schedule == FastSchedule::Lifo,
+            max_steps,
+            rem_s,
+        );
+        let rb = if do_readback && m.stats.halted {
+            Some(m.readback(5_000_000)?)
+        } else {
+            None
+        };
+        let max_bit_len_bits = m.l1.stats.max_bit_len.bit_len();
+        let max_bit_len_dec = m.l1.stats.max_bit_len.to_decimal_string();
+        m.l1.stats.max_bit_len = BitLen::ZERO;
+        let l1_stats = m.l1.stats.clone();
+        let mut stats = m.stats.clone();
+        stats.layer0_completed = false;
+        stats.layer0_fallback = l0_fallback;
+        stats.wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let audit = m.teardown_and_audit_rc();
+        Ok(ConvergedResult {
+            stats,
+            l1_stats,
+            max_bit_len_bits,
+            max_bit_len_dec,
+            audit,
+            readback: rb,
+        })
     }
 }

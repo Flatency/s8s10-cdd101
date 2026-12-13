@@ -1,8 +1,8 @@
 [package]
-name = "ls10_bk_rs_v36"
-version = "0.3.6"
+name = "ls10_bk_rs_v37"
+version = "0.3.7"
 edition = "2021"
-description = "Candidate 101 (s8s10-cdd101) Native Rust v3.6 Pure-F+ 10-Tag Lambdascope (LS10): Hybrid Arbitrary-Precision BitLen/BitOff (Inline127 + Unlimited BigUInt) + Zero-Slicing Prefix & Persistent Transport Prover + Depth-Capped Persistent Catenable Deque + Thompson Forward Shift Staircase Collapse (zero external dependencies)"
+description = "Candidate 101 (s8s10-cdd101) Native Rust v3.7 Pure-F+ 10-Tag Lambdascope (LS10): Period-Modulo RepMod + Hybrid Arbitrary-Precision BitLen/BitOff + Zero-Slicing Prefix & Persistent Transport Prover + Depth-Capped Persistent Catenable Deque + Thompson Forward Shift Staircase Collapse (zero external dependencies)"
 
 [dependencies]
 

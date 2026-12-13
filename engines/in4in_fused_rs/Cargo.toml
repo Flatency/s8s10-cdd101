@@ -1,8 +1,8 @@
 [package]
 name = "in4in_fused_rs"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
-description = "Candidate 101 (s8s10-cdd101): Zero-dependency multi-core Unified Fused Two-Layer S8S10-IN4IN engine"
+description = "Candidate 101 (s8s10-cdd101): 100% Safe Zero-Dependency Converged Multi-Core Two-Layer S8S10-IN4IN Engine v0.3.0 (Layer-0 32B Zero-BK Fast-Start + DemandWalk + ClosedBox + Hybrid BitLen/BitOff + ZerosNode + Persistent Two-Ended Deque + RepMod + OnceLock Shortcut)"
 
 [dependencies]
 
