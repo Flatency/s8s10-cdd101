@@ -466,3 +466,144 @@ pub fn make_fc_4step(arena: &mut TermArena, r: usize) -> TermId {
     env.insert("FC".into(), fc_id);
     parse_named(arena, "FC (FC (FC (FC BASE))) C2 C2", &env).unwrap()
 }
+
+fn make_bb_src(bstr: &str) -> String {
+    let mut left = String::from("(λa. f a)");
+    let mut right = String::from("((λu. λq. q) (λr. r))");
+    for ch in bstr.chars() {
+        left = format!("(I5 {})", left);
+        let gad = if ch == '0' { "I4" } else { "I5" };
+        right = format!("({} {})", gad, right);
+    }
+    format!("(λf. {} {})", left, right)
+}
+
+fn make_bb68_src(bstr: &str) -> String {
+    let mut left = String::from("(λa. f a)");
+    let mut right = String::from("((λu. λq. q) (λr. r))");
+    for ch in bstr.chars() {
+        left = format!("(I8 {})", left);
+        let gad = if ch == '0' { "I6" } else { "I8" };
+        right = format!("({} {})", gad, right);
+    }
+    format!("(λf. {} {})", left, right)
+}
+
+fn make_bb68_arg_src(bstr: &str, payload: &str) -> String {
+    let mut left = String::from("(λa. f a)");
+    let mut right = format!("((λu. {}) (λr. r))", payload);
+    for ch in bstr.chars() {
+        left = format!("(I8 {})", left);
+        let gad = if ch == '0' { "I6" } else { "I8" };
+        right = format!("({} {})", gad, right);
+    }
+    format!("(λf. {} {})", left, right)
+}
+
+fn track27b_env(arena: &mut TermArena) -> HashMap<String, TermId> {
+    let empty = HashMap::new();
+    let mut env = HashMap::new();
+    env.insert("I".into(), parse_named(arena, "λx. x", &empty).unwrap());
+    env.insert("C2".into(), arena.church(2));
+    env.insert("C3".into(), arena.church(3));
+    env.insert("BASE2".into(), parse_named(arena, "λa b. a b", &empty).unwrap());
+    env.insert(
+        "F0".into(),
+        parse_named(arena, "λf x y. (λg. g (g x) (λz. g y z)) (λa b. f a b)", &empty).unwrap(),
+    );
+    env.insert(
+        "F1".into(),
+        parse_named(arena, "λf x y. (λg. g (λz. g x z) (g y)) (λa b. f a b)", &empty).unwrap(),
+    );
+    env.insert(
+        "F2".into(),
+        parse_named(
+            arena,
+            "λf x y. (λg. g (g (λz. x z)) (λw. g y w)) (λa b. f a b)",
+            &empty,
+        )
+        .unwrap(),
+    );
+    env.insert(
+        "F3".into(),
+        parse_named(
+            arena,
+            "λf x y. (λg. g (λz. g x z) (λw. g (g y) w)) (λa b. f a b)",
+            &empty,
+        )
+        .unwrap(),
+    );
+    env.insert(
+        "I4".into(),
+        parse_named(
+            arena,
+            "(λtA tB. λx. tA (tB x (λu. u)) (λv. v)) (λx. (λg a. g a) (λy. x)) (λx. (λg a. (λh. h a) g) (λy. x))",
+            &empty,
+        )
+        .unwrap(),
+    );
+    env.insert(
+        "I5".into(),
+        parse_named(
+            arena,
+            "(λtA tB. λx. tB (tA x (λu. u)) (λv. v)) (λx. (λg a. g a) (λy. x)) (λx. (λg a. (λh. h a) g) (λy. x))",
+            &empty,
+        )
+        .unwrap(),
+    );
+    env.insert(
+        "I6".into(),
+        parse_named(
+            arena,
+            "(λt. λx. t (t x (λu. u)) (λv. v)) (λx. (λg a. g a) (λy. x))",
+            &empty,
+        )
+        .unwrap(),
+    );
+    env.insert(
+        "I8".into(),
+        parse_named(
+            arena,
+            "(λf. λx. f (f x)) ((λt. λx. t x (λu. u)) (λx. (λg a. g a) (λy. x)))",
+            &empty,
+        )
+        .unwrap(),
+    );
+    let b01 = parse_named(arena, &make_bb_src("01"), &env).unwrap();
+    let b0101 = parse_named(arena, &make_bb_src("0101"), &env).unwrap();
+    let b68 = parse_named(arena, &make_bb68_src("0"), &env).unwrap();
+    let b68_01 = parse_named(arena, &make_bb68_src("01"), &env).unwrap();
+    let bbase2 = parse_named(arena, &format!("{} (λz. z)", make_bb68_arg_src("0", "BASE2")), &env).unwrap();
+    env.insert("B01".into(), b01);
+    env.insert("B0101".into(), b0101);
+    env.insert("B68".into(), b68);
+    env.insert("B68_01".into(), b68_01);
+    env.insert("BBASE2".into(), bbase2);
+    env
+}
+
+/// Track 26D / 27B `Min_B68F0_Lin(k)`: halting closed-UTLC ladder (`B_total = Theta(u^2)`).
+pub fn make_min_b68f0_lin(arena: &mut TermArena, k: usize) -> TermId {
+    let env = track27b_env(arena);
+    let mut body = String::from("I");
+    for _ in 0..k {
+        body = format!("A ({})", body);
+    }
+    let src = format!("(λA. ({}) C3 C2) (λf. B68 (F0 f))", body);
+    parse_named(arena, &src, &env).unwrap()
+}
+
+/// Track 26D / 27B `DoubleConj_m(m)`: halting closed-UTLC ladder (`W_piece = Theta(u^3)`, `B_total = Theta(u^4)`).
+pub fn make_double_conj_m(arena: &mut TermArena, alt_m: usize) -> TermId {
+    let env = track27b_env(arena);
+    let mut body = String::from("f");
+    for _ in 0..alt_m {
+        body = format!("A (B ({}))", body);
+    }
+    let core = format!("(λH. H (H BBASE2) C3 C2) (λf. {})", body);
+    let src = format!(
+        "(λA B. {}) (λf. B68 (F0 (B0101 (F1 f)))) (λf. B68_01 (F2 (B01 (F3 f))))",
+        core
+    );
+    parse_named(arena, &src, &env).unwrap()
+}

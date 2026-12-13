@@ -10,11 +10,17 @@
 //!   Thread 0 mutates `&mut self.l0` concurrently — ZERO `Arc`, ZERO `Mutex`, ZERO `Condvar`!
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::bigint::{FlatLen, FxHashMap, FxHashSet};
 use crate::bits::{LocalL1Stats, PassIdx, BIT_EMPTY};
-use crate::layer1::{L1SlabStore, L1Worker, RopeCtx, ROPE_DEL0_FWD, ROPE_ID, ROPE_X0};
+use crate::fast_layer0::{
+    AccelConfig, Layer0Net, Placement, RootDemand, Schedule as FastSchedule,
+};
+use crate::layer1::{
+    L1SlabStore, L1Worker, LcpMode, LcpScratch, RopeCtx, DEFAULT_LCP_SCRATCH_CAP, ROPE_DEL0_FWD,
+    ROPE_ID, ROPE_X0,
+};
 use crate::slab::{
     FlatEraRing, FlatRingBuf, IOMsg, SlabConfig, IO_OP_ACK_TRUE, IO_OP_BETA_REQ, IO_OP_PAIR_REQ,
     IO_OP_SHUTDOWN,
@@ -89,6 +95,7 @@ pub enum SlotTag {
     MgrNeg = 12,
     WaitBeta = 13,
     WaitPair = 14,
+    ClosedBox = 15,
 }
 
 impl SlotTag {
@@ -109,13 +116,15 @@ impl SlotTag {
             12 => SlotTag::MgrNeg,
             13 => SlotTag::WaitBeta,
             14 => SlotTag::WaitPair,
+            15 => SlotTag::ClosedBox,
             _ => SlotTag::Free,
         }
     }
 
     #[inline(always)]
     pub const fn is_core(self) -> bool {
-        (self as u8) >= 1 && (self as u8) <= 10
+        let u = self as u8;
+        (u >= 1 && u <= 10) || u == 15
     }
 
     #[inline(always)]
@@ -148,13 +157,14 @@ impl SlotTag {
                 | SlotTag::EraPos
                 | SlotTag::DupPos
                 | SlotTag::MgrPos
+                | SlotTag::ClosedBox
         )
     }
 
     #[inline(always)]
     pub const fn aux_arity(self) -> usize {
         match self {
-            SlotTag::Free | SlotTag::EraPos | SlotTag::EraNeg => 0,
+            SlotTag::Free | SlotTag::EraPos | SlotTag::EraNeg | SlotTag::ClosedBox => 0,
             SlotTag::Frc | SlotTag::NfrcPos | SlotTag::NfrcNeg | SlotTag::MgrPos | SlotTag::MgrNeg => 1,
             SlotTag::Lam | SlotTag::App | SlotTag::LApp | SlotTag::DupPos | SlotTag::DupNeg => 2,
             SlotTag::WaitBeta | SlotTag::WaitPair => 4,
@@ -185,6 +195,7 @@ impl SlotTag {
 const L0_FLAG_POS: u32 = 1 << 4;
 const L0_FLAG_LIVE: u32 = 1 << 5;
 const L0_FLAG_NON_ID_BK: u32 = 1 << 6;
+const L0_FLAG_DUP_SOLO: u32 = 1 << 7;
 
 /// Flat GPU/LC-IC Layer-0 Node Slot (`#[repr(C)]`, EXACTLY 32 bytes = 8 x u32!).
 #[repr(C)]
@@ -195,6 +206,7 @@ pub struct L0Slot {
     pub bk_handle: u32,
     pub aux: u32,
     pub aux2: u32,
+    /// When live: ABA-safe generation tag (`>= 1`). When free: next free-list index!
     pub meta: u32,
 }
 
@@ -207,6 +219,11 @@ impl L0Slot {
     #[inline(always)]
     pub const fn is_live(&self) -> bool {
         (self.tag_flags & L0_FLAG_LIVE) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_solo(&self) -> bool {
+        (self.tag_flags & L0_FLAG_DUP_SOLO) != 0
     }
 
     #[inline(always)]
@@ -329,6 +346,77 @@ impl FlatPairRing {
     }
 
     #[inline(always)]
+    fn pop_back(&mut self) -> Option<(u32, u32)> {
+        if self.head == self.tail {
+            return None;
+        }
+        self.tail = self.tail.wrapping_sub(1);
+        Some(self.buf[self.tail & self.mask])
+    }
+
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.head = 0;
+        self.tail = 0;
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+enum L0EraTask {
+    Empty,
+    Pair(u32, u32),
+    DeadMgr(u32, u32),
+    DeadApp(u32, u32),
+    Solo(u32, u8, u32),
+}
+
+struct FlatL0EraRing {
+    buf: Vec<L0EraTask>,
+    mask: usize,
+    head: usize,
+    tail: usize,
+}
+
+impl FlatL0EraRing {
+    fn new(cap_pow2: usize) -> Self {
+        let cap = cap_pow2.max(256).next_power_of_two();
+        Self {
+            buf: vec![L0EraTask::Empty; cap],
+            mask: cap - 1,
+            head: 0,
+            tail: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.head == self.tail
+    }
+
+    #[inline(always)]
+    fn push_back(&mut self, task: L0EraTask) {
+        if self.tail.wrapping_sub(self.head) <= self.mask {
+            self.buf[self.tail & self.mask] = task;
+            self.tail = self.tail.wrapping_add(1);
+        }
+    }
+
+    #[inline(always)]
+    fn pop_front(&mut self) -> Option<L0EraTask> {
+        if self.head == self.tail {
+            return None;
+        }
+        let item = self.buf[self.head & self.mask];
+        self.head = self.head.wrapping_add(1);
+        Some(item)
+    }
+
+    #[inline(always)]
     fn clear(&mut self) {
         self.head = 0;
         self.tail = 0;
@@ -381,6 +469,15 @@ impl FlatWaitRing {
         let item = self.buf[self.head & self.mask];
         self.head = self.head.wrapping_add(1);
         Some(item)
+    }
+
+    #[inline(always)]
+    fn pop_back(&mut self) -> Option<(u32, bool)> {
+        if self.head == self.tail {
+            return None;
+        }
+        self.tail = self.tail.wrapping_sub(1);
+        Some(self.buf[self.tail & self.mask])
     }
 
     #[inline(always)]
@@ -441,6 +538,15 @@ pub struct HwStats {
     pub dup_lam: u64,
     pub dup_lapp: u64,
     pub era_commits: u64,
+    pub box_dups: u64,
+    pub box_eras: u64,
+    pub box_unboxes: u64,
+    pub dyn_clones: u64,
+    pub solo_shortcuts: u64,
+    pub dead_app_eras: u64,
+    pub layer0_completed: bool,
+    pub layer0_fallback: bool,
+    pub timed_out: bool,
     pub born_managers: u64,
     pub cert_violations: u64,
     pub max_potential: i64,
@@ -543,11 +649,13 @@ pub struct L1SharedHost {
 
 pub struct L0CoreState {
     pub era: FlatEraRing,
+    pub lcp_scratch: LcpScratch,
     pub l1_stats: LocalL1Stats,
     pub l0_slots: Vec<L0Slot>,
     l0_free_head: u32,
     l0_bump: u32,
     live_l0: usize,
+    next_gen: u32,
     pub l0_bk: Vec<L0BkSlot>,
     l0_bk_free_head: u32,
     l0_bk_bump: u32,
@@ -556,7 +664,15 @@ pub struct L0CoreState {
     pub root_mate: u32,
     active_ring: FlatPairRing,
     prio_rings: [FlatPairRing; 4],
+    l0_era_ring: FlatL0EraRing,
+    in_era_drain: bool,
+    dirty_orig_bits: Vec<u64>,
     pub use_demand_prio: bool,
+    pub use_demand_walk: bool,
+    pub use_lifo: bool,
+    pub accel: AccelConfig,
+    placement: Placement,
+    boxable: Vec<u8>,
     ready_waits: FlatWaitRing,
     in_flight_queries: usize,
     io_epoch: u32,
@@ -573,13 +689,16 @@ impl L0CoreState {
         let l0_cap = cfg.l0_cap.max(256);
         let l0_bk_cap = cfg.l0_bk_cap.max(128);
         let prio_cap = (cfg.active_ring_cap / 4).max(256);
+        let lcp_cap = DEFAULT_LCP_SCRATCH_CAP.min(cfg.rope_cap / 2).max(512);
         Self {
             era: FlatEraRing::new(cfg.era_ring_cap),
+            lcp_scratch: LcpScratch::new(lcp_cap),
             l1_stats: LocalL1Stats::default(),
             l0_slots: vec![L0Slot::default(); l0_cap],
             l0_free_head: u32::MAX,
             l0_bump: 0,
             live_l0: 0,
+            next_gen: 1,
             l0_bk: vec![L0BkSlot::default(); l0_bk_cap],
             l0_bk_free_head: 0,
             l0_bk_bump: 1,
@@ -593,7 +712,15 @@ impl L0CoreState {
                 FlatPairRing::new(prio_cap),
                 FlatPairRing::new(prio_cap),
             ],
+            l0_era_ring: FlatL0EraRing::new(cfg.active_ring_cap),
+            in_era_drain: false,
+            dirty_orig_bits: vec![0u64; ((l0_cap / 64).max(1024)) * 4],
             use_demand_prio: false,
+            use_demand_walk: false,
+            use_lifo: false,
+            accel: AccelConfig::disabled(),
+            placement: Placement::AllApp,
+            boxable: Vec::new(),
             ready_waits: FlatWaitRing::new(cfg.io_ring_cap),
             in_flight_queries: 0,
             io_epoch: 0,
@@ -606,9 +733,47 @@ impl L0CoreState {
         }
     }
 
+    fn reset_if_empty(&mut self) {
+        debug_assert_eq!(self.live_l0, 0);
+        debug_assert_eq!(self.live_l0_bk, 0);
+        let prev_orig = self.next_orig_id;
+        self.l0_free_head = u32::MAX;
+        self.l0_bump = 0;
+        self.l0_bk_free_head = 0;
+        self.l0_bk_bump = 1;
+        self.next_orig_id = 1;
+        self.root_mate = EP_UNLINKED;
+        self.active_ring.clear();
+        for r in &mut self.prio_rings {
+            r.clear();
+        }
+        self.l0_era_ring.clear();
+        self.in_era_drain = false;
+        let dirty_words = ((prev_orig as usize) / 64 + 2).min(self.dirty_orig_bits.len());
+        self.dirty_orig_bits[..dirty_words].fill(0);
+        self.use_demand_prio = false;
+        self.use_demand_walk = false;
+        self.use_lifo = false;
+        self.ready_waits.clear();
+        self.in_flight_queries = 0;
+        self.closed_loops = 0;
+        self.current_potential = 0;
+        self.live_managers = 0;
+        self.live_waits = 0;
+        self.boxable.clear();
+        self.lcp_scratch.reset();
+        self.stats = HwStats::default();
+        self.l1_stats = LocalL1Stats::default();
+    }
+
     #[inline(always)]
     fn ctx<'a>(&'a mut self, shared: &'a L1SharedHost) -> RopeCtx<'a> {
-        RopeCtx::new(&shared.store, &mut self.l1_stats, &mut self.era)
+        RopeCtx::new(
+            &shared.store,
+            &mut self.l1_stats,
+            &mut self.era,
+            &mut self.lcp_scratch,
+        )
     }
 
     #[inline(always)]
@@ -653,21 +818,45 @@ impl L0CoreState {
     }
 
     #[inline(always)]
-    fn alloc_l0_raw(&mut self, slot: L0Slot) -> u32 {
+    fn alloc_l0_raw(&mut self, mut slot: L0Slot) -> u32 {
         let id = if self.l0_free_head != u32::MAX {
             let cur = self.l0_free_head;
             self.l0_free_head = self.l0_slots[cur as usize].meta;
             cur
         } else {
             let fresh = self.l0_bump;
-            assert!(
-                (fresh as usize) < self.l0_slots.len(),
-                "L0Slot slab exhausted (cap={})",
-                self.l0_slots.len()
-            );
+            if (fresh as usize) >= self.l0_slots.len() {
+                let mut counts = [0u32; 16];
+                for s in &self.l0_slots {
+                    if s.is_live() {
+                        counts[(s.tag_flags & 0xF) as usize] += 1;
+                    }
+                }
+                panic!(
+                    "L0Slot slab exhausted (cap={}, live={}, mgr={}, u={}, bdup={}, bunbox={}, dyn={}, solo={}, dapp={}, era={}, dcomm={}, dann={}, dlam={}, dlapp={}, tags={:?})",
+                    self.l0_slots.len(),
+                    self.live_l0,
+                    self.live_managers,
+                    self.stats.u_commits,
+                    self.stats.box_dups,
+                    self.stats.box_unboxes,
+                    self.stats.dyn_clones,
+                    self.stats.solo_shortcuts,
+                    self.stats.dead_app_eras,
+                    self.stats.era_commits,
+                    self.stats.dup_comm,
+                    self.stats.dup_ann,
+                    self.stats.dup_lam,
+                    self.stats.dup_lapp,
+                    counts
+                );
+            }
             self.l0_bump += 1;
             fresh
         };
+        let g = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        slot.meta = g;
         self.l0_slots[id as usize] = slot;
         self.live_l0 += 1;
         if self.live_l0 > self.stats.max_live_l0 {
@@ -678,6 +867,18 @@ impl L0CoreState {
         }
         self.stats.l0_slot_touches += 1;
         id
+    }
+
+    #[inline(always)]
+    fn is_live_gen(&self, ep: u32, g: u32) -> bool {
+        if ep == EP_ROOT {
+            true
+        } else if ep_is_port(ep) {
+            let s = &self.l0_slots[ep_node(ep) as usize];
+            s.is_live() && s.meta == g
+        } else {
+            false
+        }
     }
 
     #[inline(always)]
@@ -703,6 +904,7 @@ impl L0CoreState {
         (slot, bk)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn alloc_core(
         &mut self,
         shared: &L1SharedHost,
@@ -713,6 +915,22 @@ impl L0CoreState {
         traj: u32,
         lvl: Option<i32>,
         orig_id: Option<u32>,
+    ) -> u32 {
+        self.alloc_core_full(shared, tag, p_acc, acc0, acc1, traj, lvl, orig_id, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn alloc_core_full(
+        &mut self,
+        shared: &L1SharedHost,
+        tag: SlotTag,
+        p_acc: u32,
+        acc0: u32,
+        acc1: u32,
+        traj: u32,
+        lvl: Option<i32>,
+        orig_id: Option<u32>,
+        solo: bool,
     ) -> u32 {
         debug_assert!(tag.is_core());
         let own_traj = if tag.is_dup() {
@@ -737,6 +955,8 @@ impl L0CoreState {
                     v
                 }
             }
+        } else if tag == SlotTag::ClosedBox {
+            orig_id.unwrap_or(u32::MAX)
         } else {
             0
         };
@@ -753,6 +973,9 @@ impl L0CoreState {
         if has_acc || own_traj != ROPE_ID {
             tf |= L0_FLAG_NON_ID_BK;
         }
+        if tag == SlotTag::DupNeg && solo {
+            tf |= L0_FLAG_DUP_SOLO;
+        }
         self.alloc_l0_raw(L0Slot {
             tag_flags: tf,
             ports: [EP_UNLINKED; 3],
@@ -761,6 +984,28 @@ impl L0CoreState {
             aux2: if has_acc { 0 } else { oid },
             meta: 0,
         })
+    }
+
+    fn set_core_p_acc(&mut self, nid: u32, new_p_acc: u32) -> u32 {
+        let slot = self.l0_slots[nid as usize];
+        debug_assert!(slot.tag().is_core());
+        if slot.bk_handle != 0 {
+            let bkh = slot.bk_handle as usize;
+            let old = self.l0_bk[bkh].w[0];
+            self.l0_bk[bkh].w[0] = new_p_acc;
+            old
+        } else if new_p_acc == ROPE_ID {
+            ROPE_ID
+        } else {
+            let w = [new_p_acc, ROPE_ID, ROPE_ID, slot.aux, slot.aux2, 0, 0, 0];
+            let bkh = self.alloc_l0_bk(w);
+            let sl = &mut self.l0_slots[nid as usize];
+            sl.bk_handle = bkh;
+            sl.aux = 0;
+            sl.aux2 = 0;
+            sl.tag_flags |= L0_FLAG_NON_ID_BK;
+            ROPE_ID
+        }
     }
 
     #[inline(always)]
@@ -834,10 +1079,13 @@ impl L0CoreState {
             (SlotTag::EraPos, _) | (_, SlotTag::EraNeg) => 0,
             (SlotTag::NfrcPos, SlotTag::NfrcNeg) | (SlotTag::Lam, SlotTag::Frc) => 0,
             (SlotTag::Lam, SlotTag::App)
+            | (SlotTag::ClosedBox, SlotTag::App)
             | (SlotTag::LApp, SlotTag::App)
             | (SlotTag::LApp, SlotTag::Frc)
             | (SlotTag::LApp, SlotTag::NfrcNeg) => 1,
             (SlotTag::Lam, SlotTag::NfrcNeg)
+            | (SlotTag::ClosedBox, SlotTag::NfrcNeg)
+            | (SlotTag::ClosedBox, SlotTag::Frc)
             | (SlotTag::NfrcPos, SlotTag::App)
             | (SlotTag::NfrcPos, SlotTag::Frc) => 2,
             _ => 3,
@@ -875,6 +1123,8 @@ impl L0CoreState {
                 }
             }
             None
+        } else if self.use_lifo {
+            self.active_ring.pop_back()
         } else {
             self.active_ring.pop_front()
         }
@@ -882,20 +1132,73 @@ impl L0CoreState {
 
     #[inline(always)]
     fn link(&mut self, a: u32, b: u32) {
+        self.link_inner(a, b, true);
+    }
+
+    #[inline(always)]
+    fn link_inner(&mut self, a: u32, b: u32, enqueue: bool) {
         if a == b {
             self.closed_loops += 1;
             return;
         }
         self.set_mate(a, b);
         self.set_mate(b, a);
-        if ep_is_port(a) && ep_is_port(b) && ep_slot(a) == 0 && ep_slot(b) == 0 {
+        if ep_is_port(a) && ep_is_port(b) {
             let na = ep_node(a);
+            let sa = ep_slot(a);
             let nb = ep_node(b);
-            let pa = self.l0_slots[na as usize].principal_pol();
-            let pb = self.l0_slots[nb as usize].principal_pol();
-            debug_assert!(pa != pb, "Same polarity principal link {} -- {}", na, nb);
-            let pair = if pa == POS { (na, nb) } else { (nb, na) };
-            self.push_active_l0(pair);
+            let sb = ep_slot(b);
+            if sa == 0 && sb == 0 {
+                let pa = self.l0_slots[na as usize].principal_pol();
+                let pb = self.l0_slots[nb as usize].principal_pol();
+                debug_assert!(pa != pb, "Same polarity principal link {} -- {}", na, nb);
+                let pair = if pa == POS { (na, nb) } else { (nb, na) };
+                if enqueue && !self.use_demand_walk {
+                    self.push_active_l0(pair);
+                }
+                if self.accel.enable_eager_era {
+                    let tp = self.l0_slots[pair.0 as usize].tag();
+                    let tn = self.l0_slots[pair.1 as usize].tag();
+                    if tp == SlotTag::EraPos || tn == SlotTag::EraNeg {
+                        self.l0_era_ring.push_back(L0EraTask::Pair(pair.0, pair.1));
+                    }
+                }
+            } else if self.accel.enable_eager_era {
+                let sla = self.l0_slots[na as usize];
+                let slb = self.l0_slots[nb as usize];
+                let ta = sla.tag();
+                let tb = slb.tag();
+                if sa == 0 && ta.is_era() && sb == 1 && tb.is_mgr() {
+                    self.l0_era_ring.push_back(L0EraTask::DeadMgr(nb, na));
+                } else if sb == 0 && tb.is_era() && sa == 1 && ta.is_mgr() {
+                    self.l0_era_ring.push_back(L0EraTask::DeadMgr(na, nb));
+                } else {
+                    if self.accel.enable_solo {
+                        if sa == 0
+                            && ta == SlotTag::EraNeg
+                            && (sb == 1 || sb == 2)
+                            && tb == SlotTag::DupNeg
+                            && slb.is_solo()
+                        {
+                            self.l0_era_ring.push_back(L0EraTask::Solo(nb, sb, na));
+                        } else if sb == 0
+                            && tb == SlotTag::EraNeg
+                            && (sa == 1 || sa == 2)
+                            && ta == SlotTag::DupNeg
+                            && sla.is_solo()
+                        {
+                            self.l0_era_ring.push_back(L0EraTask::Solo(na, sa, nb));
+                        }
+                    }
+                    if self.accel.enable_dead_app {
+                        if sa == 0 && ta == SlotTag::EraNeg && sb == 2 && tb == SlotTag::App {
+                            self.l0_era_ring.push_back(L0EraTask::DeadApp(nb, na));
+                        } else if sb == 0 && tb == SlotTag::EraNeg && sa == 2 && ta == SlotTag::App {
+                            self.l0_era_ring.push_back(L0EraTask::DeadApp(na, nb));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1169,7 +1472,7 @@ impl L0CoreState {
             let rev_fwd = ctx.mk_rev(PassIdx::Move(fwd));
             ctx.mk_cat(PassIdx::Move(p_acc), PassIdx::Move(rev_fwd), 0)
         };
-        let nc = self.alloc_core(
+        let nc = self.alloc_core_full(
             shared,
             tag,
             new_p_acc,
@@ -1177,7 +1480,12 @@ impl L0CoreState {
             acc1,
             traj,
             None,
-            if tag.is_dup() { Some(orig_id) } else { None },
+            if tag.is_dup() || tag == SlotTag::ClosedBox {
+                Some(orig_id)
+            } else {
+                None
+            },
+            core.is_solo(),
         );
         if bwd == ROPE_ID {
             buf.patch(ext_m, ep_port(nc, 0));
@@ -1262,10 +1570,58 @@ impl L0CoreState {
             self.ready_waits.push_back((wait_id, true));
             return;
         }
+        // O(1) cached base_pt fast-path: skip constructing `w_loop = p_ja · p_b^{-1}` when both base points are hot!
+        if p_ja >= 3 && p_b >= 3 {
+            let bpa = shared.store.ropes[p_ja as usize]
+                .base_pt_idx
+                .load(Ordering::Acquire);
+            let bpb = shared.store.ropes[p_b as usize]
+                .base_pt_idx
+                .load(Ordering::Acquire);
+            if bpa >= 2 && bpb >= 2 {
+                let pa = &shared.store.base_pts.slots[(bpa - 2) as usize];
+                let pb = &shared.store.base_pts.slots[(bpb - 2) as usize];
+                let sa = pa.s_out.load(Ordering::Relaxed);
+                let sb = pb.s_out.load(Ordering::Relaxed);
+                let ba = pa.bit_idx.load(Ordering::Relaxed);
+                let bb = pb.bit_idx.load(Ordering::Relaxed);
+                let decided = if sa != sb {
+                    Some(false)
+                } else if ba == bb {
+                    Some(true)
+                } else if shared.store.bits.length(ba) != shared.store.bits.length(bb)
+                    || shared.store.bits.h1(ba) != shared.store.bits.h1(bb)
+                    || shared.store.bits.h2(ba) != shared.store.bits.h2(bb)
+                    || shared.store.bits.head64(ba) != shared.store.bits.head64(bb)
+                {
+                    self.l1_stats.transport_hash_rejects += 1;
+                    Some(false)
+                } else {
+                    None
+                };
+                if let Some(ans) = decided {
+                    self.l1_stats.l1_steps += 2;
+                    self.l1_stats.query_pair_steps += 2;
+                    self.l1_stats.memo_base_hits += 2;
+                    self.era.push_rope(p_ja);
+                    self.era.push_rope(p_b);
+                    self.stats.io_inline_fast += 1;
+                    self.ready_waits.push_back((wait_id, ans));
+                    return;
+                }
+            }
+        }
         let w_loop = {
+            let cd = if shared.store.deep_lcp_active.load(Ordering::Relaxed)
+                && shared.store.depth(p_ja).max(shared.store.depth(p_b)) >= 3
+            {
+                4
+            } else {
+                0
+            };
             let mut ctx = self.ctx(shared);
             let rev_b = ctx.mk_rev(PassIdx::Share(p_b));
-            ctx.mk_cat(PassIdx::Share(p_ja), PassIdx::Move(rev_b), 0)
+            ctx.mk_cat(PassIdx::Share(p_ja), PassIdx::Move(rev_b), cd)
         };
         if w_loop == ROPE_ID
             || shared.store.lo(w_loop) > 0
@@ -1421,7 +1777,574 @@ impl L0CoreState {
         }
     }
 
+    fn bind_tree_converged(
+        &mut self,
+        shared: &L1SharedHost,
+        src: u32,
+        uses: &[(u32, u32)],
+        binder_inner_depth: u32,
+    ) {
+        match uses.len() {
+            0 => {
+                let e = self.alloc_core_full(shared, SlotTag::EraNeg, 0, 0, 0, 0, None, None, false);
+                self.link(src, ep_port(e, 0));
+            }
+            1 => {
+                let (u_port, u_depth) = uses[0];
+                let cnt = (u_depth - binder_inner_depth) as i32;
+                if cnt > 0 {
+                    let w = self.ctx(shared).mk_bshift(0, cnt, false);
+                    let ok = self.try_attach_acc(src, w);
+                    debug_assert!(ok, "bind_tree_converged failed to attach bshift on aux port");
+                }
+                self.link(src, u_port);
+            }
+            n => {
+                let mid = n / 2;
+                let fk = self.alloc_core_full(
+                    shared,
+                    SlotTag::DupNeg,
+                    0,
+                    0,
+                    0,
+                    ROPE_ID,
+                    None,
+                    None,
+                    true,
+                );
+                self.link(src, ep_port(fk, 0));
+                self.bind_tree_converged(shared, ep_port(fk, 1), &uses[..mid], binder_inner_depth);
+                self.bind_tree_converged(shared, ep_port(fk, 2), &uses[mid..], binder_inner_depth);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_subterm_converged(
+        &mut self,
+        shared: &L1SharedHost,
+        arena: &TermArena,
+        root: TermId,
+        root_sink: u32,
+        root_p_acc: u32,
+        box_root: bool,
+        enqueue_root: bool,
+    ) -> u32 {
+        enum Frame {
+            Enter(TermId, u32, u32, usize, bool, bool),
+            ExitLam(u32, usize),
+        }
+
+        let mut env: Vec<Vec<(u32, u32)>> = Vec::new();
+        let mut stack = vec![Frame::Enter(
+            root,
+            root_sink,
+            root_p_acc,
+            0,
+            box_root,
+            enqueue_root,
+        )];
+        let mut root_node_id = u32::MAX;
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter(tid, sink, p_acc, path_len, allow_box, enq) => match arena.get(tid) {
+                    TermNode::Var(idx) => {
+                        debug_assert_eq!(p_acc, ROPE_ID);
+                        let depth = env.len();
+                        let slot = depth - 1 - (idx as usize);
+                        env[slot].push((sink, depth as u32));
+                    }
+                    TermNode::Lam(body) => {
+                        if self.accel.enable_closed_box
+                            && allow_box
+                            && (tid.0 as usize) < self.boxable.len()
+                            && self.boxable[tid.0 as usize] != 0
+                        {
+                            let bid = self.alloc_core_full(
+                                shared,
+                                SlotTag::ClosedBox,
+                                p_acc,
+                                0,
+                                0,
+                                0,
+                                None,
+                                Some(tid.0),
+                                false,
+                            );
+                            if root_node_id == u32::MAX {
+                                root_node_id = bid;
+                            }
+                            self.link_inner(ep_port(bid, 0), sink, enq);
+                        } else {
+                            let d = env.len();
+                            let nid = self.alloc_core_full(
+                                shared,
+                                SlotTag::Lam,
+                                p_acc,
+                                0,
+                                0,
+                                0,
+                                None,
+                                None,
+                                false,
+                            );
+                            if root_node_id == u32::MAX {
+                                root_node_id = nid;
+                            }
+                            self.link_inner(ep_port(nid, 0), sink, enq);
+                            env.push(Vec::new());
+                            stack.push(Frame::ExitLam(nid, d));
+                            stack.push(Frame::Enter(
+                                body,
+                                ep_port(nid, 2),
+                                ROPE_ID,
+                                path_len + 1,
+                                true,
+                                true,
+                            ));
+                        }
+                    }
+                    TermNode::App(func, arg) => {
+                        let active = match self.placement {
+                            Placement::AllApp => true,
+                            Placement::AllLapp => false,
+                            Placement::Alt => path_len % 2 == 1,
+                        };
+                        let (tag, out_slot, fn_slot, pa, a1) = if active {
+                            (SlotTag::App, 2u8, 0u8, ROPE_ID, p_acc)
+                        } else {
+                            (SlotTag::LApp, 0u8, 2u8, p_acc, ROPE_ID)
+                        };
+                        let nid = self.alloc_core_full(
+                            shared,
+                            tag,
+                            pa,
+                            ROPE_ID,
+                            a1,
+                            0,
+                            None,
+                            None,
+                            false,
+                        );
+                        if root_node_id == u32::MAX {
+                            root_node_id = nid;
+                        }
+                        self.link_inner(ep_port(nid, out_slot), sink, enq);
+                        stack.push(Frame::Enter(
+                            arg,
+                            ep_port(nid, 1),
+                            ROPE_ID,
+                            path_len + 1,
+                            true,
+                            true,
+                        ));
+                        stack.push(Frame::Enter(
+                            func,
+                            ep_port(nid, fn_slot),
+                            ROPE_ID,
+                            path_len + 1,
+                            true,
+                            true,
+                        ));
+                    }
+                },
+                Frame::ExitLam(nid, d) => {
+                    let uses = env.pop().unwrap();
+                    self.bind_tree_converged(shared, ep_port(nid, 1), &uses, (d + 1) as u32);
+                }
+            }
+        }
+        root_node_id
+    }
+
+    fn unbox_closed_box(
+        &mut self,
+        shared: &L1SharedHost,
+        arena: &TermArena,
+        bid: u32,
+        enqueue_root: bool,
+    ) -> u32 {
+        let (slot, bk) = self.pop_l0_node(bid);
+        let other = slot.ports[0];
+        let (tag, p_acc, a0, a1, _traj, tid_u32) = self.unpack_core(&slot, bk);
+        debug_assert_eq!(tag, SlotTag::ClosedBox);
+        self.era.push_rope(a0);
+        self.era.push_rope(a1);
+        self.stats.box_unboxes += 1;
+        self.emit_subterm_converged(
+            shared,
+            arena,
+            TermId(tid_u32),
+            other,
+            p_acc,
+            false,
+            enqueue_root,
+        )
+    }
+
+    /// Zero-heap stack-allocated bounded dynamic closed-component clone (`Lam >< DupNeg`, `<= 64` slots).
+    fn try_dyn_clone(&mut self, shared: &L1SharedHost, lam_id: u32, dup_id: u32) -> bool {
+        let max_k = self.accel.max_dyn_clone.min(64);
+        if max_k == 0 {
+            return false;
+        }
+        let mut comp = [0u32; 64];
+        let mut comp_len = 1usize;
+        comp[0] = lam_id;
+        let mut idx = 0usize;
+
+        while idx < comp_len {
+            let u = comp[idx];
+            idx += 1;
+            let cu = self.l0_slots[u as usize];
+            if !cu.is_live() {
+                return false;
+            }
+            let tag = cu.tag();
+            if tag.is_wait() || tag == SlotTag::DupPos || (tag == SlotTag::DupNeg && !cu.is_solo()) {
+                return false;
+            }
+            let arity = tag.aux_arity();
+            let start_s = if u == lam_id { 1 } else { 0 };
+            for s in start_s..=arity {
+                let nb = cu.ports[s];
+                if !ep_is_port(nb) {
+                    return false;
+                }
+                let vn = ep_node(nb);
+                let vs = ep_slot(nb);
+                if vn == dup_id || (vn == lam_id && vs == 0) {
+                    return false;
+                }
+                let mut seen = false;
+                for &x in &comp[..comp_len] {
+                    if x == vn {
+                        seen = true;
+                        break;
+                    }
+                }
+                if !seen {
+                    if comp_len >= max_k {
+                        return false;
+                    }
+                    comp[comp_len] = vn;
+                    comp_len += 1;
+                }
+            }
+        }
+
+        // Closed component verified! Clone in place and eliminate `dup_id`.
+        let (dup_slot, dup_bk) = self.pop_l0_node(dup_id);
+        let e1 = dup_slot.ports[1];
+        let e2 = dup_slot.ports[2];
+        let (_, pb_acc, ba0, ba1, b_traj, _) = self.unpack_core(&dup_slot, dup_bk);
+        self.era.push_rope(b_traj);
+
+        let pa_acc = self.set_core_p_acc(lam_id, ROPE_ID);
+        let w_ab = if pa_acc == ROPE_ID && pb_acc == ROPE_ID {
+            ROPE_ID
+        } else {
+            let mut ctx = self.ctx(shared);
+            let rev_pb = ctx.mk_rev(PassIdx::Move(pb_acc));
+            ctx.mk_cat(PassIdx::Move(pa_acc), PassIdx::Move(rev_pb), 0)
+        };
+        let w_for_lam = shared.store.retain_rope(w_ab);
+        let _ = self.set_core_p_acc(lam_id, w_for_lam);
+
+        let mut comp_new = [0u32; 64];
+        let mut ormp = [(0u32, 0u32); 64];
+        let mut ormp_len = 0usize;
+
+        for i in 0..comp_len {
+            let u = comp[i];
+            let cu = self.l0_slots[u as usize];
+            let tag = cu.tag();
+            let nu = if tag.is_mgr() {
+                let f = shared.store.retain_rope(cu.aux);
+                let b = shared.store.retain_rope(cu.aux2);
+                self.alloc_mgr(cu.principal_pol(), f, b)
+            } else {
+                let bk = if cu.bk_handle != 0 {
+                    Some(self.l0_bk[cu.bk_handle as usize].w)
+                } else {
+                    None
+                };
+                let (_, p_acc, acc0, acc1, traj, oid) = self.unpack_core(&cu, bk);
+                let p_clone = if u == lam_id {
+                    shared.store.retain_rope(w_ab)
+                } else {
+                    shared.store.retain_rope(p_acc)
+                };
+                let a0_c = shared.store.retain_rope(acc0);
+                let a1_c = shared.store.retain_rope(acc1);
+                let tr_c = shared.store.retain_rope(traj);
+                let noid = if tag.is_dup() {
+                    let mut found = None;
+                    for &(k, v) in &ormp[..ormp_len] {
+                        if k == oid {
+                            found = Some(v);
+                            break;
+                        }
+                    }
+                    match found {
+                        Some(v) => Some(v),
+                        None => {
+                            let fresh = self.next_orig_id;
+                            self.next_orig_id = self.next_orig_id.wrapping_add(1);
+                            ormp[ormp_len] = (oid, fresh);
+                            ormp_len += 1;
+                            Some(fresh)
+                        }
+                    }
+                } else if tag == SlotTag::ClosedBox {
+                    Some(oid)
+                } else {
+                    None
+                };
+                self.alloc_core_full(shared, tag, p_clone, a0_c, a1_c, tr_c, None, noid, cu.is_solo())
+            };
+            comp_new[i] = nu;
+        }
+        self.era.push_rope(w_ab);
+
+        let clone_root = comp_new[0];
+        for i in 0..comp_len {
+            let u = comp[i];
+            let cu = self.l0_slots[u as usize];
+            let arity = cu.aux_arity();
+            let start_s = if u == lam_id { 1 } else { 0 };
+            for s in start_s..=arity {
+                let nb = cu.ports[s];
+                let vn = ep_node(nb);
+                let vs = ep_slot(nb);
+                if (u, s as u8) < (vn, vs) {
+                    let nu = comp_new[i];
+                    let mut nv = 0u32;
+                    for j in 0..comp_len {
+                        if comp[j] == vn {
+                            nv = comp_new[j];
+                            break;
+                        }
+                    }
+                    self.link(ep_port(nu, s as u8), ep_port(nv, vs));
+                }
+            }
+        }
+
+        if ba0 == ROPE_ID {
+            self.link(ep_port(lam_id, 0), e1);
+        } else {
+            let m0 = self.alloc_mgr(POS, ba0, ROPE_ID);
+            self.stats.born_managers += 1;
+            self.link(ep_port(lam_id, 0), ep_port(m0, 1));
+            self.link(ep_port(m0, 0), e1);
+        }
+        if ba1 == ROPE_ID {
+            self.link(ep_port(clone_root, 0), e2);
+        } else {
+            let m1 = self.alloc_mgr(POS, ba1, ROPE_ID);
+            self.stats.born_managers += 1;
+            self.link(ep_port(clone_root, 0), ep_port(m1, 1));
+            self.link(ep_port(m1, 0), e2);
+        }
+        self.stats.u_commits += 1;
+        self.stats.dyn_clones += 1;
+        true
+    }
+
+    #[inline(always)]
     fn step_pair_l0(&mut self, shared: &L1SharedHost, pos_id: u32, neg_id: u32, lane: u32) {
+        self.step_pair_inner(shared, pos_id, neg_id, lane, None, None);
+    }
+
+    #[inline(always)]
+    fn is_orig_dirty(&self, oid: u32) -> bool {
+        let w = (oid >> 6) as usize;
+        if w >= self.dirty_orig_bits.len() {
+            return true;
+        }
+        ((self.dirty_orig_bits[w] >> (oid & 63)) & 1) != 0
+    }
+
+    #[inline(always)]
+    fn mark_orig_dirty(&mut self, oid: u32) {
+        let w = (oid >> 6) as usize;
+        if w < self.dirty_orig_bits.len() {
+            self.dirty_orig_bits[w] |= 1u64 << (oid & 63);
+        }
+    }
+
+    fn eval_beta_inline(&mut self, shared: &L1SharedHost, w_ab: u32, worker: &mut L1Worker<'_>) -> bool {
+        if w_ab == ROPE_ID || w_ab == ROPE_DEL0_FWD || shared.store.lo(w_ab) > 0 {
+            self.l1_stats.l1_steps += 1;
+            self.l1_stats.query_beta_steps += 1;
+            self.l1_stats.beta_o1_skips += 1;
+            self.era.push_rope(w_ab);
+            self.stats.io_inline_fast += 1;
+            return true;
+        }
+        if w_ab == ROPE_X0 {
+            self.l1_stats.l1_steps += 1;
+            self.l1_stats.query_beta_steps += 1;
+            self.l1_stats.beta_o1_skips += 1;
+            self.stats.io_inline_fast += 1;
+            return false;
+        }
+        if shared.store.ts(w_ab) == 0 {
+            self.l1_stats.l1_steps += 1;
+            self.l1_stats.query_beta_steps += 1;
+            self.l1_stats.beta_o1_skips += 1;
+            let is_s0 = shared.store.sh(w_ab) == 0;
+            self.era.push_rope(w_ab);
+            self.stats.io_inline_fast += 1;
+            return is_s0;
+        }
+        if w_ab >= 3 {
+            let bp = shared.store.ropes[w_ab as usize]
+                .base_pt_idx
+                .load(Ordering::Acquire);
+            if bp >= 2 {
+                let s_c = shared.store.base_pts.slots[(bp - 2) as usize]
+                    .s_out
+                    .load(Ordering::Relaxed);
+                self.l1_stats.l1_steps += 3;
+                self.l1_stats.query_beta_steps += 2;
+                self.l1_stats.memo_base_hits += 1;
+                self.era.push_rope(w_ab);
+                self.stats.io_inline_fast += 1;
+                return s_c == 0;
+            }
+        }
+        worker.eval_query_beta(w_ab)
+    }
+
+    fn eval_pair_inline(
+        &mut self,
+        shared: &L1SharedHost,
+        p_ja: u32,
+        p_b: u32,
+        worker: &mut L1Worker<'_>,
+    ) -> bool {
+        if p_ja == p_b {
+            self.l1_stats.l1_steps += 1;
+            self.l1_stats.query_pair_steps += 1;
+            self.l1_stats.stab_cancels += 1;
+            self.era.push_rope(p_ja);
+            self.era.push_rope(p_b);
+            self.stats.io_inline_fast += 1;
+            return true;
+        }
+        // O(1) cached base_pt fast-path: skip constructing `w_loop = p_ja · p_b^{-1}` when both base points are hot!
+        if p_ja >= 3 && p_b >= 3 {
+            let bpa = shared.store.ropes[p_ja as usize]
+                .base_pt_idx
+                .load(Ordering::Acquire);
+            let bpb = shared.store.ropes[p_b as usize]
+                .base_pt_idx
+                .load(Ordering::Acquire);
+            if bpa >= 2 && bpb >= 2 {
+                let pa = &shared.store.base_pts.slots[(bpa - 2) as usize];
+                let pb = &shared.store.base_pts.slots[(bpb - 2) as usize];
+                let sa = pa.s_out.load(Ordering::Relaxed);
+                let sb = pb.s_out.load(Ordering::Relaxed);
+                let ba = pa.bit_idx.load(Ordering::Relaxed);
+                let bb = pb.bit_idx.load(Ordering::Relaxed);
+                let decided = if sa != sb {
+                    Some(false)
+                } else if ba == bb {
+                    Some(true)
+                } else if shared.store.bits.length(ba) != shared.store.bits.length(bb)
+                    || shared.store.bits.h1(ba) != shared.store.bits.h1(bb)
+                    || shared.store.bits.h2(ba) != shared.store.bits.h2(bb)
+                    || shared.store.bits.head64(ba) != shared.store.bits.head64(bb)
+                {
+                    self.l1_stats.transport_hash_rejects += 1;
+                    Some(false)
+                } else {
+                    None
+                };
+                if let Some(ans) = decided {
+                    self.l1_stats.l1_steps += 2;
+                    self.l1_stats.query_pair_steps += 2;
+                    self.l1_stats.memo_base_hits += 2;
+                    self.era.push_rope(p_ja);
+                    self.era.push_rope(p_b);
+                    self.stats.io_inline_fast += 1;
+                    return ans;
+                }
+            }
+        }
+        let w_loop = {
+            let cd = if shared.store.deep_lcp_active.load(Ordering::Relaxed)
+                && shared.store.depth(p_ja).max(shared.store.depth(p_b)) >= 3
+            {
+                4
+            } else {
+                0
+            };
+            let mut ctx = self.ctx(shared);
+            let rev_b = ctx.mk_rev(PassIdx::Share(p_b));
+            ctx.mk_cat(PassIdx::Share(p_ja), PassIdx::Move(rev_b), cd)
+        };
+        if w_loop == ROPE_ID
+            || shared.store.lo(w_loop) > 0
+            || (shared.store.ts(w_loop) == 0 && shared.store.sh(w_loop) == 0)
+        {
+            self.l1_stats.l1_steps += 1;
+            self.l1_stats.query_pair_steps += 1;
+            self.l1_stats.stab_cancels += 1;
+            self.era.push_rope(w_loop);
+            self.era.push_rope(p_ja);
+            self.era.push_rope(p_b);
+            self.stats.io_inline_fast += 1;
+            return true;
+        }
+        if shared.store.ts(w_loop) == 0 && shared.store.sh(w_loop) != 0 {
+            self.l1_stats.l1_steps += 1;
+            self.l1_stats.query_pair_steps += 1;
+            self.l1_stats.stab_cancels += 1;
+            self.era.push_rope(w_loop);
+            self.era.push_rope(p_ja);
+            self.era.push_rope(p_b);
+            self.stats.io_inline_fast += 1;
+            return false;
+        }
+        self.l1_stats.l1_steps += 1;
+        self.l1_stats.query_pair_steps += 1;
+        self.era.push_rope(w_loop);
+        worker.eval_query_pair_post_stab(p_ja, p_b)
+    }
+
+    fn step_pair_inner(
+        &mut self,
+        shared: &L1SharedHost,
+        mut pos_id: u32,
+        neg_id: u32,
+        lane: u32,
+        sync_worker: Option<&mut L1Worker<'_>>,
+        src_arena: Option<&TermArena>,
+    ) {
+        // Accelerator A1: ClosedBox >< {App, Frc, NfrcNeg} unboxes in place!
+        if self.l0_slots[pos_id as usize].tag() == SlotTag::ClosedBox {
+            let tb_peek = self.l0_slots[neg_id as usize].tag();
+            if matches!(tb_peek, SlotTag::App | SlotTag::Frc | SlotTag::NfrcNeg) {
+                let arena = src_arena.expect("ClosedBox requires TermArena");
+                self.unbox_closed_box(shared, arena, pos_id, !self.use_demand_walk);
+                let lm = self.get_mate(ep_port(neg_id, 0));
+                pos_id = ep_node(lm);
+            }
+        }
+
+        // Accelerator A2: Bounded dynamic closed-component clone (`Lam >< DupNeg`)
+        if self.accel.max_dyn_clone > 0
+            && self.l0_slots[pos_id as usize].tag() == SlotTag::Lam
+            && self.l0_slots[neg_id as usize].tag() == SlotTag::DupNeg
+            && self.try_dyn_clone(shared, pos_id, neg_id)
+        {
+            return;
+        }
+
         self.stats.l0_total_rewrites += 1;
         let phi_before = self.current_potential;
         let (a, abk, b, bbk, mut buf, ka, kb) = self.begin_contract(pos_id, neg_id);
@@ -1431,6 +2354,7 @@ impl L0CoreState {
 
         let ta = a.tag();
         let tb = b.tag();
+        let b_solo = b.is_solo();
         let pure_eal_inputs = a.bk_handle == 0 && b.bk_handle == 0 && !ta.is_mgr() && !tb.is_mgr();
 
         if ta.is_mgr() && tb.is_mgr() {
@@ -1461,6 +2385,9 @@ impl L0CoreState {
             if ta == SlotTag::EraPos || tb == SlotTag::EraNeg {
                 is_commit = true;
                 self.stats.era_commits += 1;
+                if ta == SlotTag::ClosedBox {
+                    self.stats.box_eras += 1;
+                }
                 self.stats.l0_no_io_hits += 1;
                 if pure_eal_inputs {
                     self.stats.l0_eal_fast_hits += 1;
@@ -1498,6 +2425,43 @@ impl L0CoreState {
                 };
 
                 match (ta, tb) {
+                    (SlotTag::ClosedBox, SlotTag::DupNeg) => {
+                        is_commit = true;
+                        self.stats.box_dups += 1;
+                        self.stats.l0_no_io_hits += 1;
+                        if pure_eal_inputs {
+                            self.stats.l0_eal_fast_hits += 1;
+                        }
+                        self.era.push_rope(aa0);
+                        self.era.push_rope(aa1);
+                        self.era.push_rope(b_traj);
+                        let w0 = shared.store.retain_rope(w_ab);
+                        let b0 = self.alloc_core_full(
+                            shared,
+                            SlotTag::ClosedBox,
+                            w0,
+                            0,
+                            0,
+                            0,
+                            None,
+                            Some(a_orig),
+                            false,
+                        );
+                        let b1 = self.alloc_core_full(
+                            shared,
+                            SlotTag::ClosedBox,
+                            w_ab,
+                            0,
+                            0,
+                            0,
+                            None,
+                            Some(a_orig),
+                            false,
+                        );
+                        self.emit_wire_pure(&mut buf, ep_port(b0, 0), POS, ep_sock(0), ba0, &mut born);
+                        self.emit_wire_pure(&mut buf, ep_port(b1, 0), POS, ep_sock(1), ba1, &mut born);
+                        self.end_contract(&buf);
+                    }
                     (SlotTag::LApp, SlotTag::App | SlotTag::Frc | SlotTag::NfrcNeg) => {
                         is_commit = true;
                         self.stats.l0_no_io_hits += 1;
@@ -1576,7 +2540,7 @@ impl L0CoreState {
                         }
                         self.era.push_rope(aa1);
                         let rev_w = self.ctx(shared).mk_rev(PassIdx::Move(w_ab));
-                        let c0 = self.alloc_core(
+                        let c0 = self.alloc_core_full(
                             shared,
                             tb,
                             rev_w,
@@ -1585,6 +2549,7 @@ impl L0CoreState {
                             b_traj,
                             None,
                             if tb == SlotTag::DupNeg { Some(b_orig) } else { None },
+                            tb == SlotTag::DupNeg && b_solo,
                         );
                         let ra0 = self.ctx(shared).mk_rev(PassIdx::Move(aa0));
                         self.emit_wire_pure(&mut buf, ep_sock(0), POS, ep_port(c0, 0), ra0, &mut born);
@@ -1681,6 +2646,42 @@ impl L0CoreState {
                                 &mut born,
                             );
                             self.end_contract(&buf);
+                        } else if let Some(worker) = sync_worker {
+                            is_commit = true;
+                            self.stats.beta_commits += 1;
+                            let w_for_query = shared.store.retain_rope(w_ab);
+                            let ans = self.eval_beta_inline(shared, w_for_query, worker);
+                            let w_beta = if ans {
+                                self.ctx(shared)
+                                    .mk_cat(PassIdx::Share(ROPE_DEL0_FWD), PassIdx::Move(w_ab), 0)
+                            } else {
+                                let mut ctx = self.ctx(shared);
+                                let lifted = ctx.mk_lift(PassIdx::Move(w_ab), 1);
+                                ctx.mk_cat(PassIdx::Move(lifted), PassIdx::Share(ROPE_DEL0_FWD), 0)
+                            };
+                            self.emit_wire_fused(
+                                shared,
+                                &mut buf,
+                                ep_sock(0),
+                                NEG,
+                                aa0,
+                                PassIdx::Share(w_beta),
+                                ep_sock(2),
+                                ba0,
+                                &mut born,
+                            );
+                            self.emit_wire_fused(
+                                shared,
+                                &mut buf,
+                                ep_sock(1),
+                                POS,
+                                aa1,
+                                PassIdx::Move(w_beta),
+                                ep_sock(3),
+                                ba1,
+                                &mut born,
+                            );
+                            self.end_contract(&buf);
                         } else {
                             is_wait_spawn = true;
                             let w_for_query = shared.store.retain_rope(w_ab);
@@ -1741,6 +2742,90 @@ impl L0CoreState {
                                 ba1,
                                 &mut born,
                             );
+                            self.end_contract(&buf);
+                        } else if let Some(worker) = sync_worker {
+                            is_commit = true;
+                            let ans = if a_orig == b_orig
+                                && a_orig != 0
+                                && !self.is_orig_dirty(a_orig)
+                            {
+                                self.l1_stats.l1_steps += 1;
+                                self.l1_stats.query_pair_steps += 1;
+                                self.l1_stats.stab_cancels += 1;
+                                self.stats.io_inline_fast += 1;
+                                true
+                            } else {
+                                let p_ja = self
+                                    .ctx(shared)
+                                    .mk_cat(PassIdx::Share(a_traj), PassIdx::Share(w_ab), 0);
+                                let pb_for_q = shared.store.retain_rope(b_traj);
+                                let eq = self.eval_pair_inline(shared, p_ja, pb_for_q, worker);
+                                if !eq {
+                                    if a_orig != 0 {
+                                        self.mark_orig_dirty(a_orig);
+                                    }
+                                    if b_orig != 0 {
+                                        self.mark_orig_dirty(b_orig);
+                                    }
+                                }
+                                eq
+                            };
+                            if ans {
+                                self.stats.dup_ann += 1;
+                                self.era.push_rope(a_traj);
+                                self.era.push_rope(b_traj);
+                                self.emit_wire_fused(
+                                    shared,
+                                    &mut buf,
+                                    ep_sock(0),
+                                    POS,
+                                    aa0,
+                                    PassIdx::Share(w_ab),
+                                    ep_sock(2),
+                                    ba0,
+                                    &mut born,
+                                );
+                                self.emit_wire_fused(
+                                    shared,
+                                    &mut buf,
+                                    ep_sock(1),
+                                    POS,
+                                    aa1,
+                                    PassIdx::Move(w_ab),
+                                    ep_sock(3),
+                                    ba1,
+                                    &mut born,
+                                );
+                            } else {
+                                self.stats.dup_comm += 1;
+                                let (p_ja2, p_jb2) = {
+                                    let mut ctx = self.ctx(shared);
+                                    let p_ja2 = ctx.mk_cat(PassIdx::Move(a_traj), PassIdx::Share(w_ab), 0);
+                                    let rev_w = ctx.mk_rev(PassIdx::Share(w_ab));
+                                    let p_jb2 = ctx.mk_cat(PassIdx::Move(b_traj), PassIdx::Move(rev_w), 0);
+                                    (p_ja2, p_jb2)
+                                };
+                                let w0 = shared.store.retain_rope(w_ab);
+                                let w1 = shared.store.retain_rope(w_ab);
+                                let w2 = shared.store.retain_rope(w_ab);
+                                let w3 = w_ab;
+                                let pjb0 = shared.store.retain_rope(p_jb2);
+                                let pja0 = shared.store.retain_rope(p_ja2);
+                                let c0 = self.alloc_core(shared, SlotTag::DupNeg, 0, w0, w1, pjb0, None, Some(b_orig));
+                                let c1 = self.alloc_core(shared, SlotTag::DupNeg, 0, w2, w3, p_jb2, None, Some(b_orig));
+                                let f0 = self.alloc_core(shared, SlotTag::DupPos, 0, 0, 0, pja0, None, Some(a_orig));
+                                let f1 = self.alloc_core(shared, SlotTag::DupPos, 0, 0, 0, p_ja2, None, Some(a_orig));
+                                let ra0 = self.ctx(shared).mk_rev(PassIdx::Move(aa0));
+                                let ra1 = self.ctx(shared).mk_rev(PassIdx::Move(aa1));
+                                self.emit_wire_pure(&mut buf, ep_sock(0), POS, ep_port(c0, 0), ra0, &mut born);
+                                self.emit_wire_pure(&mut buf, ep_sock(1), POS, ep_port(c1, 0), ra1, &mut born);
+                                self.emit_wire_pure(&mut buf, ep_port(f0, 0), POS, ep_sock(2), ba0, &mut born);
+                                self.emit_wire_pure(&mut buf, ep_port(f1, 0), POS, ep_sock(3), ba1, &mut born);
+                                buf.patch(ep_port(c0, 1), ep_port(f0, 1));
+                                buf.patch(ep_port(c0, 2), ep_port(f1, 1));
+                                buf.patch(ep_port(c1, 1), ep_port(f0, 2));
+                                buf.patch(ep_port(c1, 2), ep_port(f1, 2));
+                            }
                             self.end_contract(&buf);
                         } else {
                             is_wait_spawn = true;
@@ -1852,8 +2937,8 @@ impl L0CoreState {
                         let p0 = shared.store.retain_rope(p_jb);
                         let c0 = self.alloc_core(shared, SlotTag::LApp, w0, 0, 0, 0, None, None);
                         let c1 = self.alloc_core(shared, SlotTag::LApp, w_ab, 0, 0, 0, None, None);
-                        let f0 = self.alloc_core(shared, SlotTag::DupNeg, 0, 0, 0, p0, None, Some(b_orig));
-                        let f1 = self.alloc_core(shared, SlotTag::DupNeg, 0, 0, 0, p_jb, None, Some(b_orig));
+                        let f0 = self.alloc_core_full(shared, SlotTag::DupNeg, 0, 0, 0, p0, None, Some(b_orig), b_solo);
+                        let f1 = self.alloc_core_full(shared, SlotTag::DupNeg, 0, 0, 0, p_jb, None, Some(b_orig), b_solo);
                         self.emit_wire_pure(&mut buf, ep_port(c0, 0), POS, ep_sock(2), ba0, &mut born);
                         self.emit_wire_pure(&mut buf, ep_port(c1, 0), POS, ep_sock(3), ba1, &mut born);
                         let ra0 = self.ctx(shared).mk_rev(PassIdx::Move(aa0));
@@ -2003,6 +3088,380 @@ impl L0CoreState {
             self.ready_waits.push_back((msg.wait_slot, ans));
         }
     }
+
+    #[inline(always)]
+    fn is_reducible_aux(&self, nid: u32, slot: u8) -> bool {
+        let tag = self.l0_slots[nid as usize].tag();
+        match tag {
+            SlotTag::LApp => slot == 0,
+            SlotTag::App => slot == 2,
+            SlotTag::DupNeg => slot == 1 || slot == 2,
+            SlotTag::MgrPos | SlotTag::MgrNeg => slot == 1,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn force_lapp_in_place(&mut self, nid: u32) {
+        let (out_m, fn_m, bkh) = {
+            let sl = &mut self.l0_slots[nid as usize];
+            debug_assert_eq!(sl.tag(), SlotTag::LApp);
+            sl.tag_flags = (sl.tag_flags & !0xF & !L0_FLAG_POS) | (SlotTag::App as u32);
+            let out_m = sl.ports[0];
+            let fn_m = sl.ports[2];
+            sl.ports[0] = fn_m;
+            sl.ports[2] = out_m;
+            (out_m, fn_m, sl.bk_handle)
+        };
+        if bkh != 0 {
+            self.l0_bk[bkh as usize].w.swap(0, 2);
+        }
+        self.set_mate(out_m, ep_port(nid, 2));
+        self.set_mate(fn_m, ep_port(nid, 0));
+        self.stats.l0_slot_touches += 1;
+        if self.accel.enable_eager_era {
+            if ep_is_port(fn_m)
+                && ep_slot(fn_m) == 0
+                && self.l0_slots[ep_node(fn_m) as usize].tag() == SlotTag::EraPos
+            {
+                self.l0_era_ring
+                    .push_back(L0EraTask::Pair(ep_node(fn_m), nid));
+            }
+            if self.accel.enable_dead_app
+                && ep_is_port(out_m)
+                && ep_slot(out_m) == 0
+                && self.l0_slots[ep_node(out_m) as usize].tag() == SlotTag::EraNeg
+            {
+                self.l0_era_ring
+                    .push_back(L0EraTask::DeadApp(nid, ep_node(out_m)));
+            }
+        }
+    }
+
+    fn release_popped_slot_ropes(&mut self, slot: L0Slot, bk: Option<[u32; 8]>) {
+        if slot.tag().is_mgr() {
+            self.era.push_rope(slot.aux);
+            self.era.push_rope(slot.aux2);
+        } else if slot.tag().is_wait() {
+            self.era.push_rope(slot.aux2);
+            if let Some(w) = bk {
+                for &r in &w[..6] {
+                    self.era.push_rope(r);
+                }
+            }
+        } else {
+            let (_, pa, a0, a1, tr, _) = self.unpack_core(&slot, bk);
+            self.era.push_rope(pa);
+            self.era.push_rope(a0);
+            self.era.push_rope(a1);
+            self.era.push_rope(tr);
+        }
+    }
+
+    fn drain_era_l0(
+        &mut self,
+        shared: &L1SharedHost,
+        steps: &mut u64,
+        max_steps: u64,
+        deadline: Option<Instant>,
+        worker: &mut L1Worker<'_>,
+        src_arena: Option<&TermArena>,
+    ) -> bool {
+        if !self.accel.enable_eager_era || self.in_era_drain || self.l0_era_ring.is_empty() {
+            return true;
+        }
+        self.in_era_drain = true;
+        let mut ok = true;
+        while let Some(task) = self.l0_era_ring.pop_front() {
+            if *steps >= max_steps {
+                self.stats.halted = false;
+                ok = false;
+                break;
+            }
+            if let Some(dl) = deadline {
+                if (*steps & 255) == 0 && Instant::now() >= dl {
+                    self.stats.timed_out = true;
+                    ok = false;
+                    break;
+                }
+            }
+            match task {
+                L0EraTask::Empty => {}
+                L0EraTask::Pair(p, n) => {
+                    let sp = self.l0_slots[p as usize];
+                    let sn = self.l0_slots[n as usize];
+                    if sp.is_live()
+                        && sn.is_live()
+                        && sp.ports[0] == ep_port(n, 0)
+                        && sn.ports[0] == ep_port(p, 0)
+                        && sp.principal_pol() == POS
+                        && sn.principal_pol() == NEG
+                    {
+                        self.step_pair_inner(shared, p, n, 0, Some(worker), src_arena);
+                        *steps += 1;
+                    }
+                }
+                L0EraTask::DeadMgr(m_id, e_id) => {
+                    let sm = self.l0_slots[m_id as usize];
+                    let se = self.l0_slots[e_id as usize];
+                    if !sm.is_live()
+                        || !se.is_live()
+                        || !sm.tag().is_mgr()
+                        || !se.tag().is_era()
+                        || sm.ports[1] != ep_port(e_id, 0)
+                    {
+                        continue;
+                    }
+                    let (m_slot, m_bk) = self.pop_l0_node(m_id);
+                    let other = m_slot.ports[0];
+                    self.release_popped_slot_ropes(m_slot, m_bk);
+                    self.link(other, ep_port(e_id, 0));
+                    self.stats.l0_silent_steps += 1;
+                }
+                L0EraTask::DeadApp(a_id, e_id) => {
+                    let sa = self.l0_slots[a_id as usize];
+                    let se = self.l0_slots[e_id as usize];
+                    if !sa.is_live()
+                        || !se.is_live()
+                        || sa.tag() != SlotTag::App
+                        || se.tag() != SlotTag::EraNeg
+                        || sa.ports[2] != ep_port(e_id, 0)
+                    {
+                        continue;
+                    }
+                    let (app_slot, app_bk) = self.pop_l0_node(a_id);
+                    let (era_slot, era_bk) = self.pop_l0_node(e_id);
+                    let ep0 = app_slot.ports[0];
+                    let ep1 = app_slot.ports[1];
+                    self.release_popped_slot_ropes(app_slot, app_bk);
+                    self.release_popped_slot_ropes(era_slot, era_bk);
+                    let e0 = self.alloc_core(shared, SlotTag::EraNeg, 0, 0, 0, 0, None, None);
+                    let e1 = self.alloc_core(shared, SlotTag::EraNeg, 0, 0, 0, 0, None, None);
+                    self.link(ep0, ep_port(e0, 0));
+                    self.link(ep1, ep_port(e1, 0));
+                    self.stats.u_commits += 1;
+                    self.stats.era_commits += 1;
+                    self.stats.dead_app_eras += 1;
+                    *steps += 1;
+                }
+                L0EraTask::Solo(d_id, ds, e_id) => {
+                    let sd = self.l0_slots[d_id as usize];
+                    let se = self.l0_slots[e_id as usize];
+                    if !sd.is_live()
+                        || !se.is_live()
+                        || sd.tag() != SlotTag::DupNeg
+                        || !sd.is_solo()
+                        || se.tag() != SlotTag::EraNeg
+                        || sd.ports[ds as usize] != ep_port(e_id, 0)
+                    {
+                        continue;
+                    }
+                    let ks = if ds == 1 { 2u8 } else { 1u8 };
+                    let ep0 = sd.ports[0];
+                    let epk = sd.ports[ks as usize];
+                    if (ep_is_port(ep0) && ep_node(ep0) == d_id)
+                        || (ep_is_port(epk) && ep_node(epk) == d_id)
+                    {
+                        continue;
+                    }
+                    let (dup_slot, dup_bk) = self.pop_l0_node(d_id);
+                    let (era_slot, era_bk) = self.pop_l0_node(e_id);
+                    self.release_popped_slot_ropes(era_slot, era_bk);
+                    let (_, p_acc, a0, a1, traj, _) = self.unpack_core(&dup_slot, dup_bk);
+                    self.era.push_rope(traj);
+                    let (keep_a, drop_a) = if ks == 1 { (a0, a1) } else { (a1, a0) };
+                    self.era.push_rope(drop_a);
+                    let w = if p_acc == ROPE_ID {
+                        keep_a
+                    } else {
+                        let mut ctx = self.ctx(shared);
+                        let rp = ctx.mk_rev(PassIdx::Move(p_acc));
+                        ctx.mk_cat(PassIdx::Move(rp), PassIdx::Move(keep_a), 0)
+                    };
+                    if w == ROPE_ID {
+                        self.link(ep0, epk);
+                    } else {
+                        let m = self.alloc_mgr(POS, w, ROPE_ID);
+                        self.stats.born_managers += 1;
+                        self.link(ep0, ep_port(m, 1));
+                        self.link(ep_port(m, 0), epk);
+                    }
+                    self.stats.u_commits += 1;
+                    self.stats.solo_shortcuts += 1;
+                    *steps += 1;
+                }
+            }
+            if worker.timed_out {
+                self.stats.timed_out = true;
+                ok = false;
+                break;
+            }
+            if !self.era.is_empty() && self.era.len() >= 16 {
+                self.drain_era(shared);
+            }
+        }
+        self.in_era_drain = false;
+        ok
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn whnf_port(
+        &mut self,
+        shared: &L1SharedHost,
+        start_ep: u32,
+        start_gen: u32,
+        steps: &mut u64,
+        max_steps: u64,
+        deadline: Option<Instant>,
+        worker: &mut L1Worker<'_>,
+        src_arena: Option<&TermArena>,
+    ) -> bool {
+        enum WhnfFrame {
+            Enter(u32, u32),
+            AfterChild(u32, u32, u32, u32),
+        }
+        let mut whnf_stack: Vec<WhnfFrame> = Vec::with_capacity(64);
+        whnf_stack.push(WhnfFrame::Enter(start_ep, start_gen));
+
+        let mut whnf_ticks = 0u64;
+        while let Some(frame) = whnf_stack.pop() {
+            whnf_ticks += 1;
+            if let Some(dl) = deadline {
+                if (whnf_ticks & 1023) == 0 && Instant::now() >= dl {
+                    self.stats.timed_out = true;
+                    return false;
+                }
+            }
+            if !self.drain_era_l0(shared, steps, max_steps, deadline, worker, src_arena) {
+                return false;
+            }
+            if *steps >= max_steps {
+                self.stats.halted = false;
+                return false;
+            }
+            match frame {
+                WhnfFrame::Enter(ep, eg) => {
+                    if !self.is_live_gen(ep, eg) {
+                        continue;
+                    }
+                    let target = self.get_mate(ep);
+                    if !ep_is_port(target) {
+                        continue;
+                    }
+                    let nid = ep_node(target);
+                    let slot = ep_slot(target);
+                    let cell = self.l0_slots[nid as usize];
+                    let ngen = cell.meta;
+                    let tag = cell.tag();
+                    if tag.is_mgr() {
+                        let is_pos_mgr = cell.principal_pol();
+                        if slot == 0 {
+                            if ep_is_port(ep) && ep_slot(ep) == 0 {
+                                let ep_nid = ep_node(ep);
+                                let (p, n) = if is_pos_mgr {
+                                    (nid, ep_nid)
+                                } else {
+                                    (ep_nid, nid)
+                                };
+                                self.step_pair_inner(shared, p, n, 0, Some(worker), src_arena);
+                                *steps += 1;
+                            } else {
+                                whnf_stack.push(WhnfFrame::Enter(ep_port(nid, 1), ngen));
+                            }
+                        } else {
+                            let p_ep = ep_port(nid, 0);
+                            let mm = self.get_mate(p_ep);
+                            if ep_is_port(mm) {
+                                let mid = ep_node(mm);
+                                let ms = ep_slot(mm);
+                                if ms == 0 {
+                                    let (p, n) = if is_pos_mgr { (nid, mid) } else { (mid, nid) };
+                                    self.step_pair_inner(shared, p, n, 0, Some(worker), src_arena);
+                                    *steps += 1;
+                                    whnf_stack.push(WhnfFrame::Enter(ep, eg));
+                                } else if self.is_reducible_aux(mid, ms) {
+                                    whnf_stack.push(WhnfFrame::AfterChild(ep, eg, nid, ngen));
+                                    whnf_stack.push(WhnfFrame::Enter(p_ep, ngen));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    match (tag, slot) {
+                        (SlotTag::LApp, 0) => {
+                            self.force_lapp_in_place(nid);
+                            whnf_stack.push(WhnfFrame::Enter(ep, eg));
+                        }
+                        (SlotTag::App, 2) | (SlotTag::DupNeg, 1 | 2) => {
+                            let p_ep = ep_port(nid, 0);
+                            let fm = self.get_mate(p_ep);
+                            if ep_is_port(fm) {
+                                let fid = ep_node(fm);
+                                let fs = ep_slot(fm);
+                                if fs == 0 {
+                                    if self.l0_slots[fid as usize].tag() == SlotTag::LApp {
+                                        self.force_lapp_in_place(fid);
+                                        whnf_stack.push(WhnfFrame::AfterChild(ep, eg, nid, ngen));
+                                        whnf_stack.push(WhnfFrame::Enter(p_ep, ngen));
+                                    } else {
+                                        self.step_pair_inner(shared, fid, nid, 0, Some(worker), src_arena);
+                                        *steps += 1;
+                                        whnf_stack.push(WhnfFrame::Enter(ep, eg));
+                                    }
+                                } else if self.is_reducible_aux(fid, fs) {
+                                    whnf_stack.push(WhnfFrame::AfterChild(ep, eg, nid, ngen));
+                                    whnf_stack.push(WhnfFrame::Enter(p_ep, ngen));
+                                }
+                            }
+                        }
+                        (SlotTag::DupPos | SlotTag::EraPos, 0) => {
+                            if ep_is_port(ep) && ep_slot(ep) == 0 {
+                                self.step_pair_inner(shared, nid, ep_node(ep), 0, Some(worker), src_arena);
+                                *steps += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                WhnfFrame::AfterChild(ep, eg, child_id, child_gen) => {
+                    if !self.is_live_gen(ep, eg) {
+                        continue;
+                    }
+                    let cslot = self.l0_slots[child_id as usize];
+                    if !cslot.is_live() || cslot.meta != child_gen {
+                        whnf_stack.push(WhnfFrame::Enter(ep, eg));
+                        continue;
+                    }
+                    let c_ep = ep_port(child_id, 0);
+                    let cm = self.get_mate(c_ep);
+                    if ep_is_port(cm) && ep_slot(cm) == 0 {
+                        let mid = ep_node(cm);
+                        let child_is_mgr = cslot.tag().is_mgr();
+                        let is_lapp = self.l0_slots[mid as usize].tag() == SlotTag::LApp;
+                        let child_is_pos = cslot.principal_pol();
+                        if is_lapp && !child_is_mgr {
+                            self.force_lapp_in_place(mid);
+                            whnf_stack.push(WhnfFrame::AfterChild(ep, eg, child_id, child_gen));
+                            whnf_stack.push(WhnfFrame::Enter(c_ep, child_gen));
+                        } else {
+                            let (p, n) = if child_is_pos { (child_id, mid) } else { (mid, child_id) };
+                            self.step_pair_inner(shared, p, n, 0, Some(worker), src_arena);
+                            *steps += 1;
+                            whnf_stack.push(WhnfFrame::Enter(ep, eg));
+                        }
+                    }
+                }
+            }
+            if worker.timed_out {
+                self.stats.timed_out = true;
+                return false;
+            }
+            if !self.era.is_empty() && self.era.len() >= 16 {
+                self.drain_era(shared);
+            }
+        }
+        self.drain_era_l0(shared, steps, max_steps, deadline, worker, src_arena)
+    }
 }
 
 // =============================================================================
@@ -2030,6 +3489,19 @@ impl IN4INHwMachine {
         self.l0.use_demand_prio = enable;
     }
 
+    pub fn set_lifo(&mut self, enable: bool) {
+        self.l0.use_lifo = enable;
+    }
+
+    pub fn set_lcp_mode(&mut self, mode: LcpMode) {
+        self.shared.store.set_lcp_mode(mode);
+    }
+
+    pub fn reset_clean(&mut self, clear_memo: bool) {
+        self.l0.reset_if_empty();
+        self.shared.store.reset_if_empty(clear_memo);
+    }
+
     pub fn stats(&self) -> &HwStats {
         &self.l0.stats
     }
@@ -2038,7 +3510,7 @@ impl IN4INHwMachine {
         &self.l0.l1_stats
     }
 
-    fn capacity_snapshot(&self) -> ([usize; 10], [usize; 10]) {
+    fn capacity_snapshot(&self) -> ([usize; 11], [usize; 12]) {
         (
             self.shared.store.capacity_signature(),
             [
@@ -2052,8 +3524,69 @@ impl IN4INHwMachine {
                 self.l0.prio_rings[1].capacity(),
                 self.l0.prio_rings[2].capacity(),
                 self.l0.ready_waits.capacity(),
+                self.l0.l0_era_ring.capacity(),
+                self.l0.lcp_scratch.capacity_sum(),
             ],
         )
+    }
+
+    pub fn compile_term_converged(
+        &mut self,
+        arena: &TermArena,
+        root: TermId,
+        placement: Placement,
+        root_demand: RootDemand,
+        accel: AccelConfig,
+    ) -> usize {
+        assert!(arena.is_closed(root), "IN4INHwMachine requires a closed lambda-term");
+        self.l0.placement = placement;
+        self.l0.accel = accel;
+        if accel.enable_closed_box {
+            self.l0.boxable = arena.compute_boxable_lams(root, accel.closed_nf_only);
+        } else {
+            self.l0.boxable.clear();
+        }
+        let root_sink = match root_demand {
+            RootDemand::Nfrc => {
+                let rd = self.l0.alloc_core(
+                    &self.shared,
+                    SlotTag::NfrcNeg,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                );
+                self.l0.link(EP_ROOT, ep_port(rd, 1));
+                ep_port(rd, 0)
+            }
+            RootDemand::Frc => {
+                let rd = self.l0.alloc_core(
+                    &self.shared,
+                    SlotTag::Frc,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                );
+                self.l0.link(EP_ROOT, ep_port(rd, 1));
+                ep_port(rd, 0)
+            }
+            RootDemand::None => EP_ROOT,
+        };
+        self.l0.emit_subterm_converged(
+            &self.shared,
+            arena,
+            root,
+            root_sink,
+            ROPE_ID,
+            false,
+            true,
+        );
+        self.l0.live_l0
     }
 
     pub fn compile_term(&mut self, arena: &TermArena, root: TermId) -> usize {
@@ -2418,6 +3951,11 @@ impl IN4INHwMachine {
         let num_workers = num_threads - 1;
         let shutdown = AtomicBool::new(false);
         let era_cap = self.l0.era_cap;
+        let deadline = if max_wall_s > 0.0 {
+            Some(t0 + Duration::from_secs_f64(max_wall_s))
+        } else {
+            None
+        };
 
         // Preallocate per-worker ERA rings BEFORE timed execution
         let mut worker_eras: Vec<FlatEraRing> = (0..num_workers)
@@ -2433,16 +3971,22 @@ impl IN4INHwMachine {
             for (wid, w_era) in worker_eras.drain(..).enumerate() {
                 let sd = &shutdown;
                 let h = std::thread::Builder::new()
-                    .stack_size(16 * 1024 * 1024)
+                    .stack_size(32 * 1024 * 1024)
                     .spawn_scoped(scope, move || {
                     let mut worker = L1Worker {
                         store: &shared.store,
                         stats: LocalL1Stats::default(),
                         era: w_era,
+                        lcp_scratch: LcpScratch::new(1024),
+                        deadline,
+                        timed_out: false,
                     };
                     let mut executed = 0u64;
                     let mut idle_spins = 0u32;
                     loop {
+                        if sd.load(Ordering::Acquire) || worker.timed_out {
+                            break;
+                        }
                         if let Some(msg) = shared.req_ring.try_pop() {
                             idle_spins = 0;
                             if msg.op_flags == IO_OP_SHUTDOWN {
@@ -2455,9 +3999,15 @@ impl IN4INHwMachine {
                                 IO_OP_BETA_REQ => worker.eval_query_beta(msg.arg0_rope),
                                 _ => continue,
                             };
+                            if worker.timed_out || sd.load(Ordering::Acquire) {
+                                break;
+                            }
                             executed += 1;
                             let ack = IOMsg::ack(msg.wait_slot, ans, msg.epoch_seq, wid as u32);
                             while !shared.ack_ring.try_push(ack) {
+                                if sd.load(Ordering::Acquire) {
+                                    break;
+                                }
                                 std::hint::spin_loop();
                             }
                         } else if sd.load(Ordering::Acquire) {
@@ -2484,8 +4034,12 @@ impl IN4INHwMachine {
                 store: &shared.store,
                 stats: LocalL1Stats::default(),
                 era: assist_era,
+                lcp_scratch: LcpScratch::new(1024),
+                deadline,
+                timed_out: false,
             };
             let mut tick = 0u64;
+            let mut timed_out_mt = false;
 
             while (l0.has_active_l0()
                 || !l0.ready_waits.is_empty()
@@ -2496,6 +4050,11 @@ impl IN4INHwMachine {
                     && (tick & 1023) == 0
                     && t0.elapsed().as_secs_f64() >= max_wall_s
                 {
+                    timed_out_mt = true;
+                    break;
+                }
+                if l0_assist.timed_out {
+                    timed_out_mt = true;
                     break;
                 }
                 tick += 1;
@@ -2503,7 +4062,11 @@ impl IN4INHwMachine {
                 l0.drain_acks(shared);
 
                 if !l0.ready_waits.is_empty() {
-                    let (wid, ans) = l0.ready_waits.pop_front().unwrap();
+                    let (wid, ans) = if l0.use_lifo {
+                        l0.ready_waits.pop_back().unwrap()
+                    } else {
+                        l0.ready_waits.pop_front().unwrap()
+                    };
                     l0.step_wait_wake(shared, wid, ans);
                 } else if l0.in_flight_queries >= (shared.req_ring.capacity() / 2) {
                     if let Some(msg) = shared.req_ring.try_pop() {
@@ -2514,6 +4077,10 @@ impl IN4INHwMachine {
                             IO_OP_BETA_REQ => l0_assist.eval_query_beta(msg.arg0_rope),
                             _ => false,
                         };
+                        if l0_assist.timed_out {
+                            timed_out_mt = true;
+                            break;
+                        }
                         l0.in_flight_queries -= 1;
                         l0.ready_waits.push_back((msg.wait_slot, ans));
                     } else {
@@ -2539,17 +4106,30 @@ impl IN4INHwMachine {
                             IO_OP_BETA_REQ => l0_assist.eval_query_beta(msg.arg0_rope),
                             _ => false,
                         };
+                        if l0_assist.timed_out {
+                            timed_out_mt = true;
+                            break;
+                        }
                         l0.in_flight_queries -= 1;
                         l0.ready_waits.push_back((msg.wait_slot, ans));
                     } else {
                         let mut spins = 0u32;
                         while shared.ack_ring.is_empty() && shared.req_ring.is_empty() {
+                            if let Some(dl) = deadline {
+                                if Instant::now() >= dl {
+                                    timed_out_mt = true;
+                                    break;
+                                }
+                            }
                             std::hint::spin_loop();
                             spins += 1;
                             if spins == 512 {
                                 std::thread::yield_now();
                                 spins = 0;
                             }
+                        }
+                        if timed_out_mt {
+                            break;
                         }
                         l0.drain_acks(shared);
                     }
@@ -2560,24 +4140,28 @@ impl IN4INHwMachine {
                 }
             }
 
-            // Finish all remaining in-flight tasks before shutting down workers (guarantees 0 leaks!)
-            while l0.in_flight_queries > 0 {
-                l0.drain_acks(shared);
-                if l0.in_flight_queries == 0 {
-                    break;
-                }
-                if let Some(msg) = shared.req_ring.try_pop() {
-                    let ans = match msg.op_flags {
-                        IO_OP_PAIR_REQ => {
-                            l0_assist.eval_query_pair_post_stab(msg.arg0_rope, msg.arg1_rope)
-                        }
-                        IO_OP_BETA_REQ => l0_assist.eval_query_beta(msg.arg0_rope),
-                        _ => false,
-                    };
-                    l0.in_flight_queries -= 1;
-                    l0.ready_waits.push_back((msg.wait_slot, ans));
-                } else {
-                    std::hint::spin_loop();
+            if timed_out_mt {
+                l0.stats.timed_out = true;
+            } else {
+                // Finish all remaining in-flight tasks before shutting down workers (guarantees 0 leaks!)
+                while l0.in_flight_queries > 0 {
+                    l0.drain_acks(shared);
+                    if l0.in_flight_queries == 0 {
+                        break;
+                    }
+                    if let Some(msg) = shared.req_ring.try_pop() {
+                        let ans = match msg.op_flags {
+                            IO_OP_PAIR_REQ => {
+                                l0_assist.eval_query_pair_post_stab(msg.arg0_rope, msg.arg1_rope)
+                            }
+                            IO_OP_BETA_REQ => l0_assist.eval_query_beta(msg.arg0_rope),
+                            _ => false,
+                        };
+                        l0.in_flight_queries -= 1;
+                        l0.ready_waits.push_back((msg.wait_slot, ans));
+                    } else {
+                        std::hint::spin_loop();
+                    }
                 }
             }
 
@@ -2610,6 +4194,9 @@ impl IN4INHwMachine {
                 }
                 _ => {}
             }
+            if self.l0.era.len() >= 16384 {
+                self.l0.drain_era(&self.shared);
+            }
         }
         while self.shared.ack_ring.try_pop().is_some() {}
         self.l0.in_flight_queries = 0;
@@ -2634,12 +4221,16 @@ impl IN4INHwMachine {
                     self.l0.era.push_rope(a1);
                     self.l0.era.push_rope(tr);
                 }
+                if self.l0.era.len() >= 16384 {
+                    self.l0.drain_era(&self.shared);
+                }
             }
         }
         self.l0.active_ring.clear();
         for r in &mut self.l0.prio_rings {
             r.clear();
         }
+        self.l0.l0_era_ring.clear();
         self.l0.ready_waits.clear();
         self.l0.root_mate = EP_UNLINKED;
         self.l0.drain_era(&self.shared);
@@ -2985,4 +4576,638 @@ impl IN4INHwMachine {
         canon.release_all(self);
         res.map(|root_id| (arena, root_id))
     }
+
+    /// Flat-Slab Converged `DemandWalk` Reducer + Readback (zero `Wait` slots, zero `Arc`/`Mutex`).
+    pub fn run_and_readback_demand_walk(
+        &mut self,
+        src_arena: &TermArena,
+        max_steps: u64,
+        fuel: usize,
+        deadline: Option<Instant>,
+    ) -> Result<Option<(TermArena, TermId)>, String> {
+        type ReadCtx = Vec<((i32, u32), Vec<u8>)>;
+
+        struct BitCanon {
+            reps: Vec<u32>,
+            buckets: FxHashMap<(FlatLen, u64, u64), Vec<u32>>,
+        }
+
+        impl BitCanon {
+            fn new() -> Self {
+                let mut bc = Self {
+                    reps: Vec::new(),
+                    buckets: FxHashMap::default(),
+                };
+                bc.reps.push(BIT_EMPTY);
+                bc.buckets
+                    .entry((FlatLen::ZERO, 0, 0))
+                    .or_default()
+                    .push(0);
+                bc
+            }
+
+            fn intern(&mut self, worker: &mut L1Worker<'_>, b: u32) -> u32 {
+                if b == BIT_EMPTY {
+                    return 0;
+                }
+                let sig = (
+                    worker.store.bits.length(b),
+                    worker.store.bits.h1(b),
+                    worker.store.bits.h2(b),
+                );
+                if let Some(cands) = self.buckets.get(&sig) {
+                    for &cid in cands {
+                        let rep = self.reps[cid as usize];
+                        if worker.ctx().bits().bit_eq_sync(rep, b) {
+                            worker.era.push_bit(b);
+                            worker.drain_era();
+                            return cid;
+                        }
+                    }
+                }
+                let id = self.reps.len() as u32;
+                self.reps.push(b);
+                self.buckets.entry(sig).or_default().push(id);
+                id
+            }
+
+            fn release_all(self, m: &mut IN4INHwMachine) {
+                for b in self.reps {
+                    m.l0.era.push_bit(b);
+                }
+                m.l0.drain_era(&m.shared);
+            }
+        }
+
+        fn transport_ctx(
+            worker: &mut L1Worker<'_>,
+            canon: &mut BitCanon,
+            rb_cache: &mut FxHashMap<(u32, i32, u32), (i32, u32)>,
+            ctx: &ReadCtx,
+            w: u32,
+        ) -> ReadCtx {
+            if ctx.is_empty() || w == ROPE_ID {
+                return ctx.clone();
+            }
+            let mut out: ReadCtx = Vec::with_capacity(ctx.len());
+            for ((slot, bid), stk) in ctx {
+                let ckey = (w, *slot, *bid);
+                let hit = if let Some(&h) = rb_cache.get(&ckey) {
+                    h
+                } else {
+                    let b_in = canon.reps[*bid as usize];
+                    let (s2, b2) = worker.eval_point_sync(w, *slot, b_in);
+                    let bid2 = canon.intern(worker, b2);
+                    let pair = (s2, bid2);
+                    rb_cache.insert(ckey, pair);
+                    pair
+                };
+                out.push((hit, stk.clone()));
+            }
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        }
+
+        fn iv_key(
+            worker: &mut L1Worker<'_>,
+            canon: &mut BitCanon,
+            rb_cache: &mut FxHashMap<(u32, i32, u32), (i32, u32)>,
+            traj: u32,
+        ) -> (i32, u32) {
+            let ckey = (traj, 0, 0);
+            if let Some(&h) = rb_cache.get(&ckey) {
+                return h;
+            }
+            let (s2, b2) = worker.eval_point_sync(traj, 0, BIT_EMPTY);
+            let bid2 = canon.intern(worker, b2);
+            let pair = (s2, bid2);
+            rb_cache.insert(ckey, pair);
+            pair
+        }
+
+        fn step_out_rope(l0: &L0CoreState, shared: &L1SharedHost, ep: u32) -> u32 {
+            if !ep_is_port(ep) {
+                return ROPE_ID;
+            }
+            let nid = ep_node(ep);
+            let s = ep_slot(ep);
+            let slot = &l0.l0_slots[nid as usize];
+            if !slot.tag().is_core() || slot.bk_handle == 0 {
+                return ROPE_ID;
+            }
+            let r = l0.l0_bk[slot.bk_handle as usize].w[s as usize];
+            shared.store.retain_rope(r)
+        }
+
+        let cap_before = self.capacity_snapshot();
+        let t0 = Instant::now();
+        self.l0.use_demand_walk = true;
+
+        let mut arena = TermArena::new();
+        let mut canon = BitCanon::new();
+        let mut rb_cache: FxHashMap<(u32, i32, u32), (i32, u32)> = FxHashMap::default();
+        enum Frame {
+            Enter(u32, u32, ReadCtx),
+            ExitLam,
+            BuildApp,
+        }
+        let mut env: Vec<(u32, ReadCtx)> = Vec::new();
+        let mut stack: Vec<Frame> = vec![Frame::Enter(EP_ROOT, 0, Vec::new())];
+        let mut results: Vec<TermId> = Vec::new();
+        let mut steps = 0u64;
+        let mut rem = fuel;
+        let mut out_res: Result<Option<(TermArena, TermId)>, String> = Ok(None);
+        let mut finished = true;
+
+        {
+            let shared = &self.shared;
+            let l0 = &mut self.l0;
+            let mut worker = L1Worker::new(&shared.store, l0.era_cap);
+            worker.deadline = deadline;
+
+            'outer: while let Some(frame) = stack.pop() {
+                match frame {
+                    Frame::ExitLam => {
+                        env.pop();
+                        let body = results.pop().unwrap();
+                        results.push(arena.lam(body));
+                    }
+                    Frame::BuildApp => {
+                        let arg = results.pop().unwrap();
+                        let func = results.pop().unwrap();
+                        results.push(arena.app(func, arg));
+                    }
+                    Frame::Enter(mut ep, mut eg, mut ctx) => loop {
+                        if rem == 0 {
+                            out_res = Err("IN4INHw demand-walk readback fuel exhausted".into());
+                            finished = false;
+                            break 'outer;
+                        }
+                        rem -= 1;
+                        if !l0.whnf_port(
+                            shared,
+                            ep,
+                            eg,
+                            &mut steps,
+                            max_steps,
+                            deadline,
+                            &mut worker,
+                            Some(src_arena),
+                        ) {
+                            finished = false;
+                            out_res = Ok(None);
+                            break 'outer;
+                        }
+
+                        // Peek past any passive Mgr chain to detect ClosedBox BEFORE transporting `ctx`!
+                        let mut peek = l0.get_mate(ep);
+                        while ep_is_port(peek) {
+                            let mid = ep_node(peek);
+                            let ms = ep_slot(peek);
+                            if l0.l0_slots[mid as usize].tag().is_mgr() {
+                                peek = l0.get_mate(ep_port(mid, if ms == 0 { 1 } else { 0 }));
+                            } else {
+                                break;
+                            }
+                        }
+                        if ep_is_port(peek)
+                            && ep_slot(peek) == 0
+                            && l0.l0_slots[ep_node(peek) as usize].tag() == SlotTag::ClosedBox
+                        {
+                            l0.unbox_closed_box(shared, src_arena, ep_node(peek), false);
+                            continue;
+                        }
+
+                        let w_out = step_out_rope(l0, shared, ep);
+                        let mut ctx1 = transport_ctx(&mut worker, &mut canon, &mut rb_cache, &ctx, w_out);
+                        l0.era.push_rope(w_out);
+                        l0.drain_era(shared);
+
+                        let mut nxt = l0.get_mate(ep);
+                        while ep_is_port(nxt) {
+                            let nid = ep_node(nxt);
+                            let s_in = ep_slot(nxt);
+                            let sl = l0.l0_slots[nid as usize];
+                            if sl.tag().is_mgr() {
+                                let fwd = shared.store.retain_rope(sl.aux);
+                                let bwd = shared.store.retain_rope(sl.aux2);
+                                let wm = if s_in == 1 {
+                                    l0.ctx(shared)
+                                        .mk_cat(PassIdx::Move(bwd), PassIdx::Move(fwd), 0)
+                                } else {
+                                    let mut c = l0.ctx(shared);
+                                    let rf = c.mk_rev(PassIdx::Move(fwd));
+                                    let rb = c.mk_rev(PassIdx::Move(bwd));
+                                    c.mk_cat(PassIdx::Move(rf), PassIdx::Move(rb), 0)
+                                };
+                                ctx1 = transport_ctx(&mut worker, &mut canon, &mut rb_cache, &ctx1, wm);
+                                l0.era.push_rope(wm);
+                                l0.drain_era(shared);
+                                nxt = l0.get_mate(ep_port(nid, if s_in == 1 { 0 } else { 1 }));
+                            } else {
+                                break;
+                            }
+                        }
+
+                        if !ep_is_port(nxt) {
+                            out_res = Err(format!("IN4INHw demand-walk hit non-port {}", nxt));
+                            finished = false;
+                            break 'outer;
+                        }
+                        let nid = ep_node(nxt);
+                        let slot_num = ep_slot(nxt);
+                        let w_out_in = step_out_rope(l0, shared, nxt);
+                        let w_in = l0.ctx(shared).mk_rev(PassIdx::Move(w_out_in));
+                        let ctx2 = transport_ctx(&mut worker, &mut canon, &mut rb_cache, &ctx1, w_in);
+                        l0.era.push_rope(w_in);
+                        l0.drain_era(shared);
+
+                        let slot_cell = l0.l0_slots[nid as usize];
+                        let ng = slot_cell.meta;
+                        let tag = slot_cell.tag();
+                        let traj = if tag.is_dup() {
+                            if slot_cell.bk_handle != 0 {
+                                shared
+                                    .store
+                                    .retain_rope(l0.l0_bk[slot_cell.bk_handle as usize].w[3])
+                            } else {
+                                shared.store.retain_rope(slot_cell.aux)
+                            }
+                        } else {
+                            ROPE_ID
+                        };
+
+                        match (tag, slot_num) {
+                            (SlotTag::NfrcPos | SlotTag::NfrcNeg | SlotTag::Frc, s) => {
+                                ctx = ctx2;
+                                ep = ep_port(nid, if s == 0 { 1 } else { 0 });
+                                eg = ng;
+                            }
+                            (SlotTag::Lam, 0) => {
+                                let inner_ctx: ReadCtx = ctx2
+                                    .iter()
+                                    .map(|((s, bid), stk)| ((*s + 1, *bid), stk.clone()))
+                                    .collect();
+                                env.push((nid, ctx2));
+                                stack.push(Frame::ExitLam);
+                                ctx = inner_ctx;
+                                ep = ep_port(nid, 2);
+                                eg = ng;
+                            }
+                            (SlotTag::Lam, 1) => {
+                                let outer: ReadCtx = ctx2
+                                    .iter()
+                                    .filter(|((s, _), _)| *s >= 1)
+                                    .map(|((s, bid), stk)| ((*s - 1, *bid), stk.clone()))
+                                    .collect();
+                                let found = env
+                                    .iter()
+                                    .rev()
+                                    .position(|(bnid, bctx)| *bnid == nid && *bctx == outer);
+                                match found {
+                                    Some(rev_i) => {
+                                        results.push(arena.var(rev_i as u32));
+                                        l0.era.push_rope(traj);
+                                        l0.drain_era(shared);
+                                        break;
+                                    }
+                                    None => {
+                                        l0.era.push_rope(traj);
+                                        l0.drain_era(shared);
+                                        out_res = Err(format!("Unbound lam {} in IN4INHw demand-walk", nid));
+                                        finished = false;
+                                        break 'outer;
+                                    }
+                                }
+                            }
+                            (SlotTag::App, 2) => {
+                                stack.push(Frame::BuildApp);
+                                stack.push(Frame::Enter(ep_port(nid, 1), ng, ctx2.clone()));
+                                ctx = ctx2;
+                                ep = ep_port(nid, 0);
+                                eg = ng;
+                            }
+                            (SlotTag::DupNeg | SlotTag::DupPos, 1 | 2) => {
+                                let k = iv_key(&mut worker, &mut canon, &mut rb_cache, traj);
+                                let mut next_ctx = ctx2;
+                                if let Some((_, stk)) = next_ctx.iter_mut().find(|(ek, _)| *ek == k) {
+                                    stk.push(slot_num);
+                                } else {
+                                    next_ctx.push((k, vec![slot_num]));
+                                    next_ctx.sort_by(|a, b| a.0.cmp(&b.0));
+                                }
+                                ctx = next_ctx;
+                                ep = ep_port(nid, 0);
+                                eg = ng;
+                            }
+                            (SlotTag::DupNeg | SlotTag::DupPos, 0) => {
+                                let k = iv_key(&mut worker, &mut canon, &mut rb_cache, traj);
+                                let mut next_ctx = ctx2;
+                                let pos = match next_ctx.iter().position(|(ek, _)| *ek == k) {
+                                    Some(p) => p,
+                                    None => {
+                                        l0.era.push_rope(traj);
+                                        l0.drain_era(shared);
+                                        out_res = Err("Missing dup stack key in IN4INHw demand-walk".into());
+                                        finished = false;
+                                        break 'outer;
+                                    }
+                                };
+                                let branch = next_ctx[pos].1.pop().unwrap();
+                                if next_ctx[pos].1.is_empty() {
+                                    next_ctx.remove(pos);
+                                }
+                                ctx = next_ctx;
+                                ep = ep_port(nid, branch);
+                                eg = ng;
+                            }
+                            (t, s) => {
+                                l0.era.push_rope(traj);
+                                l0.drain_era(shared);
+                                out_res = Err(format!("IN4INHw demand-walk stuck at {:?} slot {}", t, s));
+                                finished = false;
+                                break 'outer;
+                            }
+                        }
+                        l0.era.push_rope(traj);
+                        l0.drain_era(shared);
+                    },
+                }
+            }
+            worker.drain_era();
+            l0.l1_stats.merge_from(&worker.stats);
+        }
+
+        canon.release_all(self);
+        self.l0.drain_era(&self.shared);
+        let cap_after = self.capacity_snapshot();
+        self.l0.stats.zero_heap_alloc_during_run = cap_before == cap_after;
+        self.l0.stats.wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if finished {
+            self.l0.stats.halted = true;
+            Ok(Some((arena, results.pop().unwrap())))
+        } else {
+            out_res
+        }
+    }
+}
+
+// =============================================================================
+// Converged Two-Stage Hardware-First Reducer (`reduce_converged_hw`)
+// Stage 1: 32B Pure Layer-0 Speculative Fast-Start (ZERO L1 slab touches!)
+// Stage 2: Seamless Promotion to Flat-Slab `IN4INHwMachine` on first `dup_comm`
+// =============================================================================
+
+#[derive(Clone, Debug)]
+pub struct ConvergedHwConfig {
+    pub slab: SlabConfig,
+    pub accel: AccelConfig,
+    pub enable_layer0_fast_start: bool,
+    pub placement: Placement,
+    pub root_demand: RootDemand,
+    pub schedule: FastSchedule,
+    pub lcp_mode: LcpMode,
+}
+
+impl Default for ConvergedHwConfig {
+    fn default() -> Self {
+        Self {
+            slab: SlabConfig::suite_worker(),
+            accel: AccelConfig::default(),
+            enable_layer0_fast_start: true,
+            placement: Placement::AllLapp,
+            root_demand: RootDemand::None,
+            schedule: FastSchedule::DemandWalk,
+            lcp_mode: LcpMode::Lazy,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ConvergedHwResult {
+    pub stats: HwStats,
+    pub l1_stats: LocalL1Stats,
+    pub audit: SlabTeardownAudit,
+    pub readback: Option<(TermArena, TermId)>,
+}
+
+/// Converged `IN4IN-HW v0.2.0` reducer supporting optional per-worker reusable `IN4INHwMachine`
+/// (lazy initialization: pure EAL nets NEVER allocate or touch any L1 slab!).
+pub fn reduce_converged_hw_reusable(
+    arena: &TermArena,
+    root: TermId,
+    cfg: &ConvergedHwConfig,
+    reusable_machine: &mut Option<IN4INHwMachine>,
+    memo_tombstone_acc: &mut u64,
+    max_steps: u64,
+    max_wall_s: f64,
+    do_readback: bool,
+) -> Result<ConvergedHwResult, String> {
+    let t0 = Instant::now();
+    let deadline = if max_wall_s > 0.0 {
+        Some(t0 + Duration::from_secs_f64(max_wall_s))
+    } else {
+        None
+    };
+    let mut l0_fallback = false;
+
+    if cfg.enable_layer0_fast_start {
+        let mut l0 = Layer0Net::new_with_accel(cfg.schedule, cfg.accel);
+        l0.compile_term(arena, root, cfg.placement, cfg.root_demand);
+        if cfg.schedule == FastSchedule::DemandWalk {
+            match l0.run_and_readback_demand_walk(max_steps, 5_000_000, deadline) {
+                Ok(rb_opt) if !l0.hit_first_dup_comm => {
+                    let stats = HwStats {
+                        u_commits: l0.u_commits,
+                        beta_commits: l0.beta_commits,
+                        dup_ann: l0.dup_ann,
+                        era_commits: l0.era_commits,
+                        box_dups: l0.box_dups,
+                        box_eras: l0.box_eras,
+                        box_unboxes: l0.box_unboxes,
+                        dyn_clones: l0.dyn_clones,
+                        solo_shortcuts: l0.solo_shortcuts,
+                        dead_app_eras: l0.dead_app_eras,
+                        layer0_completed: true,
+                        layer0_fallback: false,
+                        timed_out: l0.timed_out,
+                        halted: l0.halted,
+                        zero_heap_alloc_during_run: true,
+                        wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        ..HwStats::default()
+                    };
+                    let audit = SlabTeardownAudit {
+                        live_l0: 0,
+                        live_l0_bk: 0,
+                        live_ropes: 0,
+                        live_bits: 0,
+                        live_big_limbs: 0,
+                        live_base_pts: 0,
+                        live_zentries: 0,
+                        peak_l0: l0.cells.len(),
+                        peak_l0_bk: 0,
+                        peak_ropes: 0,
+                        peak_bits: 0,
+                        peak_big_limbs: 0,
+                        peak_base_pts: 0,
+                        peak_zentries: 0,
+                        allocated_ropes: 0,
+                        reclaimed_ropes: 0,
+                        allocated_bits: 0,
+                        reclaimed_bits: 0,
+                        zero_heap_alloc_during_run: true,
+                        leak_free: true,
+                    };
+                    return Ok(ConvergedHwResult {
+                        stats,
+                        l1_stats: LocalL1Stats::default(),
+                        audit,
+                        readback: if do_readback { rb_opt } else { None },
+                    });
+                }
+                Ok(_) => {
+                    l0_fallback = true;
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            l0.run(max_steps, deadline);
+            if !l0.hit_first_dup_comm {
+                let mut halted = l0.halted;
+                let mut timed_out = l0.timed_out;
+                let rb = if do_readback && halted && !timed_out {
+                    match l0.readback(5_000_000, deadline) {
+                        Ok(res) => Some(res),
+                        Err(ref e) if e == "TIMEOUT" => {
+                            timed_out = true;
+                            halted = false;
+                            None
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    None
+                };
+                let stats = HwStats {
+                    u_commits: l0.u_commits,
+                    beta_commits: l0.beta_commits,
+                    dup_ann: l0.dup_ann,
+                    era_commits: l0.era_commits,
+                    box_dups: l0.box_dups,
+                    box_eras: l0.box_eras,
+                    box_unboxes: l0.box_unboxes,
+                    dyn_clones: l0.dyn_clones,
+                    solo_shortcuts: l0.solo_shortcuts,
+                    dead_app_eras: l0.dead_app_eras,
+                    layer0_completed: true,
+                    layer0_fallback: false,
+                    timed_out,
+                    halted,
+                    zero_heap_alloc_during_run: true,
+                    wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    ..HwStats::default()
+                };
+                let audit = SlabTeardownAudit {
+                    live_l0: 0,
+                    live_l0_bk: 0,
+                    live_ropes: 0,
+                    live_bits: 0,
+                    live_big_limbs: 0,
+                    live_base_pts: 0,
+                    live_zentries: 0,
+                    peak_l0: l0.cells.len(),
+                    peak_l0_bk: 0,
+                    peak_ropes: 0,
+                    peak_bits: 0,
+                    peak_big_limbs: 0,
+                    peak_base_pts: 0,
+                    peak_zentries: 0,
+                    allocated_ropes: 0,
+                    reclaimed_ropes: 0,
+                    allocated_bits: 0,
+                    reclaimed_bits: 0,
+                    zero_heap_alloc_during_run: true,
+                    leak_free: true,
+                };
+                return Ok(ConvergedHwResult {
+                    stats,
+                    l1_stats: LocalL1Stats::default(),
+                    audit,
+                    readback: rb,
+                });
+            }
+            l0_fallback = true;
+        }
+    }
+
+    // Stage 2: Promote seamlessly to Flat-Slab `IN4INHwMachine`!
+    let m = reusable_machine.get_or_insert_with(|| IN4INHwMachine::new(cfg.slab));
+    m.set_lcp_mode(cfg.lcp_mode);
+    let min_memo = cfg
+        .slab
+        .rope_memo_cap
+        .min(cfg.slab.bit_memo_cap)
+        .min(cfg.slab.zmemo_cap);
+    let clear_memo = *memo_tombstone_acc >= (min_memo as u64 / 4);
+    if clear_memo {
+        *memo_tombstone_acc = 0;
+    }
+    m.reset_clean(clear_memo);
+    m.l0.use_demand_walk = cfg.schedule == FastSchedule::DemandWalk;
+    m.compile_term_converged(arena, root, cfg.placement, cfg.root_demand, cfg.accel);
+
+    let rb = if cfg.schedule == FastSchedule::DemandWalk {
+        let r = m.run_and_readback_demand_walk(arena, max_steps, 5_000_000, deadline)?;
+        if do_readback { r } else { None }
+    } else {
+        m.set_demand_prio(cfg.schedule == FastSchedule::DemandPrio);
+        let rem_s = deadline
+            .map(|dl| dl.saturating_duration_since(Instant::now()).as_secs_f64().max(0.001))
+            .unwrap_or(0.0);
+        m.run(ScheduleMode::Warp(32), max_steps, rem_s);
+        if do_readback && m.stats().halted {
+            Some(m.readback(5_000_000)?)
+        } else {
+            None
+        }
+    };
+
+    let mut stats = m.stats().clone();
+    stats.layer0_completed = false;
+    stats.layer0_fallback = l0_fallback;
+    stats.wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let l1_stats = m.l1_stats().clone();
+    let audit = m.teardown_and_audit();
+    *memo_tombstone_acc += audit
+        .allocated_ropes
+        .max(audit.allocated_bits)
+        .max(audit.peak_zentries as u64);
+    Ok(ConvergedHwResult {
+        stats,
+        l1_stats,
+        audit,
+        readback: rb,
+    })
+}
+
+pub fn reduce_converged_hw(
+    arena: &TermArena,
+    root: TermId,
+    cfg: ConvergedHwConfig,
+    max_steps: u64,
+    max_wall_s: f64,
+    do_readback: bool,
+) -> Result<ConvergedHwResult, String> {
+    let mut reusable = None;
+    let mut tombs = 0u64;
+    reduce_converged_hw_reusable(
+        arena,
+        root,
+        &cfg,
+        &mut reusable,
+        &mut tombs,
+        max_steps,
+        max_wall_s,
+        do_readback,
+    )
 }

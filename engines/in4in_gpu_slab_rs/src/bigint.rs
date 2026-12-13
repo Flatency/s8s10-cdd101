@@ -214,6 +214,15 @@ impl BigLimbSlab {
         self.slots.capacity()
     }
 
+    pub fn reset_if_empty(&self) {
+        debug_assert_eq!(self.live.load(AtomicOrd::Relaxed), 0);
+        self.free_head.store(0, AtomicOrd::Relaxed);
+        self.bump.store(1, AtomicOrd::Relaxed);
+        self.allocated.store(0, AtomicOrd::Relaxed);
+        self.reclaimed.store(0, AtomicOrd::Relaxed);
+        self.peak.store(0, AtomicOrd::Relaxed);
+    }
+
     #[inline]
     fn record_peak(&self, v: usize) {
         let mut cur = self.peak.load(AtomicOrd::Relaxed);

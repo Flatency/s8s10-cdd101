@@ -208,3 +208,152 @@ pub fn make_fc_4step(arena: &mut TermArena, r: usize) -> TermId {
     env.insert("FC".into(), fc_id);
     parse_named(arena, "FC (FC (FC (FC BASE))) C2 C2", &env).unwrap()
 }
+
+fn make_bb_src(bstr: &str) -> String {
+    let mut left = String::from("(λa. f a)");
+    let mut right = String::from("((λu. λq. q) (λr. r))");
+    for ch in bstr.chars() {
+        left = format!("(I5 {})", left);
+        let gad = if ch == '0' { "I4" } else { "I5" };
+        right = format!("({} {})", gad, right);
+    }
+    format!("(λf. {} {})", left, right)
+}
+
+fn make_bb68_arg_src(bstr: &str, payload: &str) -> String {
+    let mut left = String::from("(λa. f a)");
+    let mut right = format!("((λu. {}) (λr. r))", payload);
+    for ch in bstr.chars() {
+        left = format!("(I8 {})", left);
+        let gad = if ch == '0' { "I6" } else { "I8" };
+        right = format!("({} {})", gad, right);
+    }
+    format!("(λf. {} {})", left, right)
+}
+
+fn build_double_conj_env(arena: &mut TermArena) -> HashMap<String, TermId> {
+    let empty = HashMap::new();
+    let mut env = HashMap::new();
+    env.insert("I".into(), parse_named(arena, "λz. z", &empty).unwrap());
+    env.insert("C2".into(), arena.church(2));
+    env.insert("C3".into(), arena.church(3));
+    env.insert("BASE2".into(), parse_named(arena, "λa b. a b", &empty).unwrap());
+    env.insert(
+        "I4".into(),
+        parse_named(
+            arena,
+            "(λtA tB. λx. tA (tB x (λu. u)) (λv. v)) (λx. (λg a. g a) (λy. x)) (λx. (λg a. (λh. h a) g) (λy. x))",
+            &empty,
+        )
+        .unwrap(),
+    );
+    env.insert(
+        "I5".into(),
+        parse_named(
+            arena,
+            "(λtA tB. λx. tB (tA x (λu. u)) (λv. v)) (λx. (λg a. g a) (λy. x)) (λx. (λg a. (λh. h a) g) (λy. x))",
+            &empty,
+        )
+        .unwrap(),
+    );
+    env.insert(
+        "I6".into(),
+        parse_named(
+            arena,
+            "(λt. λx. t (t x (λu. u)) (λv. v)) (λx. (λg a. g a) (λy. x))",
+            &empty,
+        )
+        .unwrap(),
+    );
+    env.insert(
+        "I8".into(),
+        parse_named(
+            arena,
+            "(λf. λx. f (f x)) ((λt. λx. t x (λu. u)) (λx. (λg a. g a) (λy. x)))",
+            &empty,
+        )
+        .unwrap(),
+    );
+    env.insert(
+        "F0".into(),
+        parse_named(arena, "λf x y. (λg. g (g x) (λz. g y z)) (λa b. f a b)", &empty).unwrap(),
+    );
+    env.insert(
+        "F1".into(),
+        parse_named(arena, "λf x y. (λg. g (λz. g x z) (g y)) (λa b. f a b)", &empty).unwrap(),
+    );
+    env.insert(
+        "F2".into(),
+        parse_named(
+            arena,
+            "λf x y. (λg. g (g (λz. x z)) (λw. g y w)) (λa b. f a b)",
+            &empty,
+        )
+        .unwrap(),
+    );
+    env.insert(
+        "F3".into(),
+        parse_named(
+            arena,
+            "λf x y. (λg. g (λz. g x z) (λw. g (g y) w)) (λa b. f a b)",
+            &empty,
+        )
+        .unwrap(),
+    );
+    let b01 = parse_named(arena, &make_bb_src("01"), &env).unwrap();
+    env.insert("B01".into(), b01);
+    let b0101 = parse_named(arena, &make_bb_src("0101"), &env).unwrap();
+    env.insert("B0101".into(), b0101);
+    let b68 = parse_named(arena, &make_bb68_arg_src("0", "λq. q"), &env).unwrap();
+    env.insert("B68".into(), b68);
+    let b68_01 = parse_named(arena, &make_bb68_arg_src("01", "λq. q"), &env).unwrap();
+    env.insert("B68_01".into(), b68_01);
+    let bbase2_src = format!("{} (λz. z)", make_bb68_arg_src("0", "BASE2"));
+    let bbase2 = parse_named(arena, &bbase2_src, &env).unwrap();
+    env.insert("BBASE2".into(), bbase2);
+    env
+}
+
+/// Track 26D / 27B Closed-UTLC `cBr = 4` / `W = Θ(u^3)` / `B_total = Θ(u^4)` Family `DoubleConj_m(m)`.
+/// Exact definition from `sprint_27/02_cert_size_vs_btotal/bench_cert_vs_btotal.py::make_double_conj("C3", m, 1)`.
+pub fn make_double_conj_m(arena: &mut TermArena, alt_m: usize) -> TermId {
+    let env = build_double_conj_env(arena);
+    let mut body = String::from("f");
+    for _ in 0..alt_m {
+        body = format!("A (B ({}))", body);
+    }
+    let src = format!(
+        "(λA B. (λH. H (H BBASE2) C3 C2) (λf. {})) (λf. B68 (F0 (B0101 (F1 f)))) (λf. B68_01 (F2 (B01 (F3 f))))",
+        body
+    );
+    parse_named(arena, &src, &env).unwrap()
+}
+
+/// Track 26D / 27B `Min_B68F0_Lin(k)`: minimal `W = Θ(u)`, `B_total = Θ(u^2)` halting closed-UTLC witness.
+pub fn make_min_b68f0_lin(arena: &mut TermArena, k: usize) -> TermId {
+    let env = build_double_conj_env(arena);
+    let mut body = String::from("I");
+    for _ in 0..k {
+        body = format!("A ({})", body);
+    }
+    let src = format!("(λA. ({}) C3 C2) (λf. B68 (F0 f))", body);
+    parse_named(arena, &src, &env).unwrap()
+}
+
+/// Sprint 28 Track 28E (`05_crosscut_cert_size_bound`) `AltB68B0101_S1(m)`:
+/// Alternating `B68` / `B0101` conjugate wrappers separated by `S = C2 F0R` doubling spine.
+pub fn make_alt_b68_b0101_s1(arena: &mut TermArena, m: usize) -> TermId {
+    let empty = HashMap::new();
+    let mut env = build_double_conj_env(arena);
+    env.insert(
+        "F0R".into(),
+        parse_named(arena, "λf x y. f (f x) (λz. f y z)", &empty).unwrap(),
+    );
+    let mut chain = String::from("BASE2");
+    for i in 0..m {
+        let op = if i % 2 == 0 { "B68" } else { "B0101" };
+        chain = format!("{} (S ({}))", op, chain);
+    }
+    let src = format!("(λS. ({}) C2 C2) (C2 F0R)", chain);
+    parse_named(arena, &src, &env).unwrap()
+}

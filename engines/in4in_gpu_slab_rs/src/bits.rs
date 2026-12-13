@@ -210,6 +210,7 @@ pub struct LocalL1Stats {
     pub memo_base_hits: u64,
     pub memo_base_coalesced: u64,
     pub memo_ztrie_hits: u64,
+    pub zmemo_hits: u64,
     pub memo_misses: u64,
     pub era_steps: u64,
     pub query_pair_steps: u64,
@@ -221,9 +222,16 @@ pub struct LocalL1Stats {
     pub thompson_lift_transports: u64,
     pub linear_moves: u64,
     pub pow_nodes_created: u64,
+    pub pow_coalesces: u64,
     pub max_pow_exp: u64,
     pub mirror_cancels: u64,
     pub boundary_cancels: u64,
+    pub lcp_calls: u64,
+    pub lcp_cancels: u64,
+    pub conj_pow_folds: u64,
+    pub suffix_strips: u64,
+    pub suffix_strip_ops: u64,
+    pub lazy_lcp_triggers: u64,
     pub max_bit_len: FlatLen,
     pub max_slot: i32,
     pub l1_slot_touches: u64,
@@ -264,6 +272,7 @@ impl LocalL1Stats {
         self.memo_base_hits += other.memo_base_hits;
         self.memo_base_coalesced += other.memo_base_coalesced;
         self.memo_ztrie_hits += other.memo_ztrie_hits;
+        self.zmemo_hits += other.zmemo_hits;
         self.memo_misses += other.memo_misses;
         self.era_steps += other.era_steps;
         self.query_pair_steps += other.query_pair_steps;
@@ -275,11 +284,18 @@ impl LocalL1Stats {
         self.thompson_lift_transports += other.thompson_lift_transports;
         self.linear_moves += other.linear_moves;
         self.pow_nodes_created += other.pow_nodes_created;
+        self.pow_coalesces += other.pow_coalesces;
         if other.max_pow_exp > self.max_pow_exp {
             self.max_pow_exp = other.max_pow_exp;
         }
         self.mirror_cancels += other.mirror_cancels;
         self.boundary_cancels += other.boundary_cancels;
+        self.lcp_calls += other.lcp_calls;
+        self.lcp_cancels += other.lcp_cancels;
+        self.conj_pow_folds += other.conj_pow_folds;
+        self.suffix_strips += other.suffix_strips;
+        self.suffix_strip_ops += other.suffix_strip_ops;
+        self.lazy_lcp_triggers += other.lazy_lcp_triggers;
         if other.max_bit_len > self.max_bit_len {
             self.max_bit_len = other.max_bit_len;
         }
@@ -352,6 +368,19 @@ impl BitSlabStore {
             self.trans.capacity(),
             self.drop_cache.capacity(),
         )
+    }
+
+    pub fn reset_if_empty(&self, clear_memo: bool) {
+        debug_assert_eq!(self.live.load(Ordering::Relaxed), 0);
+        self.free_head.store(0, Ordering::Relaxed);
+        self.bump.store(3, Ordering::Relaxed);
+        self.allocated.store(0, Ordering::Relaxed);
+        self.reclaimed.store(0, Ordering::Relaxed);
+        self.peak.store(0, Ordering::Relaxed);
+        self.big_limbs.reset_if_empty();
+        if clear_memo {
+            self.memo.clear();
+        }
     }
 
     #[inline]

@@ -1,8 +1,8 @@
 [package]
 name = "in4in_gpu_slab_rs"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
-description = "Candidate 101 (s8s10-cdd101) Track 27H: 100% Safe, Zero-Dependency, Zero-Heap-Per-Node, GPU/ASIC-Friendly Flat-Slab S8S-IO/CTL-IO IN4IN-HW Engine"
+description = "Candidate 101 (s8s10-cdd101) Track 29K: Flagship Converged Hardware-First Flat-Slab IN4IN-HW v0.3.0 (32B Pure Layer-0 Fast-Start + Lazy Free-Group Boundary-LCP + Conj-Pow + Sound Cylinder Suffix-Stripping + CTL_ZMEMO + >10^182-bit BigLimbSlab)"
 
 [dependencies]
 

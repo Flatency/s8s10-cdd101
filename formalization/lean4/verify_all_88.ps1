@@ -103,7 +103,29 @@ $modules = @(
     "UTLCCellProbeEscape",
     "UTLCAlgebraicClosure",
     "FlatSlabCTLIOIn4In",
-    "BoxBoundaryDichotomy"
+    "BoxBoundaryDichotomy",
+    "GoIContextNonResonance",
+    "KirchhoffResonanceBarrier",
+    "NestedConjWidthBoundary",
+    "RopeLevelCertEval",
+    "CrossCutCertSizeBound",
+    "ReadWriteWireObstruction",
+    "ModelW2VsW1Separation",
+    "WeakMemGPUSlabCTLIO",
+    "S8S10NoCommSelfResonance",
+    "CanonicalSemWidthPolyRAM",
+    "CompactMaterializationCertSize",
+    "GoIFanCrossingInvariants",
+    "BKWorkloadW2Separation",
+    "CompressedWordCellProbeBounds",
+    "S8S10BetaDriftNoDeepFF",
+    "SameSlotNonEmptyCrossingLaw",
+    "OnlineNonMirrorRopeBalance",
+    "OnlineJezRecompressionPotential",
+    "UTLCRoutingAbsorptionBarrier",
+    "BFLWReachabilityObstruction",
+    "FixedOrderSTLCNearLinearBK",
+    "DynamicObservableBKQuotient"
 )
 if ($includeBridge) {
     $modules += "RAMCostCertificate"
@@ -111,16 +133,22 @@ if ($includeBridge) {
 }
 if ($includeLampingBridge) {
     $modules += "UpstreamW2AndB3Advance"
+    $modules += "UpstreamB3FullClosure"
+    $modules += "UpstreamO2O3NonVacuous"
+    $modules += "UpstreamO1O4Advance"
+    $modules += "UpstreamPureFPlusOracleBridge"
+    $modules += "UpstreamO2O3KeyedCommBeta"
+    $modules += "UpstreamO1O4GeneralDuplicating"
 }
 
 $leanVer = (& $LeanExe --version 2>&1 | Out-String).Trim()
 Write-Host "Lean compiler: $leanVer"
 if ($includeLampingBridge) {
-    Write-Host "=== Compiling ALL 60/60 Lean 4 modules (57 standalone + 3 upstream bridges) ==="
+    Write-Host "=== Compiling ALL 88/88 Lean 4 modules (79 standalone + 9 upstream bridges) ==="
 } elseif ($includeBridge) {
-    Write-Host "=== Compiling 59/60 Lean 4 modules (57 standalone + 2 upstream bridges; pass -UpstreamLampingLib for 60/60) ==="
+    Write-Host "=== Compiling 81/88 Lean 4 modules (79 standalone + 2 S8S10 bridges; pass -UpstreamLampingLib for 88/88) ==="
 } else {
-    Write-Host "=== Compiling 57/57 standalone Lean 4 modules (pass -UpstreamS8S10Lib <path> for all 60/60) ==="
+    Write-Host "=== Compiling 79/79 standalone Lean 4 modules (pass -UpstreamS8S10Lib <path> for all 88/88) ==="
 }
 
 $totalLines = 0
@@ -160,7 +188,7 @@ foreach ($mod in $modules) {
     $totalPub += $pub
     $totalPriv += $priv
     $totalSec += $sec
-    Write-Host ("  [PASS] {0,-36} | {1,5} lines | {2,3} pub (+{3,2} priv) | {4,6}s" -f $mod, $lines, $pub, $priv, $sec)
+    Write-Host ("  [PASS] {0,-38} | {1,5} lines | {2,3} pub (+{3,3} priv) | {4,6}s" -f $mod, $lines, $pub, $priv, $sec)
 }
 
 Write-Host ""

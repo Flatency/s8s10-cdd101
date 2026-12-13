@@ -108,6 +108,11 @@ pub struct RunStats {
     pub interval_inserts: u64,
     pub interval_coalesces: u64,
     pub cpol_merges: u64,
+    pub intern_hits: u64,
+    pub lcp_cancels: u64,
+    pub conj_pow_folds: u64,
+    pub suffix_strips: u64,
+    pub suffix_strip_ops: u64,
     pub pow_nodes_created: u64,
     pub pow_merges: u64,
     pub max_pow_exp: u64,
@@ -286,7 +291,16 @@ impl<'a> LS10Net<'a> {
                 self.stats.max_slot = iv.slot;
             }
             if iv.is_sub_unit() {
-                self.has_sub_unit_dup = true;
+                if !self.has_sub_unit_dup {
+                    self.has_sub_unit_dup = true;
+                    // v3.8: once sub-unit dyadic points appear, disable polarized Brown-Geoghegan
+                    // rewriting / ungated_zero_absorb so free-group boundary-LCP mirror cancellation
+                    // stays 100% intact across differently-parenthesized conjugates (DoubleConj_m / Min_B68F0_Lin)!
+                    if self.rope_ops.cfg.enable_boundary_lcp {
+                        self.rope_ops.cfg.enable_fast = false;
+                        self.rope_ops.cfg.ungated_zero_absorb = false;
+                    }
+                }
             }
         }
         let oid = if tag.is_dup() {
@@ -1608,7 +1622,7 @@ impl<'a> LS10Net<'a> {
         if ta == Tag10::Lam && tb == Tag10::App {
             self.stats.beta_commits += 1;
             let del0_fwd = self.rope_ops.mk_bshift(0, 1, true, false);
-            let w_beta = if self.cfg.rope.enable_fast && w_ab.pol() != PolClass::Mix {
+            let w_beta = if self.rope_ops.cfg.enable_fast && w_ab.pol() != PolClass::Mix {
                 self.stats.push_commits += 1;
                 match w_ab {
                     LSRope::Id => del0_fwd,
@@ -1680,7 +1694,10 @@ impl<'a> LS10Net<'a> {
                 return Ok(());
             }
 
-            let use_push = self.cfg.rope.enable_fast
+            let w_is_complex = matches!(&w_ab, LSRope::Node(n) if n.depth.get() >= 2)
+                || !a_iv.is_pure_int()
+                || !b_iv.is_pure_int();
+            let use_push = self.rope_ops.cfg.enable_fast
                 && w_ab.pol() != PolClass::Mix
                 && a_iv.is_pure_int()
                 && b_iv.is_pure_int();
@@ -1722,6 +1739,15 @@ impl<'a> LS10Net<'a> {
                 patch!(sa[1], sb[1], wa);
             } else {
                 self.stats.dup_comm += 1;
+                // v3.8: on complex higher-order `dup_comm` (non-Omega, depth >= 2 or sub-unit),
+                // preserve exact free-group mirror symmetry for deep boundary-LCP cancellation!
+                if w_is_complex
+                    && self.rope_ops.cfg.enable_fast
+                    && self.rope_ops.cfg.enable_boundary_lcp
+                {
+                    self.rope_ops.cfg.enable_fast = false;
+                    self.rope_ops.cfg.ungated_zero_absorb = false;
+                }
                 // Minimal Rule M propagation: ONLY `dup_comm` marks `a_orig` & `b_orig` dirty!
                 self.mark_orig_dirty(a_orig);
                 self.mark_orig_dirty(b_orig);
@@ -1755,7 +1781,7 @@ impl<'a> LS10Net<'a> {
         if ta == Tag10::DupPos && tb == Tag10::App {
             self.stats.dup_app += 1;
             let use_push =
-                self.cfg.rope.enable_fast && w_ab.pol() != PolClass::Mix && a_iv.is_pure_int();
+                self.rope_ops.cfg.enable_fast && w_ab.pol() != PolClass::Mix && a_iv.is_pure_int();
             let (ja, w_ext_a, w_ext_b) = if use_push {
                 self.stats.push_commits += 1;
                 let mut ops_l = std::mem::take(&mut self.scratch_ops_l);
@@ -1797,7 +1823,7 @@ impl<'a> LS10Net<'a> {
         if ta == Tag10::Lam && tb == Tag10::DupNeg {
             self.stats.dup_lam += 1;
             let use_push =
-                self.cfg.rope.enable_fast && w_ab.pol() != PolClass::Mix && b_iv.is_pure_int();
+                self.rope_ops.cfg.enable_fast && w_ab.pol() != PolClass::Mix && b_iv.is_pure_int();
             let (jb_lifted, w_ext_a, w_ext_b) = if use_push {
                 self.stats.push_commits += 1;
                 let mut ops_l = std::mem::take(&mut self.scratch_ops_l);
@@ -1847,7 +1873,7 @@ impl<'a> LS10Net<'a> {
         if ta == Tag10::Lapp && tb == Tag10::DupNeg {
             self.stats.dup_lapp += 1;
             let use_push =
-                self.cfg.rope.enable_fast && w_ab.pol() != PolClass::Mix && b_iv.is_pure_int();
+                self.rope_ops.cfg.enable_fast && w_ab.pol() != PolClass::Mix && b_iv.is_pure_int();
             let (jb, w_ext_a, w_ext_b) = if use_push {
                 self.stats.push_commits += 1;
                 let mut ops_l = std::mem::take(&mut self.scratch_ops_l);
@@ -2427,6 +2453,11 @@ impl<'a> LS10Net<'a> {
         self.stats.interval_inserts = self.evaluator.interval_inserts;
         self.stats.interval_coalesces = self.evaluator.interval_coalesces;
         self.stats.cpol_merges = self.evaluator.cpol_merges;
+        self.stats.intern_hits = self.rope_ops.intern_hits;
+        self.stats.lcp_cancels = self.rope_ops.lcp_cancels;
+        self.stats.conj_pow_folds = self.rope_ops.conj_pow_folds;
+        self.stats.suffix_strips = self.evaluator.suffix_strips;
+        self.stats.suffix_strip_ops = self.evaluator.suffix_strip_ops;
         self.stats.pow_nodes_created = self.rope_ops.pow_nodes_created;
         self.stats.pow_merges = self.rope_ops.pow_merges;
         self.stats.max_pow_exp = self.rope_ops.max_pow_exp;

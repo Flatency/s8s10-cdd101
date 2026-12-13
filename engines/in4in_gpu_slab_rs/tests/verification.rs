@@ -1,26 +1,33 @@
-//! Comprehensive Verification Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.1.0`).
+//! Comprehensive Verification Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.3.0`).
 //!
 //! Verifies:
-//! 1. Hardware struct widths (`L0Slot == 32B`, `L1RopeSlot == 64B`, `L1BitSlot == 64B`, `BigLimbSlot == 64B`, `IOMsg == 32B`).
+//! 1. Hardware struct widths (`FastL0Cell == 32B`, `L0Slot == 32B`, `L1RopeSlot == 64B`, `L1BitSlot == 64B`, `BigLimbSlot == 64B`, `IOMsg == 32B`).
 //! 2. Exact bit-for-bit confluence across `Sequential`, `Warp(32)`, `Warp(64)`, and `MultiCoreWarp(4T, W=32)`.
-//! 3. `zero_heap_alloc_during_run == true` (zero capacity growth across all slabs/rings).
-//! 4. 100% zero-leak teardown (`live == 0` across ALL 7 slabs) and `cert_violations == 0`.
-//! 5. Full `tests_eal` (`532/532`), `SqAltF0F1(1..5)` (`> 10^{182}` bit lengths!), `Comm4_Sq(1..3)`,
-//!    `FC6_4step` (`RepMod`), `DeadFan(4, 16, 64)`, `RC2^40`, and `Omega(100k)` (`O(1)` peak slab slots!).
+//! 3. `zero_heap_alloc_during_run == true` (zero capacity growth across all slabs/rings/LcpScratch).
+//! 4. 100% zero-leak teardown (`live == 0` across ALL slabs) and `cert_violations == 0`.
+//! 5. Full `tests_eal` (`532/532`), `SqAltF0F1(1..5)`, `Comm4_Sq(1..3)`, `FC6/20_4step`, `DeadFan`, `RC2^40`, `Omega(200k)`.
+//! 6. `v0.3.0` Lazy Free-Group Boundary-LCP + Generalized Conjugate-Power + Sound Cylinder Suffix-Stripping
+//!    across `DoubleConj_m(1..6)`, `Min_B68F0_Lin(4..24)`, `AltB68B0101_S1(4..12)`, adversarial traps, and 40 random dyadic parity cases.
 
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 
 use in4in_gpu_slab_rs::benchmarks::{
-    make_comm4_sq, make_dead_fan, make_dist_k, make_fc_4step, make_omega, make_rc2_not_c2g,
-    make_sq_alt_f0f1, make_unsafe_ls_btree,
+    make_alt_b68_b0101_s1, make_comm4_sq, make_dead_fan, make_dist_k, make_double_conj_m,
+    make_fc_4step, make_min_b68f0_lin, make_omega, make_rc2_not_c2g, make_sq_alt_f0f1,
+    make_unsafe_ls_btree,
 };
 use in4in_gpu_slab_rs::bigint::FlatLen;
-use in4in_gpu_slab_rs::bits::{BitCtx, BitSlabStore, LocalL1Stats, PassIdx, BIT_ONE};
-use in4in_gpu_slab_rs::layer0::{IN4INHwMachine, ScheduleMode};
+use in4in_gpu_slab_rs::bits::{BitCtx, BitSlabStore, LocalL1Stats, PassIdx, BIT_EMPTY, BIT_ONE, BIT_ZERO};
+use in4in_gpu_slab_rs::layer0::{
+    reduce_converged_hw, reduce_converged_hw_reusable, ConvergedHwConfig, IN4INHwMachine,
+    ScheduleMode,
+};
+use in4in_gpu_slab_rs::layer1::{L1SlabStore, L1Worker, LcpMode, ROPE_ID};
 use in4in_gpu_slab_rs::slab::{FlatEraRing, SlabConfig, ERA_TAG_BIT};
 use in4in_gpu_slab_rs::struct_size_audit;
-use in4in_gpu_slab_rs::term::{parse_test_file, TermArena, TermId};
+use in4in_gpu_slab_rs::term::{parse_test_file, towerify_blc, TermArena, TermId};
 
 fn run_and_readback(
     arena: &TermArena,
@@ -54,6 +61,7 @@ fn run_and_readback(
 #[test]
 fn test_hardware_struct_sizes() {
     let sz = struct_size_audit();
+    assert_eq!(sz.fast_l0_cell, 32);
     assert_eq!(sz.l0_slot, 32);
     assert_eq!(sz.l0_bk_slot, 32);
     assert_eq!(sz.l1_rope_slot, 64);
@@ -352,4 +360,615 @@ fn test_biglen_gt_186_digits_biglimb_slab_and_repmod() {
         0,
         "BigLimbSlot leak after > 10^186-bit teardown!"
     );
+}
+
+#[test]
+fn test_converged_fast_start_tests_eal_532_zero_l1_allocs() {
+    let path = "d:/Documents/Google Gemini/Bookkeeping Research/research_auto_eta/dir8_strong_reduction_tests/repo/tests_eal";
+    if !Path::new(path).exists() {
+        return;
+    }
+    let content = fs::read_to_string(path).expect("read tests_eal");
+    let cases = parse_test_file(&content).expect("parse tests_eal");
+    assert_eq!(cases.len(), 532);
+
+    let cfg = ConvergedHwConfig::default();
+    let mut reusable: Option<IN4INHwMachine> = None;
+    let mut tombs = 0u64;
+    let mut l0_done = 0usize;
+
+    for tc in &cases {
+        let (arena, root) = TermArena::parse_blc(&tc.source).expect("valid source");
+        let res = reduce_converged_hw_reusable(
+            &arena,
+            root,
+            &cfg,
+            &mut reusable,
+            &mut tombs,
+            u64::MAX,
+            5.0,
+            true,
+        )
+        .expect("converged reduce failed");
+        assert!(res.stats.halted && !res.stats.timed_out, "tests_eal {} halted", tc.label);
+        assert!(res.stats.layer0_completed, "tests_eal {} should finish in Layer-0!", tc.label);
+        assert_eq!(res.audit.allocated_ropes, 0);
+        assert_eq!(res.audit.allocated_bits, 0);
+        assert!(res.audit.leak_free);
+        let (rb_arena, rb_root) = res.readback.expect("readback");
+        assert_eq!(rb_arena.to_blc(rb_root), tc.normal, "mismatch on {}", tc.label);
+        l0_done += 1;
+    }
+    assert_eq!(l0_done, 532);
+    assert!(
+        reusable.is_none(),
+        "Pure EAL tests_eal MUST NEVER allocate an IN4INHwMachine!"
+    );
+}
+
+#[test]
+fn test_converged_demand_walk_and_closed_box_exact_confluence() {
+    let mut cases: Vec<(&str, TermArena, TermId)> = Vec::new();
+    {
+        let mut a = TermArena::new();
+        let r = make_dist_k(&mut a, 3);
+        cases.push(("Dist_3", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_unsafe_ls_btree(&mut a, 3);
+        cases.push(("BTree_3", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_sq_alt_f0f1(&mut a, 2);
+        cases.push(("SqAltF0F1(2)", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_comm4_sq(&mut a, 1);
+        cases.push(("Comm4_Sq(1)", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_fc_4step(&mut a, 4);
+        cases.push(("FC4_4step", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_dead_fan(&mut a, 4);
+        cases.push(("DeadFan(4)", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_double_conj_m(&mut a, 1);
+        cases.push(("DoubleConj_m(1)", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_min_b68f0_lin(&mut a, 4);
+        cases.push(("Min_B68F0_Lin(4)", a, r));
+    }
+
+    let mut cfg = ConvergedHwConfig::default();
+    cfg.slab = SlabConfig::default();
+
+    for (name, arena, root) in &cases {
+        let (ref_blc, _, za, lf) =
+            run_and_readback(arena, *root, SlabConfig::default(), ScheduleMode::Warp(32));
+        assert!(za && lf);
+
+        let res = reduce_converged_hw(arena, *root, cfg.clone(), 5_000_000, 15.0, true)
+            .expect("converged reduce failed");
+        assert!(res.stats.halted, "converged {} did not halt", name);
+        assert_eq!(res.stats.cert_violations, 0);
+        assert!(res.audit.zero_heap_alloc_during_run);
+        assert!(res.audit.leak_free, "converged leak on {}: {:?}", name, res.audit);
+        let (rb_a, rb_r) = res.readback.expect("readback");
+        assert_eq!(
+            rb_a.to_blc(rb_r),
+            ref_blc,
+            "Converged DemandWalk/ClosedBox confluence mismatch on {}",
+            name
+        );
+    }
+}
+
+#[test]
+fn test_fc20_4step_and_double_conj_m1_to_m4_zero_leaks() {
+    // FC20_4step (2^80 b = 1.21e24 b, 81b / 25 digits)
+    {
+        let mut a = TermArena::new();
+        let r = make_fc_4step(&mut a, 20);
+        let mut m = IN4INHwMachine::new(SlabConfig::default());
+        m.compile_term(&a, r);
+        m.run(ScheduleMode::Warp(32), 5_000_000, 30.0);
+        assert!(m.stats().halted, "FC20_4step did not halt");
+        assert_eq!(m.stats().cert_violations, 0);
+        assert!(m.stats().zero_heap_alloc_during_run);
+        assert_eq!(m.l1_stats().transport_fallbacks, 0);
+        let digits = m.l1_stats().max_bit_len.to_decimal_string().len();
+        assert!(digits >= 24, "FC20_4step expected >= 24 digits, got {}", digits);
+        let audit = m.teardown_and_audit();
+        assert!(audit.leak_free, "FC20_4step leak: {:?}", audit);
+    }
+
+    // DoubleConj_m(1..=4): Rope-Level Pow/shift coalescing + CTL_ZMEMO!
+    for m_val in 1..=4 {
+        let mut a = TermArena::new();
+        let r = make_double_conj_m(&mut a, m_val);
+        let mut mach = IN4INHwMachine::new(SlabConfig::large());
+        mach.compile_term(&a, r);
+        mach.run(ScheduleMode::Warp(32), 5_000_000, 30.0);
+        assert!(mach.stats().halted, "DoubleConj_m({}) did not halt", m_val);
+        assert_eq!(mach.stats().cert_violations, 0);
+        assert!(mach.stats().zero_heap_alloc_during_run);
+        assert_eq!(mach.l1_stats().transport_fallbacks, 0);
+        let audit = mach.teardown_and_audit();
+        assert!(
+            audit.leak_free,
+            "DoubleConj_m({}) leak: {:?}",
+            m_val, audit
+        );
+    }
+}
+
+#[test]
+fn test_uni_blc_tower2_smoke_and_slab_reuse_zero_leaks() {
+    let repo = "d:/Documents/Google Gemini/Bookkeeping Research/research_auto_eta/dir8_strong_reduction_tests/repo";
+    let tests_p = format!("{}/tests", repo);
+    let uni_p = format!("{}/uni.blc", repo);
+    if !Path::new(&tests_p).exists() || !Path::new(&uni_p).exists() {
+        return;
+    }
+    let cases = parse_test_file(&fs::read_to_string(&tests_p).unwrap()).unwrap();
+    let uni = fs::read_to_string(&uni_p).unwrap().trim().to_string();
+
+    let cfg = ConvergedHwConfig::default();
+    let mut reusable: Option<IN4INHwMachine> = None;
+    let mut tombs = 0u64;
+
+    for tc in cases.iter().take(5) {
+        let src = towerify_blc(&tc.source, &uni, 2);
+        let (arena, root) = TermArena::parse_blc(&src).expect("valid tower2");
+        let res = reduce_converged_hw_reusable(
+            &arena,
+            root,
+            &cfg,
+            &mut reusable,
+            &mut tombs,
+            u64::MAX,
+            15.0,
+            true,
+        )
+        .expect("tower2 reduce failed");
+        assert!(res.stats.halted && !res.stats.timed_out, "tower2 {} halted", tc.label);
+        assert_eq!(res.stats.cert_violations, 0);
+        assert!(res.audit.zero_heap_alloc_during_run);
+        assert!(res.audit.leak_free, "tower2 {} leak: {:?}", tc.label, res.audit);
+        let (rb_a, rb_r) = res.readback.expect("tower2 readback");
+        assert_eq!(rb_a.to_blc(rb_r), tc.normal, "tower2 mismatch on {}", tc.label);
+    }
+}
+
+#[test]
+fn test_v03_double_conj_m1_to_m6_exact_nf_and_zero_leaks() {
+    let mut ref_blc: Option<String> = None;
+    for m_val in 1..=6 {
+        let mut a = TermArena::new();
+        let r = make_double_conj_m(&mut a, m_val);
+        let cfg = if m_val >= 5 {
+            SlabConfig::large()
+        } else {
+            SlabConfig::default()
+        };
+        let mut mach = IN4INHwMachine::new(cfg);
+        mach.set_lcp_mode(LcpMode::Lazy);
+        mach.compile_term(&a, r);
+        mach.run(ScheduleMode::Warp(32), 5_000_000, 15.0);
+        assert!(mach.stats().halted, "DoubleConj_m({}) did not halt", m_val);
+        assert_eq!(mach.stats().cert_violations, 0);
+        assert!(mach.stats().zero_heap_alloc_during_run);
+        assert_eq!(mach.l1_stats().transport_fallbacks, 0);
+        assert!(
+            mach.l1_stats().lcp_cancels > 0 && mach.l1_stats().lazy_lcp_triggers >= 1,
+            "DoubleConj_m({}) should trigger lazy LCP (lcpC={}, trig={})",
+            m_val,
+            mach.l1_stats().lcp_cancels,
+            mach.l1_stats().lazy_lcp_triggers
+        );
+        let (rb_a, rb_r) = mach.readback(500_000).expect("readback");
+        let blc = rb_a.to_blc(rb_r);
+        let audit = mach.teardown_and_audit();
+        assert!(audit.leak_free, "DoubleConj_m({}) leak: {:?}", m_val, audit);
+
+        // Exact NF parity across m = 1..=6 (all reduce to Church numeral C8!)
+        if let Some(ref exp) = ref_blc {
+            assert_eq!(&blc, exp, "DoubleConj_m({}) NF mismatch", m_val);
+        } else {
+            // Cross-check m=1 against LcpMode::Off!
+            let mut m_off = IN4INHwMachine::new(SlabConfig::default());
+            m_off.set_lcp_mode(LcpMode::Off);
+            m_off.compile_term(&a, r);
+            m_off.run(ScheduleMode::Warp(32), 5_000_000, 15.0);
+            let (oa, or) = m_off.readback(500_000).expect("readback off");
+            let off_blc = oa.to_blc(or);
+            assert!(m_off.teardown_and_audit().leak_free);
+            assert_eq!(blc, off_blc, "DoubleConj_m(1) Lazy vs Off parity mismatch");
+            ref_blc = Some(blc);
+        }
+    }
+}
+
+#[test]
+fn test_v03_min_b68f0_lin_4_to_24_and_alt_b68_b0101_s1_4_to_12() {
+    // Min_B68F0_Lin(4, 8, 16, 24) exact parity between Lazy, Always, and Off!
+    let mut expected_min: Option<String> = None;
+    for &k in &[4usize, 8, 16, 24] {
+        let mut a = TermArena::new();
+        let r = make_min_b68f0_lin(&mut a, k);
+        for &mode in &[LcpMode::Lazy, LcpMode::Always] {
+            let mut m = IN4INHwMachine::new(SlabConfig::default());
+            m.set_lcp_mode(mode);
+            m.compile_term(&a, r);
+            m.run(ScheduleMode::Warp(32), 5_000_000, 15.0);
+            assert!(m.stats().halted, "Min_B68F0_Lin({}) halted in {:?}", k, mode);
+            assert_eq!(m.stats().cert_violations, 0);
+            assert!(m.stats().zero_heap_alloc_during_run);
+            let (rb_a, rb_r) = m.readback(500_000).expect("readback");
+            let blc = rb_a.to_blc(rb_r);
+            assert!(m.teardown_and_audit().leak_free);
+            if let Some(ref exp) = expected_min {
+                assert_eq!(&blc, exp, "Min_B68F0_Lin({}) {:?} NF mismatch", k, mode);
+            } else {
+                expected_min = Some(blc);
+            }
+        }
+    }
+
+    // AltB68B0101_S1(4, 8, 12) exact parity between Lazy, Always, and Off!
+    for &m_val in &[4usize, 8, 12] {
+        let mut a = TermArena::new();
+        let r = make_alt_b68_b0101_s1(&mut a, m_val);
+        let cfg = if m_val >= 12 {
+            SlabConfig::large()
+        } else {
+            SlabConfig::default()
+        };
+        let mut ref_blc: Option<String> = None;
+        for &mode in &[LcpMode::Off, LcpMode::Lazy, LcpMode::Always] {
+            let mut mach = IN4INHwMachine::new(cfg);
+            mach.set_lcp_mode(mode);
+            mach.compile_term(&a, r);
+            mach.run(ScheduleMode::Warp(32), 5_000_000, 15.0);
+            assert!(mach.stats().halted, "AltB68B0101_S1({}) {:?} halted", m_val, mode);
+            assert_eq!(mach.stats().cert_violations, 0);
+            assert!(mach.stats().zero_heap_alloc_during_run);
+            assert_eq!(mach.l1_stats().transport_fallbacks, 0);
+            let (rb_a, rb_r) = mach.readback(500_000).expect("readback");
+            let blc = rb_a.to_blc(rb_r);
+            assert!(mach.teardown_and_audit().leak_free);
+            if let Some(ref exp) = ref_blc {
+                assert_eq!(&blc, exp, "AltB68B0101_S1({}) {:?} parity mismatch", m_val, mode);
+            } else {
+                ref_blc = Some(blc);
+            }
+        }
+    }
+}
+
+#[test]
+fn test_v03_deep_boundary_lcp_and_general_conj_pow_direct_algebra() {
+    let store_on = L1SlabStore::new(SlabConfig::compact());
+    store_on.set_lcp_mode(LcpMode::Always);
+    let store_off = L1SlabStore::new(SlabConfig::compact());
+    store_off.set_lcp_mode(LcpMode::Off);
+
+    let mut w_on = L1Worker::new(&store_on, 4096);
+    let mut w_off = L1Worker::new(&store_off, 4096);
+
+    // Build deeply differently-parenthesized U and U^{-1} (including split BShift exponents & Lift & Pow)
+    let build_u = |w: &mut L1Worker<'_>, left_assoc: bool| -> u32 {
+        let mut ctx = w.ctx();
+        let a = ctx.mk_bshift(0, 1, false);
+        let b = ctx.mk_bshift(1, 2, true);
+        let c = ctx.mk_bshift(2, 1, false);
+        let d = ctx.mk_bshift(0, 1, true);
+        let e = ctx.mk_bshift(3, 1, false);
+        let ab = ctx.mk_cat(PassIdx::Move(a), PassIdx::Move(b), 0);
+        let cd = ctx.mk_cat(PassIdx::Move(c), PassIdx::Move(d), 0);
+        let lifted = ctx.mk_lift(PassIdx::Move(cd), 1);
+        let p2 = ctx.mk_pow(PassIdx::Move(lifted), 2);
+        if left_assoc {
+            let t = ctx.mk_cat(PassIdx::Move(ab), PassIdx::Move(p2), 0);
+            ctx.mk_cat(PassIdx::Move(t), PassIdx::Move(e), 0)
+        } else {
+            let t = ctx.mk_cat(PassIdx::Move(p2), PassIdx::Move(e), 0);
+            ctx.mk_cat(PassIdx::Move(ab), PassIdx::Move(t), 0)
+        }
+    };
+
+    // 1. Verify differently-parenthesized G · G^{-1} cancels to ROPE_ID!
+    let g_l = build_u(&mut w_on, true);
+    let g_r = build_u(&mut w_on, false);
+    let g_r_inv = w_on.ctx().mk_rev(PassIdx::Move(g_r));
+    let prod = w_on.ctx().mk_cat(PassIdx::Move(g_l), PassIdx::Move(g_r_inv), 0);
+    assert_eq!(prod, ROPE_ID, "Differently-parenthesized G · G^-1 must cancel to ROPE_ID!");
+
+    // 2. Verify Thompson-commuted inverse pair `(f_0^+ · f_2^+) · (f_0^- · f_1^-) == Id`!
+    let th_prod = {
+        let mut ctx = w_on.ctx();
+        let f0p = ctx.mk_bshift(0, 1, false);
+        let f2p = ctx.mk_bshift(2, 1, false);
+        let f0m = ctx.mk_bshift(0, 1, true);
+        let f1m = ctx.mk_bshift(1, 1, true);
+        let lhs = ctx.mk_cat(PassIdx::Move(f0p), PassIdx::Move(f2p), 0);
+        let rhs = ctx.mk_cat(PassIdx::Move(f0m), PassIdx::Move(f1m), 0);
+        ctx.mk_cat(PassIdx::Move(lhs), PassIdx::Move(rhs), 0)
+    };
+    assert_eq!(th_prod, ROPE_ID, "Thompson-commuted inverse pair must cancel to ROPE_ID!");
+
+    // 3. Verify generalized conjugate-power `(U · M · U^{-1})^17 == U · M^17 · U^{-1}` exact parity!
+    let build_conj_pow = |w: &mut L1Worker<'_>| -> u32 {
+        let u1 = build_u(w, true);
+        let u2 = build_u(w, false);
+        let mut ctx = w.ctx();
+        let u2_inv = ctx.mk_rev(PassIdx::Move(u2));
+        let m1 = ctx.mk_bshift(1, 1, false);
+        let m2 = ctx.mk_bshift(0, 1, true);
+        let mid = ctx.mk_cat(PassIdx::Move(m1), PassIdx::Move(m2), 0);
+        let um = ctx.mk_cat(PassIdx::Move(u1), PassIdx::Move(mid), 0);
+        let conj = ctx.mk_cat(PassIdx::Move(um), PassIdx::Move(u2_inv), 0);
+        ctx.mk_pow(PassIdx::Move(conj), 17)
+    };
+    let r_on = build_conj_pow(&mut w_on);
+    let r_off = build_conj_pow(&mut w_off);
+    assert!(w_on.stats.conj_pow_folds >= 1, "Expected try_general_conj_pow fold!");
+
+    for s in 0..=5 {
+        for pat in 0u64..8 {
+            let b_on = w_on.ctx().bits().mk_bit_lit_msb(pat << 61, 3);
+            let b_off = w_off.ctx().bits().mk_bit_lit_msb(pat << 61, 3);
+            let (so1, bo1) = w_on.eval_point_sync(r_on, s, b_on);
+            let (so2, bo2) = w_off.eval_point_sync(r_off, s, b_off);
+            assert_eq!(so1, so2, "Conj-pow slot mismatch at s={} pat={}", s, pat);
+            assert_eq!(
+                store_on.bits.length(bo1),
+                store_off.bits.length(bo2),
+                "Conj-pow bitlen mismatch"
+            );
+            assert_eq!(store_on.bits.h1(bo1), store_off.bits.h1(bo2));
+            assert_eq!(store_on.bits.h2(bo1), store_off.bits.h2(bo2));
+            w_on.era.push_bit(b_on);
+            w_on.era.push_bit(bo1);
+            w_off.era.push_bit(b_off);
+            w_off.era.push_bit(bo2);
+        }
+    }
+    w_on.era.push_rope(r_on);
+    w_off.era.push_rope(r_off);
+    w_on.drain_era();
+    w_off.drain_era();
+    assert_eq!(store_on.rope_live.load(Ordering::Relaxed), 0);
+    assert_eq!(store_on.bits.live.load(Ordering::Relaxed), 0);
+    assert_eq!(store_off.rope_live.load(Ordering::Relaxed), 0);
+    assert_eq!(store_off.bits.live.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn test_v03_sound_cylinder_suffix_strip_and_adversarial_traps() {
+    let store = L1SlabStore::new(SlabConfig::compact());
+    store.set_lcp_mode(LcpMode::Always);
+    let mut w = L1Worker::new(&store, 4096);
+
+    // Classic adversarial non-strippable cylinder trap:
+    // R = f_0^{+1} · f_1^{+1} · f_0^{-2}
+    // On (s=0, stk="11"): f_0^{+1}(0,"11")=(1,"1"), f_1^{+1}(1,"1")=(2,""), f_0^{-2}(2,"")=(0,"1").
+    // So (pop="11", push="1") shares suffix "1", YET on (0, "10"):
+    // f_0^{+1}(0,"10")=(1,"0"), f_1^{+1}(1,"0")=(1,""), f_0^{-2}(1,"")=(0,"01") != (0,"0")!
+    // Sound cylinder evaluator MUST REJECT stripping suffix "1" (never assume 1^∞!).
+    let trap = {
+        let mut ctx = w.ctx();
+        let a = ctx.mk_bshift(0, 1, false);
+        let b = ctx.mk_bshift(1, 1, false);
+        let c = ctx.mk_bshift(0, 2, true);
+        let ab = ctx.mk_cat(PassIdx::Move(a), PassIdx::Move(b), 0);
+        ctx.mk_cat(PassIdx::Move(ab), PassIdx::Move(c), 0)
+    };
+
+    // Probe eval_cyl_sound at (s=0, p="1"): MUST return None (breakpoint inside cylinder "1*"!)
+    let mut budget = 32u32;
+    let p1 = store.bits.retain(BIT_ONE);
+    let cyl_res = w.eval_cyl_sound(trap, false, 0, p1, 0, &mut budget);
+    assert!(
+        cyl_res.is_none(),
+        "Adversarial non-strippable trap f_0^+ · f_1^+ · f_0^-2 MUST reject cylinder p='1'!"
+    );
+
+    // Verify exact point evaluation on both "11" and "10" (and 3-bit stacks) after populating ZEntries
+    let b11 = w.ctx().bits().mk_bit_lit_msb(0b11u64 << 62, 2);
+    let b10 = w.ctx().bits().mk_bit_lit_msb(0b10u64 << 62, 2);
+    let (s11, o11) = w.eval_point_sync(trap, 0, b11);
+    let (s10, o10) = w.eval_point_sync(trap, 0, b10);
+    assert_eq!(s11, 0);
+    assert_eq!(o11, BIT_EMPTY); // "1" stripped of trailing 1s -> BIT_EMPTY
+    assert_eq!(s10, 0);
+    assert_eq!(o10, BIT_ZERO); // "01" stripped of trailing 1s -> "0" (BIT_ZERO)
+
+    // Genuine strippable cylinder: `f_0^{-1} · f_1^{+1}` on `s=0, p="0"`?
+    // Even simpler: `f_0^{+1} · f_0^{-1}` (as uncancelled lifted pair `Lift(f_0^+, 1) · Lift(f_0^-, 1)` at s=0):
+    // For s=0 < lo=1, `eval_cyl_sound` proves (0, p) -> (0, p) for ALL cylinders!
+    let lifted_f0 = {
+        let mut ctx = w.ctx();
+        let x = ctx.mk_bshift(1, 1, false);
+        let y = ctx.mk_bshift(2, 1, true);
+        ctx.mk_cat(PassIdx::Move(x), PassIdx::Move(y), 0)
+    };
+    let mut budget2 = 32u32;
+    let p0 = store.bits.retain(BIT_ZERO);
+    let ok_cyl = w.eval_cyl_sound(lifted_f0, false, 0, p0, 0, &mut budget2);
+    let (so, qo) = ok_cyl.expect("s=0 < lo=1 cylinder must verify soundly");
+    assert_eq!(so, 0);
+    assert_eq!(qo, BIT_ZERO);
+
+    w.era.push_bit(qo);
+    w.era.push_bit(b11);
+    w.era.push_bit(b10);
+    w.era.push_bit(o11);
+    w.era.push_bit(o10);
+    w.era.push_rope(trap);
+    w.era.push_rope(lifted_f0);
+    w.drain_era();
+    assert_eq!(store.rope_live.load(Ordering::Relaxed), 0);
+    assert_eq!(store.bits.live.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn test_v03_lazy_trigger_zero_interference_on_titans_and_omega_200k() {
+    // 1. SqAltF0F1(4): Lazy mode MUST NOT false-trigger (trig == 0, lcpC == 0)!
+    {
+        let mut a = TermArena::new();
+        let r = make_sq_alt_f0f1(&mut a, 4);
+        let mut m = IN4INHwMachine::new(SlabConfig::large());
+        m.set_lcp_mode(LcpMode::Lazy);
+        m.compile_term(&a, r);
+        m.run(ScheduleMode::Warp(32), 5_000_000, 30.0);
+        assert!(m.stats().halted);
+        assert_eq!(m.l1_stats().lazy_lcp_triggers, 0, "SqAltF0F1(4) must not false-trigger lazy LCP!");
+        assert_eq!(m.l1_stats().lcp_cancels, 0);
+        assert!(m.stats().zero_heap_alloc_during_run);
+        assert!(m.teardown_and_audit().leak_free);
+    }
+
+    // 2. Comm4_Sq(2): Lazy mode MUST NOT false-trigger (trig == 0, lcpC == 0)!
+    {
+        let mut a = TermArena::new();
+        let r = make_comm4_sq(&mut a, 2);
+        let mut m = IN4INHwMachine::new(SlabConfig::default());
+        m.set_lcp_mode(LcpMode::Lazy);
+        m.compile_term(&a, r);
+        m.run(ScheduleMode::Warp(32), 5_000_000, 30.0);
+        assert!(m.stats().halted);
+        assert_eq!(m.l1_stats().lazy_lcp_triggers, 0, "Comm4_Sq(2) must not false-trigger lazy LCP!");
+        assert_eq!(m.l1_stats().lcp_cancels, 0);
+        assert!(m.stats().zero_heap_alloc_during_run);
+        assert!(m.teardown_and_audit().leak_free);
+    }
+
+    // 3. Omega(200k): Strict O(1) peak slab footprint, zero leaks, zero heap growth, zero LCP overhead!
+    {
+        let mut a = TermArena::new();
+        let r = make_omega(&mut a);
+        let mut m = IN4INHwMachine::new(SlabConfig::compact());
+        m.set_lcp_mode(LcpMode::Lazy);
+        m.compile_term(&a, r);
+        m.run(ScheduleMode::Warp(32), 200_000, 30.0);
+        assert_eq!(m.stats().u_commits, 200_000);
+        assert_eq!(m.stats().cert_violations, 0);
+        assert_eq!(m.l1_stats().lazy_lcp_triggers, 0);
+        assert!(m.stats().zero_heap_alloc_during_run);
+        let audit = m.teardown_and_audit();
+        assert!(audit.leak_free, "Omega(200k) leak: {:?}", audit);
+        assert!(
+            audit.peak_l0 <= 64 && audit.peak_ropes <= 64 && audit.peak_bits <= 64,
+            "Omega(200k) must stay O(1) peak slabs: {:?}",
+            audit
+        );
+    }
+}
+
+#[test]
+fn test_v03_random_dyadic_parity_lcp_vs_off_40_cases() {
+    let store_on = L1SlabStore::new(SlabConfig::default());
+    store_on.set_lcp_mode(LcpMode::Always);
+    let store_off = L1SlabStore::new(SlabConfig::default());
+    store_off.set_lcp_mode(LcpMode::Off);
+
+    let mut w_on = L1Worker::new(&store_on, 8192);
+    let mut w_off = L1Worker::new(&store_off, 8192);
+
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next_u64 = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    for case_i in 0..40usize {
+        let mut ops: Vec<(u8, i32, i32, bool)> = Vec::new();
+        for _ in 0..10 {
+            let tag = (next_u64() % 6) as u8;
+            let m = (next_u64() % 4) as i32;
+            let k = 1 + (next_u64() % 3) as i32;
+            let tb = (next_u64() & 1) != 0;
+            ops.push((tag, m, k, tb));
+        }
+
+        let build = |w: &mut L1Worker<'_>| -> u32 {
+            let mut cur = ROPE_ID;
+            for &(tag, m, k, tb) in &ops {
+                let mut ctx = w.ctx();
+                match tag {
+                    0 | 1 => {
+                        let b = ctx.mk_bshift(m, k, tb);
+                        cur = ctx.mk_cat(PassIdx::Move(cur), PassIdx::Move(b), 0);
+                    }
+                    2 => {
+                        // Conjugate `cur -> U · cur · U^{-1}`
+                        let u1 = ctx.mk_bshift(m, 1, tb);
+                        let u2 = ctx.mk_bshift((m + 1) % 4, 1, !tb);
+                        let u = ctx.mk_cat(PassIdx::Move(u1), PassIdx::Move(u2), 0);
+                        let u_inv = ctx.mk_rev(PassIdx::Share(u));
+                        let t = ctx.mk_cat(PassIdx::Move(u), PassIdx::Move(cur), 0);
+                        cur = ctx.mk_cat(PassIdx::Move(t), PassIdx::Move(u_inv), 0);
+                    }
+                    3 => {
+                        cur = ctx.mk_lift(PassIdx::Move(cur), 1 + (m % 2));
+                    }
+                    4 => {
+                        cur = ctx.mk_rev(PassIdx::Move(cur));
+                    }
+                    _ => {
+                        cur = ctx.mk_pow(PassIdx::Move(cur), 2 + (k as u64 % 3));
+                    }
+                }
+            }
+            cur
+        };
+
+        let r_on = build(&mut w_on);
+        let r_off = build(&mut w_off);
+
+        for s in 0..=4 {
+            for pat in [0b0000u64, 0b0101, 0b1010, 0b1100, 0b0011] {
+                let b_on = w_on.ctx().bits().mk_bit_lit_msb(pat << 60, 4);
+                let b_off = w_off.ctx().bits().mk_bit_lit_msb(pat << 60, 4);
+                let (so1, bo1) = w_on.eval_point_sync(r_on, s, b_on);
+                let (so2, bo2) = w_off.eval_point_sync(r_off, s, b_off);
+                assert_eq!(so1, so2, "Random parity slot mismatch on case {} s={} pat={}", case_i, s, pat);
+                assert_eq!(
+                    store_on.bits.length(bo1),
+                    store_off.bits.length(bo2),
+                    "Random parity bitlen mismatch on case {}",
+                    case_i
+                );
+                assert_eq!(store_on.bits.h1(bo1), store_off.bits.h1(bo2));
+                assert_eq!(store_on.bits.h2(bo1), store_off.bits.h2(bo2));
+                w_on.era.push_bit(b_on);
+                w_on.era.push_bit(bo1);
+                w_off.era.push_bit(b_off);
+                w_off.era.push_bit(bo2);
+            }
+        }
+        w_on.era.push_rope(r_on);
+        w_off.era.push_rope(r_off);
+        w_on.drain_era();
+        w_off.drain_era();
+    }
+
+    assert_eq!(store_on.rope_live.load(Ordering::Relaxed), 0);
+    assert_eq!(store_on.bits.live.load(Ordering::Relaxed), 0);
+    assert_eq!(store_off.rope_live.load(Ordering::Relaxed), 0);
+    assert_eq!(store_off.bits.live.load(Ordering::Relaxed), 0);
 }

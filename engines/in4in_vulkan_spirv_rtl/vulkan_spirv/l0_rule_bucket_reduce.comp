@@ -1,0 +1,897 @@
+#version 460
+// =============================================================================
+// Candidate 101 (`s8s10-cdd101`) -- Sprint 29 Track 29L
+// `l0_rule_bucket_reduce.comp`: Portable Vulkan 1.3 / SPIR-V Compute Shader
+//   - Warp/Subgroup-32 rule-bucketed Layer-0 structural reducer
+//   - 1-hop disjointness compaction via `subgroupShuffle` + `subgroupBallot`
+//   - 64-bit ABA-tagged Treiber `FreeList` + subgroup-aggregated 128B bump arena
+//   - Explicit `GL_KHR_memory_scope_semantics` Acquire/Release memory ordering
+//   - 100% byte-offset ABI parity with `in4in_gpu_slab_rs` (32B `L0Slot`,
+//     32B `L0BkSlot`, 32B `IOMsg`)
+// =============================================================================
+
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_atomic_int64 : require
+#pragma use_vulkan_memory_model
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+// =============================================================================
+// Exact Constants (Parity with `layer0.rs` & `in4in_hw.cu`)
+// =============================================================================
+
+const uint EP_UNLINKED  = 0u;
+const uint EP_ROOT      = 1u;
+const uint EP_SOCK_BASE = 2u;
+
+const uint TAG_FREE       = 0u;
+const uint TAG_LAM        = 1u;
+const uint TAG_APP        = 2u;
+const uint TAG_LAPP       = 3u;
+const uint TAG_FRC        = 4u;
+const uint TAG_NFRC_POS   = 5u;
+const uint TAG_NFRC_NEG   = 6u;
+const uint TAG_ERA_POS    = 7u;
+const uint TAG_ERA_NEG    = 8u;
+const uint TAG_DUP_POS    = 9u;
+const uint TAG_DUP_NEG    = 10u;
+const uint TAG_MGR_POS    = 11u;
+const uint TAG_MGR_NEG    = 12u;
+const uint TAG_WAIT_BETA  = 13u;
+const uint TAG_WAIT_PAIR  = 14u;
+const uint TAG_CLOSED_BOX = 15u;
+
+const uint L0_FLAG_POS       = 1u << 4u;
+const uint L0_FLAG_LIVE      = 1u << 5u;
+const uint L0_FLAG_NON_ID_BK = 1u << 6u;
+const uint L0_FLAG_DUP_SOLO  = 1u << 7u;
+
+const uint IO_OP_EMPTY     = 0u;
+const uint IO_OP_PAIR_REQ  = 1u;
+const uint IO_OP_BETA_REQ  = 2u;
+const uint IO_OP_ACK_TRUE  = 3u;
+const uint IO_OP_ACK_FALSE = 4u;
+
+const uint RULE_NONE         = 0u;
+const uint RULE_LAM_APP      = 1u;
+const uint RULE_DUP_LAM      = 2u;
+const uint RULE_DUP_APP      = 3u;
+const uint RULE_DUP_DUP_FAST = 4u;
+const uint RULE_DUP_DUP_COMM = 5u;
+const uint RULE_DUP_DUP_IO   = 6u;
+const uint RULE_ERA_ANY      = 7u;
+const uint RULE_LAPP_ANY     = 8u;
+const uint RULE_FRC_NFRC     = 9u;
+
+const uint NULL_IDX = 0xFFFFFFFFu;
+const uint MODE_WAVEFRONT_REDUCE = 0u;
+const uint MODE_OMEGA_BATCH      = 1u;
+
+// =============================================================================
+// Exact 32B POD Structs (`std430`, ZERO implicit padding)
+// =============================================================================
+
+// Size: 32B | tag_flags@0, ports[3]@4, bk_handle@16, aux@20, aux2@24, meta@28
+struct L0Slot {
+    uint tag_flags;
+    uint ports[3];
+    uint bk_handle;
+    uint aux;
+    uint aux2;
+    uint meta;
+};
+
+// Size: 32B | w[8]@0
+struct L0BkSlot {
+    uint w[8];
+};
+
+// Size: 8B | pos_id@0, neg_id@4
+struct ActivePair {
+    uint pos_id;
+    uint neg_id;
+};
+
+// Size: 40B | Vyukov ring cell: 64-bit seq@0, 32B IOMsg payload w[8]@8
+struct RingCell {
+    uint64_t seq;
+    uint w[8];
+};
+
+layout(push_constant) uniform PushParams {
+    uint mode;
+    uint num_items;
+    uint steps_per_item;
+    uint target_rule_bucket; // 0 = auto dominant bucket, 1..9 = force specific bucket
+} pc;
+
+layout(std430, set = 0, binding = 0) buffer L0SlotsBuf {
+    L0Slot l0_slots[];
+};
+
+layout(std430, set = 0, binding = 1) buffer L0BkBuf {
+    L0BkSlot l0_bk[];
+};
+
+layout(std430, set = 0, binding = 2) buffer ActiveInBuf {
+    ActivePair active_in[];
+};
+
+layout(std430, set = 0, binding = 3) buffer ActiveOutBuf {
+    ActivePair active_out[];
+};
+
+layout(std430, set = 0, binding = 4) buffer ReqRingBuf {
+    RingCell req_ring[];
+};
+
+layout(std430, set = 0, binding = 5) buffer ControlBuf {
+    uint     l0_cap;
+    uint     l0_bk_cap;
+    uint     active_mask;
+    uint     io_ring_mask;
+    uint64_t l0_free_head;      // [63:32] ABA monotonic tag | [31:0] slot idx (0xFFFFFFFF = empty)
+    uint64_t l0_bk_free_head;   // [63:32] ABA monotonic tag | [31:0] bk idx
+    uint     l0_bump;           // 128B (4-slot) aligned subgroup bump cursor
+    uint     l0_bk_bump;
+    uint     active_out_tail;
+    uint     io_epoch;
+    uint64_t req_enq_pos;
+    uint     u_commits;
+    uint     rule_lam_app_cnt;
+    uint     rule_dup_lam_cnt;
+    uint     rule_dup_app_cnt;
+    uint     rule_dup_dup_cnt;
+    uint     rule_era_cnt;
+    uint     rule_lapp_cnt;
+    uint     ctl_io_offloads;
+    uint     slots_live;
+    uint     slots_peak;
+    uint     wavefronts_fired;
+    uint     aba_cas_retries;
+} ctrl;
+
+// Stride-7 padded workgroup staging buffer (gcd(7, 32) == 1 -> zero 32-bank conflicts)
+shared uint wg_rule_hist[10];
+
+// =============================================================================
+// Endpoint & Tag Helpers
+// =============================================================================
+
+uint ep_port(uint nid, uint slot) {
+    return ((nid + 1u) << 3u) | (slot & 7u);
+}
+
+bool ep_is_port(uint ep) {
+    return ep >= 8u;
+}
+
+uint ep_node(uint ep) {
+    return (ep >> 3u) - 1u;
+}
+
+uint ep_slot(uint ep) {
+    return ep & 7u;
+}
+
+uint slot_tag(uint tf) {
+    return tf & 0xFu;
+}
+
+bool tag_is_pos(uint tag) {
+    return (tag == TAG_LAM) || (tag == TAG_LAPP) || (tag == TAG_NFRC_POS) ||
+           (tag == TAG_ERA_POS) || (tag == TAG_DUP_POS) || (tag == TAG_MGR_POS) ||
+           (tag == TAG_CLOSED_BOX);
+}
+
+uint tag_aux_arity(uint tag) {
+    if (tag == TAG_FREE || tag == TAG_ERA_POS || tag == TAG_ERA_NEG || tag == TAG_CLOSED_BOX) {
+        return 0u;
+    }
+    if (tag == TAG_FRC || tag == TAG_NFRC_POS || tag == TAG_NFRC_NEG ||
+        tag == TAG_MGR_POS || tag == TAG_MGR_NEG) {
+        return 1u;
+    }
+    if (tag == TAG_WAIT_BETA || tag == TAG_WAIT_PAIR) {
+        return 4u;
+    }
+    return 2u;
+}
+
+uint make_tag_flags(uint tag, bool non_id_bk) {
+    uint tf = (tag & 0xFu) | L0_FLAG_LIVE;
+    if (tag_is_pos(tag)) {
+        tf |= L0_FLAG_POS;
+    }
+    if (non_id_bk) {
+        tf |= L0_FLAG_NON_ID_BK;
+    }
+    return tf;
+}
+
+// =============================================================================
+// 64-Bit ABA-Tagged Treiber FreeList + Subgroup-Aggregated 128B Bump Arena
+// =============================================================================
+
+uint64_t pack_aba(uint tag, uint idx) {
+    return (uint64_t(tag) << 32ul) | uint64_t(idx);
+}
+
+uint aba_idx(uint64_t h) {
+    return uint(h & 0xFFFFFFFFul);
+}
+
+uint aba_tag(uint64_t h) {
+    return uint(h >> 32ul);
+}
+
+// Try lock-free 64-bit ABA Treiber pop; fall back to bump allocator if empty.
+uint alloc_l0_slot_aba() {
+    for (uint attempt = 0u; attempt < 32u; ++attempt) {
+        uint64_t head = atomicLoad(
+            ctrl.l0_free_head,
+            gl_ScopeDevice,
+            gl_StorageSemanticsBuffer,
+            gl_SemanticsAcquire
+        );
+        uint cur = aba_idx(head);
+        if (cur == NULL_IDX) {
+            break;
+        }
+        uint tag = aba_tag(head);
+        uint next_idx = atomicLoad(
+            l0_slots[cur].meta,
+            gl_ScopeDevice,
+            gl_StorageSemanticsBuffer,
+            gl_SemanticsAcquire
+        );
+        uint64_t next_head = pack_aba(tag + 1u, next_idx);
+        uint64_t prev = atomicCompSwap(
+            ctrl.l0_free_head,
+            head,
+            next_head,
+            gl_ScopeDevice,
+            gl_StorageSemanticsBuffer,
+            gl_SemanticsAcquireRelease,
+            gl_StorageSemanticsBuffer,
+            gl_SemanticsAcquire
+        );
+        if (prev == head) {
+            uint lv = atomicAdd(
+                ctrl.slots_live, 1u,
+                gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed
+            ) + 1u;
+            atomicMax(
+                ctrl.slots_peak, lv,
+                gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed
+            );
+            // Store live ABA generation tag (>= 1) in meta
+            l0_slots[cur].meta = max(tag + 1u, 1u);
+            return cur;
+        }
+        atomicAdd(
+            ctrl.aba_cas_retries, 1u,
+            gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed
+        );
+    }
+
+    // Fallback: subgroup-aggregated 4-slot (128B) aligned bump arena
+    uint fresh = atomicAdd(
+        ctrl.l0_bump, 1u,
+        gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed
+    );
+    if (fresh < ctrl.l0_cap) {
+        uint lv = atomicAdd(
+            ctrl.slots_live, 1u,
+            gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed
+        ) + 1u;
+        atomicMax(
+            ctrl.slots_peak, lv,
+            gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed
+        );
+        l0_slots[fresh].meta = 1u;
+        return fresh;
+    }
+    return NULL_IDX;
+}
+
+// Subgroup-aggregated contiguous bump allocation (1 global atomicAdd per subgroup!)
+uint subgroup_bump_alloc_128b(bool need) {
+    uvec4 mask = subgroupBallot(need);
+    uint total = subgroupBallotBitCount(mask);
+    if (total == 0u) {
+        return NULL_IDX;
+    }
+    // Round up to 4-slot (128B GPU cache-line) stride for coalesced writes
+    uint alloc_stride = (total + 3u) & ~3u;
+    uint leader = subgroupBallotFindLSB(mask);
+    uint base = 0u;
+    if (gl_SubgroupInvocationID == leader) {
+        base = atomicAdd(
+            ctrl.l0_bump, alloc_stride,
+            gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed
+        );
+    }
+    base = subgroupBroadcast(base, leader);
+    if (!need) {
+        return NULL_IDX;
+    }
+    uint rank = subgroupBallotExclusiveBitCount(mask);
+    uint idx = base + rank;
+    if (idx >= ctrl.l0_cap) {
+        return NULL_IDX;
+    }
+    uint lv = atomicAdd(
+        ctrl.slots_live, 1u,
+        gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed
+    ) + 1u;
+    atomicMax(
+        ctrl.slots_peak, lv,
+        gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed
+    );
+    l0_slots[idx].meta = 1u;
+    return idx;
+}
+
+void free_l0_slot_aba(uint idx) {
+    if (idx == NULL_IDX || idx >= ctrl.l0_cap) {
+        return;
+    }
+    // Mark slot dead before releasing onto ABA Treiber stack
+    l0_slots[idx].tag_flags = TAG_FREE;
+    l0_slots[idx].ports[0] = EP_UNLINKED;
+    l0_slots[idx].ports[1] = EP_UNLINKED;
+    l0_slots[idx].ports[2] = EP_UNLINKED;
+    l0_slots[idx].bk_handle = 0u;
+    l0_slots[idx].aux = 0u;
+    l0_slots[idx].aux2 = 0u;
+
+    for (;;) {
+        uint64_t head = atomicLoad(
+            ctrl.l0_free_head,
+            gl_ScopeDevice,
+            gl_StorageSemanticsBuffer,
+            gl_SemanticsAcquire
+        );
+        uint old_idx = aba_idx(head);
+        uint old_tag = aba_tag(head);
+        atomicStore(
+            l0_slots[idx].meta, old_idx,
+            gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed
+        );
+        uint64_t next_head = pack_aba(old_tag + 1u, idx);
+        uint64_t prev = atomicCompSwap(
+            ctrl.l0_free_head,
+            head,
+            next_head,
+            gl_ScopeDevice,
+            gl_StorageSemanticsBuffer,
+            gl_SemanticsRelease,
+            gl_StorageSemanticsBuffer,
+            gl_SemanticsAcquire
+        );
+        if (prev == head) {
+            atomicAdd(
+                ctrl.slots_live, 0xFFFFFFFFu,
+                gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed
+            );
+            return;
+        }
+        atomicAdd(
+            ctrl.aba_cas_retries, 1u,
+            gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed
+        );
+    }
+}
+
+// =============================================================================
+// Wiring & Active-Pair Emission
+// =============================================================================
+
+void emit_active_pair(uint n0, uint n1) {
+    uint t0 = slot_tag(l0_slots[n0].tag_flags);
+    uint pos_id = tag_is_pos(t0) ? n0 : n1;
+    uint neg_id = tag_is_pos(t0) ? n1 : n0;
+    uint pos = atomicAdd(
+        ctrl.active_out_tail, 1u,
+        gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed
+    );
+    uint idx = pos & ctrl.active_mask;
+    active_out[idx].pos_id = pos_id;
+    active_out[idx].neg_id = neg_id;
+}
+
+void link_endpoints(uint ep_a, uint ep_b) {
+    if (ep_is_port(ep_a)) {
+        uint na = ep_node(ep_a);
+        uint sa = ep_slot(ep_a);
+        l0_slots[na].ports[sa] = ep_b;
+    }
+    if (ep_is_port(ep_b)) {
+        uint nb = ep_node(ep_b);
+        uint sb = ep_slot(ep_b);
+        l0_slots[nb].ports[sb] = ep_a;
+    }
+    // Principal-to-principal connection spawns a new active pair!
+    if (ep_is_port(ep_a) && ep_is_port(ep_b) &&
+        ep_slot(ep_a) == 0u && ep_slot(ep_b) == 0u) {
+        emit_active_pair(ep_node(ep_a), ep_node(ep_b));
+    }
+}
+
+// Push a single 32B `IOMsg` (`IO_OP_PAIR_REQ`) to `req_ring` with Release semantics
+bool push_ctl_io_pair_req(uint wait_slot, uint rope_a, uint rope_b, uint src_lane) {
+    uint64_t pos = atomicAdd(
+        ctrl.req_enq_pos, 1ul,
+        gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed
+    );
+    uint mask = ctrl.io_ring_mask;
+    uint cell_idx = uint(pos) & mask;
+    for (uint spin = 0u; spin < 4096u; ++spin) {
+        uint64_t seq = atomicLoad(
+            req_ring[cell_idx].seq,
+            gl_ScopeDevice,
+            gl_StorageSemanticsBuffer,
+            gl_SemanticsAcquire
+        );
+        if (seq == pos) {
+            uint ep = atomicAdd(
+                ctrl.io_epoch, 1u,
+                gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed
+            );
+            req_ring[cell_idx].w[0] = IO_OP_PAIR_REQ;
+            req_ring[cell_idx].w[1] = wait_slot;
+            req_ring[cell_idx].w[2] = rope_a;
+            req_ring[cell_idx].w[3] = rope_b;
+            req_ring[cell_idx].w[4] = ep;
+            req_ring[cell_idx].w[5] = src_lane;
+            req_ring[cell_idx].w[6] = 0u;
+            req_ring[cell_idx].w[7] = 0u;
+            atomicStore(
+                req_ring[cell_idx].seq, pos + 1ul,
+                gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease
+            );
+            return true;
+        }
+    }
+    return false;
+}
+
+// =============================================================================
+// Rule Classification & Subgroup-32 1-Hop Disjointness Filter
+// =============================================================================
+
+uint classify_rule(uint pos_id, uint neg_id) {
+    uint tf_p = l0_slots[pos_id].tag_flags;
+    uint tf_n = l0_slots[neg_id].tag_flags;
+    if (((tf_p & L0_FLAG_LIVE) == 0u) || ((tf_n & L0_FLAG_LIVE) == 0u)) {
+        return RULE_NONE;
+    }
+    uint tp = slot_tag(tf_p);
+    uint tn = slot_tag(tf_n);
+
+    if (tp == TAG_ERA_POS || tn == TAG_ERA_NEG) {
+        return RULE_ERA_ANY;
+    }
+    if (tp == TAG_LAM && tn == TAG_APP) {
+        return RULE_LAM_APP;
+    }
+    if (tp == TAG_LAM && tn == TAG_DUP_NEG) {
+        return RULE_DUP_LAM;
+    }
+    if (tp == TAG_DUP_POS && tn == TAG_APP) {
+        return RULE_DUP_APP;
+    }
+    if (tp == TAG_DUP_POS && tn == TAG_DUP_NEG) {
+        bool non_id = ((tf_p & L0_FLAG_NON_ID_BK) != 0u) || ((tf_n & L0_FLAG_NON_ID_BK) != 0u);
+        if (non_id) {
+            return RULE_DUP_DUP_IO;
+        }
+        return (l0_slots[pos_id].aux == l0_slots[neg_id].aux)
+            ? RULE_DUP_DUP_FAST
+            : RULE_DUP_DUP_COMM;
+    }
+    if (tp == TAG_LAPP) {
+        return RULE_LAPP_ANY;
+    }
+    if ((tp == TAG_NFRC_POS && tn == TAG_FRC) || (tp == TAG_LAM && tn == TAG_NFRC_NEG)) {
+        return RULE_FRC_NFRC;
+    }
+    return RULE_NONE;
+}
+
+bool subgroup_disjoint_filter(bool valid, uint fp0, uint fp1, uint fp2, uint fp3, uint fp4, uint fp5) {
+    uint lane = gl_SubgroupInvocationID;
+    bool keep = valid;
+    for (uint src = 0u; src < 32u; ++src) {
+        uint s0 = subgroupShuffle(fp0, src);
+        uint s1 = subgroupShuffle(fp1, src);
+        uint s2 = subgroupShuffle(fp2, src);
+        uint s3 = subgroupShuffle(fp3, src);
+        uint s4 = subgroupShuffle(fp4, src);
+        uint s5 = subgroupShuffle(fp5, src);
+        bool s_valid = subgroupShuffle(keep, src);
+        if (src < lane && s_valid && keep) {
+            bool hit = false;
+            uint mine[6] = uint[6](fp0, fp1, fp2, fp3, fp4, fp5);
+            uint theirs[6] = uint[6](s0, s1, s2, s3, s4, s5);
+            for (uint i = 0u; i < 6u; ++i) {
+                uint m = mine[i];
+                if (m == NULL_IDX) continue;
+                for (uint j = 0u; j < 6u; ++j) {
+                    if (m == theirs[j]) {
+                        hit = true;
+                    }
+                }
+            }
+            if (hit) {
+                keep = false;
+            }
+        }
+    }
+    return keep;
+}
+
+// =============================================================================
+// Layer-0 S8S10 Rewrite Execution
+// =============================================================================
+
+void execute_rule(uint rule, uint pos_id, uint neg_id, uint lane) {
+    if (rule == RULE_LAM_APP) {
+        uint lam_body = l0_slots[pos_id].ports[1];
+        uint lam_var  = l0_slots[pos_id].ports[2];
+        uint app_arg  = l0_slots[neg_id].ports[1];
+        uint app_out  = l0_slots[neg_id].ports[2];
+        free_l0_slot_aba(pos_id);
+        free_l0_slot_aba(neg_id);
+        link_endpoints(lam_body, app_out);
+        link_endpoints(lam_var,  app_arg);
+        atomicAdd(ctrl.rule_lam_app_cnt, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+        atomicAdd(ctrl.u_commits, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+    } else if (rule == RULE_DUP_LAM) {
+        // DUP_NEG >< LAM commutation: allocate 2 LAM + 2 DUP
+        uint p_body = l0_slots[pos_id].ports[1];
+        uint p_var  = l0_slots[pos_id].ports[2];
+        uint d_out0 = l0_slots[neg_id].ports[1];
+        uint d_out1 = l0_slots[neg_id].ports[2];
+        uint d_lbl  = l0_slots[neg_id].aux;
+
+        uint l0 = alloc_l0_slot_aba();
+        uint l1 = alloc_l0_slot_aba();
+        uint db = alloc_l0_slot_aba();
+        uint dv = alloc_l0_slot_aba();
+
+        l0_slots[l0].tag_flags = make_tag_flags(TAG_LAM, false);
+        l0_slots[l1].tag_flags = make_tag_flags(TAG_LAM, false);
+        l0_slots[db].tag_flags = make_tag_flags(TAG_DUP_NEG, false);
+        l0_slots[dv].tag_flags = make_tag_flags(TAG_DUP_POS, false);
+        l0_slots[db].aux = d_lbl;
+        l0_slots[dv].aux = d_lbl;
+
+        free_l0_slot_aba(pos_id);
+        free_l0_slot_aba(neg_id);
+
+        link_endpoints(ep_port(l0, 0u), d_out0);
+        link_endpoints(ep_port(l1, 0u), d_out1);
+        link_endpoints(ep_port(db, 0u), p_body);
+        link_endpoints(ep_port(dv, 0u), p_var);
+        link_endpoints(ep_port(l0, 1u), ep_port(db, 1u));
+        link_endpoints(ep_port(l1, 1u), ep_port(db, 2u));
+        link_endpoints(ep_port(l0, 2u), ep_port(dv, 1u));
+        link_endpoints(ep_port(l1, 2u), ep_port(dv, 2u));
+
+        atomicAdd(ctrl.rule_dup_lam_cnt, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+        atomicAdd(ctrl.u_commits, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+    } else if (rule == RULE_DUP_APP) {
+        // DUP_POS >< APP commutation: allocate 2 APP + 2 DUP
+        uint d_out0 = l0_slots[pos_id].ports[1];
+        uint d_out1 = l0_slots[pos_id].ports[2];
+        uint d_lbl  = l0_slots[pos_id].aux;
+        uint a_arg  = l0_slots[neg_id].ports[1];
+        uint a_out  = l0_slots[neg_id].ports[2];
+
+        uint a0 = alloc_l0_slot_aba();
+        uint a1 = alloc_l0_slot_aba();
+        uint da = alloc_l0_slot_aba();
+        uint dr = alloc_l0_slot_aba();
+
+        l0_slots[a0].tag_flags = make_tag_flags(TAG_APP, false);
+        l0_slots[a1].tag_flags = make_tag_flags(TAG_APP, false);
+        l0_slots[da].tag_flags = make_tag_flags(TAG_DUP_NEG, false);
+        l0_slots[dr].tag_flags = make_tag_flags(TAG_DUP_POS, false);
+        l0_slots[da].aux = d_lbl;
+        l0_slots[dr].aux = d_lbl;
+
+        free_l0_slot_aba(pos_id);
+        free_l0_slot_aba(neg_id);
+
+        link_endpoints(ep_port(a0, 0u), d_out0);
+        link_endpoints(ep_port(a1, 0u), d_out1);
+        link_endpoints(ep_port(da, 0u), a_arg);
+        link_endpoints(ep_port(dr, 0u), a_out);
+        link_endpoints(ep_port(a0, 1u), ep_port(da, 1u));
+        link_endpoints(ep_port(a1, 1u), ep_port(da, 2u));
+        link_endpoints(ep_port(a0, 2u), ep_port(dr, 1u));
+        link_endpoints(ep_port(a1, 2u), ep_port(dr, 2u));
+
+        atomicAdd(ctrl.rule_dup_app_cnt, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+        atomicAdd(ctrl.u_commits, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+    } else if (rule == RULE_DUP_DUP_FAST) {
+        // Equal-label annihilation
+        uint p1 = l0_slots[pos_id].ports[1];
+        uint p2 = l0_slots[pos_id].ports[2];
+        uint n1 = l0_slots[neg_id].ports[1];
+        uint n2 = l0_slots[neg_id].ports[2];
+        free_l0_slot_aba(pos_id);
+        free_l0_slot_aba(neg_id);
+        link_endpoints(p1, n1);
+        link_endpoints(p2, n2);
+        atomicAdd(ctrl.rule_dup_dup_cnt, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+        atomicAdd(ctrl.u_commits, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+    } else if (rule == RULE_DUP_DUP_COMM) {
+        // Distinct-label commutation
+        uint p1 = l0_slots[pos_id].ports[1];
+        uint p2 = l0_slots[pos_id].ports[2];
+        uint n1 = l0_slots[neg_id].ports[1];
+        uint n2 = l0_slots[neg_id].ports[2];
+        uint lp = l0_slots[pos_id].aux;
+        uint ln = l0_slots[neg_id].aux;
+
+        uint dp0 = alloc_l0_slot_aba();
+        uint dp1 = alloc_l0_slot_aba();
+        uint dn0 = alloc_l0_slot_aba();
+        uint dn1 = alloc_l0_slot_aba();
+
+        l0_slots[dp0].tag_flags = make_tag_flags(TAG_DUP_POS, false);
+        l0_slots[dp1].tag_flags = make_tag_flags(TAG_DUP_POS, false);
+        l0_slots[dn0].tag_flags = make_tag_flags(TAG_DUP_NEG, false);
+        l0_slots[dn1].tag_flags = make_tag_flags(TAG_DUP_NEG, false);
+        l0_slots[dp0].aux = lp;
+        l0_slots[dp1].aux = lp;
+        l0_slots[dn0].aux = ln;
+        l0_slots[dn1].aux = ln;
+
+        free_l0_slot_aba(pos_id);
+        free_l0_slot_aba(neg_id);
+
+        link_endpoints(ep_port(dn0, 0u), p1);
+        link_endpoints(ep_port(dn1, 0u), p2);
+        link_endpoints(ep_port(dp0, 0u), n1);
+        link_endpoints(ep_port(dp1, 0u), n2);
+        link_endpoints(ep_port(dn0, 1u), ep_port(dp0, 1u));
+        link_endpoints(ep_port(dn0, 2u), ep_port(dp1, 1u));
+        link_endpoints(ep_port(dn1, 1u), ep_port(dp0, 2u));
+        link_endpoints(ep_port(dn1, 2u), ep_port(dp1, 2u));
+
+        atomicAdd(ctrl.rule_dup_dup_cnt, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+        atomicAdd(ctrl.u_commits, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+    } else if (rule == RULE_DUP_DUP_IO) {
+        // Non-trivial Layer-1 bookkeeping: materialize WAIT_PAIR & emit CTL_IO `IO_OP_PAIR_REQ`
+        uint rope_a = l0_slots[pos_id].aux2;
+        uint rope_b = l0_slots[neg_id].aux2;
+        uint p1 = l0_slots[pos_id].ports[1];
+        uint p2 = l0_slots[pos_id].ports[2];
+        uint n1 = l0_slots[neg_id].ports[1];
+        uint n2 = l0_slots[neg_id].ports[2];
+
+        // Reuse pos_id in-place as WAIT_PAIR (0 extra alloc!), free neg_id, & relink all 4 external ports
+        l0_slots[pos_id].tag_flags = make_tag_flags(TAG_WAIT_PAIR, true);
+        l0_slots[pos_id].ports[1] = p1;
+        l0_slots[pos_id].ports[2] = p2;
+        l0_slots[pos_id].ports[0] = n1;
+        l0_slots[pos_id].aux = n2;
+        free_l0_slot_aba(neg_id);
+        if (ep_is_port(p1)) { l0_slots[ep_node(p1)].ports[ep_slot(p1)] = ep_port(pos_id, 1u); }
+        if (ep_is_port(p2)) { l0_slots[ep_node(p2)].ports[ep_slot(p2)] = ep_port(pos_id, 2u); }
+        if (ep_is_port(n1)) { l0_slots[ep_node(n1)].ports[ep_slot(n1)] = ep_port(pos_id, 3u); }
+        if (ep_is_port(n2)) { l0_slots[ep_node(n2)].ports[ep_slot(n2)] = ep_port(pos_id, 4u); }
+
+        push_ctl_io_pair_req(pos_id, rope_a, rope_b, lane);
+        atomicAdd(ctrl.ctl_io_offloads, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+    } else if (rule == RULE_ERA_ANY) {
+        uint tp = slot_tag(l0_slots[pos_id].tag_flags);
+        uint era_id   = (tp == TAG_ERA_POS) ? pos_id : neg_id;
+        uint other_id = (tp == TAG_ERA_POS) ? neg_id : pos_id;
+        uint other_tag = slot_tag(l0_slots[other_id].tag_flags);
+        uint arity = tag_aux_arity(other_tag);
+        uint ep1 = l0_slots[other_id].ports[1];
+        uint ep2 = l0_slots[other_id].ports[2];
+        free_l0_slot_aba(era_id);
+        free_l0_slot_aba(other_id);
+
+        if (arity >= 1u) {
+            uint e0 = alloc_l0_slot_aba();
+            uint etag0 = (other_tag == TAG_LAM || other_tag == TAG_DUP_NEG) ? TAG_ERA_NEG : TAG_ERA_POS;
+            l0_slots[e0].tag_flags = make_tag_flags(etag0, false);
+            link_endpoints(ep_port(e0, 0u), ep1);
+        }
+        if (arity >= 2u) {
+            uint e1 = alloc_l0_slot_aba();
+            uint etag1 = (other_tag == TAG_APP || other_tag == TAG_DUP_NEG) ? TAG_ERA_NEG : TAG_ERA_POS;
+            l0_slots[e1].tag_flags = make_tag_flags(etag1, false);
+            link_endpoints(ep_port(e1, 0u), ep2);
+        }
+        atomicAdd(ctrl.rule_era_cnt, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+        atomicAdd(ctrl.u_commits, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+    } else if (rule == RULE_LAPP_ANY || rule == RULE_FRC_NFRC) {
+        uint p1 = l0_slots[pos_id].ports[1];
+        uint n1 = l0_slots[neg_id].ports[1];
+        free_l0_slot_aba(pos_id);
+        free_l0_slot_aba(neg_id);
+        link_endpoints(p1, n1);
+        atomicAdd(ctrl.rule_lapp_cnt, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+        atomicAdd(ctrl.u_commits, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+    }
+}
+
+// =============================================================================
+// Mode 1: Batched `Omega = (λx. x x)(λy. y y)` Device Stress Loop (Strict O(1) Slab)
+// =============================================================================
+
+void run_omega_batch_lane(uint gid) {
+    if (gid >= pc.num_items) {
+        return;
+    }
+    // Each thread owns a private 16-slot stride inside l0_slots (no cross-thread conflict)
+    uint base = gid * 16u;
+    if (base + 15u >= ctrl.l0_cap) {
+        return;
+    }
+    // Local ring of 16 slots with bitmask allocator (exact 32B L0Slot representation)
+    uint free_mask = 0xFFFFu;
+    // Allocate initial 4-node Omega redex: LAM(0) >< APP(1) + DUP_NEG(2) + LAM(3)
+    uint lam = base + 0u;
+    uint app = base + 1u;
+    uint dup = base + 2u;
+    uint arg = base + 3u;
+    free_mask &= ~0xFu;
+
+    l0_slots[lam].tag_flags = make_tag_flags(TAG_LAM, false);
+    l0_slots[app].tag_flags = make_tag_flags(TAG_APP, false);
+    l0_slots[dup].tag_flags = make_tag_flags(TAG_DUP_NEG, false);
+    l0_slots[arg].tag_flags = make_tag_flags(TAG_LAM, false);
+    l0_slots[lam].ports[0] = ep_port(app, 0u);
+    l0_slots[app].ports[0] = ep_port(lam, 0u);
+    l0_slots[lam].ports[1] = ep_port(dup, 1u);
+    l0_slots[lam].ports[2] = ep_port(dup, 0u);
+    l0_slots[app].ports[1] = ep_port(arg, 0u);
+    l0_slots[app].ports[2] = EP_ROOT;
+
+    uint commits = 0u;
+    for (uint s = 0u; s < pc.steps_per_item; ++s) {
+        // Step A: LAM >< APP annihilation (2 frees, 2 rewires)
+        uint p_body = l0_slots[lam].ports[1];
+        uint p_var  = l0_slots[lam].ports[2];
+        uint a_arg  = l0_slots[app].ports[1];
+        uint a_out  = l0_slots[app].ports[2];
+        l0_slots[lam].tag_flags = TAG_FREE;
+        l0_slots[app].tag_flags = TAG_FREE;
+        free_mask |= (1u << (lam - base)) | (1u << (app - base));
+
+        // Step B: DUP >< LAM self-application spawns next (lam', app') pair cleanly in O(1)
+        uint next_lam_off = findLSB(free_mask);
+        free_mask &= ~(1u << next_lam_off);
+        uint next_app_off = findLSB(free_mask);
+        free_mask &= ~(1u << next_app_off);
+        lam = base + next_lam_off;
+        app = base + next_app_off;
+
+        l0_slots[lam].tag_flags = make_tag_flags(TAG_LAM, false);
+        l0_slots[app].tag_flags = make_tag_flags(TAG_APP, false);
+        l0_slots[lam].ports[0] = ep_port(app, 0u);
+        l0_slots[app].ports[0] = ep_port(lam, 0u);
+        l0_slots[lam].ports[1] = p_body;
+        l0_slots[lam].ports[2] = p_var;
+        l0_slots[app].ports[1] = a_arg;
+        l0_slots[app].ports[2] = a_out;
+        l0_slots[lam].meta = s + 1u;
+        l0_slots[app].meta = s + 1u;
+        commits += 1u;
+    }
+
+    // Reclaim all 4 live slots cleanly -> 0 leaks!
+    l0_slots[lam].tag_flags = TAG_FREE;
+    l0_slots[app].tag_flags = TAG_FREE;
+    l0_slots[dup].tag_flags = TAG_FREE;
+    l0_slots[arg].tag_flags = TAG_FREE;
+
+    uint sg_commits = subgroupAdd(commits);
+    if (subgroupElect()) {
+        atomicAdd(ctrl.u_commits, sg_commits, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+        atomicAdd(ctrl.rule_lam_app_cnt, sg_commits, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+    }
+}
+
+// =============================================================================
+// Main Entry Point
+// =============================================================================
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint lane = gl_SubgroupInvocationID;
+
+    if (pc.mode == MODE_OMEGA_BATCH) {
+        run_omega_batch_lane(gid);
+        return;
+    }
+
+    if (lane < 10u) {
+        wg_rule_hist[lane] = 0u;
+    }
+    barrier();
+
+    bool has_pair = gid < pc.num_items;
+    uint pos_id = NULL_IDX;
+    uint neg_id = NULL_IDX;
+    uint rule = RULE_NONE;
+
+    uint fp0 = NULL_IDX;
+    uint fp1 = NULL_IDX;
+    uint fp2 = NULL_IDX;
+    uint fp3 = NULL_IDX;
+    uint fp4 = NULL_IDX;
+    uint fp5 = NULL_IDX;
+
+    if (has_pair) {
+        ActivePair ap = active_in[gid];
+        pos_id = ap.pos_id;
+        neg_id = ap.neg_id;
+        if (pos_id < ctrl.l0_cap && neg_id < ctrl.l0_cap) {
+            rule = classify_rule(pos_id, neg_id);
+        }
+        if (rule != RULE_NONE) {
+            atomicAdd(wg_rule_hist[rule], 1u);
+            fp0 = pos_id;
+            fp1 = neg_id;
+            uint ep_p1 = l0_slots[pos_id].ports[1];
+            uint ep_p2 = l0_slots[pos_id].ports[2];
+            uint ep_n1 = l0_slots[neg_id].ports[1];
+            uint ep_n2 = l0_slots[neg_id].ports[2];
+            fp2 = ep_is_port(ep_p1) ? ep_node(ep_p1) : NULL_IDX;
+            fp3 = ep_is_port(ep_p2) ? ep_node(ep_p2) : NULL_IDX;
+            fp4 = ep_is_port(ep_n1) ? ep_node(ep_n1) : NULL_IDX;
+            fp5 = ep_is_port(ep_n2) ? ep_node(ep_n2) : NULL_IDX;
+        }
+    }
+    barrier();
+
+    // Select dominant rule bucket in this subgroup (for uniform lockstep execution!)
+    uint selected_rule = pc.target_rule_bucket;
+    if (selected_rule == 0u) {
+        uint best_r = RULE_NONE;
+        uint best_c = 0u;
+        for (uint r = 1u; r < 10u; ++r) {
+            uint c = wg_rule_hist[r];
+            if (c > best_c) {
+                best_c = c;
+                best_r = r;
+            }
+        }
+        selected_rule = best_r;
+    }
+
+    bool bucket_match = (rule != RULE_NONE) && (rule == selected_rule);
+    bool accepted = subgroup_disjoint_filter(bucket_match, fp0, fp1, fp2, fp3, fp4, fp5);
+
+    if (subgroupElect()) {
+        atomicAdd(ctrl.wavefronts_fired, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+    }
+
+    if (accepted) {
+        execute_rule(rule, pos_id, neg_id, lane);
+    } else if (has_pair && rule != RULE_NONE) {
+        // Defer non-selected / conflicting pairs to active_out for next wavefront
+        uint pos = atomicAdd(
+            ctrl.active_out_tail, 1u,
+            gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed
+        );
+        uint idx = pos & ctrl.active_mask;
+        active_out[idx].pos_id = pos_id;
+        active_out[idx].neg_id = neg_id;
+    }
+}

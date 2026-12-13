@@ -1,4 +1,4 @@
-//! CLI Benchmark & Hardware Telemetry Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.1.0`).
+//! CLI Benchmark & Hardware Telemetry Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.3.0`).
 
 use std::env;
 use std::fs;
@@ -7,12 +7,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use in4in_gpu_slab_rs::benchmarks::{
-    make_comm4_sq, make_dead_fan, make_fc_4step, make_omega, make_rc2_not_c2g, make_sq_alt_f0f1,
+    make_alt_b68_b0101_s1, make_comm4_sq, make_dead_fan, make_double_conj_m, make_fc_4step,
+    make_min_b68f0_lin, make_omega, make_rc2_not_c2g, make_sq_alt_f0f1,
 };
-use in4in_gpu_slab_rs::layer0::{IN4INHwMachine, ScheduleMode};
+use in4in_gpu_slab_rs::layer0::{
+    reduce_converged_hw, reduce_converged_hw_reusable, ConvergedHwConfig, IN4INHwMachine,
+    ScheduleMode,
+};
+use in4in_gpu_slab_rs::layer1::LcpMode;
 use in4in_gpu_slab_rs::slab::SlabConfig;
 use in4in_gpu_slab_rs::struct_size_audit;
-use in4in_gpu_slab_rs::term::{parse_test_file, TermArena, TermId, TestCase};
+use in4in_gpu_slab_rs::term::{parse_test_file, towerify_blc, TermArena, TermId, TestCase};
 
 #[derive(Clone, Debug)]
 struct BenchRow {
@@ -37,7 +42,16 @@ struct BenchRow {
     io_inline_fast: u64,
     rep_mod_hits: u64,
     transport_cache_hits: u64,
+    transport_fallbacks: u64,
     shortcut_hits: u64,
+    zmemo_hits: u64,
+    pow_coalesces: u64,
+    lcp_calls: u64,
+    lcp_cancels: u64,
+    conj_pow_folds: u64,
+    suffix_strips: u64,
+    lazy_lcp_triggers: u64,
+    max_bit_height: u16,
     peak_l0: usize,
     peak_l0_bk: usize,
     peak_ropes: usize,
@@ -64,7 +78,8 @@ impl BenchRow {
                 "\"mean_lanes_per_wf\":{:.3},\"max_warp_lanes\":{},",
                 "\"l0_eal_hit_rate_pct\":{:.2},\"l0_no_io_hit_rate_pct\":{:.2},",
                 "\"bytes_per_commit\":{:.2},\"io_msgs_sent\":{},\"io_worker_exec\":{},\"io_inline_fast\":{},",
-                "\"rep_mod_hits\":{},\"transport_cache_hits\":{},\"shortcut_hits\":{},",
+                "\"rep_mod_hits\":{},\"transport_cache_hits\":{},\"transport_fallbacks\":{},",
+                "\"shortcut_hits\":{},\"zmemo_hits\":{},\"pow_coalesces\":{},\"lcp_calls\":{},\"lcp_cancels\":{},\"conj_pow_folds\":{},\"suffix_strips\":{},\"lazy_lcp_triggers\":{},\"max_bit_height\":{},",
                 "\"peak_l0\":{},\"peak_l0_bk\":{},\"peak_ropes\":{},\"peak_bits\":{},",
                 "\"peak_big_limbs\":{},\"peak_base_pts\":{},\"peak_zentries\":{},",
                 "\"max_bit_len_bits\":{},\"max_bit_len_digits\":{},",
@@ -92,7 +107,16 @@ impl BenchRow {
             self.io_inline_fast,
             self.rep_mod_hits,
             self.transport_cache_hits,
+            self.transport_fallbacks,
             self.shortcut_hits,
+            self.zmemo_hits,
+            self.pow_coalesces,
+            self.lcp_calls,
+            self.lcp_cancels,
+            self.conj_pow_folds,
+            self.suffix_strips,
+            self.lazy_lcp_triggers,
+            self.max_bit_height,
             self.peak_l0,
             self.peak_l0_bk,
             self.peak_ropes,
@@ -110,16 +134,21 @@ impl BenchRow {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_one(
     name: &str,
     arena: &TermArena,
     root: TermId,
     cfg: SlabConfig,
     mode: ScheduleMode,
+    use_lifo: bool,
+    lcp_mode: LcpMode,
     max_commits: u64,
     max_wall_s: f64,
 ) -> BenchRow {
     let mut m = IN4INHwMachine::new(cfg);
+    m.set_lifo(use_lifo);
+    m.set_lcp_mode(lcp_mode);
     m.compile_term(arena, root);
     m.run(mode, max_commits, max_wall_s);
 
@@ -129,7 +158,7 @@ fn run_one(
     let max_bit_len_digits = l1.max_bit_len.to_decimal_string().len();
     let audit = m.teardown_and_audit();
 
-    let (mode_str, threads, ww) = match mode {
+    let (mut mode_str, threads, ww) = match mode {
         ScheduleMode::Sequential => ("seq_1t".to_string(), 1, 1),
         ScheduleMode::Warp(w) => (format!("warp{}_1t", w), 1, w),
         ScheduleMode::MultiCoreWarp {
@@ -137,6 +166,9 @@ fn run_one(
             warp_width,
         } => (format!("warp{}_{}t", warp_width, threads), threads, warp_width),
     };
+    if use_lifo {
+        mode_str.push_str("_lifo");
+    }
     let u = st.u_commits;
     BenchRow {
         name: name.to_string(),
@@ -160,7 +192,16 @@ fn run_one(
         io_inline_fast: st.io_inline_fast,
         rep_mod_hits: l1.rep_mod_hits,
         transport_cache_hits: l1.transport_cache_hits,
+        transport_fallbacks: l1.transport_fallbacks,
         shortcut_hits: l1.shortcut_hits,
+        zmemo_hits: l1.zmemo_hits,
+        pow_coalesces: l1.pow_coalesces,
+        lcp_calls: l1.lcp_calls,
+        lcp_cancels: l1.lcp_cancels,
+        conj_pow_folds: l1.conj_pow_folds,
+        suffix_strips: l1.suffix_strips,
+        lazy_lcp_triggers: l1.lazy_lcp_triggers,
+        max_bit_height: l1.max_bit_height,
         peak_l0: audit.peak_l0,
         peak_l0_bk: audit.peak_l0_bk,
         peak_ropes: audit.peak_ropes,
@@ -180,17 +221,22 @@ fn run_one(
 struct SuiteRow {
     suite: String,
     threads: usize,
+    timeout_s: f64,
     total: usize,
     passed: usize,
+    passed_beta_eta: usize,
     halted: usize,
     mismatches: usize,
     timeouts: usize,
     leaks: usize,
     heap_growths: usize,
+    layer0_completed: usize,
+    layer0_fallback: usize,
     cert_violations: u64,
     total_u: u64,
     total_l1_steps: u64,
-    mean_eal_hit_pct: f64,
+    peak_ropes: usize,
+    peak_bits: usize,
     wall_ms: f64,
 }
 
@@ -199,150 +245,242 @@ impl SuiteRow {
         format!(
             concat!(
                 "{{",
-                "\"suite\":\"{}\",\"threads\":{},\"total\":{},\"passed\":{},\"halted\":{},",
+                "\"suite\":\"{}\",\"threads\":{},\"timeout_s\":{:.1},\"total\":{},\"passed\":{},\"passed_beta_eta\":{},\"halted\":{},",
                 "\"mismatches\":{},\"timeouts\":{},\"leaks\":{},\"heap_growths\":{},",
-                "\"cert_violations\":{},\"total_u\":{},\"total_l1_steps\":{},",
-                "\"mean_eal_hit_pct\":{:.2},\"wall_ms\":{:.4}",
+                "\"layer0_completed\":{},\"layer0_fallback\":{},\"cert_violations\":{},",
+                "\"total_u\":{},\"total_l1_steps\":{},\"peak_ropes\":{},\"peak_bits\":{},\"wall_ms\":{:.4}",
                 "}}"
             ),
             self.suite,
             self.threads,
+            self.timeout_s,
             self.total,
             self.passed,
+            self.passed_beta_eta,
             self.halted,
             self.mismatches,
             self.timeouts,
             self.leaks,
             self.heap_growths,
+            self.layer0_completed,
+            self.layer0_fallback,
             self.cert_violations,
             self.total_u,
             self.total_l1_steps,
-            self.mean_eal_hit_pct,
+            self.peak_ropes,
+            self.peak_bits,
             self.wall_ms,
         )
     }
 }
 
-fn run_suite(
+fn run_converged_suite(
     suite_name: &str,
     cases: &[TestCase],
+    uni_blc: Option<&str>,
+    tower_height: usize,
     threads: usize,
-    all_lapp: bool,
-    per_case_max_commits: u64,
     per_case_wall_s: f64,
+    lcp_mode: LcpMode,
+    trace: bool,
 ) -> SuiteRow {
     let t0 = Instant::now();
     let total = cases.len();
     let next_idx = AtomicUsize::new(0);
     let n_workers = threads.max(1);
+    let mut cfg = ConvergedHwConfig::default();
+    cfg.lcp_mode = lcp_mode;
 
     let mut passed = 0usize;
+    let mut passed_beta_eta = 0usize;
     let mut halted = 0usize;
     let mut mismatches = 0usize;
     let mut timeouts = 0usize;
     let mut leaks = 0usize;
     let mut heap_growths = 0usize;
+    let mut l0_done = 0usize;
+    let mut l0_fb = 0usize;
     let mut certs = 0u64;
     let mut tot_u = 0u64;
     let mut tot_l1 = 0u64;
-    let mut tot_eal_hits = 0u64;
-    let mut tot_rewrites = 0u64;
+    let mut peak_r = 0usize;
+    let mut peak_b = 0usize;
 
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(n_workers);
         for _ in 0..n_workers {
             let next_ref = &next_idx;
-            let h = scope.spawn(move || {
-                let mut lp = 0usize;
-                let mut lh = 0usize;
-                let mut lm = 0usize;
-                let mut lt = 0usize;
-                let mut ll = 0usize;
-                let mut lhg = 0usize;
-                let mut lc = 0u64;
-                let mut lu = 0u64;
-                let mut ll1 = 0u64;
-                let mut leal = 0u64;
-                let mut lrew = 0u64;
-                loop {
-                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                    if idx >= cases.len() {
-                        break;
-                    }
-                    let tc = &cases[idx];
-                    let (arena, root) = TermArena::parse_blc(&tc.source).expect("valid source BLC");
-                    let mut m = IN4INHwMachine::new(SlabConfig::compact());
-                    m.set_demand_prio(all_lapp);
-                    m.compile_term_with_placement(&arena, root, all_lapp);
-                    m.run(ScheduleMode::Warp(32), per_case_max_commits, per_case_wall_s);
-                    lu += m.stats().u_commits;
-                    ll1 += m.l1_stats().l1_steps;
-                    lc += m.stats().cert_violations;
-                    leal += m.stats().l0_eal_fast_hits;
-                    lrew += m.stats().l0_total_rewrites;
-                    if !m.stats().zero_heap_alloc_during_run {
-                        lhg += 1;
-                    }
-                    if m.stats().halted {
-                        lh += 1;
-                        match m.readback(500_000) {
-                            Ok((rb_arena, rb_root)) => {
-                                let (exp_arena, exp_root) =
-                                    TermArena::parse_blc(&tc.normal).expect("valid normal BLC");
-                                if TermArena::alpha_eq(&rb_arena, rb_root, &exp_arena, exp_root) {
-                                    lp += 1;
+            let cfg_ref = &cfg;
+            let h = std::thread::Builder::new()
+                .stack_size(16 * 1024 * 1024)
+                .spawn_scoped(scope, move || {
+                    let mut lp = 0usize;
+                    let mut lp_eta = 0usize;
+                    let mut lh = 0usize;
+                    let mut lm = 0usize;
+                    let mut lt = 0usize;
+                    let mut ll = 0usize;
+                    let mut lhg = 0usize;
+                    let mut ll0 = 0usize;
+                    let mut lfb = 0usize;
+                    let mut lc = 0u64;
+                    let mut lu = 0u64;
+                    let mut ll1 = 0u64;
+                    let mut lpr = 0usize;
+                    let mut lpb = 0usize;
+
+                    // Lazily allocated ONLY if a case triggers `dup_comm` fallback!
+                    let mut reusable_mach: Option<IN4INHwMachine> = None;
+                    let mut tombs = 0u64;
+
+                    loop {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= cases.len() {
+                            break;
+                        }
+                        let tc = &cases[idx];
+                        if trace {
+                            eprintln!("start idx={} label={}", idx, tc.label);
+                        }
+                        let src_owned;
+                        let src: &str = if tower_height > 0 {
+                            src_owned = towerify_blc(&tc.source, uni_blc.unwrap(), tower_height);
+                            &src_owned
+                        } else {
+                            &tc.source
+                        };
+                        let (arena, root) = TermArena::parse_blc(src).expect("valid source BLC");
+                        match reduce_converged_hw_reusable(
+                            &arena,
+                            root,
+                            cfg_ref,
+                            &mut reusable_mach,
+                            &mut tombs,
+                            u64::MAX,
+                            per_case_wall_s,
+                            true,
+                        ) {
+                            Ok(res) => {
+                                lu += res.stats.u_commits;
+                                ll1 += res.l1_stats.l1_steps;
+                                lc += res.stats.cert_violations;
+                                if res.stats.layer0_completed {
+                                    ll0 += 1;
+                                }
+                                if res.stats.layer0_fallback {
+                                    lfb += 1;
+                                }
+                                if !res.audit.leak_free {
+                                    ll += 1;
+                                }
+                                if !res.audit.zero_heap_alloc_during_run {
+                                    lhg += 1;
+                                }
+                                if res.audit.peak_ropes > lpr {
+                                    lpr = res.audit.peak_ropes;
+                                }
+                                if res.audit.peak_bits > lpb {
+                                    lpb = res.audit.peak_bits;
+                                }
+                                if trace {
+                                    eprintln!(
+                                        "done idx={} halted={} to={} wall_ms={:.1} u={} beta={} peak_r={} alloc_r={} peak_b={} alloc_b={} peak_z={} zhit={} zmiss={} max_s={} max_bl={} sc={} qb={} qp={}",
+                                        idx,
+                                        res.stats.halted,
+                                        res.stats.timed_out,
+                                        res.stats.wall_ms,
+                                        res.stats.u_commits,
+                                        res.stats.beta_commits,
+                                        res.audit.peak_ropes,
+                                        res.audit.allocated_ropes,
+                                        res.audit.peak_bits,
+                                        res.audit.allocated_bits,
+                                        res.audit.peak_zentries,
+                                        res.l1_stats.memo_ztrie_hits,
+                                        res.l1_stats.memo_misses,
+                                        res.l1_stats.max_slot,
+                                        res.l1_stats.max_bit_len.to_decimal_string(),
+                                        res.l1_stats.shortcut_hits,
+                                        res.l1_stats.query_beta_steps,
+                                        res.l1_stats.query_pair_steps
+                                    );
+                                }
+                                if res.stats.halted && !res.stats.timed_out {
+                                    lh += 1;
+                                    if let Some((rb_arena, rb_root)) = res.readback {
+                                        let got_blc = rb_arena.to_blc(rb_root);
+                                        if got_blc == tc.normal {
+                                            lp += 1;
+                                            lp_eta += 1;
+                                        } else if TermArena::eta_eq_blc(&got_blc, &tc.normal)
+                                            .unwrap_or(false)
+                                        {
+                                            lp_eta += 1;
+                                        } else {
+                                            lm += 1;
+                                        }
+                                    } else {
+                                        lm += 1;
+                                    }
                                 } else {
-                                    lm += 1;
+                                    lt += 1;
                                 }
                             }
-                            Err(_) => lm += 1,
+                            Err(_) => {
+                                lm += 1;
+                            }
                         }
-                    } else {
-                        lt += 1;
                     }
-                    let audit = m.teardown_and_audit();
-                    if !audit.leak_free {
-                        ll += 1;
-                    }
-                }
-                (lp, lh, lm, lt, ll, lhg, lc, lu, ll1, leal, lrew)
-            });
+                    (
+                        lp, lp_eta, lh, lm, lt, ll, lhg, ll0, lfb, lc, lu, ll1, lpr, lpb,
+                    )
+                })
+                .expect("spawn suite worker");
             handles.push(h);
         }
         for h in handles {
-            let (lp, lh, lm, lt, ll, lhg, lc, lu, ll1, leal, lrew) = h.join().unwrap();
+            let (lp, lp_eta, lh, lm, lt, ll, lhg, ll0, lfb, lc, lu, ll1, lpr, lpb) =
+                h.join().unwrap();
             passed += lp;
+            passed_beta_eta += lp_eta;
             halted += lh;
             mismatches += lm;
             timeouts += lt;
             leaks += ll;
             heap_growths += lhg;
+            l0_done += ll0;
+            l0_fb += lfb;
             certs += lc;
             tot_u += lu;
             tot_l1 += ll1;
-            tot_eal_hits += leal;
-            tot_rewrites += lrew;
+            if lpr > peak_r {
+                peak_r = lpr;
+            }
+            if lpb > peak_b {
+                peak_b = lpb;
+            }
         }
     });
 
     SuiteRow {
         suite: suite_name.to_string(),
         threads: n_workers,
+        timeout_s: per_case_wall_s,
         total,
         passed,
+        passed_beta_eta,
         halted,
         mismatches,
         timeouts,
         leaks,
         heap_growths,
+        layer0_completed: l0_done,
+        layer0_fallback: l0_fb,
         cert_violations: certs,
         total_u: tot_u,
         total_l1_steps: tot_l1,
-        mean_eal_hit_pct: if tot_rewrites == 0 {
-            0.0
-        } else {
-            100.0 * (tot_eal_hits as f64) / (tot_rewrites as f64)
-        },
+        peak_ropes: peak_r,
+        peak_bits: peak_b,
         wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
     }
 }
@@ -366,29 +504,100 @@ fn find_suite_file(filename: &str) -> Option<String> {
 
 fn main() {
     let h = std::thread::Builder::new()
-        .name("in4in_hw_main".to_string())
+        .name("in4in_hw_v03_main".to_string())
         .stack_size(32 * 1024 * 1024)
         .spawn(run_cli)
         .expect("spawn main thread");
     h.join().expect("main thread panicked");
 }
 
+fn print_bench(b: &BenchRow) {
+    println!(
+        "[bench] {:20} {:15}: u={:8} l1/u={:7.2} wall={:9.2}ms maxB={:3}b({:3}d) H={:4} zm={:6} lcpC={:6} cpF={:3} sStr={:3} trig={} leak={} zAlloc={} tFb={}",
+        b.name,
+        b.mode,
+        b.u_commits,
+        b.l1_per_u,
+        b.wall_ms,
+        b.max_bit_len_bits,
+        b.max_bit_len_digits,
+        b.max_bit_height,
+        b.zmemo_hits,
+        b.lcp_cancels,
+        b.conj_pow_folds,
+        b.suffix_strips,
+        b.lazy_lcp_triggers,
+        b.leak_free,
+        b.zero_heap_alloc_during_run,
+        b.transport_fallbacks,
+    );
+}
+
 fn run_cli() {
     let args: Vec<String> = env::args().collect();
     let mut json_out: Option<String> = None;
+    let mut bench_all = false;
+    let mut bench_ladders = false;
+    let mut bench_conv_ladders = false;
+    let mut bench_titans = false;
+    let mut suite_only: Option<String> = None;
+    let mut threads_arg: usize = 4;
+    let mut timeout_arg: f64 = 15.0;
+    let mut comm4_cap: f64 = 10.0;
+    let mut lcp_mode = LcpMode::Lazy;
+    let mut trace_suite = false;
+    let mut suite_idx: Option<usize> = None;
+
     let mut i = 1;
     while i < args.len() {
-        if args[i] == "--json-out" && i + 1 < args.len() {
-            json_out = Some(args[i + 1].clone());
-            i += 2;
-        } else {
-            i += 1;
+        match args[i].as_str() {
+            "--bench-all" => bench_all = true,
+            "--bench-ladders" => bench_ladders = true,
+            "--bench-conv-ladders" => bench_conv_ladders = true,
+            "--bench-titans" => bench_titans = true,
+            "--trace-suite" => trace_suite = true,
+            "--suite-idx" if i + 1 < args.len() => {
+                suite_idx = Some(args[i + 1].parse().expect("valid --suite-idx"));
+                i += 1;
+            }
+            "--json-out" if i + 1 < args.len() => {
+                json_out = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--suite" if i + 1 < args.len() => {
+                suite_only = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--threads" if i + 1 < args.len() => {
+                threads_arg = args[i + 1].parse().expect("valid --threads");
+                i += 1;
+            }
+            "--timeout" if i + 1 < args.len() => {
+                timeout_arg = args[i + 1].parse().expect("valid --timeout");
+                i += 1;
+            }
+            "--comm4-cap" if i + 1 < args.len() => {
+                comm4_cap = args[i + 1].parse().expect("valid --comm4-cap");
+                i += 1;
+            }
+            "--lcp-mode" if i + 1 < args.len() => {
+                lcp_mode = match args[i + 1].as_str() {
+                    "off" => LcpMode::Off,
+                    "always" => LcpMode::Always,
+                    _ => LcpMode::Lazy,
+                };
+                i += 1;
+            }
+            _ => {}
         }
+        i += 1;
     }
 
     let sz = struct_size_audit();
     println!(
-        "IN4IN-HW (in4in_gpu_slab_rs v0.1.0) Struct Sizes: L0Slot={}B, L0BkSlot={}B, L1RopeSlot={}B, L1BitSlot={}B, L1BitAuxSlot={}B, BigLimbSlot={}B, ZEntrySlot={}B, BasePtSlot={}B, IOMsg={}B",
+        "IN4IN-HW (in4in_gpu_slab_rs v0.3.0, lcp={:?}) Struct Sizes: FastL0Cell={}B, L0Slot={}B, L0BkSlot={}B, L1RopeSlot={}B, L1BitSlot={}B, L1BitAuxSlot={}B, BigLimbSlot={}B, ZEntrySlot={}B, BasePtSlot={}B, IOMsg={}B",
+        lcp_mode,
+        sz.fast_l0_cell,
         sz.l0_slot,
         sz.l0_bk_slot,
         sz.l1_rope_slot,
@@ -400,67 +609,222 @@ fn run_cli() {
         sz.io_msg
     );
 
+    if let Some(sk) = suite_only {
+        let s = match sk.as_str() {
+            "tests_eal" => {
+                let p = find_suite_file("tests_eal").expect("tests_eal not found");
+                let cases = parse_test_file(&fs::read_to_string(&p).unwrap()).unwrap();
+                run_converged_suite("tests_eal", &cases, None, 0, threads_arg, timeout_arg, lcp_mode, trace_suite)
+            }
+            "tests" => {
+                let p = find_suite_file("tests").expect("tests not found");
+                let mut cases = parse_test_file(&fs::read_to_string(&p).unwrap()).unwrap();
+                if let Some(si) = suite_idx {
+                    cases = vec![cases[si].clone()];
+                }
+                run_converged_suite("tests", &cases, None, 0, threads_arg, timeout_arg, lcp_mode, trace_suite)
+            }
+            "uni_tower2" => {
+                let p = find_suite_file("tests").expect("tests not found");
+                let u = find_suite_file("uni.blc").expect("uni.blc not found");
+                let mut cases = parse_test_file(&fs::read_to_string(&p).unwrap()).unwrap();
+                cases.truncate(50);
+                let uni = fs::read_to_string(&u).unwrap().trim().to_string();
+                run_converged_suite("uni_tower2", &cases, Some(&uni), 2, threads_arg, timeout_arg, lcp_mode, trace_suite)
+            }
+            other => panic!("Unknown --suite {}", other),
+        };
+        println!("{}", s.to_json());
+        return;
+    }
+
+    if !bench_all && !bench_ladders && !bench_conv_ladders && !bench_titans {
+        println!("Usage: in4in_gpu_slab_rs --bench-all|--bench-ladders|--bench-conv-ladders|--bench-titans [--lcp-mode off|lazy|always] [--comm4-cap S] [--json-out results.json]");
+        println!("       in4in_gpu_slab_rs --suite tests_eal|tests|uni_tower2 [--threads 1|4] [--timeout S]");
+        return;
+    }
+
     let mut suites = Vec::new();
     let mut benches = Vec::new();
 
+    if bench_conv_ladders {
+        let mut cfg = ConvergedHwConfig::default();
+        cfg.slab = SlabConfig::large();
+        cfg.lcp_mode = lcp_mode;
+        let run_conv = |name: &str, a: &TermArena, r: TermId| {
+            let res = reduce_converged_hw(a, r, cfg.clone(), 5_000_000, 15.0, true).unwrap();
+            let l1 = &res.l1_stats;
+            let u = res.stats.u_commits;
+            println!(
+                "[conv]  {:20}: u={:6} l1/u={:7.2} wall={:8.2}ms maxB={:2}b zm={:6} lcpC={:6} cpF={:3} sStr={:3} trig={} leak={} zAlloc={} halted={}",
+                name,
+                u,
+                (l1.l1_steps as f64) / (u.max(1) as f64),
+                res.stats.wall_ms,
+                l1.max_bit_len.bit_len(),
+                l1.zmemo_hits,
+                l1.lcp_cancels,
+                l1.conj_pow_folds,
+                l1.suffix_strips,
+                l1.lazy_lcp_triggers,
+                res.audit.leak_free,
+                res.audit.zero_heap_alloc_during_run,
+                res.stats.halted,
+            );
+        };
+        for m_val in 1..=6 {
+            let mut a = TermArena::new();
+            let r = make_double_conj_m(&mut a, m_val);
+            run_conv(&format!("DoubleConj_m({})", m_val), &a, r);
+        }
+        for &k in &[8usize, 16, 24] {
+            let mut a = TermArena::new();
+            let r = make_min_b68f0_lin(&mut a, k);
+            run_conv(&format!("Min_B68F0_Lin({})", k), &a, r);
+        }
+        for &m_val in &[4usize, 8, 12, 14] {
+            let mut a = TermArena::new();
+            let r = make_alt_b68_b0101_s1(&mut a, m_val);
+            run_conv(&format!("AltB68B0101_S1({})", m_val), &a, r);
+        }
+        return;
+    }
+
+    if bench_ladders {
+        for m_val in 1..=6 {
+            let mut a = TermArena::new();
+            let r = make_double_conj_m(&mut a, m_val);
+            let cfg = if m_val >= 5 { SlabConfig::large() } else { SlabConfig::default() };
+            let b = run_one(
+                &format!("DoubleConj_m({})", m_val),
+                &a,
+                r,
+                cfg,
+                ScheduleMode::Warp(32),
+                false,
+                lcp_mode,
+                5_000_000,
+                15.0,
+            );
+            print_bench(&b);
+            benches.push(b);
+        }
+        for &k in &[8usize, 16, 24] {
+            let mut a = TermArena::new();
+            let r = make_min_b68f0_lin(&mut a, k);
+            let b = run_one(
+                &format!("Min_B68F0_Lin({})", k),
+                &a,
+                r,
+                SlabConfig::default(),
+                ScheduleMode::Warp(32),
+                false,
+                lcp_mode,
+                5_000_000,
+                15.0,
+            );
+            print_bench(&b);
+            benches.push(b);
+        }
+        for &m_val in &[4usize, 8, 12, 14] {
+            let mut a = TermArena::new();
+            let r = make_alt_b68_b0101_s1(&mut a, m_val);
+            let cfg = if m_val >= 12 { SlabConfig::large() } else { SlabConfig::default() };
+            let b = run_one(
+                &format!("AltB68B0101_S1({})", m_val),
+                &a,
+                r,
+                cfg,
+                ScheduleMode::Warp(32),
+                false,
+                lcp_mode,
+                5_000_000,
+                15.0,
+            );
+            print_bench(&b);
+            benches.push(b);
+        }
+        return;
+    }
+
+    if bench_titans {
+        {
+            let mut a = TermArena::new();
+            let r = make_sq_alt_f0f1(&mut a, 6);
+            let b1 = run_one("SqAltF0F1(6)", &a, r, SlabConfig::titan(), ScheduleMode::Warp(32), false, lcp_mode, 5_000_000, 30.0);
+            print_bench(&b1);
+            let b4 = run_one("SqAltF0F1(6)", &a, r, SlabConfig::titan(), ScheduleMode::MultiCoreWarp { threads: 4, warp_width: 32 }, false, lcp_mode, 5_000_000, 30.0);
+            print_bench(&b4);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_comm4_sq(&mut a, 3);
+            let b1 = run_one("Comm4_Sq(3)", &a, r, SlabConfig::large(), ScheduleMode::Warp(32), false, lcp_mode, 5_000_000, 30.0);
+            print_bench(&b1);
+            let b4 = run_one("Comm4_Sq(3)", &a, r, SlabConfig::large(), ScheduleMode::MultiCoreWarp { threads: 4, warp_width: 32 }, false, lcp_mode, 5_000_000, 30.0);
+            print_bench(&b4);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_comm4_sq(&mut a, 4);
+            let b4 = run_one("Comm4_Sq(4)", &a, r, SlabConfig::titan(), ScheduleMode::MultiCoreWarp { threads: 4, warp_width: 1 }, true, lcp_mode, 5_000_000, comm4_cap);
+            print_bench(&b4);
+        }
+        return;
+    }
+
+    // 1. Exactness & Real-World Suites (32B Fast-Start + Converged DemandWalk/ClosedBox!)
     if let Some(p) = find_suite_file("tests_eal") {
-        let content = fs::read_to_string(&p).expect("read tests_eal");
-        let cases = parse_test_file(&content).expect("parse tests_eal");
-        let s1 = run_suite("tests_eal_1t", &cases, 1, false, 500_000, 10.0);
+        let cases = parse_test_file(&fs::read_to_string(&p).unwrap()).unwrap();
+        let s1 = run_converged_suite("tests_eal_1t", &cases, None, 0, 1, 5.0, lcp_mode, false);
         println!(
-            "[suite] tests_eal (1T): {}/{} passed, leaks={}, heap_growths={}, eal_hit={:.1}%, wall={:.2}ms",
-            s1.passed, s1.total, s1.leaks, s1.heap_growths, s1.mean_eal_hit_pct, s1.wall_ms
+            "[suite] tests_eal (1T): {}/{} passed, L0={}/{}, leaks={}, heapG={}, wall={:.2}ms",
+            s1.passed, s1.total, s1.layer0_completed, s1.total, s1.leaks, s1.heap_growths, s1.wall_ms
         );
         suites.push(s1);
-        let s4 = run_suite("tests_eal_4t", &cases, 4, false, 500_000, 10.0);
+        let s4 = run_converged_suite("tests_eal_4t", &cases, None, 0, 4, 5.0, lcp_mode, false);
         println!(
-            "[suite] tests_eal (4T): {}/{} passed, leaks={}, heap_growths={}, eal_hit={:.1}%, wall={:.2}ms",
-            s4.passed, s4.total, s4.leaks, s4.heap_growths, s4.mean_eal_hit_pct, s4.wall_ms
+            "[suite] tests_eal (4T): {}/{} passed, L0={}/{}, leaks={}, heapG={}, wall={:.2}ms",
+            s4.passed, s4.total, s4.layer0_completed, s4.total, s4.leaks, s4.heap_growths, s4.wall_ms
         );
         suites.push(s4);
     }
 
     if let Some(p) = find_suite_file("tests") {
-        let content = fs::read_to_string(&p).expect("read tests");
-        let all_cases = parse_test_file(&content).expect("parse tests");
-        let sub = &all_cases[..all_cases.len().min(200)];
-        let s = run_suite("tests_sub200", sub, 4, true, 500_000, 2.0);
+        let cases = parse_test_file(&fs::read_to_string(&p).unwrap()).unwrap();
+        let s = run_converged_suite("tests_full_1197_4t_15s", &cases, None, 0, 4, 15.0, lcp_mode, false);
         println!(
-            "[suite] tests_sub200: {}/{} passed, halted={}, leaks={}, heap_growths={}, eal_hit={:.1}%, wall={:.2}ms",
-            s.passed, s.total, s.halted, s.leaks, s.heap_growths, s.mean_eal_hit_pct, s.wall_ms
+            "[suite] tests (1,197, 4T, 15s): {}/{} passed (eta={}), L0={}, L1={}, timeouts={}, leaks={}, heapG={}, wall={:.2}ms",
+            s.passed, s.total, s.passed_beta_eta, s.layer0_completed, s.layer0_fallback, s.timeouts, s.leaks, s.heap_growths, s.wall_ms
         );
         suites.push(s);
+
+        if let Some(u_path) = find_suite_file("uni.blc") {
+            let uni = fs::read_to_string(&u_path).unwrap().trim().to_string();
+            let sub50 = &cases[..cases.len().min(50)];
+            let st = run_converged_suite("uni_tower2_50_4t_15s", sub50, Some(&uni), 2, 4, 15.0, lcp_mode, false);
+            println!(
+                "[suite] uni.blc Tower-2 (50, 4T, 15s): {}/{} passed, u={}, timeouts={}, leaks={}, heapG={}, wall={:.2}ms",
+                st.passed, st.total, st.total_u, st.timeouts, st.leaks, st.heap_growths, st.wall_ms
+            );
+            suites.push(st);
+        }
     }
 
-    // SqAltF0F1(1..5): Warp-32 1T, Seq 1T (d=5), Warp-64 1T, Warp-32 4T
-    for d in 1..=5 {
+    // 2. SqAltF0F1(1..6): 1T Warp-32 + 4T MultiCoreWarp (d=3..6)
+    for d in 1..=6 {
         let mut a = TermArena::new();
         let r = make_sq_alt_f0f1(&mut a, d);
-        let cfg = if d >= 4 { SlabConfig::large() } else { SlabConfig::default() };
-        let b1 = run_one(&format!("SqAltF0F1({})", d), &a, r, cfg, ScheduleMode::Warp(32), 5_000_000, 30.0);
-        println!(
-            "[bench] {:15} {:10}: u={:7} l1/u={:7.2} wall={:8.2}ms wf={:6} occ={:.3} eal={:5.1}% max_digits={:3} B/u={:6.0} leak={} zero_alloc={}",
-            b1.name, b1.mode, b1.u_commits, b1.l1_per_u, b1.wall_ms, b1.wavefronts, b1.mean_warp_occupancy, b1.l0_eal_hit_rate_pct, b1.max_bit_len_digits, b1.bytes_per_commit, b1.leak_free, b1.zero_heap_alloc_during_run
-        );
+        let cfg = if d >= 6 {
+            SlabConfig::titan()
+        } else if d >= 4 {
+            SlabConfig::large()
+        } else {
+            SlabConfig::default()
+        };
+        let b1 = run_one(&format!("SqAltF0F1({})", d), &a, r, cfg, ScheduleMode::Warp(32), false, lcp_mode, 5_000_000, 30.0);
+        print_bench(&b1);
         benches.push(b1);
-
-        if d == 5 {
-            let bs = run_one(&format!("SqAltF0F1({})", d), &a, r, cfg, ScheduleMode::Sequential, 5_000_000, 30.0);
-            println!(
-                "[bench] {:15} {:10}: u={:7} l1/u={:7.2} wall={:8.2}ms wf={:6} occ={:.3} eal={:5.1}% max_digits={:3} B/u={:6.0} leak={} zero_alloc={}",
-                bs.name, bs.mode, bs.u_commits, bs.l1_per_u, bs.wall_ms, bs.wavefronts, bs.mean_warp_occupancy, bs.l0_eal_hit_rate_pct, bs.max_bit_len_digits, bs.bytes_per_commit, bs.leak_free, bs.zero_heap_alloc_during_run
-            );
-            benches.push(bs);
-        }
-
-        if d >= 3 && d <= 5 {
-            let b64 = run_one(&format!("SqAltF0F1({})", d), &a, r, cfg, ScheduleMode::Warp(64), 5_000_000, 30.0);
-            println!(
-                "[bench] {:15} {:10}: u={:7} l1/u={:7.2} wall={:8.2}ms wf={:6} occ={:.3} eal={:5.1}% max_digits={:3} B/u={:6.0} leak={} zero_alloc={}",
-                b64.name, b64.mode, b64.u_commits, b64.l1_per_u, b64.wall_ms, b64.wavefronts, b64.mean_warp_occupancy, b64.l0_eal_hit_rate_pct, b64.max_bit_len_digits, b64.bytes_per_commit, b64.leak_free, b64.zero_heap_alloc_during_run
-            );
-            benches.push(b64);
-        }
 
         if d >= 3 {
             let b4 = run_one(
@@ -472,45 +836,32 @@ fn run_cli() {
                     threads: 4,
                     warp_width: 32,
                 },
+                false,
+                lcp_mode,
                 5_000_000,
                 30.0,
             );
-            println!(
-                "[bench] {:15} {:10}: u={:7} l1/u={:7.2} wall={:8.2}ms wf={:6} occ={:.3} worker_exec={:5} leak={} zero_alloc={}",
-                b4.name, b4.mode, b4.u_commits, b4.l1_per_u, b4.wall_ms, b4.wavefronts, b4.mean_warp_occupancy, b4.io_worker_exec, b4.leak_free, b4.zero_heap_alloc_during_run
-            );
+            print_bench(&b4);
             benches.push(b4);
         }
     }
 
-    // Comm4_Sq(1..3): Warp-32 1T and Warp-32 4T
+    // 3. Comm4_Sq(1..3): 1T Warp-32 + 4T MultiCoreWarp (d=2..3) + Warp64 on d=3
     for d in 1..=3 {
         let mut a = TermArena::new();
         let r = make_comm4_sq(&mut a, d);
         let cfg = if d >= 3 { SlabConfig::large() } else { SlabConfig::default() };
-        let b1 = run_one(&format!("Comm4_Sq({})", d), &a, r, cfg, ScheduleMode::Warp(32), 5_000_000, 30.0);
-        println!(
-            "[bench] {:15} {:10}: u={:7} l1/u={:7.2} wall={:8.2}ms wf={:6} occ={:.3} eal={:5.1}% max_digits={:3} B/u={:6.0} leak={} zero_alloc={}",
-            b1.name, b1.mode, b1.u_commits, b1.l1_per_u, b1.wall_ms, b1.wavefronts, b1.mean_warp_occupancy, b1.l0_eal_hit_rate_pct, b1.max_bit_len_digits, b1.bytes_per_commit, b1.leak_free, b1.zero_heap_alloc_during_run
-        );
+        let b1 = run_one(&format!("Comm4_Sq({})", d), &a, r, cfg, ScheduleMode::Warp(32), false, lcp_mode, 5_000_000, 30.0);
+        print_bench(&b1);
         benches.push(b1);
 
-        if d >= 2 {
-            if d == 3 {
-                let bs = run_one(&format!("Comm4_Sq({})", d), &a, r, cfg, ScheduleMode::Sequential, 5_000_000, 30.0);
-                println!(
-                    "[bench] {:15} {:10}: u={:7} l1/u={:7.2} wall={:8.2}ms wf={:6} occ={:.3} max_digits={:3} B/u={:6.0} leak={} zero_alloc={}",
-                    bs.name, bs.mode, bs.u_commits, bs.l1_per_u, bs.wall_ms, bs.wavefronts, bs.mean_warp_occupancy, bs.max_bit_len_digits, bs.bytes_per_commit, bs.leak_free, bs.zero_heap_alloc_during_run
-                );
-                benches.push(bs);
+        if d == 3 {
+            let b64 = run_one("Comm4_Sq(3)", &a, r, cfg, ScheduleMode::Warp(64), false, lcp_mode, 5_000_000, 30.0);
+            print_bench(&b64);
+            benches.push(b64);
+        }
 
-                let b64 = run_one(&format!("Comm4_Sq({})", d), &a, r, cfg, ScheduleMode::Warp(64), 5_000_000, 30.0);
-                println!(
-                    "[bench] {:15} {:10}: u={:7} l1/u={:7.2} wall={:8.2}ms wf={:6} occ={:.3} max_digits={:3} B/u={:6.0} leak={} zero_alloc={}",
-                    b64.name, b64.mode, b64.u_commits, b64.l1_per_u, b64.wall_ms, b64.wavefronts, b64.mean_warp_occupancy, b64.max_bit_len_digits, b64.bytes_per_commit, b64.leak_free, b64.zero_heap_alloc_during_run
-                );
-                benches.push(b64);
-            }
+        if d >= 2 {
             let b4 = run_one(
                 &format!("Comm4_Sq({})", d),
                 &a,
@@ -520,63 +871,147 @@ fn run_cli() {
                     threads: 4,
                     warp_width: 32,
                 },
+                false,
+                lcp_mode,
                 5_000_000,
                 30.0,
             );
-            println!(
-                "[bench] {:15} {:10}: u={:7} l1/u={:7.2} wall={:8.2}ms wf={:6} occ={:.3} worker_exec={:5} leak={} zero_alloc={}",
-                b4.name, b4.mode, b4.u_commits, b4.l1_per_u, b4.wall_ms, b4.wavefronts, b4.mean_warp_occupancy, b4.io_worker_exec, b4.leak_free, b4.zero_heap_alloc_during_run
-            );
+            print_bench(&b4);
             benches.push(b4);
         }
     }
 
-    // FC6_4step & FC10_4step (RepMod!)
-    for &r_val in &[6usize, 10] {
+    // 4. Comm4_Sq(4) (8.45 x 10^182 bits, 608b, 4T pure LIFO on Titan flat slabs!)
+    {
+        let mut a = TermArena::new();
+        let r = make_comm4_sq(&mut a, 4);
+        let b4 = run_one(
+            "Comm4_Sq(4)",
+            &a,
+            r,
+            SlabConfig::titan(),
+            ScheduleMode::MultiCoreWarp {
+                threads: 4,
+                warp_width: 1,
+            },
+            true,
+            lcp_mode,
+            5_000_000,
+            comm4_cap,
+        );
+        print_bench(&b4);
+        benches.push(b4);
+    }
+
+    // 5. FC6_4step, FC10_4step, FC20_4step (RepMod: 2^80 b = 1.21e24 b!)
+    for &r_val in &[6usize, 10, 20] {
         let mut a = TermArena::new();
         let r = make_fc_4step(&mut a, r_val);
-        let b = run_one(&format!("FC{}_4step", r_val), &a, r, SlabConfig::default(), ScheduleMode::Warp(32), 5_000_000, 30.0);
-        println!(
-            "[bench] {:15} {:10}: u={:7} l1/u={:7.2} wall={:8.2}ms rep_mod={:5} tcache={:5} max_digits={:3} leak={} zero_alloc={}",
-            b.name, b.mode, b.u_commits, b.l1_per_u, b.wall_ms, b.rep_mod_hits, b.transport_cache_hits, b.max_bit_len_digits, b.leak_free, b.zero_heap_alloc_during_run
+        let b = run_one(
+            &format!("FC{}_4step", r_val),
+            &a,
+            r,
+            SlabConfig::default(),
+            ScheduleMode::Warp(32),
+            false,
+            lcp_mode,
+            5_000_000,
+            30.0,
         );
+        print_bench(&b);
         benches.push(b);
     }
 
-    // DeadFan(4, 16, 64)
-    for &k in &[4usize, 16, 64] {
+    // 6. DeadFan(4, 16, 64, 128)
+    for &k in &[4usize, 16, 64, 128] {
         let mut a = TermArena::new();
         let r = make_dead_fan(&mut a, k);
         let cfg = if k >= 64 { SlabConfig::large() } else { SlabConfig::default() };
-        let b = run_one(&format!("DeadFan({})", k), &a, r, cfg, ScheduleMode::Warp(32), 5_000_000, 30.0);
-        println!(
-            "[bench] {:15} {:10}: u={:7} l1/u={:7.2} wall={:8.2}ms wf={:6} occ={:.3} eal={:5.1}% no_io={:5.1}% leak={} zero_alloc={}",
-            b.name, b.mode, b.u_commits, b.l1_per_u, b.wall_ms, b.wavefronts, b.mean_warp_occupancy, b.l0_eal_hit_rate_pct, b.l0_no_io_hit_rate_pct, b.leak_free, b.zero_heap_alloc_during_run
+        let b = run_one(
+            &format!("DeadFan({})", k),
+            &a,
+            r,
+            cfg,
+            ScheduleMode::Warp(32),
+            false,
+            lcp_mode,
+            5_000_000,
+            30.0,
         );
+        print_bench(&b);
         benches.push(b);
     }
 
-    // RC2^40
+    // 7. DoubleConj_m(1..6), Min_B68F0_Lin(16, 24), AltB68B0101_S1(4, 8, 12, 14)
+    for m_val in 1..=6 {
+        let mut a = TermArena::new();
+        let r = make_double_conj_m(&mut a, m_val);
+        let cfg = if m_val >= 5 { SlabConfig::large() } else { SlabConfig::default() };
+        let b1 = run_one(
+            &format!("DoubleConj_m({})", m_val),
+            &a,
+            r,
+            cfg,
+            ScheduleMode::Warp(32),
+            false,
+            lcp_mode,
+            5_000_000,
+            30.0,
+        );
+        print_bench(&b1);
+        benches.push(b1);
+    }
+    for &k in &[16usize, 24] {
+        let mut a = TermArena::new();
+        let r = make_min_b68f0_lin(&mut a, k);
+        let b = run_one(
+            &format!("Min_B68F0_Lin({})", k),
+            &a,
+            r,
+            SlabConfig::default(),
+            ScheduleMode::Warp(32),
+            false,
+            lcp_mode,
+            5_000_000,
+            30.0,
+        );
+        print_bench(&b);
+        benches.push(b);
+    }
+    for &m_val in &[4usize, 8, 12, 14] {
+        let mut a = TermArena::new();
+        let r = make_alt_b68_b0101_s1(&mut a, m_val);
+        let cfg = if m_val >= 12 { SlabConfig::large() } else { SlabConfig::default() };
+        let b = run_one(
+            &format!("AltB68B0101_S1({})", m_val),
+            &a,
+            r,
+            cfg,
+            ScheduleMode::Warp(32),
+            false,
+            lcp_mode,
+            5_000_000,
+            30.0,
+        );
+        print_bench(&b);
+        benches.push(b);
+    }
+
+    // 8. RC2^40
     {
         let mut a = TermArena::new();
         let r = make_rc2_not_c2g(&mut a, 40);
-        let b = run_one("RC2^40", &a, r, SlabConfig::default(), ScheduleMode::Warp(32), 5_000_000, 30.0);
-        println!(
-            "[bench] {:15} {:10}: u={:7} l1/u={:7.2} wall={:8.2}ms wf={:6} occ={:.3} leak={} zero_alloc={}",
-            b.name, b.mode, b.u_commits, b.l1_per_u, b.wall_ms, b.wavefronts, b.mean_warp_occupancy, b.leak_free, b.zero_heap_alloc_during_run
-        );
+        let b = run_one("RC2^40", &a, r, SlabConfig::default(), ScheduleMode::Warp(32), false, lcp_mode, 5_000_000, 30.0);
+        print_bench(&b);
         benches.push(b);
     }
 
-    // Omega(100k): O(1) peak slab slots!
+    // 9. Omega(200k) (strict O(1) peak slab slots!)
     {
         let mut a = TermArena::new();
         let r = make_omega(&mut a);
-        let b = run_one("Omega(100k)", &a, r, SlabConfig::compact(), ScheduleMode::Warp(32), 100_000, 30.0);
-        println!(
-            "[bench] {:15} {:10}: u={:7} wall={:8.2}ms peak_l0={:3} peak_ropes={:3} peak_bits={:3} leak={} zero_alloc={}",
-            b.name, b.mode, b.u_commits, b.wall_ms, b.peak_l0, b.peak_ropes, b.peak_bits, b.leak_free, b.zero_heap_alloc_during_run
-        );
+        let b = run_one("Omega(200k)", &a, r, SlabConfig::compact(), ScheduleMode::Warp(32), false, lcp_mode, 200_000, 30.0);
+        print_bench(&b);
         benches.push(b);
     }
 
@@ -587,12 +1022,13 @@ fn run_cli() {
             concat!(
                 "{{\n",
                 "  \"engine\": \"in4in_gpu_slab_rs\",\n",
-                "  \"version\": \"0.1.0\",\n",
-                "  \"struct_sizes\": {{\"L0Slot\":{},\"L0BkSlot\":{},\"L1RopeSlot\":{},\"L1BitSlot\":{},\"L1BitAuxSlot\":{},\"BigLimbSlot\":{},\"ZEntrySlot\":{},\"BasePtSlot\":{},\"IOMsg\":{}}},\n",
+                "  \"version\": \"0.3.0\",\n",
+                "  \"struct_sizes\": {{\"FastL0Cell\":{},\"L0Slot\":{},\"L0BkSlot\":{},\"L1RopeSlot\":{},\"L1BitSlot\":{},\"L1BitAuxSlot\":{},\"BigLimbSlot\":{},\"ZEntrySlot\":{},\"BasePtSlot\":{},\"IOMsg\":{}}},\n",
                 "  \"suites\": [\n    {}\n  ],\n",
                 "  \"benchmarks\": [\n    {}\n  ]\n",
                 "}}\n"
             ),
+            sz.fast_l0_cell,
             sz.l0_slot,
             sz.l0_bk_slot,
             sz.l1_rope_slot,

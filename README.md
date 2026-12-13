@@ -1,36 +1,29 @@
-# `s8s10-cdd101` — Local, Schedule-Independent Optimal $\lambda$-Reduction Bookkeeping (Candidate Release v4.0)
+# `s8s10-cdd101` — Local, Schedule-Independent Optimal $\lambda$-Reduction Bookkeeping (Candidate Release v4.1)
 
-> **中文导读 / Chinese README:** [README.zh-CN.md](./README.zh-CN.md) · **9-Page POPL-Style Paper Draft PDF (ZH):** [docs/The_Complexity_of_Optimal_Bookkeeping_zh.pdf](./docs/The_Complexity_of_Optimal_Bookkeeping_zh.pdf) · **Latest Master Syntheses:** [Sprint 25 Bounds](./docs/sprint25_bounds_synthesis_zh.md) · [Sprint 26 Frontiers](./docs/sprint26_in4in_frontiers_synthesis_zh.md) · [Sprint 27 GPU-IN4IN & Zero-Gap W3](./docs/sprint27_master_synthesis_zh.md)
+> **中文导读 / Chinese README:** [README.zh-CN.md](./README.zh-CN.md) · **9-Page POPL-Style Paper Draft PDF (ZH):** [docs/The_Complexity_of_Optimal_Bookkeeping_zh.pdf](./docs/The_Complexity_of_Optimal_Bookkeeping_zh.pdf) · **Latest Master Syntheses:** [Sprint 28 (14 Tracks)](./docs/sprint28_14track_synthesis_zh.md) · [Sprint 29–30 (20 Tracks)](./docs/sprint29_30_master_synthesis_zh.md)
 
 `s8s10-cdd101` (*Candidate 101*) is a research release of an **efficient, strictly local, schedule-independent optimal $\lambda$-reduction bookkeeping (BK) architecture** for the full untyped $\lambda$-calculus (**UTLC**) on polarized 10-tag interaction nets (**S8S10**: `lam`, `app`, `lapp`, `frc`, `nfrc±`, `dup±`, `era±`), developed on top of [Flatency/lamping-formalization](https://github.com/Flatency/lamping-formalization) and [Flatency/interaction_nets_s8s10_bookkeeping_proposition](https://github.com/Flatency/interaction_nets_s8s10_bookkeeping_proposition).
 
-### Headline Highlights (v4.0)
-
-- **GPU / LC-IC Hardware-Friendly Flat-Slab Lock-Free S8S-CTL-IO Engine `in4in_gpu_slab_rs` (`engines/in4in_gpu_slab_rs`, `v0.1.0`, `#![forbid(unsafe_code)]`, `0` external crates, `0` warnings, `7/7` tests)**:
-  - **ZERO `Arc`, ZERO `Box`, ZERO `Mutex`/`RwLock`/`Condvar`/`HashMap` on the hot path, ZERO heap allocations during execution**: compile-time enforced POD `u32`-indexed slabs (`L0Slot = 32B` 4 nodes/128B GPU transaction, `L1RopeSlot/L1BitSlot/BigLimbSlot = 64B`, `IOMsg = 32B`), lock-free CAS `CTL_MEMO`/`CTL_TRANS`/`CTL_DROP`, ABA-tagged Treiber `CTL_ERA`, lock-free Vyukov MPMC `IO_PAIR`/`IO_BETA` rings, and **`32`/`64`-lane GPU Warp bulk-synchronous firing**.
-  - **Outperforms BOTH monolithic CPU engines and `Arc`-based IN4IN**: **`Comm4_Sq(3)`** ($2.87\times 10^{47}$ b) halts in **`1.04 s` (4T, `2.17×` speedup — `2.0×` faster than `in4in_v02` and `2.4×` faster than `ls10_v36`, with `41.0%` mean Warp-32 occupancy / `32/32` peak)**; `SqAltF0F1(5)` **`140.5 ms`** (`9×` faster than `v0.2`); `FC6/FC10` **`1.96/3.22 ms`**; `RC2^40` **`1.74 ms`** (`9.6×` faster); `Omega(100k)` **`70.4 ms`** (`peak_l0 = 12`, `peak_ropes = 16`, `0` leaks).
-- **Converged Flagship Multi-Core Zero-`unsafe` `in4in_fused_rs` (`v0.3.0`, `13/13` tests) & Monolithic `pure_fplus_ls10_rs` (`v0.3.7`, `22/22` tests)**:
-  - **`in4in_fused_rs` (`v0.3.0`)** integrates **Layer-0 32B Speculative Fast-Start + `DemandWalk` + `ClosedBox` + Hybrid `BitLen` + `ZerosNode` + Symmetric `Deque` + `OnceLock` shortcut + Period-Modulo `RepMod`**: **`tests_eal` (`532/532`) in `1.99 ms` (4T, beating `v3.7`'s `2.58 ms`, `0` L1 `MemoCell`s)**, `tests` **`1,196/1,197`**, `uni.blc` Tower-2 **`50/50`** (exact commit-for-commit match `29,369,050`), `Comm4_Sq(4)` ($8.45\times 10^{182}$ b) `1.12M` commits in `30s` (`0` leaks), `DeadFan(128)` **`3.18×` fewer Layer-1 evals** than `v3.7`.
-  - **`pure_fplus_ls10_rs` (`v0.3.7`)** backports **`RepMod`** (discovered via closed simply-typed breaker `FC_r`, collapsing `5.31M` ops `> 11,720×` to linear!): **`FC20_4step` ($1.21\times 10^{24}$ b) in `6.12 ms`**, `tests` **`1,197/1,197`** (`15.08 s` 4T), `uni.blc` Tower-2 **`50/50`** (`4.71 s`), `SqAltF0F1(6)` **`680 ms`**, `Comm4_Sq(3)` **`1.09 s`**, `Comm4_Sq(4)` ($8.45\times 10^{182}$ b) `1.19M` commits in `30s`, `0` leaks.
-- **Unified 60-Module Zero-`sorry` Lean 4.24.0 Formalization (`formalization/lean4/`)**:
-  - **60 modules / 108,785 lines / 3,888 public theorems (4,291 total)**, `Init`/`Std`-only (`57` standalone + `3` live upstream bridges to `s8s10-bookkeeping`, zero Mathlib, `0` errors, `0` warnings, `0` `sorry`, `0` custom axioms, `0` `native_decide`; `580 s` full offline build).
-  - **Headline v4.0 Machine-Checked Breakthroughs (25 new modules from Sprints 25–27)**:
-    - **Zero-Gap In-Kernel Open Frontier #2 Closure (`BinSelInKernelW3.lean`, `10,844` lines, `325` public theorems)**: proves by full mathematical induction for **ALL $k \ge 2$** inside an explicit 10-tag S8S10 kernel semantics that pure closed UTLC `BIN_SEL_1(k, x)` compiles & reduces in exact linear `u(k) = 33k + 26` steps (`dupComm = 2k`) to a `100%` identical uncolored topology with **exact `B = 4` varying star region** and $2^k$ distinguishable readback states — **unconditionally killing Representation-Independent `Model W3` on Pure Closed UTLC with ZERO empirical gap!**
-    - **Non-Abelian Weighted Union-Find Full $O(m\cdot\alpha(n))$ for BOTH `findCompress` (`WeightedUFAndCertDAGBounds.lean`) AND Production `findHalve` (`NonAbelianFindHalveAlpha.lean`)**: zero-Mathlib inverse-Ackermann potential over non-abelian Thompson's group $F$ (scaled grandparent potential for `findHalve`: `≤ m·(4α(n)+5)`), persistent `rc > 1` rollback separation, `OnceLock` rescue, and Conjecture B compiler.
-    - **Concurrent Actor-Memoized IN4IN & GPU Flat-Slab Warp Confluence (`ConcurrentIN4INSemantics.lean` & `FlatSlabCTLIOIn4In.lean`)**: machine-checks physical non-confluence + strict observational confluence, ABA-free `u32` slab zero-leak conservation, lock-free CAS `CTL_MEMO` race purity, `W=32/64` GPU Warp bulk-synchronous equivalence to arbitrary sequential permutations (`W×` span compression), and `DeadFan(k)` $O(k)$ vs $\Omega(2^k)/\Omega(k^2)$ separation.
-    - **Dynamic Cell-Probe Chronogram, Routing Tax & Universal Wire-Bottleneck Dichotomy (`CellProbeChronogramAndRouting.lean`, `BRGOneBitAndUTLC.lean`, `UTLCCellProbeEscape.lean`)**: machine-checks Pătraşcu–Demaine $\Omega(N\log N)$, Fredman–Saks 1-bit Chronogram $\Omega(N\log N/\log\log N)$, degree-3 routing-tax collapse, torsion-free `Pure-F+` 1-bit `ANN`/`COMM` `BRG_k` $\Omega(N\log N/\log\log N)$ vs closed-UTLC persistent fan-duplication collapse to $O(u)$, and proves `Model W3` violation is a **strict prerequisite** for any super-linear `Model W1/W2` lower bound on bounded-degree nets (exposing `BIN_SEL_1` as write-only, $\Theta(4^k)$ on read).
-    - **Algebraic Closure, Breakpoint Subadditivity, Unfold-or-Boundary Dichotomy & `CertSize` Rescue (`UTLCAlgebraicClosure.lean`, `PolyReconvergentWidthTheory.lean`, `BoxBoundaryDichotomy.lean`, `CertSizeBypassBTotal.lean`, `NonPeriodicSpineLaw.lean`, `UTLCCatType3Boundary.lean`)**: proves two AST $\le 9$ closed $\lambda$-terms generate the **entire Thompson's group $F$**, exact Kirchhoff slope conservation (`0` violations across `1.53M` half-edges), universal `#breaks(f∘g) ≤ #breaks(f) + #breaks(g)`, `Unfold-or-Boundary → PolyRAM`, `RepMod` $O(u\log u)$ non-periodic spine law, and strict asymptotic separation `CertSize = O(u)` vs `B_total = Ω(u²)` (rescuing Conjecture A after our red-team pushed halting closed UTLC `DoubleConj_m` to `W = Θ(u³)` / `B_total = Θ(u⁴)`!).
-    - **Live Upstream `s8s10-bookkeeping` Bridges (`Candidate101UpstreamBridge.lean`, `UpstreamW2AndB3Advance.lean`, `4,847` lines, `175` theorems)**: live-compiled unbounded-handle Model W2 `RAMPotentialW2.Certificate (Nat → Nat → Nat)`, advances `B3` (`S8S10.Refinement`) to **`8/10`**, and strictly sharpens upstream `O2/O3` with `VacuousLambdaCopyCoverage`.
-
 ---
 
-## Architecture & Scaling Overview
+### Headline Highlights (v4.1 — Sprints 28–30)
 
-![S8S10 10-Tag Interaction Rules and Polarity Phase Boundary](./docs/figures/fig1_s8s10_rules.png)
-
-![Two-Layer S8S10-IN4IN Homogeneous Interaction-Net Bookkeeping](./docs/figures/fig4_in4in_architecture.png)
-
-![Mechanism B Scaling Through 8.45e182 Bits](./docs/figures/fig5_mechanism_b_scaling.png)
+- **Flagship Zero-`unsafe` Flat-Slab Rust Engine `in4in_gpu_slab_rs` (`engines/in4in_gpu_slab_rs`, `v0.3.0`, `#![forbid(unsafe_code)]`, `0` external crates, `0` warnings, `17/17` tests)**:
+  - **Lazy Free-Group Boundary-LCP + Conjugate-Power + Cylinder Suffix-Stripping + `O(1)` Cached `base_pt_idx` Pair-Query Fast-Path** preserving all 10 GPU/ASIC POD struct widths bit-for-bit (`L0Slot=32B`, `L1RopeSlot/L1BitSlot/BigLimbSlot=64B`, `IOMsg=32B`) and `0` runtime heap allocations.
+  - **Best of Both Worlds (ZERO regression)**: **`tests_eal` (`532/532`) in `1.73 ms` (4T, `0` L1 allocs)**, **`Comm4_Sq(3)` sub-second `982 ms` (`3.71×` faster than `ls10_v38`)**, **`DoubleConj_m(4 / 5 / 6)` crushed to `5.45 / 10.01 / 25.12 ms`** (`60.5×` faster vs `v0.2.0`, `1,521×` vs `v3.7`), `tests 1,197/1,197` (`1.085×` faster than `v0.2.0`), `uni.blc` Tower-2 `50/50` (`1.231×` faster than `v0.2.0`), `Comm4_Sq(4)` ($8.45\times 10^{182}$ b) `93.9k u/s`, `Omega(200k)` strict $O(1)$ (`peak_ropes=16, peak_bits=1, 0` leaks).
+- **Full-Device Zero-Host-Roundtrip RTX 4080 CUDA `IN4IN-HW v0.2` (`engines/in4in_cuda_v02`, `nvcc 12.8 -arch=sm_89`, `/W4` `0` warnings)**:
+  - Device-side stackless Layer-1 `Pure-F⁺`/`Transport`/`RepMod`/`BigLimb` kernel + Per-Warp 128B Bump-Arena (`178.97×` allocator speedup vs global FreeList, coalescing **`26.0% → 100.0%`**) + `-dlcm=cg` L2 coherence.
+  - Real NVIDIA RTX 4080 silicon: batched `Omega(65,536×1,000)` **`1.596 GIPS` / `715.51 GB/s`** (`100%` coalescing), batched `tests_eal(65,536)` **`532/532` exact BLC parity** (`100%` coalescing & warp uniformity), and **`21 / 21` full-device zero-host-roundtrip non-EAL benchmarks** (including 72-bit GPU `BigLimb` `SqAltF0F1(5)`, full NF `Comm4_Sq(1..2)`, GPU `RepMod` `FC6/10`, `RC2^40`, `Omega(100k)`) with **`100%` bit-for-bit parity and `0` leaks across all 8 slabs**.
+- **Portable Vulkan 1.3 / SPIR-V Compute + Synthesizable SystemVerilog RTL (`engines/in4in_vulkan_spirv_rtl`)**:
+  - 3 GLSL 460 compute shaders using `OpMemoryModel Logical Vulkan` (`6/6` `.spv` binaries verified `exit=0` under `spirv-val --target-env vulkan1.3`); live headless RTX 4080 Vulkan 1.4.351 execution achieves **`1.8004 GIPS`** on batched `Omega(16k×1k)` (`1,268×` 1T CPU), `92.04 M-evals/s` stackless L1 oracle, `139.05 Mops/s` `CTL_ERA`, `0` leaks / `0` torn reads.
+  - 5-module (`1,672`-line) synthesizable IEEE 1800-2017 SystemVerilog RTL core (`in4in_l0_pe`, `in4in_ctl_memo_cam`, `in4in_ctl_era_freelist`, `in4in_top`) + zero-`unsafe` cycle-accurate Rust RTL simulator (`35,277` SVA checks passed, `0` leaks) + Alveo U280 FPGA & TSMC 5nm ASIC (`266.2 GIPS @ 55W`, `403×` RTX 4080 GIPS/W) area/power model.
+- **Unified 88-Module Zero-`sorry` Lean 4.24.0 Formalization (`formalization/lean4/`)**:
+  - **`88` modules / `181,369` lines / `5,820` public theorems (`6,717` total)**, `Init`/`Std`-only (`79` standalone + `9` live upstream bridges to `s8s10-bookkeeping`, zero Mathlib, `0` errors, `0` warnings, `0` `sorry`, `0` custom axioms, `0` `native_decide`).
+  - **28 New Machine-Checked Modules in v4.1 (Sprints 28–30)**:
+    - **First Unconditional Non-EAL Conjecture A Closure (`FixedOrderSTLCNearLinearBK.lean`)**: proves deterministic $O((n+u)\log^c(n+u))$ Word-RAM time on stratified non-commuting duplication traces (`r_nc = 0, 1, O(1)`) with zero-vacuity parametric `∀k` `RC2^k`/`BIN_SEL_1`/`C2 C2` witnesses + `STLC_k + fix` feedback phase transition.
+    - **Four Independent Bridges to Deterministic `PolyRAM` & Online Jeż Compression**: `CanonicalSemWidthPolyRAM.lean` (minimal canonical `W_sem(g) ≤ T.leafCount`, `W_sem ≤ poly(u) ⇒ PolyRAM`), `S8S10NoCommSelfResonance.lean` & `S8S10BetaDriftNoDeepFF.lean` (25-rule Kirchhoff laws + mirror-cancel terminal sinks `RStrict ≤ 2`), `GoIFanCrossingInvariants.lean` & `SameSlotNonEmptyCrossingLaw.lean` (bijective empty-push slot exclusion + disjoint same-slot cones removing global `cPf`), `CompactMaterializationCertSize.lean`, `OnlineNonMirrorRopeBalance.lean`, and `OnlineJezRecompressionPotential.lean` (`100%` `O(1)` UID-hit deterministic online Jeż `Bit-RLSLP` + 4-component dual RAM potential $\Psi$).
+    - **Complete Model-Separation, Word-Width & Las Vegas Lower-Bound Hierarchy**: `ModelW2VsW1Separation.lean` & `BKWorkloadW2Separation.lean` (`W2-Pure ⊊_{Θ(log N)} W2-IO =_Θ W1` on genuine 1-bit `Pure-F⁺` BK workloads), `CompressedWordCellProbeBounds.lean` (address-free IT tree proving exact $w = \Theta(\log N)$ phase transition, $p$-pass cut $pB=\Omega(k/\log N)$, Las Vegas commutator `DISJ_k` probe bound $\Omega(k/\log N)$), `UTLCRoutingAbsorptionBarrier.lean` (degree-3 routing-tax, copy-tax & scope-depth slot-offset barriers), `BFLWReachabilityObstruction.lean` (4-layer `SLP → Closed UTLC` Layer-3 obstruction & PSPACE dichotomy), and `DynamicObservableBKQuotient.lean` (5-level strict quotient chain `L1 ⊊ L2 ⊊ L3 ⊊ L4 ⊊ L5` & irreversible schedule-independent History GC).
+    - **Live Upstream `s8s10-bookkeeping` Closure (`6` new live bridges, `32,974` lines)**: `UpstreamB3FullClosure.lean` (`B3` **`10/10`**), `UpstreamPureFPlusOracleBridge.lean` (`7,154` lines, live Thompson-$F^+$ coordinates & active `BipolarAF` managers, `10/10` `Refinement` + `B2 (4,6,21)` + `B5-W2` + exact `pureFPlusOracle = refOracle` across `selfId`, `C2 C2 → C4`, `Omega`, `Separated`, `LampingCommCriterion`), `UpstreamO2O3NonVacuous.lean` & `UpstreamO2O3KeyedCommBeta.lean` (`6,935` lines, keyed `COMM`, live-`.dupPos` keyed $\beta$, 25-step whole-net `O3` `C2 C2 → C4`), `UpstreamO1O4Advance.lean` & `UpstreamO1O4GeneralDuplicating.lean` (`5,290` lines, parametric `∀n≥2` `churchId n` & `selfSpine k` `O4` + branching COMM trees & `church22Spine n` `O1`), plus GPU weak-memory PTX/HSA & ABA Treiber slab formalization (`WeakMemGPUSlabCTLIO.lean`).
 
 ---
 
@@ -38,12 +31,13 @@
 
 All engines verify bit-for-bit exact BLC $\alpha$-normal forms and deterministic zero live leaks (`0` live cells/ropes/bits/bigs/slabs).
 
-| Engine / Reducer | `tests_eal` (532)<br>1T / 4T | `tests` (1,197)<br>4T | `uni.blc` Tower-2 (50)<br>4T | `Comm4_Sq(3)` ($2.87\times 10^{47}$ b) | `Comm4_Sq(4)` ($8.45\times 10^{182}$ b) | `FC20_4step` ($1.21\times 10^{24}$ b) | `Omega` (100k)<br>Live / Peak |
+| Engine / Backend | `tests_eal` (532)<br>1T / 4T | `tests` (1,197)<br>4T | `uni.blc` Tower-2 (50)<br>4T | `Comm4_Sq(3)` ($2.87\times 10^{47}$ b) | `DoubleConj_m(5)` | `FC20_4step` ($1.21\times 10^{24}$ b) | `Omega`<br>Live / Throughput |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **GPU Flat-Slab `in4in_gpu_slab_rs` (`v0.1.0`, `0 unsafe`)** | `532/532` (`3.19×` 4T) | `200/200` sub200 (`85 ms`) | — | **`1.04 s` (4T, `41%` W32)** | `>10^{186}`b verified | `FC10`: **`3.22 ms`** | **`12` L0 / `16` Rope** (`70 ms`) |
-| **Converged `in4in_fused_rs` (`v0.3.0`, `0 unsafe`)** | **`6.53 ms` / `1.99 ms`** (`0` L1) | **`1,196/1,197`** | **`50 / 50`** (`29.37M` exact) | `2.33 s` (4T, `1.88×`) | **`1.12M u` (30s 4T)** | **`11.96 ms` (4T)** | **`11` L0 / `17` Memo** |
-| **Pure-$F^+$ `pure_fplus_ls10_rs` (`v0.3.7`)** | `5.93 ms` / `2.58 ms` | **`1,197/1,197`** (`15.08 s`) | **`50 / 50`** (`4.71 s`) | **`1.09 s` (1T)** | **`1.19M u` (30s 1T)** | **`6.12 ms` (1T)** | **`8`** (`16.5 ms`) |
-| **AG98 `ag98_proto61_rs` (`v0.3.1`)** | **`5.77 ms`** (100% L0) | `1,196/1,197` (T1 `1,174+`) | `35 / 50` (1T) | — | — | — | **`4`** ($O(1)$) |
+| **Flagship `in4in_gpu_slab_rs` (`v0.3.0`, `0 unsafe`)** | **`4.98` / `1.73 ms`** (`0` L1) | **`1,197/1,197`** (`1.085×` vs `v0.2`) | **`50 / 50`** (`10.96 s`, `1.231×` vs `v0.2`) | **`982 ms`** (4T, `3.71×` vs `v38`) | **`10.01 ms`** (`m=6`: `25.12 ms`) | **`6.66 ms`** (1T) | `200k`: **`16` Rope / `1` Bit** (`0` leaks) |
+| **RTX 4080 CUDA `in4in_cuda_v02` (`SM 8.9`, real GPU)** | **`65k` nets `5.92 ms`** (`532/532`, `100%` coal) | — | — | `10k`: `1.90 s` (`m=1,2` full NF) | — | `FC10`: `209 ms` (GPU `RepMod`) | `65k×1k`: **`1.596 GIPS` / `715.5 GB/s`** |
+| **RTX 4080 Vulkan 1.3 SPIR-V (`in4in_vulkan_spirv_rtl`)** | — | — | — | — | — | — | `16k×1k`: **`1.8004 GIPS`** (`0` leaks) |
+| **Pure-$F^+$ `pure_fplus_ls10_rs` (`v0.3.8`)** | `5.9 ms` / `2.3 ms` | **`1,197/1,197`** (`9.60 s`) | **`50 / 50`** (`9.93 s`) | `3.65 s` (1T) | **`5.05 ms`** (`3,012×` vs `v37`) | **`8.71 ms`** (1T) | `100k`: `16.97 ms` (`0` leaks) |
+| **Converged `in4in_fused_rs` (`v0.3.0`, `0 unsafe`)** | `6.53` / `1.99 ms` | `1,196/1,197` | `50 / 50` | `2.33 s` (4T) | — | `11.96 ms` (4T) | `100k`: `11` L0 / `17` Memo |
 | **$\Delta K$-Nets (`deltanets_baseline_rs`, Rust)** | `10 ms` (`67.8%` unary) | `1,196` (`68.8%` unary) | — | **TIMEOUT** | **TIMEOUT** | **TIMEOUT** | `12` (`0` unary) |
 
 ---
@@ -55,19 +49,21 @@ s8s10-cdd101/
 ├── README.md                                  # English overview (this file)
 ├── README.zh-CN.md                            # Complete Chinese overview
 ├── engines/
-│   ├── in4in_gpu_slab_rs/                     # GPU/LC-IC flat u32-slab lock-free S8S-CTL-IO IN4IN v0.1.0 (0 unsafe, 0 deps)
-│   ├── in4in_fused_rs/                        # Converged multi-core zero-unsafe Two-Layer S8S10-IN4IN v0.3.0 (0 deps)
-│   ├── pure_fplus_ls10_rs/                    # Pure-F+ LS10 native Rust v0.3.7 (BitLen + ZerosNode + Deque + RepMod, 0 deps)
-│   ├── ag98_proto61_rs/                       # AG98 Proto 6.1 native Rust v0.3.1 (0 deps)
+│   ├── in4in_gpu_slab_rs/                     # Flagship zero-unsafe GPU-style flat-slab IN4IN v0.3.0 (17/17 tests, 0 deps)
+│   ├── in4in_cuda_v02/                        # Full-device zero-host-roundtrip RTX 4080 CUDA IN4IN-HW v0.2 (SM 8.9)
+│   ├── in4in_vulkan_spirv_rtl/                # Portable Vulkan 1.3 SPIR-V shaders + IEEE 1800-2017 SystemVerilog RTL + cycle sim
+│   ├── pure_fplus_ls10_rs/                    # Pure-F+ LS10 native Rust v0.3.8 (Rope-Cert + RepMod + Deque, 26/26 tests)
+│   ├── in4in_fused_rs/                        # Converged multi-core zero-unsafe Two-Layer S8S10-IN4IN v0.3.0
+│   ├── ag98_proto61_rs/                       # AG98 Proto 6.1 native Rust v0.3.1
 │   └── deltanets_baseline_rs/                 # Faithful ΔK-Nets (arXiv:2505.20314v4) Rust baseline
 ├── formalization/
 │   └── lean4/
-│       ├── lean_pkg/                          # 60 unified zero-sorry Lean 4.24.0 modules (108,785 lines, 3,888 pub / 4,291 tot)
-│       ├── verify_all_60.ps1                  # Windows one-command offline verifier (57 standalone + 3 upstream bridges)
-│       ├── verify_all_60.sh                   # Linux/macOS one-command offline verifier
+│       ├── lean_pkg/                          # 88 unified zero-sorry Lean 4.24.0 modules (181,369 lines, 5,820 pub / 6,717 tot)
+│       ├── verify_all_88.ps1                  # Windows one-command offline verifier (79 standalone + 9 upstream bridges)
+│       ├── verify_all_88.sh                   # Linux/macOS one-command offline verifier
 │       └── TRACK_A_UNIFIED_MANIFEST.md        # Upstream integration manifest
-├── prototypes/                                # Python research prototypes (IN4IN, PolySatBK, Trace Replay, P3b, Tarjan)
-└── docs/                                      # 9-page POPL PDF, 6-page Architecture PDF, Sprint 19–27 syntheses & reports, 20 figures
+├── prototypes/                                # Python research prototypes
+└── docs/                                      # POPL PDF, Architecture PDF, Sprint 19–30 syntheses & hardware reports
 ```
 
 ---
@@ -76,35 +72,35 @@ s8s10-cdd101/
 
 ### 1. Build & Test Native Rust Engines (Zero External Crates)
 ```bash
-# GPU/LC-IC Flat-Slab Lock-Free S8S-CTL-IO IN4IN v0.1.0 (7/7 tests, 0 unsafe)
+# Flagship GPU/LC-IC Flat-Slab Lock-Free S8S-CTL-IO IN4IN v0.3.0 (17/17 tests, 0 unsafe)
 cd engines/in4in_gpu_slab_rs && cargo test --release -- --test-threads=1
 
-# Converged Multi-Core Zero-Unsafe Two-Layer IN4IN v0.3.0 (13/13 tests, 0 unsafe)
-cd ../in4in_fused_rs && cargo test --release -- --test-threads=1
-
-# Pure-F+ LS10 v0.3.7 (22/22 tests, with RepMod)
+# Pure-F+ LS10 v0.3.8 (26/26 tests, with Rope-Cert & RepMod)
 cd ../pure_fplus_ls10_rs && cargo test --release -- --test-threads=1
+
+# Bit-Exact Cycle-Accurate RTL Simulator (0 unsafe, 35,277 SVA checks)
+cd ../in4in_vulkan_spirv_rtl/cycle_sim && cargo run --release
 ```
 
-### 2. Verify All 60 Zero-`sorry` Lean 4.24.0 Modules (Offline)
-Requires Lean `v4.24.0` (no Mathlib, no network access). `57` modules are 100% standalone (`Init`/`Std`-only); `3` bridge modules (`RAMCostCertificate`, `Candidate101UpstreamBridge`, `UpstreamW2AndB3Advance`) compile directly against [Flatency/interaction_nets_s8s10_bookkeeping_proposition](https://github.com/Flatency/interaction_nets_s8s10_bookkeeping_proposition):
+### 2. Verify All 88 Zero-`sorry` Lean 4.24.0 Modules (Offline)
+Requires Lean `v4.24.0` (no Mathlib, no network access). `79` modules are 100% standalone (`Init`/`Std`-only); `9` bridge modules compile directly against [Flatency/interaction_nets_s8s10_bookkeeping_proposition](https://github.com/Flatency/interaction_nets_s8s10_bookkeeping_proposition):
 ```powershell
-# Windows PowerShell (57 standalone; add -UpstreamS8S10Lib <path> for all 60/60)
-powershell -NoProfile -ExecutionPolicy Bypass -File .\formalization\lean4\verify_all_60.ps1
+# Windows PowerShell (79 standalone; add -UpstreamS8S10Lib <path> for all 88/88)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\formalization\lean4\verify_all_88.ps1
 ```
 ```bash
-# Linux / macOS (57 standalone; set S8S10_UPSTREAM_LIB=<path> for all 60/60)
-bash ./formalization/lean4/verify_all_60.sh
+# Linux / macOS (79 standalone; set S8S10_UPSTREAM_LIB=<path> for all 88/88)
+bash ./formalization/lean4/verify_all_88.sh
 ```
 
 ---
 
 ## Honest Remaining Open Frontier (`[开放]`)
 
-1. **Unconditional Full `allAPP` UTLC `PolyRAM` (`ClosedUTLCNonResonance` / `PolyReconvergentWidth`)**: Proving universally that closed-UTLC S8S10 reductions cannot synthesize `BFLW`-style symmetric self-resonant breakpoint doubling in $u = \operatorname{poly}(d)$ commits.
-2. **Unconditional Deterministic Near-Linear Conjecture A (`CertSize`)**: Proving universally $\operatorname{CertSize}_{\mathcal P}(D_{\mathcal T}, Q_{\mathcal T}) = O((n+u)\log^c(n+u))$ (and upgrading rope-level `eval_point` from per-node tries to rope-level certificate sharing to eliminate `DoubleConj_m`'s empirical $\Theta(u^4)$ trie eval cost).
-3. **`Model W1/W2` Super-Linear Lower Bound on Pure Closed UTLC & `W2` vs `W1` Separation**: Determining whether pure closed UTLC admits a read-write high-entropy wire family achieving $u = O(N)$ with $\Omega(N\log N)$ multi-scale IT (beyond write-only `BIN_SEL_1` and fan-taxed `BRG_k`).
-4. **Upstream Semantic Closure**: Discharging the remaining upstream `O1`, non-vacuous `O2/O3`, `O4` obligations and the final `2/10` fields (`CandW2FanOracleFaithful`, `CandW2ErasureTransport`) of `B3`.
+1. **Unconditional Full `allAPP` UTLC `PolyRAM`**: Inductively proving directly from concrete S8S10 rewrite rules that closed UTLC keeps strict non-mirror `[F, F]` nesting depth `RStrict = O(1)` (or same-slot non-empty crossing `xfNonEmptyAtSlot = poly(u)`) across arbitrary closed $\lambda$-terms.
+2. **Unconditional Deterministic Near-Linear Conjecture A (`AltB68B0101_S1` online `eval_ops`)**: Eliminating `AltB68B0101_S1(m)`'s online `eval_ops = Θ(u^{3/2})` (exploiting Track 30C's constant `13`-state orbit finding) and closing the `O(log |D|)` vs `O(log M)` grammar-height gap in online Jeż recompression.
+3. **Pure Closed-UTLC `Model W1/W2-IO` Super-Linear Lower Bound**: Determining whether any closed UTLC family can beat both degree-3 routing-tax and copy-tax absorption while achieving `Q · I_q / u → ∞` (or whether Layer-3 `beta`-drift obstruction universally blocks polynomial-`u` `BFLW` synthesis).
+4. **Universal Full-UTLC Upstream Semantic Closure**: Lifting `UpstreamO1..O4` and `UpstreamPureFPlusOracleBridge` (`pureFPlusOracle = refOracle`) from parametric/keyed families to unrestricted dynamic `POL_MIX` stacks and arbitrary closed $\lambda$-terms.
 
 ---
 

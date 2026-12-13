@@ -414,6 +414,251 @@ impl CtlMemoTable {
         }
         c
     }
+
+    pub fn clear(&self) {
+        for b in &self.buckets {
+            b.store(MEMO_EMPTY, Ordering::Relaxed);
+        }
+    }
+}
+
+// =============================================================================
+// `CTL_ZMEMO`: Lock-Free 2-Way Seqlock Flat Index for `(rope_idx, s_in_rev) -> zidx`
+// =============================================================================
+
+struct ZMemoSlot {
+    seq: AtomicU32,
+    rope_idx: AtomicU32,
+    s_in_rev: AtomicU32,
+    lz_bucket: AtomicU32,
+    zidx: AtomicU32,
+}
+
+impl ZMemoSlot {
+    fn new_empty() -> Self {
+        Self {
+            seq: AtomicU32::new(0),
+            rope_idx: AtomicU32::new(0),
+            s_in_rev: AtomicU32::new(0),
+            lz_bucket: AtomicU32::new(0),
+            zidx: AtomicU32::new(0),
+        }
+    }
+}
+
+const ZMEMO_TOMBSTONE: u32 = u32::MAX;
+
+/// Lock-free open-addressed linear-probing seqlock Z-Trie index mapping
+/// `(rope_idx, s_in_rev, exact_lz_bucket)` -> head of per-bucket `ZEntrySlot::key_next_idx` chain.
+/// ZERO evictions + O(1) early-return hits + exact leading-zero separation!
+/// 100% ABA-safe because `era_release_rope_one` tombstones every `(rope_idx, s_in_rev, lz_bucket)`
+/// entry BEFORE freeing `ZEntrySlot`s and returning `rope_idx` to the free-list, while callers
+/// of `zentry_lookup` hold `rc >= 1` on `rope_idx`.
+pub struct CtlZMemoTable {
+    slots: Vec<ZMemoSlot>,
+    mask: usize,
+}
+
+impl CtlZMemoTable {
+    pub fn new(capacity_pow2: usize) -> Self {
+        let cap = capacity_pow2.max(256).next_power_of_two();
+        let mut slots = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            slots.push(ZMemoSlot::new_empty());
+        }
+        Self {
+            slots,
+            mask: cap - 1,
+        }
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.slots.capacity()
+    }
+
+    #[inline(always)]
+    fn base_idx(&self, rope_idx: u32, want_key: i32, lz_bucket: u32) -> usize {
+        let h = mix64(
+            ((rope_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                ^ (((want_key as u32) as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+                ^ (lz_bucket as u64),
+        );
+        (h as usize) & self.mask
+    }
+
+    #[inline]
+    pub fn get_head(&self, rope_idx: u32, want_key: i32, lz_bucket: u32) -> Option<u32> {
+        let wk = want_key as u32;
+        let base = self.base_idx(rope_idx, want_key, lz_bucket);
+        let max_probe = (self.mask + 1).min(512);
+        let mut step = 0usize;
+        while step < max_probe {
+            let slot = &self.slots[(base + step) & self.mask];
+            let s1 = slot.seq.load(Ordering::Acquire);
+            if s1 == 0 {
+                return None;
+            }
+            if (s1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let r = slot.rope_idx.load(Ordering::Relaxed);
+            let k = slot.s_in_rev.load(Ordering::Relaxed);
+            let lb = slot.lz_bucket.load(Ordering::Relaxed);
+            let z = slot.zidx.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = slot.seq.load(Ordering::Acquire);
+            if s1 != s2 {
+                continue;
+            }
+            if r == rope_idx && k == wk && lb == lz_bucket && z != 0 {
+                return Some(z);
+            }
+            step += 1;
+        }
+        None
+    }
+
+    #[inline]
+    pub fn prepend_head<F: FnOnce(u32)>(
+        &self,
+        rope_idx: u32,
+        want_key: i32,
+        lz_bucket: u32,
+        zidx: u32,
+        set_key_next: F,
+    ) -> bool {
+        let wk = want_key as u32;
+        let base = self.base_idx(rope_idx, want_key, lz_bucket);
+        let max_probe = (self.mask + 1).min(512);
+        let mut first_tomb: Option<usize> = None;
+        let mut target_idx: Option<usize> = None;
+
+        let mut step = 0usize;
+        while step < max_probe {
+            let idx = (base + step) & self.mask;
+            let slot = &self.slots[idx];
+            let s1 = slot.seq.load(Ordering::Acquire);
+            if s1 == 0 {
+                target_idx = Some(first_tomb.unwrap_or(idx));
+                break;
+            }
+            if (s1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let r = slot.rope_idx.load(Ordering::Relaxed);
+            if r == ZMEMO_TOMBSTONE {
+                if first_tomb.is_none() {
+                    first_tomb = Some(idx);
+                }
+                step += 1;
+                continue;
+            }
+            if r == rope_idx
+                && slot.s_in_rev.load(Ordering::Relaxed) == wk
+                && slot.lz_bucket.load(Ordering::Relaxed) == lz_bucket
+            {
+                target_idx = Some(idx);
+                break;
+            }
+            step += 1;
+        }
+
+        let Some(idx) = target_idx.or(first_tomb) else {
+            return false;
+        };
+        let slot = &self.slots[idx];
+        for _ in 0..32 {
+            let s = slot.seq.load(Ordering::Acquire);
+            if (s & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if slot
+                .seq
+                .compare_exchange_weak(s, s.wrapping_add(1), Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let old_r = slot.rope_idx.load(Ordering::Relaxed);
+                let old_k = slot.s_in_rev.load(Ordering::Relaxed);
+                let old_lb = slot.lz_bucket.load(Ordering::Relaxed);
+                if old_r != 0
+                    && old_r != ZMEMO_TOMBSTONE
+                    && !(old_r == rope_idx && old_k == wk && old_lb == lz_bucket)
+                {
+                    slot.seq.store(s.wrapping_add(2), Ordering::Release);
+                    return false;
+                }
+                let old_z = if old_r == rope_idx && old_k == wk && old_lb == lz_bucket {
+                    slot.zidx.load(Ordering::Relaxed)
+                } else {
+                    0
+                };
+                set_key_next(old_z);
+                slot.rope_idx.store(rope_idx, Ordering::Relaxed);
+                slot.s_in_rev.store(wk, Ordering::Relaxed);
+                slot.lz_bucket.store(lz_bucket, Ordering::Relaxed);
+                slot.zidx.store(zidx, Ordering::Relaxed);
+                slot.seq.store(s.wrapping_add(2), Ordering::Release);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Tombstone any cached head belonging to dying `rope_idx` for `(want_key, lz_bucket)`.
+    /// Must spin-acquire if that exact slot is currently mid-write so no stale entry survives!
+    #[inline]
+    pub fn clear_rope_key(&self, rope_idx: u32, want_key: i32, lz_bucket: u32) {
+        let wk = want_key as u32;
+        let base = self.base_idx(rope_idx, want_key, lz_bucket);
+        let max_probe = (self.mask + 1).min(512);
+        let mut step = 0usize;
+        while step < max_probe {
+            let slot = &self.slots[(base + step) & self.mask];
+            let s = slot.seq.load(Ordering::Acquire);
+            if s == 0 {
+                break;
+            }
+            if (s & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let r = slot.rope_idx.load(Ordering::Relaxed);
+            if r == rope_idx
+                && slot.s_in_rev.load(Ordering::Relaxed) == wk
+                && slot.lz_bucket.load(Ordering::Relaxed) == lz_bucket
+            {
+                if slot
+                    .seq
+                    .compare_exchange_weak(s, s.wrapping_add(1), Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    if slot.rope_idx.load(Ordering::Relaxed) == rope_idx
+                        && slot.s_in_rev.load(Ordering::Relaxed) == wk
+                        && slot.lz_bucket.load(Ordering::Relaxed) == lz_bucket
+                    {
+                        slot.rope_idx.store(ZMEMO_TOMBSTONE, Ordering::Relaxed);
+                        slot.zidx.store(0, Ordering::Relaxed);
+                    }
+                    slot.seq.store(s.wrapping_add(2), Ordering::Release);
+                    step += 1;
+                }
+                continue;
+            }
+            step += 1;
+        }
+    }
+
+    pub fn clear(&self) {
+        for s in &self.slots {
+            s.seq.store(0, Ordering::Relaxed);
+            s.rope_idx.store(0, Ordering::Relaxed);
+            s.zidx.store(0, Ordering::Relaxed);
+        }
+    }
 }
 
 // =============================================================================
@@ -773,6 +1018,7 @@ pub struct SlabConfig {
     pub big_limb_cap: usize,
     pub base_pt_cap: usize,
     pub zentry_cap: usize,
+    pub zmemo_cap: usize,
     pub rope_memo_cap: usize,
     pub bit_memo_cap: usize,
     pub trans_cap: usize,
@@ -792,6 +1038,7 @@ impl Default for SlabConfig {
             big_limb_cap: 1 << 15,   // 32,768 BigLimb slots (2 MB)
             base_pt_cap: 1 << 16,    // 65,536 BasePt slots (0.5 MB)
             zentry_cap: 1 << 18,     // 262,144 ZEntry slots (8 MB)
+            zmemo_cap: 1 << 17,      // 131,072 ZMemo index slots (2 MB)
             rope_memo_cap: 1 << 18,  // 262,144 CAS buckets (2 MB)
             bit_memo_cap: 1 << 18,   // 262,144 CAS buckets (2 MB)
             trans_cap: 1 << 15,      // 32,768 Transport cache slots (~3.5 MB)
@@ -804,7 +1051,7 @@ impl Default for SlabConfig {
 }
 
 impl SlabConfig {
-    /// Compact preset for small suites (`tests_eal` 532 cases) — fast zero-overhead init!
+    /// Compact preset for small suites (`tests_eal`, `Omega(100k)`) — fast zero-overhead init!
     pub fn compact() -> Self {
         Self {
             l0_cap: 1 << 14,
@@ -814,6 +1061,7 @@ impl SlabConfig {
             big_limb_cap: 1 << 11,
             base_pt_cap: 1 << 13,
             zentry_cap: 1 << 14,
+            zmemo_cap: 1 << 14,
             rope_memo_cap: 1 << 15,
             bit_memo_cap: 1 << 15,
             trans_cap: 1 << 12,
@@ -824,16 +1072,38 @@ impl SlabConfig {
         }
     }
 
-    /// Large preset for torture benchmarks (`SqAltF0F1(5)`, `Comm4_Sq(3)`, `DeadFan(64)`).
+    /// Per-worker reusable suite preset (`tests` 1,197 & `uni.blc` Tower-2 50 cases).
+    pub fn suite_worker() -> Self {
+        Self {
+            l0_cap: 1 << 23,
+            l0_bk_cap: 1 << 21,
+            rope_cap: 1 << 22,
+            bit_cap: 1 << 20,
+            big_limb_cap: 1 << 16,
+            base_pt_cap: 1 << 20,
+            zentry_cap: 1 << 23,
+            zmemo_cap: 1 << 23,
+            rope_memo_cap: 1 << 22,
+            bit_memo_cap: 1 << 20,
+            trans_cap: 1 << 16,
+            drop_cache_cap: 1 << 15,
+            io_ring_cap: 1 << 14,
+            era_ring_cap: 1 << 20,
+            active_ring_cap: 1 << 20,
+        }
+    }
+
+    /// Large preset for torture benchmarks (`SqAltF0F1(5..6)`, `Comm4_Sq(3)`, `DeadFan(64..128)`, `DoubleConj_m(1..4)`).
     pub fn large() -> Self {
         Self {
             l0_cap: 1 << 19,
             l0_bk_cap: 1 << 18,
             rope_cap: 1 << 20,
             bit_cap: 1 << 20,
-            big_limb_cap: 1 << 17,
+            big_limb_cap: 1 << 18,
             base_pt_cap: 1 << 19,
             zentry_cap: 1 << 21,
+            zmemo_cap: 1 << 22,
             rope_memo_cap: 1 << 21,
             bit_memo_cap: 1 << 21,
             trans_cap: 1 << 17,
@@ -841,6 +1111,27 @@ impl SlabConfig {
             io_ring_cap: 1 << 16,
             era_ring_cap: 1 << 19,
             active_ring_cap: 1 << 19,
+        }
+    }
+
+    /// Titan preset for `Comm4_Sq(4)` (`8.45 x 10^182` bits, `608b`, `u > 1M`, `0` heap growth!).
+    pub fn titan() -> Self {
+        Self {
+            l0_cap: 1 << 20,         // 1,048,576 L0 slots (32 MB)
+            l0_bk_cap: 1 << 19,      // 524,288 L0 BK side slots (16 MB)
+            rope_cap: 1 << 22,       // 4,194,304 L1 rope slots (256 MB)
+            bit_cap: 1 << 21,        // 2,097,152 L1 bit slots (256 MB hot + aux)
+            big_limb_cap: 1 << 20,   // 1,048,576 BigLimb slots (64 MB)
+            base_pt_cap: 1 << 21,    // 2,097,152 BasePt slots (16 MB)
+            zentry_cap: 1 << 23,     // 8,388,608 ZEntry slots (256 MB)
+            zmemo_cap: 1 << 23,      // 8,388,608 ZMemo index slots (160 MB)
+            rope_memo_cap: 1 << 22,  // 4,194,304 CAS buckets (32 MB)
+            bit_memo_cap: 1 << 22,   // 4,194,304 CAS buckets (32 MB)
+            trans_cap: 1 << 18,      // 262,144 Transport cache slots (~28 MB)
+            drop_cache_cap: 1 << 17, // 131,072 Drop cache slots (3 MB)
+            io_ring_cap: 1 << 17,    // 131,072 IOMsg slots per ring (4.5 MB)
+            era_ring_cap: 1 << 20,   // 1,048,576 ERA ring slots (8 MB)
+            active_ring_cap: 1 << 20,// 1,048,576 Active L0 pairs (8 MB)
         }
     }
 }

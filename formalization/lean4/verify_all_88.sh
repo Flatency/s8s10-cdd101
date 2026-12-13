@@ -84,12 +84,42 @@ MODULES=(
   UTLCAlgebraicClosure
   FlatSlabCTLIOIn4In
   BoxBoundaryDichotomy
+  GoIContextNonResonance
+  KirchhoffResonanceBarrier
+  NestedConjWidthBoundary
+  RopeLevelCertEval
+  CrossCutCertSizeBound
+  ReadWriteWireObstruction
+  ModelW2VsW1Separation
+  WeakMemGPUSlabCTLIO
+  S8S10NoCommSelfResonance
+  CanonicalSemWidthPolyRAM
+  CompactMaterializationCertSize
+  GoIFanCrossingInvariants
+  BKWorkloadW2Separation
+  CompressedWordCellProbeBounds
+  S8S10BetaDriftNoDeepFF
+  SameSlotNonEmptyCrossingLaw
+  OnlineNonMirrorRopeBalance
+  OnlineJezRecompressionPotential
+  UTLCRoutingAbsorptionBarrier
+  BFLWReachabilityObstruction
+  FixedOrderSTLCNearLinearBK
+  DynamicObservableBKQuotient
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)
 fi
 if [[ "$INCLUDE_LAMPING" -eq 1 ]]; then
-  MODULES+=(UpstreamW2AndB3Advance)
+  MODULES+=(
+    UpstreamW2AndB3Advance
+    UpstreamB3FullClosure
+    UpstreamO2O3NonVacuous
+    UpstreamO1O4Advance
+    UpstreamPureFPlusOracleBridge
+    UpstreamO2O3KeyedCommBeta
+    UpstreamO1O4GeneralDuplicating
+  )
 fi
 
 echo "Lean compiler: $("$LEAN_EXE" --version)"

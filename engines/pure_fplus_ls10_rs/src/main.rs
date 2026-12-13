@@ -1,4 +1,4 @@
-//! CLI driver & benchmark harness for `ls10_bk_rs_v37` (Sprint 27 Track 27G — Candidate 101 / `s8s10-cdd101` Pure-$F^+$ LS10 v3.7 + Period-Modulo `RepMod`).
+//! CLI driver & benchmark harness for `ls10_bk_rs_v38` (Sprint 28 Track 28N — Candidate 101 / `s8s10-cdd101` Pure-$F^+$ LS10 v3.8: Boundary-LCP + Generalized Conjugate-Power + Weak Hash-Consing + Sound Suffix-Strip).
 
 use std::env;
 use std::fs;
@@ -8,24 +8,24 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ls10_bk_rs_v37::benchmarks::{
+use ls10_bk_rs_v38::benchmarks::{
     make_barrington_4wire_cvp, make_c2_tower, make_comm4_sq, make_dead_fan, make_dist_k,
-    make_evo_1034, make_evo_cubic_chain, make_fc_4step, make_g_l, make_lm_b, make_ls_btree,
-    make_mixed_barr_c2, make_multiquery, make_omega, make_rc2_not_c2g, make_sq_alt_f0f1,
-    make_unsafe_ls_btree_v1,
+    make_double_conj_m, make_evo_1034, make_evo_cubic_chain, make_fc_4step, make_g_l, make_lm_b,
+    make_ls_btree, make_min_b68f0_lin, make_mixed_barr_c2, make_multiquery, make_omega,
+    make_rc2_not_c2g, make_sq_alt_f0f1, make_unsafe_ls_btree_v1,
 };
-use ls10_bk_rs_v37::bits::{
+use ls10_bk_rs_v38::bits::{
     live_bigs_count, live_bits_count, BitLen, BitNode, BitOff, BitSlp, LSDyadicPoint, LocalBitOps,
 };
-use ls10_bk_rs_v37::layer0::{AccelConfig, Layer0Cell, Placement, PortId, RootDemand, Schedule};
-use ls10_bk_rs_v37::layer1::{
+use ls10_bk_rs_v38::layer0::{AccelConfig, Layer0Cell, Placement, PortId, RootDemand, Schedule};
+use ls10_bk_rs_v38::layer1::{
     reduce_term, reduce_term_with_trace, EngineConfig, LS10Cell, LS10Net, RunStats,
 };
-use ls10_bk_rs_v37::rope::{
+use ls10_bk_rs_v38::rope::{
     live_ropes_count, BShiftOp, CacheSlot, CatCache16, CatCache8, InlineBShift, LSRope,
     LSRopeConfig, LSRopeEval, LSSafeRope, LSSafeRopeOps, TarjanMode,
 };
-use ls10_bk_rs_v37::term::{parse_test_file, towerify_blc, TermArena, TermId, TestCase};
+use ls10_bk_rs_v38::term::{parse_test_file, towerify_blc, TermArena, TermId, TestCase};
 
 #[derive(Clone, Debug)]
 struct SuiteSummary {
@@ -534,6 +534,7 @@ fn run_r_chain_microbench() -> Vec<ChainBenchRow> {
                 fast_max_len: 8,
                 cache_k: 8,
                 enable_overflow_trie: true,
+                ..LSRopeConfig::default()
             };
             let mut ops = LSSafeRopeOps::new(cfg.clone());
             let mut bits = LocalBitOps::new();
@@ -1002,7 +1003,11 @@ fn main() {
     let mut trace_bench = String::from("evo_1034_50k");
     let mut cache_k = 8usize;
     let mut fast_max_len = 64usize;
-    let mut overflow_trie = false;
+    let mut overflow_trie = true;
+    let mut enable_fast = true;
+    let mut enable_hash_cons = true;
+    let mut enable_boundary_lcp = true;
+    let mut enable_suffix_strip = true;
     let mut safe_eta = false;
     let mut closed_lam_opt = true;
     let mut ungated_zero_absorb = true;
@@ -1024,6 +1029,7 @@ fn main() {
     let mut run_tower2 = false;
     let mut tower2_limit = 50usize;
     let mut run_torture = false;
+    let mut run_ladders = false;
     let mut run_probe_comm4_4 = false;
     let mut comm4_timeout_s = 90.0f64;
     let mut comm4_max_steps = 3_000_000u64;
@@ -1062,6 +1068,11 @@ fn main() {
                 fast_max_len = args[i].parse().unwrap();
             }
             "--overflow-trie" => overflow_trie = true,
+            "--no-overflow-trie" => overflow_trie = false,
+            "--no-fast" => enable_fast = false,
+            "--no-hash-cons" => enable_hash_cons = false,
+            "--no-boundary-lcp" => enable_boundary_lcp = false,
+            "--no-suffix-strip" => enable_suffix_strip = false,
             "--timeout" => {
                 i += 1;
                 timeout_s = args[i].parse().unwrap();
@@ -1112,6 +1123,7 @@ fn main() {
                 tower2_limit = args[i].parse().unwrap();
             }
             "--torture" | "--reviewer-curves" => run_torture = true,
+            "--bench-ladders" => run_ladders = true,
             "--probe-comm4-4" => run_probe_comm4_4 = true,
             "--comm4-timeout" => {
                 i += 1;
@@ -1160,6 +1172,7 @@ fn main() {
         && !run_tower
         && !run_tower2
         && !run_torture
+        && !run_ladders
         && !run_probe_comm4_4
         && inspect_idx.is_none()
         && single_case.is_none()
@@ -1170,7 +1183,7 @@ fn main() {
     }
 
     let rope_cfg = LSRopeConfig {
-        enable_fast: true,
+        enable_fast,
         ungated_zero_absorb,
         enable_local_bg_absorb,
         enable_single_owner_avl,
@@ -1182,6 +1195,9 @@ fn main() {
         fast_max_len,
         cache_k,
         enable_overflow_trie: overflow_trie,
+        enable_hash_cons,
+        enable_boundary_lcp,
+        enable_suffix_strip,
     };
 
     let mut json_parts: Vec<String> = Vec::new();
@@ -1304,6 +1320,14 @@ fn main() {
                 let d: usize = s["Comm4_Sq(".len()..s.len() - 1].parse().unwrap();
                 (make_comm4_sq(&mut a, d), 5_000_000u64, Some(30.0), false)
             }
+            s if s.starts_with("Min_B68F0_Lin(") && s.ends_with(')') => {
+                let k: usize = s["Min_B68F0_Lin(".len()..s.len() - 1].parse().unwrap();
+                (make_min_b68f0_lin(&mut a, k), 500_000u64, Some(30.0), false)
+            }
+            s if s.starts_with("DoubleConj_m(") && s.ends_with(')') => {
+                let m: usize = s["DoubleConj_m(".len()..s.len() - 1].parse().unwrap();
+                (make_double_conj_m(&mut a, m), 500_000u64, Some(30.0), false)
+            }
             other => panic!("Unknown --case {}", other),
         };
         let mut r_cfg = rope_cfg.clone();
@@ -1358,7 +1382,7 @@ fn main() {
         let lb = live_bits_count();
         let lbig = live_bigs_count();
         println!(
-            "{{\"engine\":\"ls10_bk_rs_v37\",\"name\":\"{}\",\"u_commits\":{},\"dup_ann\":{},\"dup_comm\":{},\"wall_ms\":{:.4},\"strict_ram_ops\":{},\"t_bk_per_u\":{:.4},\"t_bk_per_u_log2_sq\":{:.4},\"transport_calls\":{},\"transport_ops\":{},\"transport_hits\":{},\"transport_conj_hits\":{},\"transport_fallbacks\":{},\"max_bit_height\":{},\"max_bit_len_bits\":{},\"max_bit_len_digits\":{},\"max_bit_len\":\"{}\",\"live_cells_end\":{},\"a3p_evals\":{},\"halted\":{},\"timed_out\":{},\"leak_free\":{}}}",
+            "{{\"engine\":\"ls10_bk_rs_v38\",\"name\":\"{}\",\"u_commits\":{},\"dup_ann\":{},\"dup_comm\":{},\"wall_ms\":{:.4},\"strict_ram_ops\":{},\"t_bk_per_u\":{:.4},\"t_bk_per_u_log2_sq\":{:.4},\"transport_calls\":{},\"transport_ops\":{},\"transport_hits\":{},\"transport_conj_hits\":{},\"transport_fallbacks\":{},\"max_bit_height\":{},\"max_bit_len_bits\":{},\"max_bit_len_digits\":{},\"max_bit_len\":\"{}\",\"live_cells_end\":{},\"a3p_evals\":{},\"halted\":{},\"timed_out\":{},\"leak_free\":{}}}",
             json_escape(&cname),
             u_commits,
             dup_ann,
@@ -1629,6 +1653,129 @@ fn main() {
         }
         cj.push(']');
         json_parts.push(format!("\"r_chain_tarjan_vs_avl\":{}", cj));
+    }
+
+    if run_ladders {
+        let mut ladder_rows = Vec::new();
+        let mut ladder_cases: Vec<(String, TermArena, TermId)> = Vec::new();
+        for &k in &[4usize, 8, 12, 16, 20, 24] {
+            let mut a = TermArena::new();
+            let r = make_min_b68f0_lin(&mut a, k);
+            ladder_cases.push((format!("Min_B68F0_Lin({})", k), a, r));
+        }
+        for &m in &[1usize, 2, 3, 4, 5] {
+            let mut a = TermArena::new();
+            let r = make_double_conj_m(&mut a, m);
+            ladder_cases.push((format!("DoubleConj_m({})", m), a, r));
+        }
+        println!(
+            "\n=== LADDER BENCHMARKS (v3.8, cache_k={}, ovf={}, fast_max_len={}, hc={}, lcp={}, suf={}) ===",
+            cache_k, overflow_trie, fast_max_len, enable_hash_cons, enable_boundary_lcp, enable_suffix_strip
+        );
+        println!(
+            "{:<18} | {:>5} | {:>9} | {:>9} | {:>8} | {:>8} | {:>7} | {:>6} | {:>6} | {:>6} | {:>5}",
+            "Case", "u", "wall_ms", "eval_ops", "cat_miss", "ram_ops", "ram/u", "lcpC", "intH", "sufS", "halt"
+        );
+        for (name, arena, root) in &ladder_cases {
+            let mut r_cfg = rope_cfg.clone();
+            r_cfg.cache_k = cache_k;
+            r_cfg.enable_overflow_trie = overflow_trie;
+            r_cfg.fast_max_len = fast_max_len;
+            let cfg = EngineConfig {
+                rope: r_cfg,
+                accel: AccelConfig::disabled(),
+                enable_cert_cache,
+                closed_lam_opt: false,
+                enable_orig_fast_start: false,
+                enable_orig_bypass: true,
+                enable_safe_eta: false,
+                mirrored_eta: true,
+                schedule: Schedule::Fifo,
+            };
+            let mut best_ms = f64::MAX;
+            let mut last_st = RunStats::default();
+            let mut nf_hash: u64 = 0;
+            for rep in 0..3 {
+                let (st, rb) = reduce_term(
+                    arena,
+                    *root,
+                    Placement::AllApp,
+                    RootDemand::Nfrc,
+                    cfg.clone(),
+                    500_000,
+                    Some(Instant::now() + Duration::from_secs(10)),
+                    rep == 0,
+                )
+                .unwrap();
+                let ms = (st.wall_ns as f64) / 1e6;
+                if ms < best_ms {
+                    best_ms = ms;
+                }
+                if rep == 0 {
+                    if let Some((ra, rr)) = rb {
+                        let s = ra.to_blc(rr);
+                        let mut h: u64 = 14695981039346656037;
+                        for b in s.bytes() {
+                            h ^= b as u64;
+                            h = h.wrapping_mul(1099511628211);
+                        }
+                        nf_hash = h;
+                    }
+                    last_st = st;
+                }
+                if ms > 500.0 {
+                    break;
+                }
+            }
+            let st = last_st;
+            println!(
+                "{:<18} | {:>5} | {:>9.3} | {:>9} | {:>8} | {:>8} | {:>7.1} | {:>6} | {:>6} | {:>6} | {:>5}",
+                name,
+                st.u_commits,
+                best_ms,
+                st.eval_ops,
+                st.resolved_records,
+                st.strict_ram_ops,
+                st.t_bk_per_u(),
+                st.lcp_cancels,
+                st.intern_hits,
+                st.suffix_strips,
+                st.halted,
+            );
+            ladder_rows.push(format!(
+                "{{\"name\":\"{}\",\"u\":{},\"wall_ms\":{:.4},\"eval_ops\":{},\"cat_misses\":{},\"strict_ram_ops\":{},\"ram_per_u\":{:.3},\"a3p_evals\":{},\"a3p_calls\":{},\"a3p_hits\":{},\"interval_hits\":{},\"interval_inserts\":{},\"pow_nodes\":{},\"pow_jumps\":{},\"thompson_shifts\":{},\"bg_mix_absorbs\":{},\"mirror_cancels\":{},\"lcp_cancels\":{},\"intern_hits\":{},\"conj_pow_folds\":{},\"suffix_strips\":{},\"suffix_strip_ops\":{},\"cache_evictions\":{},\"tarjan_rotations\":{},\"bits_ops\":{},\"rope_build_ops\":{},\"transport_fallbacks\":{},\"halted\":{},\"nf_hash\":\"{:016x}\"}}",
+                json_escape(name),
+                st.u_commits,
+                best_ms,
+                st.eval_ops,
+                st.resolved_records,
+                st.strict_ram_ops,
+                st.t_bk_per_u(),
+                st.a3p_evals,
+                st.a3p_calls,
+                st.a3p_hits,
+                st.interval_hits,
+                st.interval_inserts,
+                st.pow_nodes_created,
+                st.pow_jumps,
+                st.thompson_shifts,
+                st.bg_mix_absorbs,
+                st.mirror_cancels,
+                st.lcp_cancels,
+                st.intern_hits,
+                st.conj_pow_folds,
+                st.suffix_strips,
+                st.suffix_strip_ops,
+                st.cache_evictions,
+                st.tarjan_rotations,
+                st.bits_ops,
+                st.rope_build_ops,
+                st.transport_fallbacks,
+                st.halted,
+                nf_hash,
+            ));
+        }
+        json_parts.push(format!("\"ladders\":[{}]", ladder_rows.join(",")));
     }
 
     if run_probe_comm4_4 {

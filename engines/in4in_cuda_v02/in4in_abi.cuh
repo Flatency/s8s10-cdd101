@@ -1,0 +1,537 @@
+// =============================================================================
+// Candidate 101 (`s8s10-cdd101`) -- Sprint 29 Track 29J
+// `in4in_abi.cuh`: Hardware POD Structs, Constants, Endpoints & ABI Assertions
+//
+// 100% byte-offset identical to `in4in_gpu_slab_rs v0.2` (Track 28K) &
+// Track 28L WGSL/CUDA shaders, enforced at compile time via `static_assert`.
+// =============================================================================
+#pragma once
+
+#ifdef __CUDACC__
+#include <cuda_runtime.h>
+#endif
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
+
+#ifndef __CUDACC__
+#ifndef __host__
+#define __host__
+#endif
+#ifndef __device__
+#define __device__
+#endif
+#ifndef __forceinline__
+#define __forceinline__ inline
+#endif
+#ifndef __align__
+#define __align__(n) alignas(n)
+#endif
+#endif
+
+#ifdef __CUDACC__
+#define CUDA_CHECK(call)                                                       \
+    do {                                                                       \
+        cudaError_t err__ = (call);                                            \
+        if (err__ != cudaSuccess) {                                            \
+            fprintf(stderr, "CUDA ERROR %s:%d: %s\n", __FILE__, __LINE__,      \
+                    cudaGetErrorString(err__));                                \
+            exit(1);                                                           \
+        }                                                                      \
+    } while (0)
+#endif
+
+#ifdef __CUDACC__
+#define IN4IN_NOINLINE __noinline__
+#else
+#define IN4IN_NOINLINE
+#endif
+
+namespace in4in {
+
+// =============================================================================
+// Endpoint Encoding (exact parity with `layer0.rs`)
+// =============================================================================
+
+static constexpr uint32_t EP_UNLINKED  = 0u;
+static constexpr uint32_t EP_ROOT      = 1u;
+static constexpr uint32_t EP_SOCK_BASE = 2u; // 2..=5 -> Sock(0..=3)
+
+__host__ __device__ __forceinline__ uint32_t ep_sock(uint32_t s) {
+    return EP_SOCK_BASE + s;
+}
+__host__ __device__ __forceinline__ bool ep_is_sock(uint32_t ep) {
+    return ep >= EP_SOCK_BASE && ep < (EP_SOCK_BASE + 4u);
+}
+__host__ __device__ __forceinline__ uint32_t ep_sock_id(uint32_t ep) {
+    return ep - EP_SOCK_BASE;
+}
+__host__ __device__ __forceinline__ uint32_t ep_port(uint32_t nid, uint32_t slot) {
+    return ((nid + 1u) << 3) | (slot & 7u);
+}
+__host__ __device__ __forceinline__ bool ep_is_port(uint32_t ep) {
+    return ep >= 8u;
+}
+__host__ __device__ __forceinline__ uint32_t ep_node(uint32_t ep) {
+    return (ep >> 3) - 1u;
+}
+__host__ __device__ __forceinline__ uint32_t ep_slot(uint32_t ep) {
+    return ep & 7u;
+}
+
+// =============================================================================
+// Layer-0 Slot Tags & Flags
+// =============================================================================
+
+static constexpr uint32_t TAG_FREE       = 0u;
+static constexpr uint32_t TAG_LAM        = 1u;
+static constexpr uint32_t TAG_APP        = 2u;
+static constexpr uint32_t TAG_LAPP       = 3u;
+static constexpr uint32_t TAG_FRC        = 4u;
+static constexpr uint32_t TAG_NFRC_POS   = 5u;
+static constexpr uint32_t TAG_NFRC_NEG   = 6u;
+static constexpr uint32_t TAG_ERA_POS    = 7u;
+static constexpr uint32_t TAG_ERA_NEG    = 8u;
+static constexpr uint32_t TAG_DUP_POS    = 9u;
+static constexpr uint32_t TAG_DUP_NEG    = 10u;
+static constexpr uint32_t TAG_MGR_POS    = 11u;
+static constexpr uint32_t TAG_MGR_NEG    = 12u;
+static constexpr uint32_t TAG_WAIT_BETA  = 13u;
+static constexpr uint32_t TAG_WAIT_PAIR  = 14u;
+static constexpr uint32_t TAG_CLOSED_BOX = 15u;
+
+static constexpr uint32_t L0_FLAG_POS       = 1u << 4;
+static constexpr uint32_t L0_FLAG_LIVE      = 1u << 5;
+static constexpr uint32_t L0_FLAG_NON_ID_BK = 1u << 6;
+static constexpr uint32_t L0_FLAG_DUP_SOLO  = 1u << 7;
+
+__host__ __device__ __forceinline__ uint32_t slot_tag(uint32_t tf) {
+    return tf & 0xFu;
+}
+__host__ __device__ __forceinline__ bool tag_is_core(uint32_t t) {
+    return (t >= 1u && t <= 10u) || t == TAG_CLOSED_BOX;
+}
+__host__ __device__ __forceinline__ bool tag_is_mgr(uint32_t t) {
+    return t == TAG_MGR_POS || t == TAG_MGR_NEG;
+}
+__host__ __device__ __forceinline__ bool tag_is_wait(uint32_t t) {
+    return t == TAG_WAIT_BETA || t == TAG_WAIT_PAIR;
+}
+__host__ __device__ __forceinline__ bool tag_is_dup(uint32_t t) {
+    return t == TAG_DUP_POS || t == TAG_DUP_NEG;
+}
+__host__ __device__ __forceinline__ bool tag_is_era(uint32_t t) {
+    return t == TAG_ERA_POS || t == TAG_ERA_NEG;
+}
+__host__ __device__ __forceinline__ bool tag_principal_pol(uint32_t t) {
+    return t == TAG_LAM || t == TAG_LAPP || t == TAG_NFRC_POS ||
+           t == TAG_ERA_POS || t == TAG_DUP_POS || t == TAG_MGR_POS ||
+           t == TAG_CLOSED_BOX;
+}
+__host__ __device__ __forceinline__ uint32_t tag_aux_arity(uint32_t t) {
+    if (t == TAG_FREE || t == TAG_ERA_POS || t == TAG_ERA_NEG || t == TAG_CLOSED_BOX) return 0u;
+    if (t == TAG_FRC || t == TAG_NFRC_POS || t == TAG_NFRC_NEG ||
+        t == TAG_MGR_POS || t == TAG_MGR_NEG) return 1u;
+    if (t == TAG_WAIT_BETA || t == TAG_WAIT_PAIR) return 4u;
+    return 2u;
+}
+__host__ __device__ __forceinline__ bool tag_aux_pol(uint32_t t, uint32_t idx) {
+    switch (t) {
+        case TAG_LAM:      return idx == 0u;
+        case TAG_APP:      return idx == 1u;
+        case TAG_LAPP:     return false;
+        case TAG_FRC:      return true;
+        case TAG_NFRC_NEG: return true;
+        case TAG_NFRC_POS: return false;
+        case TAG_DUP_NEG:  return true;
+        case TAG_DUP_POS:  return false;
+        default:           return false;
+    }
+}
+
+// =============================================================================
+// Layer-1 Constants (Ropes, Bits, IO, CTL_MEMO, CTL_ERA)
+// =============================================================================
+
+static constexpr uint32_t ROPE_ID       = 0u;
+static constexpr uint32_t ROPE_X0       = 1u;
+static constexpr uint32_t ROPE_DEL0_FWD = 2u;
+
+static constexpr uint32_t ROPE_KIND_ID     = 0u;
+static constexpr uint32_t ROPE_KIND_BSHIFT = 1u;
+static constexpr uint32_t ROPE_KIND_LIFT   = 2u;
+static constexpr uint32_t ROPE_KIND_REV    = 3u;
+static constexpr uint32_t ROPE_KIND_CAT    = 4u;
+static constexpr uint32_t ROPE_KIND_POW    = 5u;
+static constexpr uint32_t ROPE_FLAG_TOWARDS_B = 1u << 4;
+
+static constexpr int32_t  INF_I32            = 1000000000;
+static constexpr uint32_t UNF_CAP_U32        = 1000000000u;
+static constexpr uint32_t SHORTCUT_MIN_DEPTH = 6u;
+static constexpr uint32_t ZLEAF_LZ_BUCKET    = 0xFFFFFFFFu;
+
+static constexpr uint32_t BIT_EMPTY = 0u;
+static constexpr uint32_t BIT_ZERO  = 1u;
+static constexpr uint32_t BIT_ONE   = 2u;
+
+static constexpr uint32_t BIT_KIND_EMPTY = 0u;
+static constexpr uint32_t BIT_KIND_LIT   = 1u;
+static constexpr uint32_t BIT_KIND_ZEROS = 2u;
+static constexpr uint32_t BIT_KIND_REP   = 3u;
+static constexpr uint32_t BIT_KIND_CAT   = 4u;
+
+static constexpr uint32_t BIT_FLAG_BIG_LEN   = 1u << 12;
+static constexpr uint32_t BIT_FLAG_ALL_ZEROS = 1u << 13;
+static constexpr uint32_t BIT_FLAG_ALL_ONES  = 1u << 14;
+static constexpr uint32_t BIT_FLAG_BIG_COUNT = 1u << 15;
+
+static constexpr uint32_t IO_OP_EMPTY     = 0u;
+static constexpr uint32_t IO_OP_PAIR_REQ  = 1u;
+static constexpr uint32_t IO_OP_BETA_REQ  = 2u;
+static constexpr uint32_t IO_OP_ACK_TRUE  = 3u;
+static constexpr uint32_t IO_OP_ACK_FALSE = 4u;
+static constexpr uint32_t IO_OP_SHUTDOWN  = 5u;
+
+static constexpr uint64_t MEMO_EMPTY      = 0ULL;
+static constexpr uint64_t MEMO_TOMB       = 1ULL;
+static constexpr uint32_t MEMO_UNINTERNED = 0xFFFFFFFFu;
+static constexpr uint32_t MEMO_MAX_PROBE  = 64u;
+static constexpr uint32_t NULL_IDX        = 0xFFFFFFFFu;
+
+static constexpr uint32_t ERA_TAG_ROPE    = 1u;
+static constexpr uint32_t ERA_TAG_BIT     = 2u;
+static constexpr uint32_t ERA_TAG_BIGLIMB = 3u;
+
+static constexpr uint32_t SB_SLOTS        = 32u; // 32 x 32B L0Slots = 1024B = 8 x 128B cache lines
+static constexpr uint32_t SB_SHIFT        = 5u;
+static constexpr uint32_t SB_MASK         = 31u;
+
+// =============================================================================
+// Exact 32B / 64B / 8B Hardware POD Structs (100% ABI Parity!)
+// =============================================================================
+
+struct __align__(16) L0Slot {
+    uint32_t tag_flags;   // @0
+    uint32_t ports[3];    // @4..16
+    uint32_t bk_handle;   // @16
+    uint32_t aux;         // @20
+    uint32_t aux2;        // @24
+    uint32_t meta;        // @28
+
+    __host__ __device__ __forceinline__ uint32_t tag() const { return tag_flags & 0xFu; }
+    __host__ __device__ __forceinline__ bool is_live() const { return (tag_flags & L0_FLAG_LIVE) != 0u; }
+    __host__ __device__ __forceinline__ bool is_pos() const { return (tag_flags & L0_FLAG_POS) != 0u; }
+    __host__ __device__ __forceinline__ bool is_solo() const { return (tag_flags & L0_FLAG_DUP_SOLO) != 0u; }
+
+    __host__ __device__ __forceinline__ uint32_t get_port(uint32_t s) const {
+        if (tag_is_wait(tag())) {
+            if (s == 1u) return ports[1];
+            if (s == 2u) return ports[2];
+            if (s == 3u) return ports[0];
+            if (s == 4u) return aux;
+            return EP_UNLINKED;
+        }
+        return (s < 3u) ? ports[s] : EP_UNLINKED;
+    }
+
+    __host__ __device__ __forceinline__ void set_port(uint32_t s, uint32_t ep) {
+        if (tag_is_wait(tag())) {
+            if (s == 1u) ports[1] = ep;
+            else if (s == 2u) ports[2] = ep;
+            else if (s == 3u) ports[0] = ep;
+            else if (s == 4u) aux = ep;
+        } else if (s < 3u) {
+            ports[s] = ep;
+        }
+    }
+};
+
+struct __align__(16) L0BkSlot {
+    uint32_t w[8];        // @0..32
+};
+
+struct __align__(16) IOMsg {
+    uint32_t op_flags;    // @0
+    uint32_t wait_slot;   // @4
+    uint32_t arg0_rope;   // @8
+    uint32_t arg1_rope;   // @12
+    uint32_t epoch_seq;   // @16
+    uint32_t src_lane;    // @20
+    uint32_t aux0;        // @24
+    uint32_t aux1;        // @28
+};
+
+struct __align__(16) L1RopeSlot {
+    uint32_t kind_depth;    // @0
+    uint32_t left_idx;      // @4
+    uint32_t right_idx;     // @8
+    int32_t  m_or_d;        // @12
+    uint32_t k_or_exp_lo;   // @16
+    uint32_t exp_hi_or_unf; // @20
+    int32_t  lo;            // @24
+    int32_t  ts;            // @28
+    int32_t  sh;            // @32
+    uint32_t rc;            // @36
+    uint32_t shortcut_idx;  // @40
+    uint32_t base_pt_idx;   // @44
+    uint32_t memo_head;     // @48
+    uint32_t memo_bucket;   // @52
+    uint64_t hash;          // @56
+};
+
+struct __align__(16) L1BitSlot {
+    uint32_t kind_flags;    // @0
+    uint32_t rc;            // @4
+    uint32_t left_idx;      // @8
+    uint32_t right_idx;     // @12
+    uint64_t len_lo;        // @16
+    uint64_t len_hi;        // @24
+    uint64_t h1;            // @32
+    uint64_t h2;            // @40
+    uint64_t head64;        // @48
+    uint64_t val_or_cnt;    // @56
+};
+
+struct __align__(16) L1BitAuxSlot {
+    uint64_t p1;            // @0
+    uint64_t p2;            // @8
+    uint64_t lz;            // @16
+    uint64_t lo;            // @24
+    uint64_t tz;            // @32
+    uint64_t to;            // @40
+    uint32_t big_mask;      // @48
+    uint32_t memo_bucket;   // @52
+    uint64_t uid;           // @56
+};
+
+struct __align__(16) BigLimbSlot {
+    uint32_t rc;            // @0
+    uint32_t next_idx;      // @4
+    uint32_t meta;          // @8
+    uint32_t bit_len;       // @12
+    uint64_t limbs[6];      // @16..64
+};
+
+struct __align__(16) ZEntrySlot {
+    uint32_t next_idx;      // @0
+    int32_t  s_in_rev;      // @4
+    int32_t  s_out;         // @8
+    uint32_t full_pop_bit;  // @12
+    uint32_t push_bit;      // @16
+    uint32_t key_next_idx;  // @20
+    uint64_t pop_head64;    // @24
+};
+
+struct __align__(8) BasePtSlot {
+    int32_t  s_out;         // @0
+    uint32_t bit_idx;       // @4
+};
+
+struct ActivePair {
+    uint32_t pos_id;
+    uint32_t neg_id;
+};
+
+struct __align__(16) GpuRingCell {
+    uint64_t seq;
+    uint32_t pad0;
+    uint32_t pad1;
+    IOMsg    msg; // 32B
+};
+
+struct GpuRingCtrl {
+    uint64_t enq_pos;
+    uint64_t deq_pos;
+    uint32_t mask;
+    uint32_t pushed;
+    uint32_t popped;
+    uint32_t ack_true;
+    uint32_t ack_false;
+    uint32_t pad0;
+};
+
+// Compile-Time 100% ABI Layout Enforcement (Rust `in4in_gpu_slab_rs v0.2` <-> CUDA)
+static_assert(sizeof(L0Slot)       == 32, "L0Slot must be 32B");
+static_assert(sizeof(L0BkSlot)     == 32, "L0BkSlot must be 32B");
+static_assert(sizeof(IOMsg)        == 32, "IOMsg must be 32B");
+static_assert(sizeof(L1RopeSlot)   == 64, "L1RopeSlot must be 64B");
+static_assert(sizeof(L1BitSlot)    == 64, "L1BitSlot must be 64B");
+static_assert(sizeof(L1BitAuxSlot) == 64, "L1BitAuxSlot must be 64B");
+static_assert(sizeof(BigLimbSlot)  == 64, "BigLimbSlot must be 64B");
+static_assert(sizeof(ZEntrySlot)   == 32, "ZEntrySlot must be 32B");
+static_assert(sizeof(BasePtSlot)   ==  8, "BasePtSlot must be 8B");
+
+static_assert(offsetof(L0Slot, ports)           ==  4, "L0Slot.ports offset");
+static_assert(offsetof(L0Slot, bk_handle)       == 16, "L0Slot.bk_handle offset");
+static_assert(offsetof(L0Slot, meta)            == 28, "L0Slot.meta offset");
+static_assert(offsetof(L1RopeSlot, rc)          == 36, "L1RopeSlot.rc offset");
+static_assert(offsetof(L1RopeSlot, hash)        == 56, "L1RopeSlot.hash offset");
+static_assert(offsetof(L1BitSlot, len_lo)       == 16, "L1BitSlot.len_lo offset");
+static_assert(offsetof(L1BitSlot, val_or_cnt)   == 56, "L1BitSlot.val_or_cnt offset");
+static_assert(offsetof(L1BitAuxSlot, uid)       == 56, "L1BitAuxSlot.uid offset");
+static_assert(offsetof(BigLimbSlot, limbs)      == 16, "BigLimbSlot.limbs offset");
+static_assert(offsetof(ZEntrySlot, key_next_idx)== 20, "ZEntrySlot.key_next_idx offset");
+static_assert(offsetof(ZEntrySlot, pop_head64)  == 24, "ZEntrySlot.pop_head64 offset");
+static_assert(offsetof(IOMsg, epoch_seq)        == 16, "IOMsg.epoch_seq offset");
+
+// =============================================================================
+// Hashing & Atomic Helpers
+// =============================================================================
+
+static constexpr uint64_t FX_K = 0x517cc1b727220a95ULL;
+
+__host__ __device__ __forceinline__ uint64_t mix64(uint64_t z) {
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+__host__ __device__ __forceinline__ uint64_t rotl64(uint64_t x, uint32_t r) {
+    return (x << r) | (x >> (64u - r));
+}
+
+__host__ __device__ __forceinline__ uint64_t pack_memo_entry(uint64_t hash, uint32_t slot_idx) {
+    uint32_t fp = static_cast<uint32_t>(hash >> 32) | 2u;
+    return (static_cast<uint64_t>(fp) << 32) | static_cast<uint64_t>(slot_idx);
+}
+
+__host__ __device__ __forceinline__ uint32_t memo_entry_fp(uint64_t hash) {
+    return static_cast<uint32_t>(hash >> 32) | 2u;
+}
+
+__host__ __device__ __forceinline__ uint64_t mask_high_bits(uint32_t len) {
+    if (len == 0u) return 0ULL;
+    if (len >= 64u) return ~0ULL;
+    return (~0ULL) << (64u - len);
+}
+
+__host__ __device__ __forceinline__ uint32_t clz64_portable(uint64_t x) {
+    if (x == 0ULL) return 64u;
+#ifdef __CUDA_ARCH__
+    return static_cast<uint32_t>(__clzll(static_cast<long long>(x)));
+#elif defined(_MSC_VER)
+    unsigned long idx = 0;
+    _BitScanReverse64(&idx, x);
+    return 63u - static_cast<uint32_t>(idx);
+#else
+    return static_cast<uint32_t>(__builtin_clzll(x));
+#endif
+}
+
+__host__ __device__ __forceinline__ uint32_t ctz64_portable(uint64_t x) {
+    if (x == 0ULL) return 64u;
+#ifdef __CUDA_ARCH__
+    return static_cast<uint32_t>(__ffsll(static_cast<long long>(x)) - 1);
+#elif defined(_MSC_VER)
+    unsigned long idx = 0;
+    _BitScanForward64(&idx, x);
+    return static_cast<uint32_t>(idx);
+#else
+    return static_cast<uint32_t>(__builtin_ctzll(x));
+#endif
+}
+
+// Host/Device unified atomic wrappers (so identical L1 code runs on GPU AND CPU golden reference!)
+__host__ __device__ __forceinline__ uint32_t hd_atomic_load_u32(const uint32_t* p) {
+#ifdef __CUDA_ARCH__
+    return atomicAdd(const_cast<uint32_t*>(p), 0u);
+#else
+    return *p;
+#endif
+}
+
+__host__ __device__ __forceinline__ void hd_atomic_store_u32(uint32_t* p, uint32_t v) {
+#ifdef __CUDA_ARCH__
+    atomicExch(p, v);
+#else
+    *p = v;
+#endif
+}
+
+__host__ __device__ __forceinline__ uint32_t hd_atomic_add_u32(uint32_t* p, uint32_t v) {
+#ifdef __CUDA_ARCH__
+    return atomicAdd(p, v);
+#else
+    uint32_t old = *p;
+    *p = old + v;
+    return old;
+#endif
+}
+
+__host__ __device__ __forceinline__ uint32_t hd_atomic_sub_u32(uint32_t* p, uint32_t v) {
+#ifdef __CUDA_ARCH__
+    return atomicSub(p, v);
+#else
+    uint32_t old = *p;
+    *p = old - v;
+    return old;
+#endif
+}
+
+__host__ __device__ __forceinline__ uint32_t hd_atomic_cas_u32(uint32_t* p, uint32_t cmp, uint32_t val) {
+#ifdef __CUDA_ARCH__
+    return atomicCAS(p, cmp, val);
+#else
+    uint32_t old = *p;
+    if (old == cmp) *p = val;
+    return old;
+#endif
+}
+
+__host__ __device__ __forceinline__ uint64_t hd_atomic_load_u64(const uint64_t* p) {
+#ifdef __CUDA_ARCH__
+    return static_cast<uint64_t>(atomicAdd(reinterpret_cast<unsigned long long*>(const_cast<uint64_t*>(p)), 0ULL));
+#else
+    return *p;
+#endif
+}
+
+__host__ __device__ __forceinline__ void hd_atomic_store_u64(uint64_t* p, uint64_t v) {
+#ifdef __CUDA_ARCH__
+    atomicExch(reinterpret_cast<unsigned long long*>(p), static_cast<unsigned long long>(v));
+#else
+    *p = v;
+#endif
+}
+
+__host__ __device__ __forceinline__ uint64_t hd_atomic_add_u64(uint64_t* p, uint64_t v) {
+#ifdef __CUDA_ARCH__
+    return static_cast<uint64_t>(atomicAdd(reinterpret_cast<unsigned long long*>(p), static_cast<unsigned long long>(v)));
+#else
+    uint64_t old = *p;
+    *p = old + v;
+    return old;
+#endif
+}
+
+__host__ __device__ __forceinline__ uint64_t hd_atomic_cas_u64(uint64_t* p, uint64_t cmp, uint64_t val) {
+#ifdef __CUDA_ARCH__
+    return static_cast<uint64_t>(atomicCAS(reinterpret_cast<unsigned long long*>(p),
+                                           static_cast<unsigned long long>(cmp),
+                                           static_cast<unsigned long long>(val)));
+#else
+    uint64_t old = *p;
+    if (old == cmp) *p = val;
+    return old;
+#endif
+}
+
+__host__ __device__ __forceinline__ void hd_fence() {
+#ifdef __CUDA_ARCH__
+    __threadfence();
+#endif
+}
+
+__host__ __device__ __forceinline__ void hd_max_u32(uint32_t* p, uint32_t v) {
+#ifdef __CUDA_ARCH__
+    atomicMax(p, v);
+#else
+    if (v > *p) *p = v;
+#endif
+}
+
+} // namespace in4in

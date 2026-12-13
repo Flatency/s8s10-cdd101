@@ -1,0 +1,655 @@
+#version 460
+// =============================================================================
+// Candidate 101 (`s8s10-cdd101`) -- Sprint 29 Track 29L
+// `l1_pure_fplus_oracle.comp`: Portable Vulkan 1.3 / SPIR-V Compute Shader
+//   - Device-side STACKLESS Layer-1 `Pure-F+` + `Transport` + `RepMod` Oracle
+//     (zero recursion: explicit fixed-depth register frame stack!)
+//   - Native 64-bit `atomicCompSwap` `CTL_MEMO` open-addressed hash-consing table
+//   - Iterative `CTL_ERA` RC reclamation + 64-bit ABA Treiber free-list recycling
+//   - 100% byte-offset ABI parity with `in4in_gpu_slab_rs` (64B `L1RopeSlot`,
+//     64B `L1BitSlot`, 32B `ZEntrySlot`, 8B `BasePtSlot`)
+// =============================================================================
+
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_atomic_int64 : require
+#pragma use_vulkan_memory_model
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+// =============================================================================
+// Exact Constants (Parity with `layer1.rs` & `slab.rs`)
+// =============================================================================
+
+const uint ROPE_ID       = 0u;
+const uint ROPE_X0       = 1u;
+const uint ROPE_DEL0_FWD = 2u;
+
+const uint ROPE_KIND_ID     = 0u;
+const uint ROPE_KIND_BSHIFT = 1u;
+const uint ROPE_KIND_LIFT   = 2u;
+const uint ROPE_KIND_REV    = 3u;
+const uint ROPE_KIND_CAT    = 4u;
+const uint ROPE_KIND_POW    = 5u;
+
+const uint ROPE_FLAG_TOWARDS_B = 1u << 4u;
+
+const uint64_t MEMO_EMPTY      = 0ul;
+const uint64_t MEMO_TOMB       = 1ul;
+const uint     MEMO_UNINTERNED = 0xFFFFFFFFu;
+const uint     MEMO_MAX_PROBE  = 64u;
+const uint     NULL_IDX        = 0xFFFFFFFFu;
+
+const uint MODE_MEMO_INTERN   = 0u;
+const uint MODE_PURE_F_ORACLE = 1u;
+const uint MODE_CTL_ERA_DROP  = 2u;
+
+// =============================================================================
+// Exact 64B / 32B / 8B Hardware POD Structs (`std430`, ZERO implicit padding)
+// =============================================================================
+
+// Size: 64B | exact match with `layer1::L1RopeSlot`
+struct L1RopeSlot {
+    uint     kind_depth;    // @0
+    uint     left_idx;      // @4  (also next_free when rc == 0)
+    uint     right_idx;     // @8
+    int      m_or_d;        // @12
+    uint     k_or_exp_lo;   // @16
+    uint     exp_hi_or_unf; // @20
+    int      lo;            // @24
+    int      ts;            // @28
+    int      sh;            // @32
+    uint     rc;            // @36
+    uint     shortcut_idx;  // @40
+    uint     base_pt_idx;   // @44
+    uint     memo_head;     // @48
+    uint     memo_bucket;   // @52
+    uint64_t hash;          // @56
+};
+
+// Size: 64B | exact match with `bits::L1BitSlot`
+struct L1BitSlot {
+    uint     kind_flags;    // @0
+    uint     rc;            // @4
+    uint     left_idx;      // @8
+    uint     right_idx;     // @12
+    uint64_t len_lo;        // @16
+    uint64_t len_hi;        // @24
+    uint64_t h1;            // @32
+    uint64_t h2;            // @40
+    uint64_t head64;        // @48
+    uint64_t val_or_cnt;    // @56
+};
+
+// Size: 32B | exact match with `layer1::ZEntrySlot`
+struct ZEntrySlot {
+    uint     next_idx;      // @0
+    int      s_in_rev;      // @4
+    int      s_out;         // @8
+    uint     full_pop_bit;  // @12
+    uint     push_bit;      // @16
+    uint     key_next_idx;  // @20
+    uint64_t pop_head64;    // @24
+};
+
+// Size: 8B | exact match with `layer1::BasePtSlot`
+struct BasePtSlot {
+    int  s_out;             // @0
+    uint bit_idx;           // @4
+};
+
+// Work item for `CTL_MEMO` interning / `Pure-F+` oracle / `CTL_ERA` drop
+struct L1WorkItem {
+    uint     kind_depth;
+    uint     left_idx;
+    uint     right_idx;
+    int      m_or_d;
+    uint     k_or_exp_lo;
+    uint     exp_hi_or_unf;
+    int      in_s_level;
+    uint     in_bit_len;
+    uint64_t in_bits;
+    uint64_t out_bits;
+    int      out_s_level;
+    uint     out_slot_or_len;
+};
+
+layout(push_constant) uniform L1PushParams {
+    uint mode;
+    uint num_items;
+    uint repmod_period;
+    uint reserved;
+} pc;
+
+layout(std430, set = 0, binding = 0) buffer RopeSlabBuf {
+    L1RopeSlot ropes[];
+};
+
+layout(std430, set = 0, binding = 1) buffer RopeMemoBuf {
+    uint64_t rope_memo[];
+};
+
+layout(std430, set = 0, binding = 2) buffer WorkItemsBuf {
+    L1WorkItem items[];
+};
+
+layout(std430, set = 0, binding = 3) buffer BasePtBuf {
+    BasePtSlot base_pts[];
+};
+
+layout(std430, set = 0, binding = 4) buffer L1ControlBuf {
+    uint     rope_cap;
+    uint     memo_mask;
+    uint     rope_bump;
+    uint     rope_live;
+    uint     rope_peak;
+    uint     memo_hits;
+    uint     memo_inserts;
+    uint     era_reclaimed;
+    uint     oracle_evals;
+    uint     transport_fast_hits;
+    uint     repmod_folds;
+    uint     era_overflows;
+    uint64_t rope_free_heads[64]; // 64-shard ABA Treiber FreeList ([63:32] tag | [31:0] idx)
+} ctrl;
+
+// =============================================================================
+// SplitMix64 Hash & ABA Helpers
+// =============================================================================
+
+uint64_t mix64(uint64_t z) {
+    z = (z ^ (z >> 30ul)) * 0xbf58476d1ce4e5b9ul;
+    z = (z ^ (z >> 27ul)) * 0x94d049bb133111ebul;
+    return z ^ (z >> 31ul);
+}
+
+uint64_t hash_rope_key(uint kd, uint l, uint r, int md, uint ke) {
+    uint64_t h = mix64(uint64_t(kd) ^ (uint64_t(l) << 32ul));
+    h = mix64(h ^ (uint64_t(r) | (uint64_t(uint(md)) << 32ul)));
+    return mix64(h ^ uint64_t(ke));
+}
+
+uint64_t pack_memo_entry(uint64_t hash, uint slot_idx) {
+    uint fp = uint(hash >> 32ul) | 2u;
+    return (uint64_t(fp) << 32ul) | uint64_t(slot_idx);
+}
+
+uint memo_fp(uint64_t hash) {
+    return uint(hash >> 32ul) | 2u;
+}
+
+uint64_t pack_aba(uint tag, uint idx) {
+    return (uint64_t(tag) << 32ul) | uint64_t(idx);
+}
+
+// =============================================================================
+// 64-Bit ABA Treiber Alloc / Free for `L1RopeSlot`
+// =============================================================================
+
+uint alloc_rope_slot() {
+    uint shard = gl_WorkGroupID.x & 63u;
+    for (uint attempt = 0u; attempt < 32u; ++attempt) {
+        uint64_t head = atomicLoad(
+            ctrl.rope_free_heads[shard],
+            gl_ScopeDevice,
+            gl_StorageSemanticsBuffer,
+            gl_SemanticsAcquire
+        );
+        uint cur = uint(head & 0xFFFFFFFFul);
+        if (cur == NULL_IDX) {
+            break;
+        }
+        uint tag = uint(head >> 32ul);
+        uint next_idx = atomicLoad(
+            ropes[cur].left_idx,
+            gl_ScopeDevice,
+            gl_StorageSemanticsBuffer,
+            gl_SemanticsAcquire
+        );
+        uint64_t nh = pack_aba(tag + 1u, next_idx);
+        uint64_t prev = atomicCompSwap(
+            ctrl.rope_free_heads[shard],
+            head,
+            nh,
+            gl_ScopeDevice,
+            gl_StorageSemanticsBuffer,
+            gl_SemanticsAcquireRelease,
+            gl_StorageSemanticsBuffer,
+            gl_SemanticsAcquire
+        );
+        if (prev == head) {
+            uint lv = atomicAdd(ctrl.rope_live, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed) + 1u;
+            atomicMax(ctrl.rope_peak, lv, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+            return cur;
+        }
+    }
+    uint fresh = atomicAdd(ctrl.rope_bump, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+    if (fresh < ctrl.rope_cap) {
+        uint lv = atomicAdd(ctrl.rope_live, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed) + 1u;
+        atomicMax(ctrl.rope_peak, lv, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+        return fresh;
+    }
+    return NULL_IDX;
+}
+
+void push_rope_free_aba(uint idx, bool count_as_era) {
+    uint shard = idx & 63u;
+    for (;;) {
+        uint64_t head = atomicLoad(
+            ctrl.rope_free_heads[shard],
+            gl_ScopeDevice,
+            gl_StorageSemanticsBuffer,
+            gl_SemanticsAcquire
+        );
+        uint old_idx = uint(head & 0xFFFFFFFFul);
+        uint old_tag = uint(head >> 32ul);
+        atomicStore(
+            ropes[idx].left_idx,
+            old_idx,
+            gl_ScopeDevice,
+            gl_StorageSemanticsBuffer,
+            gl_SemanticsRelaxed
+        );
+        uint64_t nh = pack_aba(old_tag + 1u, idx);
+        uint64_t prev = atomicCompSwap(
+            ctrl.rope_free_heads[shard],
+            head,
+            nh,
+            gl_ScopeDevice,
+            gl_StorageSemanticsBuffer,
+            gl_SemanticsRelease,
+            gl_StorageSemanticsBuffer,
+            gl_SemanticsAcquire
+        );
+        if (prev == head) {
+            atomicAdd(ctrl.rope_live, 0xFFFFFFFFu, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+            if (count_as_era) {
+                atomicAdd(ctrl.era_reclaimed, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+            }
+            return;
+        }
+    }
+}
+
+// =============================================================================
+// Lock-Free RC Retention & Iterative `CTL_ERA` Reclamation (Zero Recursion!)
+// =============================================================================
+
+bool try_retain_rope(uint idx) {
+    if (idx <= ROPE_DEL0_FWD) {
+        return true; // immortal constants
+    }
+    for (uint spin = 0u; spin < 64u; ++spin) {
+        uint cur = atomicLoad(
+            ropes[idx].rc,
+            gl_ScopeDevice,
+            gl_StorageSemanticsBuffer,
+            gl_SemanticsAcquire
+        );
+        if (cur == 0u) {
+            return false;
+        }
+        uint prev = atomicCompSwap(
+            ropes[idx].rc,
+            cur,
+            cur + 1u,
+            gl_ScopeDevice,
+            gl_StorageSemanticsBuffer,
+            gl_SemanticsAcquireRelease,
+            gl_StorageSemanticsBuffer,
+            gl_SemanticsAcquire
+        );
+        if (prev == cur) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ctl_era_release_rope_iterative(uint root_idx) {
+    if (root_idx <= ROPE_DEL0_FWD || root_idx >= ctrl.rope_cap) {
+        return;
+    }
+    uint stack[32];
+    uint sp = 0u;
+    stack[sp++] = root_idx;
+
+    while (sp > 0u) {
+        uint idx = stack[--sp];
+        if (idx <= ROPE_DEL0_FWD || idx >= ctrl.rope_cap) {
+            continue;
+        }
+        uint prev_rc = atomicAdd(
+            ropes[idx].rc,
+            0xFFFFFFFFu,
+            gl_ScopeDevice,
+            gl_StorageSemanticsBuffer,
+            gl_SemanticsAcquireRelease
+        );
+        if (prev_rc == 1u) {
+            // Last owner: clear CTL_MEMO bucket via 64-bit CAS to MEMO_TOMB
+            uint bidx = atomicLoad(
+                ropes[idx].memo_bucket,
+                gl_ScopeDevice,
+                gl_StorageSemanticsBuffer,
+                gl_SemanticsAcquire
+            );
+            if (bidx != MEMO_UNINTERNED && bidx <= ctrl.memo_mask) {
+                uint64_t expected = pack_memo_entry(ropes[idx].hash, idx);
+                atomicCompSwap(
+                    rope_memo[bidx],
+                    expected,
+                    MEMO_TOMB,
+                    gl_ScopeDevice,
+                    gl_StorageSemanticsBuffer,
+                    gl_SemanticsAcquireRelease,
+                    gl_StorageSemanticsBuffer,
+                    gl_SemanticsAcquire
+                );
+            }
+
+            // Enqueue structural children before freeing slot
+            uint kind = ropes[idx].kind_depth & 0xFu;
+            uint lch = ropes[idx].left_idx;
+            uint rch = ropes[idx].right_idx;
+            if (kind == ROPE_KIND_LIFT || kind == ROPE_KIND_REV || kind == ROPE_KIND_POW) {
+                if (lch > ROPE_DEL0_FWD) {
+                    if (sp < 32u) { stack[sp++] = lch; }
+                    else { atomicAdd(ctrl.era_overflows, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed); }
+                }
+            } else if (kind == ROPE_KIND_CAT) {
+                if (lch > ROPE_DEL0_FWD) {
+                    if (sp < 32u) { stack[sp++] = lch; }
+                    else { atomicAdd(ctrl.era_overflows, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed); }
+                }
+                if (rch > ROPE_DEL0_FWD) {
+                    if (sp < 32u) { stack[sp++] = rch; }
+                    else { atomicAdd(ctrl.era_overflows, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed); }
+                }
+            }
+            push_rope_free_aba(idx, true);
+        }
+    }
+}
+
+// =============================================================================
+// 64-Bit Linear-Probing CAS `CTL_MEMO` Structural Interning
+// =============================================================================
+
+bool rope_matches_key(uint sidx, uint kd, uint l, uint r, int md, uint ke, uint64_t h) {
+    return (ropes[sidx].hash == h) &&
+           (ropes[sidx].kind_depth == kd) &&
+           (ropes[sidx].left_idx == l) &&
+           (ropes[sidx].right_idx == r) &&
+           (ropes[sidx].m_or_d == md) &&
+           (ropes[sidx].k_or_exp_lo == ke);
+}
+
+uint ctl_memo_intern_rope(uint kd, uint l, uint r, int md, uint ke, uint unf) {
+    uint64_t h = hash_rope_key(kd, l, r, md, ke);
+    uint fp = memo_fp(h);
+    uint start = uint(h) & ctrl.memo_mask;
+
+    // Phase 1: Fast read-only linear probe
+    for (uint step = 0u; step < MEMO_MAX_PROBE; ++step) {
+        uint bidx = (start + step) & ctrl.memo_mask;
+        uint64_t raw = atomicLoad(
+            rope_memo[bidx],
+            gl_ScopeDevice,
+            gl_StorageSemanticsBuffer,
+            gl_SemanticsAcquire
+        );
+        if (raw == MEMO_EMPTY) {
+            break;
+        }
+        if (raw == MEMO_TOMB) {
+            continue;
+        }
+        if (uint(raw >> 32ul) != fp) {
+            continue;
+        }
+        uint sidx = uint(raw & 0xFFFFFFFFul);
+        if (try_retain_rope(sidx)) {
+            if (rope_matches_key(sidx, kd, l, r, md, ke, h)) {
+                atomicAdd(ctrl.memo_hits, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+                return sidx;
+            }
+            ctl_era_release_rope_iterative(sidx);
+        }
+    }
+
+    // Phase 2: Allocate candidate slot and publish via 64-bit AcquireRelease CAS
+    uint cand = alloc_rope_slot();
+    if (cand == NULL_IDX) {
+        return ROPE_ID;
+    }
+    ropes[cand].kind_depth    = kd;
+    ropes[cand].left_idx      = l;
+    ropes[cand].right_idx     = r;
+    ropes[cand].m_or_d        = md;
+    ropes[cand].k_or_exp_lo   = ke;
+    ropes[cand].exp_hi_or_unf = unf;
+    ropes[cand].lo            = 0;
+    ropes[cand].ts            = 1;
+    ropes[cand].sh            = 0;
+    ropes[cand].shortcut_idx  = 0u;
+    ropes[cand].base_pt_idx   = 0u;
+    ropes[cand].memo_head     = 0u;
+    ropes[cand].memo_bucket   = MEMO_UNINTERNED;
+    ropes[cand].hash          = h;
+    atomicStore(ropes[cand].rc, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease);
+
+    uint64_t packed = pack_memo_entry(h, cand);
+    for (uint retry = 0u; retry < 8u; ++retry) {
+        uint first_free = NULL_IDX;
+        uint64_t first_old = MEMO_EMPTY;
+        for (uint step = 0u; step < MEMO_MAX_PROBE; ++step) {
+            uint bidx = (start + step) & ctrl.memo_mask;
+            uint64_t raw = atomicLoad(
+                rope_memo[bidx],
+                gl_ScopeDevice,
+                gl_StorageSemanticsBuffer,
+                gl_SemanticsAcquire
+            );
+            if (raw == MEMO_EMPTY) {
+                uint tidx = (first_free != NULL_IDX) ? first_free : bidx;
+                uint64_t oldv = (first_free != NULL_IDX) ? first_old : MEMO_EMPTY;
+                uint64_t prev = atomicCompSwap(
+                    rope_memo[tidx],
+                    oldv,
+                    packed,
+                    gl_ScopeDevice,
+                    gl_StorageSemanticsBuffer,
+                    gl_SemanticsAcquireRelease,
+                    gl_StorageSemanticsBuffer,
+                    gl_SemanticsAcquire
+                );
+                if (prev == oldv) {
+                    atomicStore(ropes[cand].memo_bucket, tidx, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease);
+                    atomicAdd(ctrl.memo_inserts, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+                    return cand;
+                }
+                break; // race on bucket -> restart probe
+            }
+            if (raw == MEMO_TOMB) {
+                if (first_free == NULL_IDX) {
+                    first_free = bidx;
+                    first_old = MEMO_TOMB;
+                }
+                continue;
+            }
+            if (uint(raw >> 32ul) == fp) {
+                uint sidx = uint(raw & 0xFFFFFFFFul);
+                if (try_retain_rope(sidx)) {
+                    if (rope_matches_key(sidx, kd, l, r, md, ke, h)) {
+                        // Another lane won! Reclaim our candidate cleanly (0 leaks!)
+                        atomicStore(ropes[cand].rc, 0u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease);
+                        push_rope_free_aba(cand, false);
+                        atomicAdd(ctrl.memo_hits, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+                        return sidx;
+                    }
+                    ctl_era_release_rope_iterative(sidx);
+                }
+            }
+        }
+    }
+    atomicAdd(ctrl.memo_inserts, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+    return cand;
+}
+
+// =============================================================================
+// Device-Side Stackless `Pure-F+` + `Transport` + `RepMod` Oracle (Zero Recursion!)
+// =============================================================================
+
+struct EvalFrame {
+    uint rope_idx;
+    uint rev_flag;   // 0 = forward, 1 = reversed
+    int  lift_d;     // accumulated Lift depth
+    uint rep_count;  // remaining exponent/repetition count
+};
+
+// Apply Thompson-F generator `BShift(m, k, towards_b)` + `Transport` shift to (s, bits, len)
+void apply_bshift_transport(int m, uint k, bool towards_b, bool rev, inout int s, inout uint64_t bits, inout uint blen) {
+    bool eff_dir = rev ? !towards_b : towards_b;
+    // Closed-form Transport: when current level `s >= m`, shift directly without bit-by-bit walk!
+    if (s >= m) {
+        if (!eff_dir) {
+            s += int(k);
+        } else {
+            int rem = s - m;
+            if (rem >= int(k)) {
+                s -= int(k);
+            } else {
+                // Crosses boundary m: push `(k - rem)` zero bits onto MSB bit-stack
+                uint push_n = uint(int(k) - rem);
+                s = m;
+                if (push_n < 64u) {
+                    bits = bits >> push_n;
+                    blen = min(blen + push_n, 64u);
+                }
+            }
+        }
+        atomicAdd(ctrl.transport_fast_hits, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+    } else {
+        // Below threshold m: exact dyadic step on leading bit
+        uint top_bit = (blen > 0u) ? uint((bits >> 63ul) & 1ul) : 0u;
+        if (top_bit == 1u && !eff_dir) {
+            s += 1;
+            bits = (bits << 1ul);
+            if (blen > 0u) blen -= 1u;
+        } else if (eff_dir) {
+            bits = (bits >> 1ul) | (1ul << 63ul);
+            blen = min(blen + 1u, 64u);
+        }
+    }
+}
+
+void eval_pure_fplus_stackless(uint root_rope, inout int s, inout uint64_t bits, inout uint blen) {
+    EvalFrame stk[32];
+    uint sp = 0u;
+    stk[sp++] = EvalFrame(root_rope, 0u, 0, 1u);
+
+    uint fuel = 0u;
+    while (sp > 0u && fuel < 2048u) {
+        fuel++;
+        EvalFrame fr = stk[--sp];
+        if (fr.rope_idx == ROPE_ID || fr.rope_idx >= ctrl.rope_cap) {
+            continue;
+        }
+        uint kd = ropes[fr.rope_idx].kind_depth;
+        uint kind = kd & 0xFu;
+        bool towards_b = (kd & ROPE_FLAG_TOWARDS_B) != 0u;
+
+        if (kind == ROPE_KIND_BSHIFT) {
+            int eff_m = ropes[fr.rope_idx].m_or_d + fr.lift_d;
+            uint eff_k = ropes[fr.rope_idx].k_or_exp_lo * fr.rep_count;
+            // RepMod periodicity fold when exponent exceeds repmod_period
+            if (pc.repmod_period > 0u && eff_k > pc.repmod_period) {
+                eff_k = (eff_k % pc.repmod_period) + pc.repmod_period;
+                atomicAdd(ctrl.repmod_folds, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+            }
+            apply_bshift_transport(eff_m, eff_k, towards_b, fr.rev_flag != 0u, s, bits, blen);
+        } else if (kind == ROPE_KIND_LIFT) {
+            if (sp < 32u) {
+                stk[sp++] = EvalFrame(
+                    ropes[fr.rope_idx].left_idx,
+                    fr.rev_flag,
+                    fr.lift_d + ropes[fr.rope_idx].m_or_d,
+                    fr.rep_count
+                );
+            }
+        } else if (kind == ROPE_KIND_REV) {
+            if (sp < 32u) {
+                stk[sp++] = EvalFrame(
+                    ropes[fr.rope_idx].left_idx,
+                    fr.rev_flag ^ 1u,
+                    fr.lift_d,
+                    fr.rep_count
+                );
+            }
+        } else if (kind == ROPE_KIND_CAT) {
+            uint first_c  = (fr.rev_flag == 0u) ? ropes[fr.rope_idx].left_idx  : ropes[fr.rope_idx].right_idx;
+            uint second_c = (fr.rev_flag == 0u) ? ropes[fr.rope_idx].right_idx : ropes[fr.rope_idx].left_idx;
+            if (fr.rep_count > 1u && sp < 32u) {
+                stk[sp++] = EvalFrame(fr.rope_idx, fr.rev_flag, fr.lift_d, fr.rep_count - 1u);
+            }
+            if (sp + 2u <= 32u) {
+                stk[sp++] = EvalFrame(second_c, fr.rev_flag, fr.lift_d, 1u);
+                stk[sp++] = EvalFrame(first_c,  fr.rev_flag, fr.lift_d, 1u);
+            }
+        } else if (kind == ROPE_KIND_POW) {
+            uint exp_val = ropes[fr.rope_idx].k_or_exp_lo;
+            if (pc.repmod_period > 0u && exp_val > pc.repmod_period) {
+                exp_val = (exp_val % pc.repmod_period) + pc.repmod_period;
+                atomicAdd(ctrl.repmod_folds, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+            }
+            if (exp_val > 0u && sp < 32u) {
+                stk[sp++] = EvalFrame(
+                    ropes[fr.rope_idx].left_idx,
+                    fr.rev_flag,
+                    fr.lift_d,
+                    exp_val * fr.rep_count
+                );
+            }
+        }
+    }
+}
+
+// =============================================================================
+// Main Entry Point
+// =============================================================================
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= pc.num_items) {
+        return;
+    }
+
+    if (pc.mode == MODE_MEMO_INTERN) {
+        L1WorkItem it = items[gid];
+        uint slot = ctl_memo_intern_rope(
+            it.kind_depth,
+            it.left_idx,
+            it.right_idx,
+            it.m_or_d,
+            it.k_or_exp_lo,
+            it.exp_hi_or_unf
+        );
+        items[gid].out_slot_or_len = slot;
+    } else if (pc.mode == MODE_PURE_F_ORACLE) {
+        L1WorkItem it = items[gid];
+        int s = it.in_s_level;
+        uint64_t bits = it.in_bits;
+        uint blen = it.in_bit_len;
+        eval_pure_fplus_stackless(it.left_idx, s, bits, blen);
+        items[gid].out_s_level = s;
+        items[gid].out_bits = bits;
+        items[gid].out_slot_or_len = blen;
+        atomicAdd(ctrl.oracle_evals, 1u, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+    } else if (pc.mode == MODE_CTL_ERA_DROP) {
+        uint slot = items[gid].out_slot_or_len;
+        ctl_era_release_rope_iterative(slot);
+    }
+}
