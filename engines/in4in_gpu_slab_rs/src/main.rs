@@ -1,4 +1,4 @@
-//! CLI Benchmark & Hardware Telemetry Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.3.0`).
+//! CLI Benchmark & Hardware Telemetry Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.5.0`).
 
 use std::env;
 use std::fs;
@@ -12,7 +12,7 @@ use in4in_gpu_slab_rs::benchmarks::{
 };
 use in4in_gpu_slab_rs::layer0::{
     reduce_converged_hw, reduce_converged_hw_reusable, ConvergedHwConfig, IN4INHwMachine,
-    ScheduleMode,
+    SchedPolicy, ScheduleMode,
 };
 use in4in_gpu_slab_rs::layer1::LcpMode;
 use in4in_gpu_slab_rs::slab::SlabConfig;
@@ -51,6 +51,14 @@ struct BenchRow {
     conj_pow_folds: u64,
     suffix_strips: u64,
     lazy_lcp_triggers: u64,
+    l0_bp_shortcut_hits: u64,
+    orbit_memo_hits: u64,
+    sym_canon_folds: u64,
+    lead0_skips: u64,
+    left_spine_jumps: u64,
+    left_spine_hops_saved: u64,
+    sched_beta_before_dup: u64,
+    sched_dup_deferred_waves: u64,
     max_bit_height: u16,
     peak_l0: usize,
     peak_l0_bk: usize,
@@ -79,7 +87,7 @@ impl BenchRow {
                 "\"l0_eal_hit_rate_pct\":{:.2},\"l0_no_io_hit_rate_pct\":{:.2},",
                 "\"bytes_per_commit\":{:.2},\"io_msgs_sent\":{},\"io_worker_exec\":{},\"io_inline_fast\":{},",
                 "\"rep_mod_hits\":{},\"transport_cache_hits\":{},\"transport_fallbacks\":{},",
-                "\"shortcut_hits\":{},\"zmemo_hits\":{},\"pow_coalesces\":{},\"lcp_calls\":{},\"lcp_cancels\":{},\"conj_pow_folds\":{},\"suffix_strips\":{},\"lazy_lcp_triggers\":{},\"max_bit_height\":{},",
+                "\"shortcut_hits\":{},\"zmemo_hits\":{},\"pow_coalesces\":{},\"lcp_calls\":{},\"lcp_cancels\":{},\"conj_pow_folds\":{},\"suffix_strips\":{},\"lazy_lcp_triggers\":{},\"l0_bp_shortcut_hits\":{},\"orbit_memo_hits\":{},\"sym_canon_folds\":{},\"lead0_skips\":{},\"left_spine_jumps\":{},\"left_spine_hops_saved\":{},\"sched_beta_before_dup\":{},\"sched_dup_deferred_waves\":{},\"max_bit_height\":{},",
                 "\"peak_l0\":{},\"peak_l0_bk\":{},\"peak_ropes\":{},\"peak_bits\":{},",
                 "\"peak_big_limbs\":{},\"peak_base_pts\":{},\"peak_zentries\":{},",
                 "\"max_bit_len_bits\":{},\"max_bit_len_digits\":{},",
@@ -116,6 +124,14 @@ impl BenchRow {
             self.conj_pow_folds,
             self.suffix_strips,
             self.lazy_lcp_triggers,
+            self.l0_bp_shortcut_hits,
+            self.orbit_memo_hits,
+            self.sym_canon_folds,
+            self.lead0_skips,
+            self.left_spine_jumps,
+            self.left_spine_hops_saved,
+            self.sched_beta_before_dup,
+            self.sched_dup_deferred_waves,
             self.max_bit_height,
             self.peak_l0,
             self.peak_l0_bk,
@@ -141,13 +157,13 @@ fn run_one(
     root: TermId,
     cfg: SlabConfig,
     mode: ScheduleMode,
-    use_lifo: bool,
+    policy: SchedPolicy,
     lcp_mode: LcpMode,
     max_commits: u64,
     max_wall_s: f64,
 ) -> BenchRow {
     let mut m = IN4INHwMachine::new(cfg);
-    m.set_lifo(use_lifo);
+    m.set_sched_policy(policy);
     m.set_lcp_mode(lcp_mode);
     m.compile_term(arena, root);
     m.run(mode, max_commits, max_wall_s);
@@ -166,8 +182,11 @@ fn run_one(
             warp_width,
         } => (format!("warp{}_{}t", warp_width, threads), threads, warp_width),
     };
-    if use_lifo {
-        mode_str.push_str("_lifo");
+    match policy {
+        SchedPolicy::Fifo => {}
+        SchedPolicy::Lifo => mode_str.push_str("_lifo"),
+        SchedPolicy::DemandPrio => mode_str.push_str("_dprio"),
+        SchedPolicy::BetaFirst => mode_str.push_str("_bf"),
     }
     let u = st.u_commits;
     BenchRow {
@@ -201,6 +220,14 @@ fn run_one(
         conj_pow_folds: l1.conj_pow_folds,
         suffix_strips: l1.suffix_strips,
         lazy_lcp_triggers: l1.lazy_lcp_triggers,
+        l0_bp_shortcut_hits: l1.l0_bp_shortcut_hits,
+        orbit_memo_hits: l1.orbit_memo_hits,
+        sym_canon_folds: l1.sym_canon_folds,
+        lead0_skips: l1.lead0_skips,
+        left_spine_jumps: l1.left_spine_jumps,
+        left_spine_hops_saved: l1.left_spine_hops_saved,
+        sched_beta_before_dup: st.sched_beta_before_dup,
+        sched_dup_deferred_waves: st.sched_dup_deferred_waves,
         max_bit_height: l1.max_bit_height,
         peak_l0: audit.peak_l0,
         peak_l0_bk: audit.peak_l0_bk,
@@ -504,7 +531,7 @@ fn find_suite_file(filename: &str) -> Option<String> {
 
 fn main() {
     let h = std::thread::Builder::new()
-        .name("in4in_hw_v03_main".to_string())
+        .name("in4in_hw_v05_main".to_string())
         .stack_size(32 * 1024 * 1024)
         .spawn(run_cli)
         .expect("spawn main thread");
@@ -513,7 +540,7 @@ fn main() {
 
 fn print_bench(b: &BenchRow) {
     println!(
-        "[bench] {:20} {:15}: u={:8} l1/u={:7.2} wall={:9.2}ms maxB={:3}b({:3}d) H={:4} zm={:6} lcpC={:6} cpF={:3} sStr={:3} trig={} leak={} zAlloc={} tFb={}",
+        "[bench] {:20} {:15}: u={:8} l1/u={:7.2} wall={:9.2}ms maxB={:3}b({:3}d) H={:4} zm={:6} lcpC={:6} bpS={:5} orb={:6} l0S={:5} lsJ={:5} bBd={:5} trig={} leak={} zAlloc={} tFb={}",
         b.name,
         b.mode,
         b.u_commits,
@@ -524,8 +551,11 @@ fn print_bench(b: &BenchRow) {
         b.max_bit_height,
         b.zmemo_hits,
         b.lcp_cancels,
-        b.conj_pow_folds,
-        b.suffix_strips,
+        b.l0_bp_shortcut_hits,
+        b.orbit_memo_hits,
+        b.lead0_skips,
+        b.left_spine_jumps,
+        b.sched_beta_before_dup,
         b.lazy_lcp_triggers,
         b.leak_free,
         b.zero_heap_alloc_during_run,
@@ -540,11 +570,14 @@ fn run_cli() {
     let mut bench_ladders = false;
     let mut bench_conv_ladders = false;
     let mut bench_titans = false;
+    let mut bench_sched = false;
+    let mut profile_ladders = false;
     let mut suite_only: Option<String> = None;
     let mut threads_arg: usize = 4;
     let mut timeout_arg: f64 = 15.0;
     let mut comm4_cap: f64 = 10.0;
     let mut lcp_mode = LcpMode::Lazy;
+    let mut sched_policy = SchedPolicy::Fifo;
     let mut trace_suite = false;
     let mut suite_idx: Option<usize> = None;
 
@@ -555,6 +588,8 @@ fn run_cli() {
             "--bench-ladders" => bench_ladders = true,
             "--bench-conv-ladders" => bench_conv_ladders = true,
             "--bench-titans" => bench_titans = true,
+            "--bench-sched" => bench_sched = true,
+            "--profile-ladders" => profile_ladders = true,
             "--trace-suite" => trace_suite = true,
             "--suite-idx" if i + 1 < args.len() => {
                 suite_idx = Some(args[i + 1].parse().expect("valid --suite-idx"));
@@ -588,6 +623,15 @@ fn run_cli() {
                 };
                 i += 1;
             }
+            "--sched-policy" if i + 1 < args.len() => {
+                sched_policy = match args[i + 1].as_str() {
+                    "lifo" => SchedPolicy::Lifo,
+                    "demand-prio" => SchedPolicy::DemandPrio,
+                    "beta-first" | "betafirst" | "bf" => SchedPolicy::BetaFirst,
+                    _ => SchedPolicy::Fifo,
+                };
+                i += 1;
+            }
             _ => {}
         }
         i += 1;
@@ -595,8 +639,9 @@ fn run_cli() {
 
     let sz = struct_size_audit();
     println!(
-        "IN4IN-HW (in4in_gpu_slab_rs v0.3.0, lcp={:?}) Struct Sizes: FastL0Cell={}B, L0Slot={}B, L0BkSlot={}B, L1RopeSlot={}B, L1BitSlot={}B, L1BitAuxSlot={}B, BigLimbSlot={}B, ZEntrySlot={}B, BasePtSlot={}B, IOMsg={}B",
+        "IN4IN-HW (in4in_gpu_slab_rs v0.5.0, lcp={:?}, sched={:?}) Struct Sizes: FastL0Cell={}B, L0Slot={}B, L0BkSlot={}B, L1RopeSlot={}B, L1BitSlot={}B, L1BitAuxSlot={}B, BigLimbSlot={}B, ZEntrySlot={}B, BasePtSlot={}B, IOMsg={}B",
         lcp_mode,
+        sched_policy,
         sz.fast_l0_cell,
         sz.l0_slot,
         sz.l0_bk_slot,
@@ -638,14 +683,75 @@ fn run_cli() {
         return;
     }
 
-    if !bench_all && !bench_ladders && !bench_conv_ladders && !bench_titans {
-        println!("Usage: in4in_gpu_slab_rs --bench-all|--bench-ladders|--bench-conv-ladders|--bench-titans [--lcp-mode off|lazy|always] [--comm4-cap S] [--json-out results.json]");
+    if !bench_all
+        && !bench_ladders
+        && !bench_conv_ladders
+        && !bench_titans
+        && !bench_sched
+        && !profile_ladders
+    {
+        println!("Usage: in4in_gpu_slab_rs --bench-all|--bench-ladders|--bench-sched|--bench-conv-ladders|--bench-titans [--lcp-mode off|lazy|always] [--sched-policy fifo|lifo|demand-prio|beta-first] [--comm4-cap S] [--json-out results.json]");
         println!("       in4in_gpu_slab_rs --suite tests_eal|tests|uni_tower2 [--threads 1|4] [--timeout S]");
         return;
     }
 
     let mut suites = Vec::new();
     let mut benches = Vec::new();
+
+    if profile_ladders {
+        let prof = |name: &str, a: &TermArena, r: TermId, cfg: SlabConfig| {
+            let mut m = IN4INHwMachine::new(cfg);
+            m.set_lcp_mode(lcp_mode);
+            m.compile_term(a, r);
+            m.run(ScheduleMode::Warp(32), 5_000_000, 15.0);
+            let st = m.stats().clone();
+            let l1 = m.l1_stats().clone();
+            let aud = m.teardown_and_audit();
+            println!(
+                "[prof] {:18} wall={:7.2}ms u={:5} l1={:8} | ctor={:7} bbox={:7} skip={:6} dpda={:6} | zlk={:6} zhit={:6} zmiss={:6} bhit={:5} | bitop={:7} tr={:6} trhit={:5} repm={:4} | sc={:5} era={:7} | ioS={:5} ioF={:5} | pkR={:5} pkB={:5} pkZ={:6} pkBP={:4}",
+                name,
+                st.wall_ms,
+                st.u_commits,
+                l1.l1_steps,
+                l1.ctor_steps,
+                l1.bbox_steps,
+                l1.bbox_skips,
+                l1.dpda_s0_steps + l1.dpda_s1_steps,
+                l1.memo_lookup_steps,
+                l1.memo_ztrie_hits,
+                l1.memo_misses,
+                l1.memo_base_hits,
+                l1.bit_op_steps,
+                l1.transport_steps,
+                l1.transport_cache_hits,
+                l1.rep_mod_hits,
+                l1.shortcut_hits,
+                l1.era_steps,
+                st.io_msgs_sent,
+                st.io_inline_fast,
+                aud.peak_ropes,
+                aud.peak_bits,
+                aud.peak_zentries,
+                aud.peak_base_pts,
+            );
+        };
+        for &m_val in &[4usize, 5, 6] {
+            let mut a = TermArena::new();
+            let r = make_double_conj_m(&mut a, m_val);
+            prof(&format!("DoubleConj_m({})", m_val), &a, r, SlabConfig::large());
+        }
+        for &k in &[8usize, 16, 24] {
+            let mut a = TermArena::new();
+            let r = make_min_b68f0_lin(&mut a, k);
+            prof(&format!("Min_B68F0_Lin({})", k), &a, r, SlabConfig::default());
+        }
+        for &m_val in &[4usize, 8, 12, 14] {
+            let mut a = TermArena::new();
+            let r = make_alt_b68_b0101_s1(&mut a, m_val);
+            prof(&format!("AltB68B0101_S1({})", m_val), &a, r, SlabConfig::large());
+        }
+        return;
+    }
 
     if bench_conv_ladders {
         let mut cfg = ConvergedHwConfig::default();
@@ -690,8 +796,54 @@ fn run_cli() {
         return;
     }
 
+    if bench_sched {
+        for &m_val in &[4usize, 8, 12, 14, 16] {
+            let mut a = TermArena::new();
+            let r = make_alt_b68_b0101_s1(&mut a, m_val);
+            let cfg = if m_val >= 12 { SlabConfig::large() } else { SlabConfig::default() };
+            let b_def = run_one(&format!("AltB68B0101_S1({})", m_val), &a, r, cfg, ScheduleMode::Warp(32), SchedPolicy::Fifo, lcp_mode, 5_000_000, 15.0);
+            print_bench(&b_def);
+            let b_bf = run_one(&format!("AltB68B0101_S1({})", m_val), &a, r, cfg, ScheduleMode::Warp(32), SchedPolicy::BetaFirst, lcp_mode, 5_000_000, 15.0);
+            print_bench(&b_bf);
+        }
+        for &m_val in &[4usize, 6, 8] {
+            let mut a = TermArena::new();
+            let r = make_double_conj_m(&mut a, m_val);
+            let cfg = if m_val >= 5 { SlabConfig::large() } else { SlabConfig::default() };
+            let b_def = run_one(&format!("DoubleConj_m({})", m_val), &a, r, cfg, ScheduleMode::Warp(32), SchedPolicy::Fifo, lcp_mode, 5_000_000, 15.0);
+            print_bench(&b_def);
+            let b_bf = run_one(&format!("DoubleConj_m({})", m_val), &a, r, cfg, ScheduleMode::Warp(32), SchedPolicy::BetaFirst, lcp_mode, 5_000_000, 15.0);
+            print_bench(&b_bf);
+        }
+        for &k in &[8usize, 16, 24] {
+            let mut a = TermArena::new();
+            let r = make_min_b68f0_lin(&mut a, k);
+            let b_def = run_one(&format!("Min_B68F0_Lin({})", k), &a, r, SlabConfig::default(), ScheduleMode::Warp(32), SchedPolicy::Fifo, lcp_mode, 5_000_000, 15.0);
+            print_bench(&b_def);
+            let b_bf = run_one(&format!("Min_B68F0_Lin({})", k), &a, r, SlabConfig::default(), ScheduleMode::Warp(32), SchedPolicy::BetaFirst, lcp_mode, 5_000_000, 15.0);
+            print_bench(&b_bf);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_sq_alt_f0f1(&mut a, 6);
+            let b_def = run_one("SqAltF0F1(6)", &a, r, SlabConfig::titan(), ScheduleMode::MultiCoreWarp { threads: 4, warp_width: 32 }, SchedPolicy::Fifo, lcp_mode, 5_000_000, 30.0);
+            print_bench(&b_def);
+            let b_bf = run_one("SqAltF0F1(6)", &a, r, SlabConfig::titan(), ScheduleMode::MultiCoreWarp { threads: 4, warp_width: 32 }, SchedPolicy::BetaFirst, lcp_mode, 5_000_000, 30.0);
+            print_bench(&b_bf);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_comm4_sq(&mut a, 3);
+            let b_def = run_one("Comm4_Sq(3)", &a, r, SlabConfig::large(), ScheduleMode::MultiCoreWarp { threads: 4, warp_width: 32 }, SchedPolicy::Fifo, lcp_mode, 5_000_000, 30.0);
+            print_bench(&b_def);
+            let b_bf = run_one("Comm4_Sq(3)", &a, r, SlabConfig::large(), ScheduleMode::MultiCoreWarp { threads: 4, warp_width: 32 }, SchedPolicy::BetaFirst, lcp_mode, 5_000_000, 30.0);
+            print_bench(&b_bf);
+        }
+        return;
+    }
+
     if bench_ladders {
-        for m_val in 1..=6 {
+        for m_val in 1..=8 {
             let mut a = TermArena::new();
             let r = make_double_conj_m(&mut a, m_val);
             let cfg = if m_val >= 5 { SlabConfig::large() } else { SlabConfig::default() };
@@ -701,7 +853,7 @@ fn run_cli() {
                 r,
                 cfg,
                 ScheduleMode::Warp(32),
-                false,
+                sched_policy,
                 lcp_mode,
                 5_000_000,
                 15.0,
@@ -718,7 +870,7 @@ fn run_cli() {
                 r,
                 SlabConfig::default(),
                 ScheduleMode::Warp(32),
-                false,
+                sched_policy,
                 lcp_mode,
                 5_000_000,
                 15.0,
@@ -726,7 +878,7 @@ fn run_cli() {
             print_bench(&b);
             benches.push(b);
         }
-        for &m_val in &[4usize, 8, 12, 14] {
+        for &m_val in &[4usize, 8, 12, 14, 16] {
             let mut a = TermArena::new();
             let r = make_alt_b68_b0101_s1(&mut a, m_val);
             let cfg = if m_val >= 12 { SlabConfig::large() } else { SlabConfig::default() };
@@ -736,7 +888,7 @@ fn run_cli() {
                 r,
                 cfg,
                 ScheduleMode::Warp(32),
-                false,
+                sched_policy,
                 lcp_mode,
                 5_000_000,
                 15.0,
@@ -751,23 +903,23 @@ fn run_cli() {
         {
             let mut a = TermArena::new();
             let r = make_sq_alt_f0f1(&mut a, 6);
-            let b1 = run_one("SqAltF0F1(6)", &a, r, SlabConfig::titan(), ScheduleMode::Warp(32), false, lcp_mode, 5_000_000, 30.0);
+            let b1 = run_one("SqAltF0F1(6)", &a, r, SlabConfig::titan(), ScheduleMode::Warp(32), sched_policy, lcp_mode, 5_000_000, 30.0);
             print_bench(&b1);
-            let b4 = run_one("SqAltF0F1(6)", &a, r, SlabConfig::titan(), ScheduleMode::MultiCoreWarp { threads: 4, warp_width: 32 }, false, lcp_mode, 5_000_000, 30.0);
+            let b4 = run_one("SqAltF0F1(6)", &a, r, SlabConfig::titan(), ScheduleMode::MultiCoreWarp { threads: 4, warp_width: 32 }, sched_policy, lcp_mode, 5_000_000, 30.0);
             print_bench(&b4);
         }
         {
             let mut a = TermArena::new();
             let r = make_comm4_sq(&mut a, 3);
-            let b1 = run_one("Comm4_Sq(3)", &a, r, SlabConfig::large(), ScheduleMode::Warp(32), false, lcp_mode, 5_000_000, 30.0);
+            let b1 = run_one("Comm4_Sq(3)", &a, r, SlabConfig::large(), ScheduleMode::Warp(32), sched_policy, lcp_mode, 5_000_000, 30.0);
             print_bench(&b1);
-            let b4 = run_one("Comm4_Sq(3)", &a, r, SlabConfig::large(), ScheduleMode::MultiCoreWarp { threads: 4, warp_width: 32 }, false, lcp_mode, 5_000_000, 30.0);
+            let b4 = run_one("Comm4_Sq(3)", &a, r, SlabConfig::large(), ScheduleMode::MultiCoreWarp { threads: 4, warp_width: 32 }, sched_policy, lcp_mode, 5_000_000, 30.0);
             print_bench(&b4);
         }
         {
             let mut a = TermArena::new();
             let r = make_comm4_sq(&mut a, 4);
-            let b4 = run_one("Comm4_Sq(4)", &a, r, SlabConfig::titan(), ScheduleMode::MultiCoreWarp { threads: 4, warp_width: 1 }, true, lcp_mode, 5_000_000, comm4_cap);
+            let b4 = run_one("Comm4_Sq(4)", &a, r, SlabConfig::titan(), ScheduleMode::MultiCoreWarp { threads: 4, warp_width: 1 }, SchedPolicy::Lifo, lcp_mode, 5_000_000, comm4_cap);
             print_bench(&b4);
         }
         return;
@@ -822,7 +974,7 @@ fn run_cli() {
         } else {
             SlabConfig::default()
         };
-        let b1 = run_one(&format!("SqAltF0F1({})", d), &a, r, cfg, ScheduleMode::Warp(32), false, lcp_mode, 5_000_000, 30.0);
+        let b1 = run_one(&format!("SqAltF0F1({})", d), &a, r, cfg, ScheduleMode::Warp(32), SchedPolicy::Fifo, lcp_mode, 5_000_000, 30.0);
         print_bench(&b1);
         benches.push(b1);
 
@@ -836,7 +988,7 @@ fn run_cli() {
                     threads: 4,
                     warp_width: 32,
                 },
-                false,
+                SchedPolicy::Fifo,
                 lcp_mode,
                 5_000_000,
                 30.0,
@@ -844,19 +996,37 @@ fn run_cli() {
             print_bench(&b4);
             benches.push(b4);
         }
+        if d == 6 {
+            let b4_bf = run_one(
+                "SqAltF0F1(6)",
+                &a,
+                r,
+                cfg,
+                ScheduleMode::MultiCoreWarp {
+                    threads: 4,
+                    warp_width: 32,
+                },
+                SchedPolicy::BetaFirst,
+                lcp_mode,
+                5_000_000,
+                30.0,
+            );
+            print_bench(&b4_bf);
+            benches.push(b4_bf);
+        }
     }
 
-    // 3. Comm4_Sq(1..3): 1T Warp-32 + 4T MultiCoreWarp (d=2..3) + Warp64 on d=3
+    // 3. Comm4_Sq(1..3): 1T Warp-32 + 4T MultiCoreWarp (d=2..3) + Warp64 & BetaFirst on d=3
     for d in 1..=3 {
         let mut a = TermArena::new();
         let r = make_comm4_sq(&mut a, d);
         let cfg = if d >= 3 { SlabConfig::large() } else { SlabConfig::default() };
-        let b1 = run_one(&format!("Comm4_Sq({})", d), &a, r, cfg, ScheduleMode::Warp(32), false, lcp_mode, 5_000_000, 30.0);
+        let b1 = run_one(&format!("Comm4_Sq({})", d), &a, r, cfg, ScheduleMode::Warp(32), SchedPolicy::Fifo, lcp_mode, 5_000_000, 30.0);
         print_bench(&b1);
         benches.push(b1);
 
         if d == 3 {
-            let b64 = run_one("Comm4_Sq(3)", &a, r, cfg, ScheduleMode::Warp(64), false, lcp_mode, 5_000_000, 30.0);
+            let b64 = run_one("Comm4_Sq(3)", &a, r, cfg, ScheduleMode::Warp(64), SchedPolicy::Fifo, lcp_mode, 5_000_000, 30.0);
             print_bench(&b64);
             benches.push(b64);
         }
@@ -871,13 +1041,31 @@ fn run_cli() {
                     threads: 4,
                     warp_width: 32,
                 },
-                false,
+                SchedPolicy::Fifo,
                 lcp_mode,
                 5_000_000,
                 30.0,
             );
             print_bench(&b4);
             benches.push(b4);
+        }
+        if d == 3 {
+            let b4_bf = run_one(
+                "Comm4_Sq(3)",
+                &a,
+                r,
+                cfg,
+                ScheduleMode::MultiCoreWarp {
+                    threads: 4,
+                    warp_width: 32,
+                },
+                SchedPolicy::BetaFirst,
+                lcp_mode,
+                5_000_000,
+                30.0,
+            );
+            print_bench(&b4_bf);
+            benches.push(b4_bf);
         }
     }
 
@@ -894,7 +1082,7 @@ fn run_cli() {
                 threads: 4,
                 warp_width: 1,
             },
-            true,
+            SchedPolicy::Lifo,
             lcp_mode,
             5_000_000,
             comm4_cap,
@@ -913,13 +1101,28 @@ fn run_cli() {
             r,
             SlabConfig::default(),
             ScheduleMode::Warp(32),
-            false,
+            SchedPolicy::Fifo,
             lcp_mode,
             5_000_000,
             30.0,
         );
         print_bench(&b);
         benches.push(b);
+        if r_val == 20 {
+            let b_bf = run_one(
+                "FC20_4step",
+                &a,
+                r,
+                SlabConfig::default(),
+                ScheduleMode::Warp(32),
+                SchedPolicy::BetaFirst,
+                lcp_mode,
+                5_000_000,
+                30.0,
+            );
+            print_bench(&b_bf);
+            benches.push(b_bf);
+        }
     }
 
     // 6. DeadFan(4, 16, 64, 128)
@@ -933,7 +1136,7 @@ fn run_cli() {
             r,
             cfg,
             ScheduleMode::Warp(32),
-            false,
+            SchedPolicy::Fifo,
             lcp_mode,
             5_000_000,
             30.0,
@@ -942,8 +1145,8 @@ fn run_cli() {
         benches.push(b);
     }
 
-    // 7. DoubleConj_m(1..6), Min_B68F0_Lin(16, 24), AltB68B0101_S1(4, 8, 12, 14)
-    for m_val in 1..=6 {
+    // 7. DoubleConj_m(1..8), Min_B68F0_Lin(8, 16, 24), AltB68B0101_S1(4, 8, 12, 14, 16) — Default & BetaFirst!
+    for m_val in 1..=8 {
         let mut a = TermArena::new();
         let r = make_double_conj_m(&mut a, m_val);
         let cfg = if m_val >= 5 { SlabConfig::large() } else { SlabConfig::default() };
@@ -953,15 +1156,30 @@ fn run_cli() {
             r,
             cfg,
             ScheduleMode::Warp(32),
-            false,
+            SchedPolicy::Fifo,
             lcp_mode,
             5_000_000,
-            30.0,
+            15.0,
         );
         print_bench(&b1);
         benches.push(b1);
+        if m_val >= 4 {
+            let b_bf = run_one(
+                &format!("DoubleConj_m({})", m_val),
+                &a,
+                r,
+                cfg,
+                ScheduleMode::Warp(32),
+                SchedPolicy::BetaFirst,
+                lcp_mode,
+                5_000_000,
+                15.0,
+            );
+            print_bench(&b_bf);
+            benches.push(b_bf);
+        }
     }
-    for &k in &[16usize, 24] {
+    for &k in &[8usize, 16, 24] {
         let mut a = TermArena::new();
         let r = make_min_b68f0_lin(&mut a, k);
         let b = run_one(
@@ -970,15 +1188,28 @@ fn run_cli() {
             r,
             SlabConfig::default(),
             ScheduleMode::Warp(32),
-            false,
+            SchedPolicy::Fifo,
             lcp_mode,
             5_000_000,
-            30.0,
+            15.0,
         );
         print_bench(&b);
         benches.push(b);
+        let b_bf = run_one(
+            &format!("Min_B68F0_Lin({})", k),
+            &a,
+            r,
+            SlabConfig::default(),
+            ScheduleMode::Warp(32),
+            SchedPolicy::BetaFirst,
+            lcp_mode,
+            5_000_000,
+            15.0,
+        );
+        print_bench(&b_bf);
+        benches.push(b_bf);
     }
-    for &m_val in &[4usize, 8, 12, 14] {
+    for &m_val in &[4usize, 8, 12, 14, 16] {
         let mut a = TermArena::new();
         let r = make_alt_b68_b0101_s1(&mut a, m_val);
         let cfg = if m_val >= 12 { SlabConfig::large() } else { SlabConfig::default() };
@@ -988,31 +1219,50 @@ fn run_cli() {
             r,
             cfg,
             ScheduleMode::Warp(32),
-            false,
+            SchedPolicy::Fifo,
             lcp_mode,
             5_000_000,
-            30.0,
+            15.0,
         );
         print_bench(&b);
         benches.push(b);
+        let b_bf = run_one(
+            &format!("AltB68B0101_S1({})", m_val),
+            &a,
+            r,
+            cfg,
+            ScheduleMode::Warp(32),
+            SchedPolicy::BetaFirst,
+            lcp_mode,
+            5_000_000,
+            15.0,
+        );
+        print_bench(&b_bf);
+        benches.push(b_bf);
     }
 
     // 8. RC2^40
     {
         let mut a = TermArena::new();
         let r = make_rc2_not_c2g(&mut a, 40);
-        let b = run_one("RC2^40", &a, r, SlabConfig::default(), ScheduleMode::Warp(32), false, lcp_mode, 5_000_000, 30.0);
+        let b = run_one("RC2^40", &a, r, SlabConfig::default(), ScheduleMode::Warp(32), SchedPolicy::Fifo, lcp_mode, 5_000_000, 30.0);
         print_bench(&b);
         benches.push(b);
+        let b_bf = run_one("RC2^40", &a, r, SlabConfig::default(), ScheduleMode::Warp(32), SchedPolicy::BetaFirst, lcp_mode, 5_000_000, 30.0);
+        print_bench(&b_bf);
+        benches.push(b_bf);
     }
 
     // 9. Omega(200k) (strict O(1) peak slab slots!)
     {
         let mut a = TermArena::new();
         let r = make_omega(&mut a);
-        let b = run_one("Omega(200k)", &a, r, SlabConfig::compact(), ScheduleMode::Warp(32), false, lcp_mode, 200_000, 30.0);
+        let b = run_one("Omega(200k)", &a, r, SlabConfig::compact(), ScheduleMode::Warp(32), SchedPolicy::Fifo, lcp_mode, 200_000, 30.0);
         print_bench(&b);
         benches.push(b);
+        let b_bf = run_one("Omega(200k)", &a, r, SlabConfig::compact(), ScheduleMode::Warp(32), SchedPolicy::BetaFirst, lcp_mode, 200_000, 30.0);
+        print_bench(&b_bf);
+        benches.push(b_bf);
     }
 
     if let Some(out_path) = json_out {
@@ -1022,7 +1272,7 @@ fn run_cli() {
             concat!(
                 "{{\n",
                 "  \"engine\": \"in4in_gpu_slab_rs\",\n",
-                "  \"version\": \"0.3.0\",\n",
+                "  \"version\": \"0.5.0\",\n",
                 "  \"struct_sizes\": {{\"FastL0Cell\":{},\"L0Slot\":{},\"L0BkSlot\":{},\"L1RopeSlot\":{},\"L1BitSlot\":{},\"L1BitAuxSlot\":{},\"BigLimbSlot\":{},\"ZEntrySlot\":{},\"BasePtSlot\":{},\"IOMsg\":{}}},\n",
                 "  \"suites\": [\n    {}\n  ],\n",
                 "  \"benchmarks\": [\n    {}\n  ]\n",

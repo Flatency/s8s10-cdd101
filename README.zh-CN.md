@@ -1,33 +1,40 @@
-# `s8s10-cdd101` — 局部、调度无关的 S8S10 最优 $\lambda$-规约 Bookkeeping 候选体系（v4.1）
+# `s8s10-cdd101` — 局部、调度无关的 S8S10 最优 $\lambda$-规约 Bookkeeping 候选体系（v4.2）
 
-> **English README:** [README.md](./README.md) · **9 页 POPL 风格论文初稿 PDF：** [docs/The_Complexity_of_Optimal_Bookkeeping_zh.pdf](./docs/The_Complexity_of_Optimal_Bookkeeping_zh.pdf) · **最新总报：** [Sprint 28 (14 赛道)](./docs/sprint28_14track_synthesis_zh.md) · [Sprint 29–30 (20 赛道)](./docs/sprint29_30_master_synthesis_zh.md)
+> **English README:** [README.md](./README.md) · **9 页 POPL 风格论文初稿 PDF：** [docs/The_Complexity_of_Optimal_Bookkeeping_zh.pdf](./docs/The_Complexity_of_Optimal_Bookkeeping_zh.pdf) · **最新总报（Sprint 31–34）：** [Sprint 31](./docs/sprint31_10track_master_synthesis.md) · [Sprint 32](./docs/sprint32_10track_master_synthesis.md) · [Sprint 33](./docs/sprint33_10track_master_synthesis.md) · [Sprint 34](./docs/sprint34_12track_master_synthesis.md)
 
 `s8s10-cdd101`（Candidate 101）是我们在极化 10 标签交互网 **S8S10**（`lam`, `app`, `lapp`, `frc`, `nfrc±`, `dup±`, `era±`）上推进**高效、严格局部、调度无关的完整无类型 $\lambda$-演算（UTLC）最优规约 Bookkeeping（BK）算法**的研究成果仓，衔接前置形式化仓库 [Flatency/lamping-formalization](https://github.com/Flatency/lamping-formalization) 与 [Flatency/interaction_nets_s8s10_bookkeeping_proposition](https://github.com/Flatency/interaction_nets_s8s10_bookkeeping_proposition)。
 
+> **严格认知标签**：`[机证]` = Lean 4.24.0 独立零信任核验通过；`[已证]` = Rust/CUDA 可执行验证全通过；`[实测]` = CPU/GPU 实跑观测；`[证伪]` = 明确推翻过强猜想或天真路线；`[开放]` = 尚未闭合的纯数学前沿义务。
+
 ---
 
-## v4.1 核心里程碑速览（Sprint 28–30 全面合入）
+## v4.2 核心里程碑速览（Sprint 31–34 全面合入）
 
-1. **终极旗舰零 `unsafe` 平铺 Slab 引擎 `engines/in4in_gpu_slab_rs`（`v0.3.0`，`#![forbid(unsafe_code)]`，`0` 外部依赖，`0` 警告，`17/17` 测试）**：
-   - 以**严格惰性触发（Lazy Trigger）**融合无界深度自由群边界 LCP 消去、共轭幂折叠、柱面后缀剥离与 `O(1)` 缓存 `base_pt_idx` 配对快径，完整保持全部 10 个 GPU/ASIC POD 结构体字节宽（`L0Slot=32B`、`L1RopeSlot/L1BitSlot/BigLimbSlot=64B`、`IOMsg=32B`）与运行期零堆增长。
-   - **全基准零回退且全面刷新纪录**：**`tests_eal`（532/532）4T `1.73 ms`（零 L1 分配）**、**`Comm4_Sq(3)` 跌破 1 秒达 `982 ms`（较 `ls10_v38` 快 `3.71×`）**、**`DoubleConj_m(4/5/6)` 压至 `5.45 / 10.01 / 25.12 ms`（较 `v0.2.0` 快 `60.5×`、较 `v3.7` 快 `1,521×`）**、`tests 1,197/1,197` 较 `v0.2.0` 再快 `1.085×`、`Tower-2` 较 `v0.2.0` 再快 `1.231×`、`Comm4_Sq(4)`（$8.45\times 10^{182}$ bit）`93.9k u/s`、`Omega(200k)` 严 $O(1)$ 零泄漏。
-2. **两大真实硅片 GPU 后端 + 可综合 SystemVerilog RTL（`engines/in4in_cuda_v02` & `engines/in4in_vulkan_spirv_rtl`）**：
-   - **RTX 4080 全设备零主机往返 CUDA `IN4IN-HW v0.2`**（`nvcc 12.8 -arch=sm_89`，`/W4` `0` 警告）：设备端无栈 Layer-1 `Pure-F⁺`/`Transport`/`RepMod`/`BigLimb` 内核 + Per-Warp 128B Bump-Arena（较全局 FreeList 提速 **`178.97×`**，合并访存 **`26.0% → 100.0%`**）；批量 `Omega(65k×1k)` 实测 **`1.596 GIPS` / `715.51 GB/s`**；批量 `tests_eal(65k)` `532/532` 位级精确；**非 EAL 全设备零主机往返 `21/21` 全通（含 72-bit GPU `BigLimb` `SqAltF0F1(5)`、`Comm4_Sq(1..2)`、`FC6/10`、`RC2^40`、`Omega(100k)`）且全部 8 个 Slab `0` 泄漏**。
-   - **可移植 Vulkan 1.3 / SPIR-V + 可综合 IEEE 1800-2017 SystemVerilog RTL**：3 个 `OpMemoryModel Logical Vulkan` 着色器全部通过 `spirv-val --target-env vulkan1.3`，RTX 4080 Vulkan 实机批量 `Omega` 达 **`1.8004 GIPS`**（`1,268×` 单核 CPU）、无栈 L1 Oracle `92.04 M-evals/s`、`CTL_ERA` `139.05 Mops/s`；配套 5 模块 `1,672` 行可综合 RTL + 零 `unsafe` 周期级仿真器（`35,277` 条 SVA 全过）及 Alveo U280 FPGA / TSMC 5nm ASIC（`266.2 GIPS @ 55W`，`403×` RTX 4080 能效比）模型。
-3. **统一 88 模块零 `sorry` Lean 4.24.0 机证库（`formalization/lean4/`）**：
-   - 共 **`88` 模块 / `181,369` 行 / `5,820` 条公开定理（`6,717` 总计）**，纯 `Init`/`Std` 零 Mathlib（`79` 独立模块 + `9` 活体上游 `s8s10-bookkeeping` 桥接），离线一键 `verify_all_88.ps1` 全通，`0` 错、`0` 警告、`0 sorry`、`0` 自定义公理、`0 native_decide`。
-   - **v4.1 新增 28 大模块（Sprint 28–30）核心突破**：
-     - **首次非 EAL 猜想 A 无条件闭环**（`FixedOrderSTLCNearLinearBK.lean`）：在真正非 EAL 分层族（内嵌参数化 `∀k` `RC2^k`/`BIN_SEL_1`/`C2 C2` 零空洞见证）上无条件机证确定性 $O((n+u)\log^c(n+u))$ Word-RAM 界及 `STLC_k+fix` 反馈相变；
-     - **四条确定性 `PolyRAM` 与在线重压缩桥梁**：`CanonicalSemWidthPolyRAM.lean`（最小规范 `W_sem` 唯一性及 `W_sem ≤ poly(u) ⇒ PolyRAM`）、`S8S10NoCommSelfResonance.lean` & `S8S10BetaDriftNoDeepFF.lean`（25 规则 Kirchhoff 律 + 镜像终端汇 `RStrict ≤ 2`）、`GoIFanCrossingInvariants.lean` & `SameSlotNonEmptyCrossingLaw.lean`（空推槽位排斥 + 同槽前缀锥不交加性律，消去全局 `cPf`）、`CompactMaterializationCertSize.lean`、`OnlineNonMirrorRopeBalance.lean`、`OnlineJezRecompressionPotential.lean`（100% UID 命中在线 Jeż `Bit-RLSLP` + 4 分量双势能 $\Psi$）；
-     - **完备下界与模型分离谱系**：`ModelW2VsW1Separation.lean` & `BKWorkloadW2Separation.lean`（真实 1-bit `Pure-F⁺` BK 负载 `W2-Pure ⊊_{Θ(log N)} W2-IO =_Θ W1`）、`CompressedWordCellProbeBounds.lean`（精确 $w=\Theta(\log N)$ 相变、$p$-pass 割与 Las Vegas 交换子 `DISJ_k` 探针下界）、`UTLCRoutingAbsorptionBarrier.lean`（度数-3 路由税/复制税/作用域槽位偏移屏障）、`BFLWReachabilityObstruction.lean`（4 层编译器第 3 层漂移/展开二难）、`DynamicObservableBKQuotient.lean`（5 层商严格谱系 `L1 ⊊ L2 ⊊ L3 ⊊ L4 ⊊ L5` 与不可逆调度无关 History GC）；
-     - **上游 `s8s10-bookkeeping` 6 大活体新桥（`32,974` 行）**：`UpstreamB3FullClosure.lean`（`B3 10/10`）、`UpstreamPureFPlusOracleBridge.lean`（活跃 `BipolarAF` 管理器 + `10/10 Refinement` + 5 大规范族 `pureFPlusOracle = refOracle`）、`UpstreamO2O3NonVacuous.lean` & `UpstreamO2O3KeyedCommBeta.lean`（带键 `COMM` + 活跃 `.dupPos` $\beta$ + 25 步全网 `O3` `C2 C2 → C4`）、`UpstreamO1O4Advance.lean` & `UpstreamO1O4GeneralDuplicating.lean`（参数化 `∀n≥2` `churchId n`/`selfSpine k` `O4` + 分支扇树与 `church22Spine n` `O1`），以及 GPU 弱内存模型机证 `WeakMemGPUSlabCTLIO.lean`。
+1. **统一 127 模块零 `sorry` Lean 4.24.0 机证库（`formalization/lean4/`，`[机证]`）**：
+   - 共 **`127` 模块 / `415,105` 行 / `9,715` 条公开定理（`13,050` 总计）**，纯 `Init`/`Std` 零 Mathlib（**`105` 独立模块 + `22` 活体上游 `s8s10-bookkeeping` 桥接**），离线一键 `verify_all_127.ps1` 全通，`0` 错、`0` 警告、`0 sorry`、`0` 自定义公理、`0 native_decide`。
+   - **v4.2 新增 39 大模块（Sprint 31–34：`26` 独立 + `13` 活体上游桥接）核心突破**：
+     - **全 UTLC `DetPolyRAM` 4 路互斥独立闭合矩阵与红队精炼**：`S8S10ReachableStrictFFInduction.lean`（25 规则归纳 `maxStrictDepth ≤ 2 + K`）、`S8S10SameSlotOverlapInduction.lean`（8 规则无条件归纳 `max_ovNE_C = 1`）、`PlanarBoxWindingTopologicalK.lean`、`UTLCCompensatedBetaSharpBoundary.lean`（`5,652` 组红队 `K=0` 零破防）、`S8S10SharedDAGSelfAmpBarrier.lean`、`UnifiedUTLCPolyRAMBridge.lean`、`PolarizedBoxParenthesisDepthLaw.lean`、`BetaStrippingDiamondDepthLaw.lean`、`LogLogDepthQuasiPolyToPolyRAM.lean`；以及 Sprint 34 铁血红队证伪与收窄：`GoIContextSemanticsSiblingBound.lean`（`[证伪]` 朴素单栈 LIFO；`[实测]` GAL92 0 层双边 LIFO `161/161`）、`BetaFirstNoStrippingInduction.lean`（`[证伪]` `beta_first` `d_align=O(1)`；`[实测]` `fifo` `260/260` 零破口）、`LinearLogicBoxResonanceBound.lean`（`[证伪]` 朴素 `R_cc=O(1)`；`[实测]` `532/532` `R_zz=0 & R_ca≤1`、`[机证]` `d_fb≤1 ⇒ 4 次 DetPolyRAM`）、`DirectWsemSubadditivePotential.lean`（梯子压缩 `W_sem^FG ≤ 7` vs `BFLW 17→38→77`）。
+     - **在线 `O(log|D|)` 语法压缩（`U4` 闭环）与 7 层硬件模型分离/下界总谱**：`LogDHeightCompressedGrammar.lean`、`TopTreeOlogDGrammarConcat.lean`（2-孔 `Context2SLP` 打破无 4 次幂 `Fibonacci_1000` `998→14` 与无立方 `ThueMorse_1000` `1000→13`）、`OnlineMatrixSLPConcatPotential.lean`（100% 确定性在线增量 `MatrixSLP` 闭合 `U4`）、`TightSubLogAndTwoSidedDisjLB.lean`（**零 Mathlib 纯 `Nat` 从零机证完整 Razborov (1992) 双边误差 `R_{1/3}(DISJ_k) = Ω(k)`** 及 Monte Carlo 探针下界 $\Omega(k/\log N)$）、`UTLCInfoPerStepDichotomy.lean`、`Layered2DSLPOnlineEvalLB.lean`（批量 `Q`-查询 $\Omega(Qk/\log N)$ + **`PerNodeMemo ⊊_{Ω(√u/log u)} W1`**）、`OrbitJumpSubDAGNearLinear.lean`、`OneHoleContextTopTreeEval.lean`、`LiftHomomorphic2DSLPTransducer.lean`、`DyadicSubtreeEndoTransducer.lean`、`SymbolicBitEvalAltS1Collapse.lean`（混合极性梯求值提速 `527.1×` + 解剖 `AltS1` `+38` 语法自重复）、`AltS1ScheduleAndW1Hardness.lean`（`[证伪]` 调度假象 + $d$ 维 `PerNodeMemo` $\Omega(u^{1+1/d})$）、`GlobalUTLCComplexityTightGap.lean`（4 路闭合矩阵 + 7 层分离 + **`W2-Pure ⊥ PerNodeMemo` 双向不可比** + 3 前沿纯 `Prop` 总归约）。
+     - **活体上游 `s8s10-bookkeeping` 13 大新桥（`+185,541` 行）**：
+       - **全局 `∀t` `O1` Church-Rosser 合流**：`UpstreamO1O4GlobalCommConfluence.lean` 对**任意闭 UTLC 项 `∀t` 与任意放置 `∀A`** 在 `FrontCopyFanHistory.compareRequests` 下无条件机证完整 `k`-vs-`m` 合流、调度无关性与统一停机！
+       - **无限制头部与任意深度 $\lambda$ 下 `O4` 逆 $\beta$ 展开**：`UpstreamO1O4NonIdCommClosure.lean`、`UpstreamO4GeneralExpansionBridge.lean`、`UpstreamO4GeneralDupExpansion.lean` 闭合任意 `M.Scoped 1 × N.Closed`（含任意嵌套 `.dupNeg` 共享树）与任意深度 $\lambda x_1\dots\lambda x_e$ 下 $\beta$ 展开。
+       - **`O2/O3` 自嵌套 $\beta$ 与静态无界结构不变量**：`UpstreamO2O3StackIndexedBeta.lean`、`UpstreamO2O3UnbalancedStackBeta.lean`、`UpstreamO2O3ArgSelfNestedBeta.lean`（`argAway=false`）、`UpstreamO2O3GlobalInvariantBridge.lean`（`bodyAway=false` + `StaticStackSafeNet` 零 `decide` 拿下 3 无限族）。
+       - **7 支柱全义务端到端大闭环（`O1+O2+O3+O4+B2+B3(10/10)+B5-W2 NearLinearRAM c=1`）**：`UpstreamPolMixOracleBisim.lean`、`UpstreamPolMixCompressedRAM.lean`（RLE `StackArena` 将动态 `POL_MIX` 无条件升至 `NearLinearRAM (c=1)`）、`UpstreamPolMixUniversalBisim.lean`（`∀k : Nat` 任意代 `Omega` 双模拟）、`UpstreamO1O2O3UnifiedContract.lean`、`UpstreamPolMixGeneralBisim.lean`（全 12 规则共存 `.dupPos` `DelimiterBalancedPolMix` + 四族 7 支柱全闭环）。
+2. **旗舰零 `unsafe` 平铺 Slab 引擎 `engines/in4in_gpu_slab_rs`（`v0.5.0`，`#![forbid(unsafe_code)]`，`0` 外部依赖，`0` 警告，`27/27` 测试 PASS `[已证]`/`[实测]`）**：
+   - 全部 10 个 GPU/ASIC POD 结构体字节宽位级不变（`L0Slot=32B`、`L1RopeSlot/L1BitSlot/BigLimbSlot=64B`、`IOMsg=32B`），28 项预分配容量零堆增长、零泄漏。
+   - 融汇 `v0.4.0`（`32B` `L0BkSlot` `base_pt_idx` + `head64` 单周期快径、`CtlOrbitTable` + 双向 `ZEntry`、镜像感知折叠 + 2 路无锁 `CtlCancelTable`）与 `v0.5.0` 三大理论转化升级（`64B` `L1RopeSlot` 原位 `O(1)` 前导零跳过、Flat-Slab Myers `LeftSpineJump` `Fibonacci_500 ≤ 24` 跳、`SchedPolicy::BetaFirst`）。
+   - **实测战果**：`tests_eal`（`532/532`，零 L1 分配）、`tests`（`1,197/1,197`，`651.56M` L1 步，较 `v0.4.0` `-4.19%`、较 `v0.3.0` `-17.3%`）、`uni.blc` Tower-2（`50/50`，`333.07M` L1 步，较 `v0.4.0` `-5.02%`、较 `v0.3.0` `-48.1%`）、`Comm4_Sq(3)` 4T `BetaFirst` 较 `v0.4.0` 同会话提速 **`2.26×`**（`peak_l0` 骤降 `2.37×`）、`SqAltF0F1(6)` 4T 提速 **`1.26×`**（L1 `-10.1%`）、`DoubleConj_m(8)` 亚 10ms（`v0.4.0` 静载 `9.45 ms`，`v0.5.0 BetaFirst` L1 再降 `-9.7%` / 同会话快 `1.36×`，`lcpC ~ m^{2.10}`）、`AltB68B0101_S1(8..16)` L1 降 `-3.5%` 至 `-16.8%`（`m=16` 跳过 `13,986` 条左脊边）、`Omega(200k)` 严 $O(1)$ 零泄漏。详见 [docs/in4in_gpu_slab_v05_report.md](./docs/in4in_gpu_slab_v05_report.md)。
+3. **实机 RTX 4080 全设备零主机往返 CUDA `IN4IN-HW v0.3`（`engines/in4in_cuda_v03`，`nvcc 12.8 -arch=sm_89`，`/W4` `0` 警告，`11/11` POD `static_assert` `[实测-GPU]`）**：
+   - 批量 `Omega(65,536×1,000)` 达 **`1.758 GIPS` / `788.1 GB/s`**（较 `v0.2` `+10.1%`，`100%` 合并访存），`C2 C2 → C4` **`0.95 ms`（`84.2×` 提速，`IO=0`）**，**`DoubleConj_m(4..8)` 100% 全设备零主机往返跑通（`m=8` 仅 `461.2 ms`，精确 `C8` 范式）**，`34/34` 非 EAL + `532/532` `tests_eal` 位级一致 + 全 Slab `0` 泄漏（`Omega(100k)` `IO=0`、`ze=0`、`peak_ropes` 暴降 `83.8×`）。详见 [docs/cuda_full_device_v03_report.md](./docs/cuda_full_device_v03_report.md)。
+4. **可移植 Vulkan 1.3 / SPIR-V 与 IEEE 1800-2017 SystemVerilog RTL（`engines/in4in_vulkan_spirv_rtl`）**：
+   - `6/6` 着色器通过 `spirv-val --target-env vulkan1.3`，RTX 4080 Vulkan 实机 **`1.8004 GIPS`**；5 模块 `1,672` 行可综合 RTL + 零 `unsafe` 周期级仿真器（`35,277` 条 SVA 全过）。
 
 ---
 
 ## 推荐阅读路径
 
-- **最新两轮总报**：[Sprint 29–30 (20 赛道) 联合总报](./docs/sprint29_30_master_synthesis_zh.md) · [Sprint 28 (14 赛道) 联合总报](./docs/sprint28_14track_synthesis_zh.md) · [Sprint 27 GPU-IN4IN 与零缺口 W3](./docs/sprint27_master_synthesis_zh.md)
-- **新引擎与真实 GPU / RTL 技术报告**：[`in4in_gpu_slab_rs v0.3.0`](./docs/in4in_gpu_slab_v03_report.md) · [RTX 4080 全设备 CUDA `v0.2`](./docs/cuda_full_device_v02_report.md) · [Vulkan 1.3 SPIR-V & SystemVerilog RTL](./docs/vulkan_spirv_rtl_report.md)
+- **Sprint 31–34 四轮总报**：[Sprint 34 (12 路)](./docs/sprint34_12track_master_synthesis.md) · [Sprint 33 (10 路)](./docs/sprint33_10track_master_synthesis.md) · [Sprint 32 (10 路)](./docs/sprint32_10track_master_synthesis.md) · [Sprint 31 (10 路)](./docs/sprint31_10track_master_synthesis.md)
+- **旗舰引擎与实机 GPU / RTL 报告**：[`in4in_gpu_slab_rs v0.5.0`](./docs/in4in_gpu_slab_v05_report.md) · [RTX 4080 CUDA `v0.3`](./docs/cuda_full_device_v03_report.md) · [Vulkan 1.3 SPIR-V & SystemVerilog RTL](./docs/vulkan_spirv_rtl_report.md)
 - **9 页 POPL 风格论文初稿 PDF**：[docs/The_Complexity_of_Optimal_Bookkeeping_zh.pdf](./docs/The_Complexity_of_Optimal_Bookkeeping_zh.pdf)
 
 ---

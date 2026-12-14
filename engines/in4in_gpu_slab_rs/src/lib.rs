@@ -1,12 +1,17 @@
 #![forbid(unsafe_code)]
-//! Candidate 101 (`s8s10-cdd101`) Track 29K: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.3.0`)
+//! Candidate 101 (`s8s10-cdd101`) Track 34K: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.5.0`)
 //!
-//! Ultimate Flagship Hardware-First Converged Flat-Slab Engine:
+//! Next-Generation Flagship Hardware-First Converged Flat-Slab Engine:
 //! - 100% Safe (`#![forbid(unsafe_code)]`), Zero-Dependency, Zero-Heap-Per-Node
+//! - Bit-for-bit preserved 10 GPU/ASIC POD struct widths (`FastL0Cell=32B`, `L0Slot=32B`,
+//!   `L0BkSlot=32B`, `L1RopeSlot=64B`, `L1BitSlot=64B`, `L1BitAuxSlot=64B`, `BigLimbSlot=64B`,
+//!   `ZEntrySlot=32B`, `BasePtSlot=8B`, `IOMsg=32B`)
 //! - 32B Pure Layer-0 Speculative Fast-Start (`fast_layer0.rs`) with `ClosedBox` + `DynClone` + `EagerEra` + `DemandWalk`
-//! - Seamless promotion on first `dup_comm` to flat `u32`-indexed POD slabs (`L0Slot=32B`, `L1RopeSlot/L1BitSlot/BigLimbSlot=64B`)
-//! - Strictly Lazy Free-Group Boundary-LCP Cancellation + Generalized Conjugate-Power Folding + Sound Cylinder Suffix-Stripping
-//! - Lock-Free S8S-IO / CTL-IO (`CTL_MEMO`, `CTL_ZMEMO`, `CTL_TRANS`, `CTL_DROP`, `CTL_ERA`, `IO_PAIR`/`IO_BETA`)
+//! - `v0.5.0` Upgrade 1 (`33D`): `O(1)` Leading-`0` Affine Skip Metadata packed into spare bits of existing `64B` `L1RopeSlot`
+//! - `v0.5.0` Upgrade 2 (`31D`/`33E`): Preallocated Flat-Slab Myers Skew-Binary `LeftSpineJump` Fast-Path for `BitSlab::drop_front(k <= 21)` (`O(log |D|)` hops!)
+//! - `v0.5.0` Upgrade 3 (`33B`): Selectable `SchedPolicy::BetaFirst` Canonical Scheduling Mode (`LAM >< APP` / `LAPP` / `ERA` / `Demand` before `DUP`) + Schedule Telemetry
+//! - `v0.4.0` Breakthroughs 1–3: `L0BkSlot.w[5]` `base_pt_idx` Shortcut, Flat-Slab `CtlOrbitTable` + Track 30C DAG-Sharing Guard, Mirror-Aware Canonical Folding + `CtlCancelTable`
+//! - Lock-Free S8S-IO / CTL-IO (`CTL_MEMO`, `CTL_ZMEMO`, `CTL_ORBIT`, `CTL_CANCEL`, `CTL_TRANS`, `CTL_DROP`, `CTL_ERA`, `IO_PAIR`/`IO_BETA`)
 //! - Wavefront/Warp (`W = 32` / `64`) Bulk-Synchronous + Multi-Core + `DemandWalk` Execution
 //! - Rope-Level `Pow`/shift coalescing & `> 10^{182}`-bit `BigLimbSlot` precision.
 

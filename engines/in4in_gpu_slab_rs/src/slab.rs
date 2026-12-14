@@ -926,6 +926,510 @@ impl CtlDropCache {
 }
 
 // =============================================================================
+// `CTL_CANCEL`: Lock-Free Flat Seqlock Sub-DAG Free-Group Reduction Cache (ABA-Free!)
+// =============================================================================
+
+pub const CANCEL_RES_NONE: u32 = 0;
+pub const CANCEL_RES_ID: u32 = 1;
+pub const CANCEL_RES_BSHIFT: u32 = 2;
+pub const CANCEL_RES_NODE: u32 = 3;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CancelMemoVal {
+    Id,
+    BShift {
+        m: i32,
+        k: i32,
+        tb: bool,
+        from_right: bool,
+    },
+    Node {
+        idx: u32,
+        uid: u64,
+        rev: bool,
+        lift_d: i32,
+        rep: u64,
+        from_right: bool,
+    },
+}
+
+struct CancelSlot {
+    seq: AtomicU32,
+    /// bit 0 = ra, bit 1 = rb, bits 2..4 = res_kind, bit 4 = res_flag (`tb` or `rev`), bit 5 = from_right
+    flags: AtomicU32,
+    rel_d: AtomicU32, // `da.wrapping_sub(db) as u32`
+    res_a: AtomicU32, // `m as u32` for BShift, `idx` for Node
+    res_b: AtomicU32, // `k as u32` for BShift, `lift_d as u32` for Node
+    ua: AtomicU64,
+    ub: AtomicU64,
+    res_uid: AtomicU64, // `uid` for Node
+    res_rep: AtomicU64, // `rep` for Node
+}
+
+impl CancelSlot {
+    fn new_empty() -> Self {
+        Self {
+            seq: AtomicU32::new(0),
+            flags: AtomicU32::new(0),
+            rel_d: AtomicU32::new(0),
+            res_a: AtomicU32::new(0),
+            res_b: AtomicU32::new(0),
+            ua: AtomicU64::new(0),
+            ub: AtomicU64::new(0),
+            res_uid: AtomicU64::new(0),
+            res_rep: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Lock-free 2-way associative seqlock table recording proven exact group reductions:
+/// `Lift(a^ra, da) * Lift(b^rb, db) == Lift(val, min(da, db))` (either `Id` or a single `LcpItem`),
+/// keyed by ordered monotonic ABA-free `RopeUid`s and relative lift delta `rel_d = da - db`.
+pub struct CtlCancelTable {
+    slots: Vec<CancelSlot>,
+    mask: usize,
+}
+
+impl CtlCancelTable {
+    pub fn new(capacity_pow2: usize) -> Self {
+        let cap = capacity_pow2.max(256).next_power_of_two();
+        let mut slots = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            slots.push(CancelSlot::new_empty());
+        }
+        Self {
+            slots,
+            mask: cap - 1,
+        }
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.slots.capacity()
+    }
+
+    #[inline(always)]
+    fn base_idx(&self, ua: u64, ra: bool, ub: u64, rb: bool, rel_d: i32) -> usize {
+        let rb_bits = (u64::from(ra)) | (u64::from(rb) << 1);
+        let h = mix64(
+            ua.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ ub.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+                ^ (((rel_d as u32) as u64).wrapping_mul(0x94d0_49bb_1331_11eb))
+                ^ (rb_bits << 60),
+        );
+        (h as usize) & self.mask
+    }
+
+    #[inline]
+    pub fn get(
+        &self,
+        ua: u64,
+        ra: bool,
+        da: i32,
+        ub: u64,
+        rb: bool,
+        db: i32,
+    ) -> Option<CancelMemoVal> {
+        let rel_d = da.wrapping_sub(db);
+        let base_d = da.min(db);
+        let want_dir = u32::from(ra) | (u32::from(rb) << 1);
+        let base = self.base_idx(ua, ra, ub, rb, rel_d);
+        for way in 0..2 {
+            let s = &self.slots[(base + way) & self.mask];
+            let s1 = s.seq.load(Ordering::Acquire);
+            if s1 == 0 || (s1 & 1) != 0 {
+                continue;
+            }
+            let sua = s.ua.load(Ordering::Relaxed);
+            let sub = s.ub.load(Ordering::Relaxed);
+            let fl = s.flags.load(Ordering::Relaxed);
+            let srd = s.rel_d.load(Ordering::Relaxed) as i32;
+            if sua != ua || sub != ub || (fl & 3) != want_dir || srd != rel_d {
+                continue;
+            }
+            let rkind = (fl >> 2) & 3;
+            let rflag = ((fl >> 4) & 1) != 0;
+            let from_right = ((fl >> 5) & 1) != 0;
+            let ra_v = s.res_a.load(Ordering::Relaxed);
+            let rb_v = s.res_b.load(Ordering::Relaxed);
+            let ruid = s.res_uid.load(Ordering::Relaxed);
+            let rrep = s.res_rep.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = s.seq.load(Ordering::Acquire);
+            if s1 != s2 {
+                continue;
+            }
+            match rkind {
+                CANCEL_RES_ID => return Some(CancelMemoVal::Id),
+                CANCEL_RES_BSHIFT => {
+                    let m = (ra_v as i32).checked_add(base_d)?;
+                    return Some(CancelMemoVal::BShift {
+                        m,
+                        k: rb_v as i32,
+                        tb: rflag,
+                        from_right,
+                    });
+                }
+                CANCEL_RES_NODE => {
+                    let ld = (rb_v as i32).checked_add(base_d)?;
+                    return Some(CancelMemoVal::Node {
+                        idx: ra_v,
+                        uid: ruid,
+                        rev: rflag,
+                        lift_d: ld,
+                        rep: rrep,
+                        from_right,
+                    });
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn contains_id(&self, ua: u64, ra: bool, da: i32, ub: u64, rb: bool, db: i32) -> bool {
+        matches!(self.get(ua, ra, da, ub, rb, db), Some(CancelMemoVal::Id))
+    }
+
+    #[inline]
+    fn insert_one(
+        &self,
+        ua: u64,
+        ra: bool,
+        da: i32,
+        ub: u64,
+        rb: bool,
+        db: i32,
+        val: CancelMemoVal,
+    ) {
+        if ua == 0 || ub == 0 {
+            return;
+        }
+        let rel_d = da.wrapping_sub(db);
+        let base_d = da.min(db);
+        let (rkind, rflag, from_right, res_a, res_b, res_uid, res_rep) = match val {
+            CancelMemoVal::Id => (CANCEL_RES_ID, false, false, 0, 0, 0, 0),
+            CancelMemoVal::BShift {
+                m,
+                k,
+                tb,
+                from_right,
+            } => {
+                let Some(rel_m) = m.checked_sub(base_d) else {
+                    return;
+                };
+                if rel_m < 0 {
+                    return;
+                }
+                (
+                    CANCEL_RES_BSHIFT,
+                    tb,
+                    from_right,
+                    rel_m as u32,
+                    k as u32,
+                    0,
+                    0,
+                )
+            }
+            CancelMemoVal::Node {
+                idx,
+                uid,
+                rev,
+                lift_d,
+                rep,
+                from_right,
+            } => {
+                let Some(rel_ld) = lift_d.checked_sub(base_d) else {
+                    return;
+                };
+                if rel_ld < 0 {
+                    return;
+                }
+                (
+                    CANCEL_RES_NODE,
+                    rev,
+                    from_right,
+                    idx,
+                    rel_ld as u32,
+                    uid,
+                    rep,
+                )
+            }
+        };
+        let fl = u32::from(ra)
+            | (u32::from(rb) << 1)
+            | (rkind << 2)
+            | (u32::from(rflag) << 4)
+            | (u32::from(from_right) << 5);
+        let base = self.base_idx(ua, ra, ub, rb, rel_d);
+        let s0 = &self.slots[base];
+        let way = if s0.seq.load(Ordering::Relaxed) == 0 {
+            0
+        } else {
+            let s1 = &self.slots[(base + 1) & self.mask];
+            if s1.seq.load(Ordering::Relaxed) == 0 {
+                1
+            } else {
+                ((ua ^ ub ^ (fl as u64)) as usize) & 1
+            }
+        };
+        let slot = &self.slots[(base + way) & self.mask];
+        let s = slot.seq.load(Ordering::Relaxed);
+        if (s & 1) != 0 {
+            return;
+        }
+        if slot
+            .seq
+            .compare_exchange(s, s.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        slot.ua.store(ua, Ordering::Relaxed);
+        slot.ub.store(ub, Ordering::Relaxed);
+        slot.flags.store(fl, Ordering::Relaxed);
+        slot.rel_d.store(rel_d as u32, Ordering::Relaxed);
+        slot.res_a.store(res_a, Ordering::Relaxed);
+        slot.res_b.store(res_b, Ordering::Relaxed);
+        slot.res_uid.store(res_uid, Ordering::Relaxed);
+        slot.res_rep.store(res_rep, Ordering::Relaxed);
+        slot.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Inserts `A * B == val` AND its exact group inverse `B^{-1} * A^{-1} == val^{-1}`
+    /// (and when `val == Id`, also `B * A == Id` and `A^{-1} * B^{-1} == Id`!).
+    #[inline]
+    pub fn insert_pair(
+        &self,
+        ua: u64,
+        ra: bool,
+        da: i32,
+        ub: u64,
+        rb: bool,
+        db: i32,
+        val: CancelMemoVal,
+    ) {
+        self.insert_one(ua, ra, da, ub, rb, db, val);
+        let inv_val = match val {
+            CancelMemoVal::Id => CancelMemoVal::Id,
+            CancelMemoVal::BShift {
+                m,
+                k,
+                tb,
+                from_right,
+            } => CancelMemoVal::BShift {
+                m,
+                k,
+                tb: !tb,
+                from_right: !from_right,
+            },
+            CancelMemoVal::Node {
+                idx,
+                uid,
+                rev,
+                lift_d,
+                rep,
+                from_right,
+            } => CancelMemoVal::Node {
+                idx,
+                uid,
+                rev: !rev,
+                lift_d,
+                rep,
+                from_right: !from_right,
+            },
+        };
+        self.insert_one(ub, !rb, db, ua, !ra, da, inv_val);
+        if matches!(val, CancelMemoVal::Id) {
+            self.insert_one(ub, rb, db, ua, ra, da, CancelMemoVal::Id);
+            self.insert_one(ua, !ra, da, ub, !rb, db, CancelMemoVal::Id);
+        }
+    }
+
+    pub fn clear(&self) {
+        for s in &self.slots {
+            s.seq.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+// =============================================================================
+// `CTL_ORBIT`: Lock-Free Flat Seqlock Sub-DAG Transition-Memo Table (ABA-Free!)
+// =============================================================================
+
+struct OrbitSlot {
+    seq: AtomicU32,
+    s_in_rev: AtomicU32,
+    s_out: AtomicU32,
+    push_idx: AtomicU32,
+    pop_idx: AtomicU32,
+    rem_idx: AtomicU32,
+    rope_uid: AtomicU64,
+    stk_uid: AtomicU64,
+    push_uid: AtomicU64,
+    pop_uid: AtomicU64,
+    rem_uid: AtomicU64,
+}
+
+impl OrbitSlot {
+    fn new_empty() -> Self {
+        Self {
+            seq: AtomicU32::new(0),
+            s_in_rev: AtomicU32::new(0),
+            s_out: AtomicU32::new(0),
+            push_idx: AtomicU32::new(0),
+            pop_idx: AtomicU32::new(0),
+            rem_idx: AtomicU32::new(0),
+            rope_uid: AtomicU64::new(0),
+            stk_uid: AtomicU64::new(0),
+            push_uid: AtomicU64::new(0),
+            pop_uid: AtomicU64::new(0),
+            rem_uid: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Lock-free 2-way associative seqlock transition-memo table mapping
+/// `(rope_uid, s_in_rev, stk_uid) -> (s_out, push, pop, rem)` with ABA-free `BitUid` validation.
+/// Exploits Track 30C's small active-state discovery (`states_dist = O(1)` across Θ(m²) DAG nodes)
+/// to bypass `ZEntry` chain scans, `transport_range_sync`, and `bit_drop` in O(1)!
+pub struct CtlOrbitTable {
+    slots: Vec<OrbitSlot>,
+    mask: usize,
+}
+
+impl CtlOrbitTable {
+    pub fn new(capacity_pow2: usize) -> Self {
+        let cap = capacity_pow2.max(256).next_power_of_two();
+        let mut slots = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            slots.push(OrbitSlot::new_empty());
+        }
+        Self {
+            slots,
+            mask: cap - 1,
+        }
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.slots.capacity()
+    }
+
+    #[inline(always)]
+    fn base_idx(&self, rope_uid: u64, want_key: u32, stk_uid: u64) -> usize {
+        let h = mix64(
+            rope_uid.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ stk_uid.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+                ^ ((want_key as u64).wrapping_mul(0x94d0_49bb_1331_11eb)),
+        );
+        (h as usize) & self.mask
+    }
+
+    #[inline]
+    pub fn get(
+        &self,
+        rope_uid: u64,
+        rev: bool,
+        s: i32,
+        stk_uid: u64,
+    ) -> Option<(i32, u32, u64, u32, u64, u32, u64)> {
+        let want_key = ((s << 1) | (rev as i32)) as u32;
+        let base = self.base_idx(rope_uid, want_key, stk_uid);
+        for way in 0..2 {
+            let slot = &self.slots[(base + way) & self.mask];
+            let s1 = slot.seq.load(Ordering::Acquire);
+            if s1 == 0 || (s1 & 1) != 0 {
+                continue;
+            }
+            let ru = slot.rope_uid.load(Ordering::Relaxed);
+            let wk = slot.s_in_rev.load(Ordering::Relaxed);
+            let su = slot.stk_uid.load(Ordering::Relaxed);
+            if ru != rope_uid || wk != want_key || su != stk_uid {
+                continue;
+            }
+            let s_out = slot.s_out.load(Ordering::Relaxed) as i32;
+            let pu_i = slot.push_idx.load(Ordering::Relaxed);
+            let po_i = slot.pop_idx.load(Ordering::Relaxed);
+            let rm_i = slot.rem_idx.load(Ordering::Relaxed);
+            let pu_u = slot.push_uid.load(Ordering::Relaxed);
+            let po_u = slot.pop_uid.load(Ordering::Relaxed);
+            let rm_u = slot.rem_uid.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = slot.seq.load(Ordering::Acquire);
+            if s1 == s2 {
+                return Some((s_out, pu_i, pu_u, po_i, po_u, rm_i, rm_u));
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn insert(
+        &self,
+        rope_uid: u64,
+        rev: bool,
+        s: i32,
+        stk_uid: u64,
+        s_out: i32,
+        push_idx: u32,
+        push_uid: u64,
+        pop_idx: u32,
+        pop_uid: u64,
+        rem_idx: u32,
+        rem_uid: u64,
+    ) {
+        if rope_uid == 0 {
+            return;
+        }
+        let want_key = ((s << 1) | (rev as i32)) as u32;
+        let base = self.base_idx(rope_uid, want_key, stk_uid);
+        let s0 = &self.slots[base];
+        let way = if s0.seq.load(Ordering::Relaxed) == 0 {
+            0
+        } else {
+            let s1 = &self.slots[(base + 1) & self.mask];
+            if s1.seq.load(Ordering::Relaxed) == 0 {
+                1
+            } else {
+                ((rope_uid ^ stk_uid ^ (want_key as u64)) as usize) & 1
+            }
+        };
+        let slot = &self.slots[(base + way) & self.mask];
+        let seq = slot.seq.load(Ordering::Relaxed);
+        if (seq & 1) != 0 {
+            return;
+        }
+        if slot
+            .seq
+            .compare_exchange(seq, seq.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        slot.rope_uid.store(rope_uid, Ordering::Relaxed);
+        slot.s_in_rev.store(want_key, Ordering::Relaxed);
+        slot.stk_uid.store(stk_uid, Ordering::Relaxed);
+        slot.s_out.store(s_out as u32, Ordering::Relaxed);
+        slot.push_idx.store(push_idx, Ordering::Relaxed);
+        slot.pop_idx.store(pop_idx, Ordering::Relaxed);
+        slot.rem_idx.store(rem_idx, Ordering::Relaxed);
+        slot.push_uid.store(push_uid, Ordering::Relaxed);
+        slot.pop_uid.store(pop_uid, Ordering::Relaxed);
+        slot.rem_uid.store(rem_uid, Ordering::Relaxed);
+        slot.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    pub fn clear(&self) {
+        for s in &self.slots {
+            s.seq.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+// =============================================================================
 // `FlatEraRing`: Fixed-Capacity Preallocated Ring Buffer for Iterative `CTL_ERA`
 // =============================================================================
 

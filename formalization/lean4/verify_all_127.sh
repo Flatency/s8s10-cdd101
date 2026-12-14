@@ -2,6 +2,7 @@
 set -euo pipefail
 
 LEAN_EXE="${LEAN_EXE:-lean}"
+LEAN_THREADS="${LEAN_THREADS:-2}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PKG_DIR="$SCRIPT_DIR/lean_pkg"
 OUT_LIB="$PKG_DIR/build"
@@ -106,6 +107,32 @@ MODULES=(
   BFLWReachabilityObstruction
   FixedOrderSTLCNearLinearBK
   DynamicObservableBKQuotient
+  OrbitJumpSubDAGNearLinear
+  S8S10ReachableStrictFFInduction
+  S8S10SameSlotOverlapInduction
+  LogDHeightCompressedGrammar
+  UTLCInfoPerStepDichotomy
+  TightSubLogAndTwoSidedDisjLB
+  PlanarBoxWindingTopologicalK
+  UTLCCompensatedBetaSharpBoundary
+  S8S10SharedDAGSelfAmpBarrier
+  OneHoleContextTopTreeEval
+  TopTreeOlogDGrammarConcat
+  UnifiedUTLCPolyRAMBridge
+  PolarizedBoxParenthesisDepthLaw
+  BetaStrippingDiamondDepthLaw
+  LogLogDepthQuasiPolyToPolyRAM
+  LiftHomomorphic2DSLPTransducer
+  OnlineMatrixSLPConcatPotential
+  Layered2DSLPOnlineEvalLB
+  GoIContextSemanticsSiblingBound
+  BetaFirstNoStrippingInduction
+  LinearLogicBoxResonanceBound
+  DirectWsemSubadditivePotential
+  DyadicSubtreeEndoTransducer
+  SymbolicBitEvalAltS1Collapse
+  AltS1ScheduleAndW1Hardness
+  GlobalUTLCComplexityTightGap
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)
@@ -119,6 +146,19 @@ if [[ "$INCLUDE_LAMPING" -eq 1 ]]; then
     UpstreamPureFPlusOracleBridge
     UpstreamO2O3KeyedCommBeta
     UpstreamO1O4GeneralDuplicating
+    UpstreamPolMixOracleBisim
+    UpstreamO2O3StackIndexedBeta
+    UpstreamO1O4NonIdCommClosure
+    UpstreamO2O3UnbalancedStackBeta
+    UpstreamO1O4GlobalCommConfluence
+    UpstreamPolMixCompressedRAM
+    UpstreamO2O3ArgSelfNestedBeta
+    UpstreamO4GeneralExpansionBridge
+    UpstreamPolMixUniversalBisim
+    UpstreamO1O2O3UnifiedContract
+    UpstreamO2O3GlobalInvariantBridge
+    UpstreamO4GeneralDupExpansion
+    UpstreamPolMixGeneralBisim
   )
 fi
 
@@ -126,7 +166,7 @@ echo "Lean compiler: $("$LEAN_EXE" --version)"
 for mod in "${MODULES[@]}"; do
   src="$PKG_DIR/$mod.lean"
   out="$OUT_LIB/$mod.olean"
-  msg="$("$LEAN_EXE" -o "$out" "$src" 2>&1)"
+  msg="$("$LEAN_EXE" -j "$LEAN_THREADS" -o "$out" "$src" 2>&1)"
   if [[ -n "$msg" ]]; then
     echo "$msg"
     echo "FAIL/WARNING on $mod" >&2

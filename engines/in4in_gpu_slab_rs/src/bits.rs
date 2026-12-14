@@ -232,6 +232,13 @@ pub struct LocalL1Stats {
     pub suffix_strips: u64,
     pub suffix_strip_ops: u64,
     pub lazy_lcp_triggers: u64,
+    pub l0_bp_shortcut_hits: u64,
+    pub orbit_memo_hits: u64,
+    pub orbit_jump_hits: u64,
+    pub sym_canon_folds: u64,
+    pub lead0_skips: u64,
+    pub left_spine_jumps: u64,
+    pub left_spine_hops_saved: u64,
     pub max_bit_len: FlatLen,
     pub max_slot: i32,
     pub l1_slot_touches: u64,
@@ -296,6 +303,13 @@ impl LocalL1Stats {
         self.suffix_strips += other.suffix_strips;
         self.suffix_strip_ops += other.suffix_strip_ops;
         self.lazy_lcp_triggers += other.lazy_lcp_triggers;
+        self.l0_bp_shortcut_hits += other.l0_bp_shortcut_hits;
+        self.orbit_memo_hits += other.orbit_memo_hits;
+        self.orbit_jump_hits += other.orbit_jump_hits;
+        self.sym_canon_folds += other.sym_canon_folds;
+        self.lead0_skips += other.lead0_skips;
+        self.left_spine_jumps += other.left_spine_jumps;
+        self.left_spine_hops_saved += other.left_spine_hops_saved;
         if other.max_bit_len > self.max_bit_len {
             self.max_bit_len = other.max_bit_len;
         }
@@ -306,6 +320,32 @@ impl LocalL1Stats {
     }
 }
 
+/// Auxiliary preallocated flat-slab Myers skew-binary left-spine jump entry (Track 31D / 33E),
+/// 1:1 indexed by `BitIdx` (ZERO bytes added to `64B` `L1BitSlot` / `64B` `L1BitAuxSlot`!).
+///
+/// Invariant when `state == 3` (ready):
+///   `self == tgt_idx · rs_idx`, where `tgt_idx` is a borrowed strict left-child descendant
+///   `jump_steps` (`3, 7, 15, 31, ...`) hops down the left spine, and `rs_idx` is an owned
+///   `+1 RC` concatenated right-suffix (`length(rs_idx) < length(self)`, strictly acyclic!).
+pub struct LeftSpineJumpSlot {
+    /// 0 = unset, 1 = installing, 2 = trivial (step=1 -> use slot.left/right), 3 = merged jump ready.
+    pub state: AtomicU32,
+    pub tgt_idx: AtomicU32,
+    pub rs_idx: AtomicU32,
+    pub jump_steps: AtomicU32,
+}
+
+impl LeftSpineJumpSlot {
+    fn new_empty() -> Self {
+        Self {
+            state: AtomicU32::new(0),
+            tgt_idx: AtomicU32::new(0),
+            rs_idx: AtomicU32::new(0),
+            jump_steps: AtomicU32::new(0),
+        }
+    }
+}
+
 // =============================================================================
 // Lock-Free Flat `BitSlabStore`
 // =============================================================================
@@ -313,6 +353,7 @@ impl LocalL1Stats {
 pub struct BitSlabStore {
     pub hot: Vec<L1BitSlot>,
     pub aux: Vec<L1BitAuxSlot>,
+    pub spine_jumps: Vec<LeftSpineJumpSlot>,
     pub big_limbs: BigLimbSlab,
     pub memo: CtlMemoTable,
     pub trans: CtlTransTable,
@@ -337,13 +378,16 @@ impl BitSlabStore {
         let cap = bit_cap.max(256);
         let mut hot = Vec::with_capacity(cap);
         let mut aux = Vec::with_capacity(cap);
+        let mut spine_jumps = Vec::with_capacity(cap);
         for _ in 0..cap {
             hot.push(L1BitSlot::new_empty());
             aux.push(L1BitAuxSlot::new_empty());
+            spine_jumps.push(LeftSpineJumpSlot::new_empty());
         }
         Self {
             hot,
             aux,
+            spine_jumps,
             big_limbs: BigLimbSlab::new(big_limb_cap),
             memo: CtlMemoTable::new(memo_cap),
             trans: CtlTransTable::new(trans_cap),
@@ -359,10 +403,11 @@ impl BitSlabStore {
     }
 
     #[inline]
-    pub fn capacities(&self) -> (usize, usize, usize, usize, usize, usize) {
+    pub fn capacities(&self) -> (usize, usize, usize, usize, usize, usize, usize) {
         (
             self.hot.capacity(),
             self.aux.capacity(),
+            self.spine_jumps.capacity(),
             self.big_limbs.capacity(),
             self.memo.capacity(),
             self.trans.capacity(),
@@ -496,6 +541,13 @@ impl BitSlabStore {
             let hash = self.compute_slot_hash(idx);
             self.memo.clear_bucket(bucket, hash, idx);
         }
+        let jst = self.spine_jumps[idx as usize].state.swap(0, Ordering::AcqRel);
+        if jst == 3 {
+            let rs = self.spine_jumps[idx as usize].rs_idx.swap(0, Ordering::Relaxed);
+            if rs >= 3 {
+                era.push_bit(rs);
+            }
+        }
         let kf = slot.kind_flags.load(Ordering::Relaxed);
         let left = slot.left_idx.load(Ordering::Relaxed);
         let right = slot.right_idx.load(Ordering::Relaxed);
@@ -556,6 +608,35 @@ impl BitSlabStore {
             BIT_EMPTY => 0,
             BIT_ZERO | BIT_ONE => 1,
             _ => (self.hot[idx as usize].kind_flags.load(Ordering::Relaxed) >> 16) as u16,
+        }
+    }
+
+    /// Number of consecutive internal (`Cat`/`DequeCons`/`DequeSnoc`) left-child edges below `idx`
+    /// (packed into spare upper 16 bits of `L1BitAuxSlot.big_mask`, ZERO byte increase!).
+    #[inline(always)]
+    pub fn left_depth(&self, idx: u32) -> u16 {
+        if idx < 3 {
+            0
+        } else {
+            (self.aux[idx as usize].big_mask.load(Ordering::Relaxed) >> 16) as u16
+        }
+    }
+
+    /// Read-only lock-free lookup of a ready Myers skew-binary left-spine jump `(tgt, rs, jump_steps)`.
+    #[inline(always)]
+    pub fn try_left_jump_readonly(&self, idx: u32) -> Option<(u32, u32, u32)> {
+        if idx < 3 {
+            return None;
+        }
+        let js = &self.spine_jumps[idx as usize];
+        if js.state.load(Ordering::Acquire) == 3 {
+            Some((
+                js.tgt_idx.load(Ordering::Relaxed),
+                js.rs_idx.load(Ordering::Relaxed),
+                js.jump_steps.load(Ordering::Relaxed),
+            ))
+        } else {
+            None
         }
     }
 
@@ -683,6 +764,25 @@ impl BitSlabStore {
     #[inline(always)]
     pub fn tail_val(&self, idx: u32) -> u64 {
         self.hot[idx as usize].val_or_cnt.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub fn lead_zeros_ge_u32(&self, idx: u32, need: u32) -> bool {
+        if need == 0 {
+            return true;
+        }
+        match idx {
+            BIT_EMPTY | BIT_ONE => false,
+            BIT_ZERO => need <= 1,
+            _ => {
+                let a = &self.aux[idx as usize];
+                if (a.big_mask.load(Ordering::Relaxed) & 1) != 0 {
+                    true
+                } else {
+                    a.lz.load(Ordering::Relaxed) >= (need as u64)
+                }
+            }
+        }
     }
 
     #[inline(always)]
@@ -1052,10 +1152,19 @@ impl<'a> BitCtx<'a> {
             bm |= 8;
             aux.to.store(self.store.big_limbs.store_len(&to) as u64, Ordering::Relaxed);
         }
-        aux.big_mask.store(bm, Ordering::Relaxed);
+        let ldepth: u16 = if kind.is_internal() {
+            self.store.left_depth(left_idx).saturating_add(1)
+        } else {
+            0
+        };
+        aux.big_mask
+            .store(bm | ((ldepth as u32) << 16), Ordering::Relaxed);
         aux.memo_bucket.store(MEMO_UNINTERNED, Ordering::Relaxed);
         let uid = self.store.next_uid.fetch_add(1, Ordering::Relaxed);
         aux.uid.store(uid, Ordering::Relaxed);
+        self.store.spine_jumps[idx as usize]
+            .state
+            .store(0, Ordering::Relaxed);
 
         // Publish slot with Release before exposing via CTL_MEMO!
         slot.rc.store(1, Ordering::Release);
@@ -1897,6 +2006,234 @@ impl<'a> BitCtx<'a> {
     }
 
     // =========================================================================
+    // v0.5.0 Upgrade 2 (Track 31D / 33E): Myers Skew-Binary `LeftSpineJump`
+    // =========================================================================
+
+    #[inline(always)]
+    fn read_jump_step(&self, v: u32) -> (u32, u32, u32) {
+        if v < 3 || !self.store.kind(v).is_internal() {
+            return (0, 0, 0);
+        }
+        let js = &self.store.spine_jumps[v as usize];
+        if js.state.load(Ordering::Acquire) == 3 {
+            (
+                js.jump_steps.load(Ordering::Relaxed),
+                js.tgt_idx.load(Ordering::Relaxed),
+                js.rs_idx.load(Ordering::Relaxed),
+            )
+        } else {
+            (1, self.store.left(v), self.store.right(v))
+        }
+    }
+
+    #[inline]
+    fn get_or_install_left_jump(&mut self, u: u32) -> Option<(u32, u32, u32)> {
+        if u < 3 || self.store.left_depth(u) < 3 {
+            return None;
+        }
+        let st = self.store.spine_jumps[u as usize]
+            .state
+            .load(Ordering::Acquire);
+        if st == 3 {
+            let js = &self.store.spine_jumps[u as usize];
+            return Some((
+                js.tgt_idx.load(Ordering::Relaxed),
+                js.rs_idx.load(Ordering::Relaxed),
+                js.jump_steps.load(Ordering::Relaxed),
+            ));
+        }
+        if st != 0 {
+            return None;
+        }
+        self.install_left_spine_jumps_iter(u);
+        self.store.try_left_jump_readonly(u)
+    }
+
+    #[inline(never)]
+    fn install_left_spine_jumps_iter(&mut self, root: u32) {
+        if self.store.live.load(Ordering::Relaxed) * 4 >= self.store.hot.len() * 3 {
+            return;
+        }
+        let mut stack = [0u32; 256];
+        for _chunk in 0..64 {
+            if self.store.spine_jumps[root as usize]
+                .state
+                .load(Ordering::Acquire)
+                != 0
+            {
+                break;
+            }
+            if self.store.live.load(Ordering::Relaxed) * 4 >= self.store.hot.len() * 3 {
+                break;
+            }
+            let mut cur = root;
+            let mut ring_pos = 0usize;
+            let mut total_uninit = 0usize;
+            while cur >= 3
+                && self.store.left_depth(cur) >= 3
+                && self.store.spine_jumps[cur as usize]
+                    .state
+                    .load(Ordering::Acquire)
+                    == 0
+            {
+                stack[ring_pos] = cur;
+                ring_pos = (ring_pos + 1) & 255;
+                total_uninit += 1;
+                cur = self.store.left(cur);
+            }
+            if total_uninit == 0 {
+                break;
+            }
+            let count = total_uninit.min(256);
+            for i in 0..count {
+                let idx = (ring_pos + 256 - 1 - i) & 255;
+                let v = stack[idx];
+                let js = &self.store.spine_jumps[v as usize];
+                if js.state.load(Ordering::Acquire) != 0 {
+                    continue;
+                }
+                let l = self.store.left(v);
+                let (s1, m, rs_l) = self.read_jump_step(l);
+                let (s2, t, rs_m) = if s1 > 0 {
+                    self.read_jump_step(m)
+                } else {
+                    (0, 0, 0)
+                };
+                if s1 > 0
+                    && s1 == s2
+                    && self.store.live.load(Ordering::Relaxed) * 4 < self.store.hot.len() * 3
+                {
+                    if js
+                        .state
+                        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        let r_own = self.store.retain(self.store.right(v));
+                        let rs_l_own = self.store.retain(rs_l);
+                        let rs_lr = self.cat_owned(rs_l_own, r_own);
+                        let rs_m_own = self.store.retain(rs_m);
+                        let rs_merged = self.cat_owned(rs_m_own, rs_lr);
+                        js.tgt_idx.store(t, Ordering::Relaxed);
+                        js.rs_idx.store(rs_merged, Ordering::Relaxed);
+                        js.jump_steps.store(1 + s1 + s2, Ordering::Relaxed);
+                        js.state.store(3, Ordering::Release);
+                    }
+                } else {
+                    let _ = js
+                        .state
+                        .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire);
+                }
+            }
+            if total_uninit <= 256 {
+                break;
+            }
+        }
+    }
+
+    /// Direct `O(log |D|)` front-drop fast-path for `k <= 21` (Track 31D / 33E) returning `(result, hops)`.
+    /// Uses Myers skew-binary `LeftSpineJump` pointers when descending internal left spines.
+    pub fn bit_drop_front_small_with_hops(&mut self, s: PassIdx, k: u64) -> (u32, u32) {
+        if k == 0 {
+            return (self.take_pass(s), 0);
+        }
+        let si = s.idx();
+        let ln = self.store.length(si);
+        let ku = FlatLen::from_u64(k);
+        if ku >= ln {
+            self.release_pass(s);
+            return (BIT_EMPTY, 1);
+        }
+        if !self.store.kind(si).is_internal() || self.store.left_depth(si) < 3 {
+            return (self.bit_drop(s, &ku), 1);
+        }
+        let mut cur = self.take_pass(s);
+        let mut skip = ku;
+        let mut siblings = [0u32; 128];
+        let mut sib_len = 0usize;
+        let mut hops = 0u32;
+        let bottom = loop {
+            hops += 1;
+            if skip.is_zero() {
+                break cur;
+            }
+            let c_len = self.store.length(cur);
+            if skip >= c_len {
+                self.emit_era_bit(cur);
+                break BIT_EMPTY;
+            }
+            if self.store.kind(cur).is_internal() {
+                if let Some((tgt, rs, jsteps)) = self.get_or_install_left_jump(cur) {
+                    let tl = self.store.length(tgt);
+                    if skip < tl {
+                        if sib_len == 128 {
+                            let mut acc = siblings[0];
+                            for i in 1..128 {
+                                acc = self.deque_push_front(siblings[i], acc);
+                            }
+                            siblings[0] = acc;
+                            sib_len = 1;
+                        }
+                        siblings[sib_len] = self.store.retain(rs);
+                        sib_len += 1;
+                        let nxt = self.store.retain(tgt);
+                        self.emit_era_bit(cur);
+                        cur = nxt;
+                        self.stats.left_spine_jumps += 1;
+                        self.stats.left_spine_hops_saved += (jsteps - 1) as u64;
+                        continue;
+                    } else if skip == tl {
+                        let nxt = self.store.retain(rs);
+                        self.emit_era_bit(cur);
+                        self.stats.left_spine_jumps += 1;
+                        self.stats.left_spine_hops_saved += (jsteps - 1) as u64;
+                        break nxt;
+                    }
+                }
+                let l = self.store.retain(self.store.left(cur));
+                let r = self.store.retain(self.store.right(cur));
+                self.emit_era_bit(cur);
+                let ll = self.store.length(l);
+                if skip < ll {
+                    if sib_len == 128 {
+                        let mut acc = siblings[0];
+                        for i in 1..128 {
+                            acc = self.deque_push_front(siblings[i], acc);
+                        }
+                        siblings[0] = acc;
+                        sib_len = 1;
+                    }
+                    siblings[sib_len] = r;
+                    sib_len += 1;
+                    cur = l;
+                } else if skip == ll {
+                    self.emit_era_bit(l);
+                    break r;
+                } else {
+                    self.emit_era_bit(l);
+                    skip = skip.sub_ref(&ll);
+                    cur = r;
+                }
+            } else {
+                break self.bit_drop(PassIdx::Move(cur), &skip);
+            }
+        };
+        let res = if sib_len == 0 {
+            bottom
+        } else {
+            let mut acc = siblings[0];
+            for i in 1..sib_len {
+                acc = self.cat_owned(siblings[i], acc);
+            }
+            if bottom == BIT_EMPTY {
+                acc
+            } else {
+                self.cat_owned(bottom, acc)
+            }
+        };
+        (res, hops)
+    }
+
+    // =========================================================================
     // Zero-Heap Persistent Deque Left-Spine Drop + 64-Bit `HeadBuf` Refill
     // =========================================================================
 
@@ -1919,6 +2256,9 @@ impl<'a> BitCtx<'a> {
         }
         self.stats.deque_refills += 1;
 
+        if self.store.left_depth(node) >= 6 {
+            let _ = self.get_or_install_left_jump(node);
+        }
         let refill_bits = self.bit_get_range64(node, &ku, 64);
         let total_drop = ku.add_ref(&FlatLen::from_u64(64));
         if total_drop == n_len {
@@ -2033,11 +2373,48 @@ impl<'a> BitCtx<'a> {
                     }
                 }
                 BitKind::Cat | BitKind::DequeCons | BitKind::DequeSnoc => {
+                    if self.store.left_depth(cur) >= 6 {
+                        if let Some((tgt, rs, jsteps)) = self.get_or_install_left_jump(cur) {
+                            let tl = self.store.length(tgt);
+                            if skip < tl {
+                                if sib_len == 128 {
+                                    let mut acc = siblings[0];
+                                    for i in 1..128 {
+                                        acc = self.deque_push_front(siblings[i], acc);
+                                    }
+                                    siblings[0] = acc;
+                                    sib_len = 1;
+                                }
+                                siblings[sib_len] = self.store.retain(rs);
+                                sib_len += 1;
+                                let nxt = self.store.retain(tgt);
+                                self.emit_era_bit(cur);
+                                cur = nxt;
+                                self.stats.left_spine_jumps += 1;
+                                self.stats.left_spine_hops_saved += (jsteps - 1) as u64;
+                                continue;
+                            } else if skip == tl {
+                                let nxt = self.store.retain(rs);
+                                self.emit_era_bit(cur);
+                                self.stats.left_spine_jumps += 1;
+                                self.stats.left_spine_hops_saved += (jsteps - 1) as u64;
+                                break nxt;
+                            }
+                        }
+                    }
                     let l = self.store.retain(self.store.left(cur));
                     let r = self.store.retain(self.store.right(cur));
                     self.emit_era_bit(cur);
                     let ll = self.store.length(l);
                     if skip < ll {
+                        if sib_len == 128 {
+                            let mut acc = siblings[0];
+                            for i in 1..128 {
+                                acc = self.deque_push_front(siblings[i], acc);
+                            }
+                            siblings[0] = acc;
+                            sib_len = 1;
+                        }
                         siblings[sib_len] = r;
                         sib_len += 1;
                         cur = l;
@@ -2192,6 +2569,26 @@ impl<'a> BitCtx<'a> {
                         self.cat_owned(head, tail)
                     }
                     BitKind::Cat | BitKind::DequeCons | BitKind::DequeSnoc => {
+                        if self.store.left_depth(si) >= 6 {
+                            if let Some((tgt, rs, jsteps)) = self.get_or_install_left_jump(si) {
+                                let tl = self.store.length(tgt);
+                                if k < &tl {
+                                    let tgt_own = self.store.retain(tgt);
+                                    let rs_own = self.store.retain(rs);
+                                    self.release_pass(s);
+                                    self.stats.left_spine_jumps += 1;
+                                    self.stats.left_spine_hops_saved += (jsteps - 1) as u64;
+                                    let dl = self.bit_drop(PassIdx::Move(tgt_own), k);
+                                    return self.cat_owned(dl, rs_own);
+                                } else if k == &tl {
+                                    let rs_own = self.store.retain(rs);
+                                    self.release_pass(s);
+                                    self.stats.left_spine_jumps += 1;
+                                    self.stats.left_spine_hops_saved += (jsteps - 1) as u64;
+                                    return rs_own;
+                                }
+                            }
+                        }
                         let left = self.store.retain(self.store.left(si));
                         let right = self.store.retain(self.store.right(si));
                         self.release_pass(s);
@@ -2415,6 +2812,13 @@ impl<'a> BitCtx<'a> {
                 out
             }
             BitKind::Cat | BitKind::DequeCons | BitKind::DequeSnoc => {
+                if let Some((tgt, _, jsteps)) = self.store.try_left_jump_readonly(nd) {
+                    if end <= self.store.length(tgt) {
+                        self.stats.left_spine_jumps += 1;
+                        self.stats.left_spine_hops_saved += (jsteps - 1) as u64;
+                        return self.bit_get_range64(tgt, start, length);
+                    }
+                }
                 let left = self.store.left(nd);
                 let right = self.store.right(nd);
                 let ll = self.store.length(left);

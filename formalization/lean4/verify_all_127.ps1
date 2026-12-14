@@ -1,7 +1,8 @@
 param(
     [string]$LeanExe = "",
     [string]$UpstreamS8S10Lib = "",
-    [string]$UpstreamLampingLib = ""
+    [string]$UpstreamLampingLib = "",
+    [int]$Threads = 2
 )
 $ErrorActionPreference = "Stop"
 
@@ -125,7 +126,33 @@ $modules = @(
     "UTLCRoutingAbsorptionBarrier",
     "BFLWReachabilityObstruction",
     "FixedOrderSTLCNearLinearBK",
-    "DynamicObservableBKQuotient"
+    "DynamicObservableBKQuotient",
+    "OrbitJumpSubDAGNearLinear",
+    "S8S10ReachableStrictFFInduction",
+    "S8S10SameSlotOverlapInduction",
+    "LogDHeightCompressedGrammar",
+    "UTLCInfoPerStepDichotomy",
+    "TightSubLogAndTwoSidedDisjLB",
+    "PlanarBoxWindingTopologicalK",
+    "UTLCCompensatedBetaSharpBoundary",
+    "S8S10SharedDAGSelfAmpBarrier",
+    "OneHoleContextTopTreeEval",
+    "TopTreeOlogDGrammarConcat",
+    "UnifiedUTLCPolyRAMBridge",
+    "PolarizedBoxParenthesisDepthLaw",
+    "BetaStrippingDiamondDepthLaw",
+    "LogLogDepthQuasiPolyToPolyRAM",
+    "LiftHomomorphic2DSLPTransducer",
+    "OnlineMatrixSLPConcatPotential",
+    "Layered2DSLPOnlineEvalLB",
+    "GoIContextSemanticsSiblingBound",
+    "BetaFirstNoStrippingInduction",
+    "LinearLogicBoxResonanceBound",
+    "DirectWsemSubadditivePotential",
+    "DyadicSubtreeEndoTransducer",
+    "SymbolicBitEvalAltS1Collapse",
+    "AltS1ScheduleAndW1Hardness",
+    "GlobalUTLCComplexityTightGap"
 )
 if ($includeBridge) {
     $modules += "RAMCostCertificate"
@@ -139,16 +166,29 @@ if ($includeLampingBridge) {
     $modules += "UpstreamPureFPlusOracleBridge"
     $modules += "UpstreamO2O3KeyedCommBeta"
     $modules += "UpstreamO1O4GeneralDuplicating"
+    $modules += "UpstreamPolMixOracleBisim"
+    $modules += "UpstreamO2O3StackIndexedBeta"
+    $modules += "UpstreamO1O4NonIdCommClosure"
+    $modules += "UpstreamO2O3UnbalancedStackBeta"
+    $modules += "UpstreamO1O4GlobalCommConfluence"
+    $modules += "UpstreamPolMixCompressedRAM"
+    $modules += "UpstreamO2O3ArgSelfNestedBeta"
+    $modules += "UpstreamO4GeneralExpansionBridge"
+    $modules += "UpstreamPolMixUniversalBisim"
+    $modules += "UpstreamO1O2O3UnifiedContract"
+    $modules += "UpstreamO2O3GlobalInvariantBridge"
+    $modules += "UpstreamO4GeneralDupExpansion"
+    $modules += "UpstreamPolMixGeneralBisim"
 }
 
 $leanVer = (& $LeanExe --version 2>&1 | Out-String).Trim()
 Write-Host "Lean compiler: $leanVer"
 if ($includeLampingBridge) {
-    Write-Host "=== Compiling ALL 88/88 Lean 4 modules (79 standalone + 9 upstream bridges) ==="
+    Write-Host "=== Compiling ALL 127/127 Lean 4 modules (105 standalone + 22 upstream bridges) ==="
 } elseif ($includeBridge) {
-    Write-Host "=== Compiling 81/88 Lean 4 modules (79 standalone + 2 S8S10 bridges; pass -UpstreamLampingLib for 88/88) ==="
+    Write-Host "=== Compiling 107/127 Lean 4 modules (105 standalone + 2 S8S10 bridges; pass -UpstreamLampingLib for 127/127) ==="
 } else {
-    Write-Host "=== Compiling 79/79 standalone Lean 4 modules (pass -UpstreamS8S10Lib <path> for all 88/88) ==="
+    Write-Host "=== Compiling 105/105 standalone Lean 4 modules (pass -UpstreamS8S10Lib <path> for all 127/127) ==="
 }
 
 $totalLines = 0
@@ -168,13 +208,16 @@ foreach ($mod in $modules) {
     $axioms = ([System.Text.RegularExpressions.Regex]::Matches($noLine, "(?m)^\s*axiom\s+")).Count
     $sorries = ([System.Text.RegularExpressions.Regex]::Matches($noLine, "\bsorry\b")).Count
     $natDec = ([System.Text.RegularExpressions.Regex]::Matches($noLine, "\bnative_decide\b")).Count
+    $admits = ([System.Text.RegularExpressions.Regex]::Matches($noLine, "\badmit\b")).Count
+    $unsafes = ([System.Text.RegularExpressions.Regex]::Matches($noLine, "(?m)^\s*unsafe\s+")).Count
+    $implBy = ([System.Text.RegularExpressions.Regex]::Matches($noLine, "implemented_by")).Count
 
-    if ($axioms -gt 0 -or $sorries -gt 0 -or $natDec -gt 0) {
-        throw "Audit failed on ${mod}: axioms=$axioms, sorry=$sorries, native_decide=$natDec"
+    if ($axioms -gt 0 -or $sorries -gt 0 -or $natDec -gt 0 -or $admits -gt 0 -or $unsafes -gt 0 -or $implBy -gt 0) {
+        throw "Audit failed on ${mod}: axioms=$axioms, sorry=$sorries, native_decide=$natDec, admit=$admits, unsafe=$unsafes, implemented_by=$implBy"
     }
 
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $out = (& $LeanExe -o $olean $src 2>&1 | Out-String)
+    $out = (& $LeanExe -j $Threads -o $olean $src 2>&1 | Out-String)
     $exit = $LASTEXITCODE
     $sw.Stop()
 
