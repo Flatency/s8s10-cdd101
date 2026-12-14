@@ -133,6 +133,27 @@ MODULES=(
   SymbolicBitEvalAltS1Collapse
   AltS1ScheduleAndW1Hardness
   GlobalUTLCComplexityTightGap
+  PolarizedBKMulticategory
+  BreakpointCocycleAlgebra
+  LadderQuotientCocycle
+  DynamicAlgebraThompsonEmbed
+  StaticGoIExecutionInvariance
+  HOVisibilityWellBracketingBK
+  StaticRzzZeroAndRcaBound
+  CausalCollisionSpanLCDA
+  DyadicUltrametricJetSheaf
+  JointRelativeAffinePairEval
+  GrammarCompressedPQNormalForm
+  AltS1RelativeJetEntropyBound
+  CrossNodeJetModelLowerBounds
+  UTLCReachabilityResourceAlgebra
+  TropicalPiecewiseAffineDuality
+  ThompsonFMetricGrowthGeometry
+  FourInvariantExactImplications
+  IntersectionTypeCopyRankBK
+  StratifiedFixpointPhaseTransition
+  ConfluentDualPotentialRAM
+  GrandUnifiedBKMathTheory
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)
@@ -159,6 +180,9 @@ if [[ "$INCLUDE_LAMPING" -eq 1 ]]; then
     UpstreamO2O3GlobalInvariantBridge
     UpstreamO4GeneralDupExpansion
     UpstreamPolMixGeneralBisim
+    UpstreamO2O3UniversalClosure
+    UpstreamO4ArbitraryContextClosure
+    UpstreamPolMixUniversalClosure
   )
 fi
 

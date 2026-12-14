@@ -152,7 +152,28 @@ $modules = @(
     "DyadicSubtreeEndoTransducer",
     "SymbolicBitEvalAltS1Collapse",
     "AltS1ScheduleAndW1Hardness",
-    "GlobalUTLCComplexityTightGap"
+    "GlobalUTLCComplexityTightGap",
+    "PolarizedBKMulticategory",
+    "BreakpointCocycleAlgebra",
+    "LadderQuotientCocycle",
+    "DynamicAlgebraThompsonEmbed",
+    "StaticGoIExecutionInvariance",
+    "HOVisibilityWellBracketingBK",
+    "StaticRzzZeroAndRcaBound",
+    "CausalCollisionSpanLCDA",
+    "DyadicUltrametricJetSheaf",
+    "JointRelativeAffinePairEval",
+    "GrammarCompressedPQNormalForm",
+    "AltS1RelativeJetEntropyBound",
+    "CrossNodeJetModelLowerBounds",
+    "UTLCReachabilityResourceAlgebra",
+    "TropicalPiecewiseAffineDuality",
+    "ThompsonFMetricGrowthGeometry",
+    "FourInvariantExactImplications",
+    "IntersectionTypeCopyRankBK",
+    "StratifiedFixpointPhaseTransition",
+    "ConfluentDualPotentialRAM",
+    "GrandUnifiedBKMathTheory"
 )
 if ($includeBridge) {
     $modules += "RAMCostCertificate"
@@ -179,16 +200,19 @@ if ($includeLampingBridge) {
     $modules += "UpstreamO2O3GlobalInvariantBridge"
     $modules += "UpstreamO4GeneralDupExpansion"
     $modules += "UpstreamPolMixGeneralBisim"
+    $modules += "UpstreamO2O3UniversalClosure"
+    $modules += "UpstreamO4ArbitraryContextClosure"
+    $modules += "UpstreamPolMixUniversalClosure"
 }
 
 $leanVer = (& $LeanExe --version 2>&1 | Out-String).Trim()
 Write-Host "Lean compiler: $leanVer"
 if ($includeLampingBridge) {
-    Write-Host "=== Compiling ALL 127/127 Lean 4 modules (105 standalone + 22 upstream bridges) ==="
+    Write-Host "=== Compiling ALL 151/151 Lean 4 modules (126 standalone + 25 upstream bridges) ==="
 } elseif ($includeBridge) {
-    Write-Host "=== Compiling 107/127 Lean 4 modules (105 standalone + 2 S8S10 bridges; pass -UpstreamLampingLib for 127/127) ==="
+    Write-Host "=== Compiling 128/151 Lean 4 modules (126 standalone + 2 S8S10 bridges; pass -UpstreamLampingLib for 151/151) ==="
 } else {
-    Write-Host "=== Compiling 105/105 standalone Lean 4 modules (pass -UpstreamS8S10Lib <path> for all 127/127) ==="
+    Write-Host "=== Compiling 126/126 standalone Lean 4 modules (pass -UpstreamS8S10Lib <path> for all 151/151) ==="
 }
 
 $totalLines = 0
