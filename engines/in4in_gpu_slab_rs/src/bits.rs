@@ -239,6 +239,11 @@ pub struct LocalL1Stats {
     pub lead0_skips: u64,
     pub left_spine_jumps: u64,
     pub left_spine_hops_saved: u64,
+    pub sh_inf_comm_kills: u64,
+    pub dyad_beta_exits: u64,
+    pub dyad_comm_exits: u64,
+    pub inert_wrapper_strips: u64,
+    pub core_jet_hits: u64,
     pub max_bit_len: FlatLen,
     pub max_slot: i32,
     pub l1_slot_touches: u64,
@@ -310,6 +315,11 @@ impl LocalL1Stats {
         self.lead0_skips += other.lead0_skips;
         self.left_spine_jumps += other.left_spine_jumps;
         self.left_spine_hops_saved += other.left_spine_hops_saved;
+        self.sh_inf_comm_kills += other.sh_inf_comm_kills;
+        self.dyad_beta_exits += other.dyad_beta_exits;
+        self.dyad_comm_exits += other.dyad_comm_exits;
+        self.inert_wrapper_strips += other.inert_wrapper_strips;
+        self.core_jet_hits += other.core_jet_hits;
         if other.max_bit_len > self.max_bit_len {
             self.max_bit_len = other.max_bit_len;
         }

@@ -154,6 +154,25 @@ MODULES=(
   StratifiedFixpointPhaseTransition
   ConfluentDualPotentialRAM
   GrandUnifiedBKMathTheory
+  StCASRedTeamAndDichotomy
+  UnconditionalRcmZeroAndStrahler
+  StaticGoIDynamicWBVAndStrahler
+  TracedMulticategoryStrahlerObstruction
+  AltS1FiberBundleAnatomy
+  GlobalCrossNodeJetEval
+  LoopJetMacroRecurrence
+  GlobalAndRelLoopModelHierarchy
+  TropicalSubadditiveStrahlerAlgebra
+  MultiTypeCopyRankToStrahler
+  StabilizerProductAndAnnCosetGeometry
+  FiveLayerOptimalCostDecomposition
+  LasVegasCrossNodeCanonicalization
+  FlatSlabGPUKernelCorrectness
+  CompleteBenchmarkComplexityTaxonomy
+  SuperlinearGlobalJetRedTeam
+  DeterministicOnlineBaseSpaceConjectureA
+  PaperA_CertifiedSpecBlueprint
+  Sprint36DungeonEndgameMaster
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)
@@ -183,6 +202,10 @@ if [[ "$INCLUDE_LAMPING" -eq 1 ]]; then
     UpstreamO2O3UniversalClosure
     UpstreamO4ArbitraryContextClosure
     UpstreamPolMixUniversalClosure
+    UpstreamO2O3SharpObligationAttack
+    UpstreamPolMixFullStepClosure
+    UpstreamO1O4GrandSlamContract
+    UpstreamAllAppPlacementBridge
   )
 fi
 

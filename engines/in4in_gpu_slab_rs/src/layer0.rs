@@ -1623,6 +1623,17 @@ impl L0CoreState {
                 return;
             }
         }
+        // Track 35I O(1) exact DyadInt Beta early exit (100% sound for ALL of Thompson-F!):
+        if let Some(ans) = shared.store.dyad_beta_decide(w_ab) {
+            self.l1_stats.l1_steps += 1;
+            self.l1_stats.query_beta_steps += 1;
+            self.l1_stats.dyad_beta_exits += 1;
+            self.l1_stats.beta_o1_skips += 1;
+            self.era.push_rope(w_ab);
+            self.stats.io_inline_fast += 1;
+            self.ready_waits.push_back((wait_id, ans));
+            return;
+        }
         if w_ab >= 3 {
             let bp = shared.store.ropes[w_ab as usize]
                 .base_pt_idx
@@ -1719,6 +1730,21 @@ impl L0CoreState {
                 }
             }
         }
+        // Track 35I O(1) exact DyadInt disjoint-image / exact-point Pair exit (100% sound for ALL of F!):
+        if let Some(ans) = shared.store.dyad_pair_decide(p_ja, p_b) {
+            self.l1_stats.l1_steps += 1;
+            self.l1_stats.query_pair_steps += 1;
+            if ans {
+                self.l1_stats.stab_cancels += 1;
+            } else {
+                self.l1_stats.dyad_comm_exits += 1;
+            }
+            self.era.push_rope(p_ja);
+            self.era.push_rope(p_b);
+            self.stats.io_inline_fast += 1;
+            self.ready_waits.push_back((wait_id, ans));
+            return;
+        }
         let w_loop = {
             let cd = if shared.store.deep_lcp_active.load(Ordering::Relaxed)
                 && shared.store.depth(p_ja).max(shared.store.depth(p_b)) >= 3
@@ -1754,6 +1780,21 @@ impl L0CoreState {
             self.era.push_rope(p_b);
             self.stats.io_inline_fast += 1;
             self.ready_waits.push_back((wait_id, false));
+            return;
+        }
+        if let Some(ans) = shared.store.base_dyad_bounds(w_loop).eq_one_decision() {
+            self.l1_stats.l1_steps += 1;
+            self.l1_stats.query_pair_steps += 1;
+            if ans {
+                self.l1_stats.stab_cancels += 1;
+            } else {
+                self.l1_stats.dyad_comm_exits += 1;
+            }
+            self.era.push_rope(w_loop);
+            self.era.push_rope(p_ja);
+            self.era.push_rope(p_b);
+            self.stats.io_inline_fast += 1;
+            self.ready_waits.push_back((wait_id, ans));
             return;
         }
         self.l1_stats.l1_steps += 1;
@@ -2326,6 +2367,26 @@ impl L0CoreState {
             self.stats.io_inline_fast += 1;
             return is_s0;
         }
+        if shared.store.lo(w_ab) == 0 {
+            if let Some((0, _)) = shared.store.lead0_pair_dir(w_ab, false) {
+                self.l1_stats.l1_steps += 1;
+                self.l1_stats.query_beta_steps += 1;
+                self.l1_stats.lead0_skips += 1;
+                self.l1_stats.beta_o1_skips += 1;
+                self.era.push_rope(w_ab);
+                self.stats.io_inline_fast += 1;
+                return true;
+            }
+        }
+        if let Some(ans) = shared.store.dyad_beta_decide(w_ab) {
+            self.l1_stats.l1_steps += 1;
+            self.l1_stats.query_beta_steps += 1;
+            self.l1_stats.dyad_beta_exits += 1;
+            self.l1_stats.beta_o1_skips += 1;
+            self.era.push_rope(w_ab);
+            self.stats.io_inline_fast += 1;
+            return ans;
+        }
         if w_ab >= 3 {
             let bp = shared.store.ropes[w_ab as usize]
                 .base_pt_idx
@@ -2401,6 +2462,20 @@ impl L0CoreState {
                 }
             }
         }
+        // Track 35I O(1) exact DyadInt disjoint-image / exact-point Pair exit (100% sound for ALL of F!):
+        if let Some(ans) = shared.store.dyad_pair_decide(p_ja, p_b) {
+            self.l1_stats.l1_steps += 1;
+            self.l1_stats.query_pair_steps += 1;
+            if ans {
+                self.l1_stats.stab_cancels += 1;
+            } else {
+                self.l1_stats.dyad_comm_exits += 1;
+            }
+            self.era.push_rope(p_ja);
+            self.era.push_rope(p_b);
+            self.stats.io_inline_fast += 1;
+            return ans;
+        }
         let w_loop = {
             let cd = if shared.store.deep_lcp_active.load(Ordering::Relaxed)
                 && shared.store.depth(p_ja).max(shared.store.depth(p_b)) >= 3
@@ -2435,6 +2510,20 @@ impl L0CoreState {
             self.era.push_rope(p_b);
             self.stats.io_inline_fast += 1;
             return false;
+        }
+        if let Some(ans) = shared.store.base_dyad_bounds(w_loop).eq_one_decision() {
+            self.l1_stats.l1_steps += 1;
+            self.l1_stats.query_pair_steps += 1;
+            if ans {
+                self.l1_stats.stab_cancels += 1;
+            } else {
+                self.l1_stats.dyad_comm_exits += 1;
+            }
+            self.era.push_rope(w_loop);
+            self.era.push_rope(p_ja);
+            self.era.push_rope(p_b);
+            self.stats.io_inline_fast += 1;
+            return ans;
         }
         self.l1_stats.l1_steps += 1;
         self.l1_stats.query_pair_steps += 1;
@@ -2868,6 +2957,73 @@ impl L0CoreState {
                                 ba1,
                                 &mut born,
                             );
+                            self.end_contract(&buf);
+                        } else if a_orig != 0
+                            && b_orig != 0
+                            && a_orig != b_orig
+                            && shared.store.sh_inf_pair_nonzero(a_traj, w_ab, b_traj)
+                        {
+                            // v0.6.0 Upgrade 1 (Track 35H): O(1) Asymptotic-Shift Homology
+                            // `sh_∞(Q_rel) = sh(p_A) + sh(w_ab) - sh(p_B) != 0` with closed-UTLC
+                            // origin guard (`a_orig != b_orig`) certifies COMM in 0 bit ops!
+                            is_commit = true;
+                            self.l1_stats.sh_inf_comm_kills += 1;
+                            self.l1_stats.l1_steps += 1;
+                            self.l1_stats.query_pair_steps += 1;
+                            self.stats.io_inline_fast += 1;
+                            self.stats.l0_no_io_hits += 1;
+                            self.mark_orig_dirty(a_orig);
+                            self.mark_orig_dirty(b_orig);
+                            self.stats.dup_comm += 1;
+                            let opt_ja = if let Some((sa, ba, _)) =
+                                shared.store.get_base_pt_cached(a_traj, a_bp)
+                            {
+                                self.ctx(shared).try_apply_o1(w_ab, false, sa, ba)
+                            } else {
+                                None
+                            };
+                            let opt_jb = if let Some((sb, bb, _)) =
+                                shared.store.get_base_pt_cached(b_traj, b_bp)
+                            {
+                                self.ctx(shared).try_apply_o1(w_ab, true, sb, bb)
+                            } else {
+                                None
+                            };
+                            let (p_ja2, p_jb2) = {
+                                let mut ctx = self.ctx(shared);
+                                let p_ja2 = ctx.mk_cat(PassIdx::Move(a_traj), PassIdx::Share(w_ab), 0);
+                                let rev_w = ctx.mk_rev(PassIdx::Share(w_ab));
+                                let p_jb2 = ctx.mk_cat(PassIdx::Move(b_traj), PassIdx::Move(rev_w), 0);
+                                (p_ja2, p_jb2)
+                            };
+                            if let Some((s_ja, b_ja)) = opt_ja {
+                                self.l1_stats.l0_bp_shortcut_hits += 1;
+                                let _ = self.ctx(shared).try_install_base_pt(p_ja2, s_ja, b_ja);
+                            }
+                            if let Some((s_jb, b_jb)) = opt_jb {
+                                self.l1_stats.l0_bp_shortcut_hits += 1;
+                                let _ = self.ctx(shared).try_install_base_pt(p_jb2, s_jb, b_jb);
+                            }
+                            let w0 = shared.store.retain_rope(w_ab);
+                            let w1 = shared.store.retain_rope(w_ab);
+                            let w2 = shared.store.retain_rope(w_ab);
+                            let w3 = w_ab;
+                            let pjb0 = shared.store.retain_rope(p_jb2);
+                            let pja0 = shared.store.retain_rope(p_ja2);
+                            let c0 = self.alloc_core(shared, SlotTag::DupNeg, 0, w0, w1, pjb0, None, Some(b_orig));
+                            let c1 = self.alloc_core(shared, SlotTag::DupNeg, 0, w2, w3, p_jb2, None, Some(b_orig));
+                            let f0 = self.alloc_core(shared, SlotTag::DupPos, 0, 0, 0, pja0, None, Some(a_orig));
+                            let f1 = self.alloc_core(shared, SlotTag::DupPos, 0, 0, 0, p_ja2, None, Some(a_orig));
+                            let ra0 = self.ctx(shared).mk_rev(PassIdx::Move(aa0));
+                            let ra1 = self.ctx(shared).mk_rev(PassIdx::Move(aa1));
+                            self.emit_wire_pure(&mut buf, ep_sock(0), POS, ep_port(c0, 0), ra0, &mut born);
+                            self.emit_wire_pure(&mut buf, ep_sock(1), POS, ep_port(c1, 0), ra1, &mut born);
+                            self.emit_wire_pure(&mut buf, ep_port(f0, 0), POS, ep_sock(2), ba0, &mut born);
+                            self.emit_wire_pure(&mut buf, ep_port(f1, 0), POS, ep_sock(3), ba1, &mut born);
+                            buf.patch(ep_port(c0, 1), ep_port(f0, 1));
+                            buf.patch(ep_port(c0, 2), ep_port(f1, 1));
+                            buf.patch(ep_port(c1, 1), ep_port(f0, 2));
+                            buf.patch(ep_port(c1, 2), ep_port(f1, 2));
                             self.end_contract(&buf);
                         } else {
                             // Breakthrough 1: O(1) L0BkSlot `base_pt_idx` shortcut resolves pair queries inline!
@@ -3817,7 +3973,7 @@ impl IN4INHwMachine {
         &self.l0.l1_stats
     }
 
-    fn capacity_snapshot(&self) -> ([usize; 15], [usize; 13]) {
+    fn capacity_snapshot(&self) -> ([usize; 16], [usize; 13]) {
         (
             self.shared.store.capacity_signature(),
             [

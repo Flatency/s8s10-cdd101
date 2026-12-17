@@ -1,4 +1,4 @@
-//! CLI Benchmark & Hardware Telemetry Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.5.0`).
+//! CLI Benchmark & Hardware Telemetry Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.6.0`).
 
 use std::env;
 use std::fs;
@@ -57,6 +57,11 @@ struct BenchRow {
     lead0_skips: u64,
     left_spine_jumps: u64,
     left_spine_hops_saved: u64,
+    sh_inf_comm_kills: u64,
+    dyad_beta_exits: u64,
+    dyad_comm_exits: u64,
+    inert_wrapper_strips: u64,
+    core_jet_hits: u64,
     sched_beta_before_dup: u64,
     sched_dup_deferred_waves: u64,
     max_bit_height: u16,
@@ -87,7 +92,7 @@ impl BenchRow {
                 "\"l0_eal_hit_rate_pct\":{:.2},\"l0_no_io_hit_rate_pct\":{:.2},",
                 "\"bytes_per_commit\":{:.2},\"io_msgs_sent\":{},\"io_worker_exec\":{},\"io_inline_fast\":{},",
                 "\"rep_mod_hits\":{},\"transport_cache_hits\":{},\"transport_fallbacks\":{},",
-                "\"shortcut_hits\":{},\"zmemo_hits\":{},\"pow_coalesces\":{},\"lcp_calls\":{},\"lcp_cancels\":{},\"conj_pow_folds\":{},\"suffix_strips\":{},\"lazy_lcp_triggers\":{},\"l0_bp_shortcut_hits\":{},\"orbit_memo_hits\":{},\"sym_canon_folds\":{},\"lead0_skips\":{},\"left_spine_jumps\":{},\"left_spine_hops_saved\":{},\"sched_beta_before_dup\":{},\"sched_dup_deferred_waves\":{},\"max_bit_height\":{},",
+                "\"shortcut_hits\":{},\"zmemo_hits\":{},\"pow_coalesces\":{},\"lcp_calls\":{},\"lcp_cancels\":{},\"conj_pow_folds\":{},\"suffix_strips\":{},\"lazy_lcp_triggers\":{},\"l0_bp_shortcut_hits\":{},\"orbit_memo_hits\":{},\"sym_canon_folds\":{},\"lead0_skips\":{},\"left_spine_jumps\":{},\"left_spine_hops_saved\":{},\"sh_inf_comm_kills\":{},\"dyad_beta_exits\":{},\"dyad_comm_exits\":{},\"inert_wrapper_strips\":{},\"core_jet_hits\":{},\"sched_beta_before_dup\":{},\"sched_dup_deferred_waves\":{},\"max_bit_height\":{},",
                 "\"peak_l0\":{},\"peak_l0_bk\":{},\"peak_ropes\":{},\"peak_bits\":{},",
                 "\"peak_big_limbs\":{},\"peak_base_pts\":{},\"peak_zentries\":{},",
                 "\"max_bit_len_bits\":{},\"max_bit_len_digits\":{},",
@@ -130,6 +135,11 @@ impl BenchRow {
             self.lead0_skips,
             self.left_spine_jumps,
             self.left_spine_hops_saved,
+            self.sh_inf_comm_kills,
+            self.dyad_beta_exits,
+            self.dyad_comm_exits,
+            self.inert_wrapper_strips,
+            self.core_jet_hits,
             self.sched_beta_before_dup,
             self.sched_dup_deferred_waves,
             self.max_bit_height,
@@ -226,6 +236,11 @@ fn run_one(
         lead0_skips: l1.lead0_skips,
         left_spine_jumps: l1.left_spine_jumps,
         left_spine_hops_saved: l1.left_spine_hops_saved,
+        sh_inf_comm_kills: l1.sh_inf_comm_kills,
+        dyad_beta_exits: l1.dyad_beta_exits,
+        dyad_comm_exits: l1.dyad_comm_exits,
+        inert_wrapper_strips: l1.inert_wrapper_strips,
+        core_jet_hits: l1.core_jet_hits,
         sched_beta_before_dup: st.sched_beta_before_dup,
         sched_dup_deferred_waves: st.sched_dup_deferred_waves,
         max_bit_height: l1.max_bit_height,
@@ -531,7 +546,7 @@ fn find_suite_file(filename: &str) -> Option<String> {
 
 fn main() {
     let h = std::thread::Builder::new()
-        .name("in4in_hw_v05_main".to_string())
+        .name("in4in_hw_v06_main".to_string())
         .stack_size(32 * 1024 * 1024)
         .spawn(run_cli)
         .expect("spawn main thread");
@@ -540,7 +555,7 @@ fn main() {
 
 fn print_bench(b: &BenchRow) {
     println!(
-        "[bench] {:20} {:15}: u={:8} l1/u={:7.2} wall={:9.2}ms maxB={:3}b({:3}d) H={:4} zm={:6} lcpC={:6} bpS={:5} orb={:6} l0S={:5} lsJ={:5} bBd={:5} trig={} leak={} zAlloc={} tFb={}",
+        "[bench] {:20} {:15}: u={:8} l1/u={:7.2} wall={:9.2}ms maxB={:3}b({:3}d) H={:4} zm={:6} lcpC={:6} bpS={:5} orb={:6} l0S={:5} lsJ={:5} shK={:5} dBe={:5} dCm={:4} iSt={:6} cJH={:5} bBd={:5} trig={} leak={} zAlloc={} tFb={}",
         b.name,
         b.mode,
         b.u_commits,
@@ -555,6 +570,11 @@ fn print_bench(b: &BenchRow) {
         b.orbit_memo_hits,
         b.lead0_skips,
         b.left_spine_jumps,
+        b.sh_inf_comm_kills,
+        b.dyad_beta_exits,
+        b.dyad_comm_exits,
+        b.inert_wrapper_strips,
+        b.core_jet_hits,
         b.sched_beta_before_dup,
         b.lazy_lcp_triggers,
         b.leak_free,
@@ -639,7 +659,7 @@ fn run_cli() {
 
     let sz = struct_size_audit();
     println!(
-        "IN4IN-HW (in4in_gpu_slab_rs v0.5.0, lcp={:?}, sched={:?}) Struct Sizes: FastL0Cell={}B, L0Slot={}B, L0BkSlot={}B, L1RopeSlot={}B, L1BitSlot={}B, L1BitAuxSlot={}B, BigLimbSlot={}B, ZEntrySlot={}B, BasePtSlot={}B, IOMsg={}B",
+        "IN4IN-HW (in4in_gpu_slab_rs v0.6.0, lcp={:?}, sched={:?}) Struct Sizes: FastL0Cell={}B, L0Slot={}B, L0BkSlot={}B, L1RopeSlot={}B, L1BitSlot={}B, L1BitAuxSlot={}B, BigLimbSlot={}B, ZEntrySlot={}B, BasePtSlot={}B, IOMsg={}B",
         lcp_mode,
         sched_policy,
         sz.fast_l0_cell,
@@ -1272,7 +1292,7 @@ fn run_cli() {
             concat!(
                 "{{\n",
                 "  \"engine\": \"in4in_gpu_slab_rs\",\n",
-                "  \"version\": \"0.5.0\",\n",
+                "  \"version\": \"0.6.0\",\n",
                 "  \"struct_sizes\": {{\"FastL0Cell\":{},\"L0Slot\":{},\"L0BkSlot\":{},\"L1RopeSlot\":{},\"L1BitSlot\":{},\"L1BitAuxSlot\":{},\"BigLimbSlot\":{},\"ZEntrySlot\":{},\"BasePtSlot\":{},\"IOMsg\":{}}},\n",
                 "  \"suites\": [\n    {}\n  ],\n",
                 "  \"benchmarks\": [\n    {}\n  ]\n",

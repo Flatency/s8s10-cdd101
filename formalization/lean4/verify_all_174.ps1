@@ -173,7 +173,26 @@ $modules = @(
     "IntersectionTypeCopyRankBK",
     "StratifiedFixpointPhaseTransition",
     "ConfluentDualPotentialRAM",
-    "GrandUnifiedBKMathTheory"
+    "GrandUnifiedBKMathTheory",
+    "StCASRedTeamAndDichotomy",
+    "UnconditionalRcmZeroAndStrahler",
+    "StaticGoIDynamicWBVAndStrahler",
+    "TracedMulticategoryStrahlerObstruction",
+    "AltS1FiberBundleAnatomy",
+    "GlobalCrossNodeJetEval",
+    "LoopJetMacroRecurrence",
+    "GlobalAndRelLoopModelHierarchy",
+    "TropicalSubadditiveStrahlerAlgebra",
+    "MultiTypeCopyRankToStrahler",
+    "StabilizerProductAndAnnCosetGeometry",
+    "FiveLayerOptimalCostDecomposition",
+    "LasVegasCrossNodeCanonicalization",
+    "FlatSlabGPUKernelCorrectness",
+    "CompleteBenchmarkComplexityTaxonomy",
+    "SuperlinearGlobalJetRedTeam",
+    "DeterministicOnlineBaseSpaceConjectureA",
+    "PaperA_CertifiedSpecBlueprint",
+    "Sprint36DungeonEndgameMaster"
 )
 if ($includeBridge) {
     $modules += "RAMCostCertificate"
@@ -203,16 +222,20 @@ if ($includeLampingBridge) {
     $modules += "UpstreamO2O3UniversalClosure"
     $modules += "UpstreamO4ArbitraryContextClosure"
     $modules += "UpstreamPolMixUniversalClosure"
+    $modules += "UpstreamO2O3SharpObligationAttack"
+    $modules += "UpstreamPolMixFullStepClosure"
+    $modules += "UpstreamO1O4GrandSlamContract"
+    $modules += "UpstreamAllAppPlacementBridge"
 }
 
 $leanVer = (& $LeanExe --version 2>&1 | Out-String).Trim()
 Write-Host "Lean compiler: $leanVer"
 if ($includeLampingBridge) {
-    Write-Host "=== Compiling ALL 151/151 Lean 4 modules (126 standalone + 25 upstream bridges) ==="
+    Write-Host "=== Compiling ALL 174/174 Lean 4 modules (145 standalone + 29 upstream bridges) ==="
 } elseif ($includeBridge) {
-    Write-Host "=== Compiling 128/151 Lean 4 modules (126 standalone + 2 S8S10 bridges; pass -UpstreamLampingLib for 151/151) ==="
+    Write-Host "=== Compiling 147/174 Lean 4 modules (145 standalone + 2 S8S10 bridges; pass -UpstreamLampingLib for 174/174) ==="
 } else {
-    Write-Host "=== Compiling 126/126 standalone Lean 4 modules (pass -UpstreamS8S10Lib <path> for all 151/151) ==="
+    Write-Host "=== Compiling 145/145 standalone Lean 4 modules (pass -UpstreamS8S10Lib <path> for all 174/174) ==="
 }
 
 $totalLines = 0
@@ -255,7 +278,7 @@ foreach ($mod in $modules) {
     $totalPub += $pub
     $totalPriv += $priv
     $totalSec += $sec
-    Write-Host ("  [PASS] {0,-38} | {1,5} lines | {2,3} pub (+{3,3} priv) | {4,6}s" -f $mod, $lines, $pub, $priv, $sec)
+    Write-Host ("  [PASS] {0,-42} | {1,5} lines | {2,3} pub (+{3,3} priv) | {4,6}s" -f $mod, $lines, $pub, $priv, $sec)
 }
 
 Write-Host ""

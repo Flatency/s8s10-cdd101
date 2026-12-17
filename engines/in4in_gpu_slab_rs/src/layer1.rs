@@ -14,8 +14,8 @@ use std::time::Instant;
 use crate::bigint::{mask_high_bits, mix64, FlatLen};
 use crate::bits::{BitCtx, BitSlabStore, LocalL1Stats, PassIdx, BIT_EMPTY, BIT_ONE, BIT_ZERO};
 use crate::slab::{
-    CancelMemoVal, CtlCancelTable, CtlMemoTable, CtlOrbitTable, CtlZMemoTable, FlatEraRing,
-    MemoProbeMatch, SlabConfig, ERA_TAG_BIT, ERA_TAG_ROPE, MEMO_UNINTERNED,
+    CancelMemoVal, CtlCancelTable, CtlCoreJetTable, CtlMemoTable, CtlOrbitTable, CtlZMemoTable,
+    FlatEraRing, MemoProbeMatch, SlabConfig, ERA_TAG_BIT, ERA_TAG_ROPE, MEMO_UNINTERNED,
 };
 
 pub const INF_I32: i32 = 1_000_000_000;
@@ -100,6 +100,156 @@ const ROPE_FLAG_HAS_POS: u32 = 1 << 5;
 const ROPE_FLAG_HAS_NEG: u32 = 1 << 6;
 const ROPE_POL_MASK: u32 = ROPE_FLAG_HAS_POS | ROPE_FLAG_HAS_NEG;
 const ROPE_FLAG_STRIP_OFF: u32 = 1 << 7;
+/// Bit 31 of `L1RopeSlot.kind_depth`: set iff `sh` saturated/clamped (preserves 64B slot width!).
+const ROPE_FLAG_SH_CLAMPED: u32 = 1 << 31;
+/// Bits 8..31 of `L1RopeSlot.kind_depth`: 23-bit DAG depth (up to 8,388,607).
+const ROPE_DEPTH_MASK: u32 = 0x007F_FFFF;
+
+// =============================================================================
+// Track 35I Exact `DyadInt` Image-Interval Enclosure (100% Sound for ALL of F!)
+// =============================================================================
+
+/// Exact totally-ordered endpoint in `[0, +∞]` for `CanonPoint ≃ D_{>0}`:
+/// `0 < ... < 2^{-2} < 2^{-1} < 1 < 2 < ... < +∞`.
+/// `SubUnit(q)` represents `2^{-q}` for strictly positive `q >= 1` (`Int(1)` is `1`).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum DyadEnd {
+    Zero,
+    SubUnit(u32),
+    Int(i64),
+    PosInf,
+}
+
+impl Ord for DyadEnd {
+    #[inline]
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        use core::cmp::Ordering;
+        match (*self, *other) {
+            (DyadEnd::Zero, DyadEnd::Zero) => Ordering::Equal,
+            (DyadEnd::Zero, _) => Ordering::Less,
+            (_, DyadEnd::Zero) => Ordering::Greater,
+            (DyadEnd::PosInf, DyadEnd::PosInf) => Ordering::Equal,
+            (DyadEnd::PosInf, _) => Ordering::Greater,
+            (_, DyadEnd::PosInf) => Ordering::Less,
+            (DyadEnd::SubUnit(q1), DyadEnd::SubUnit(q2)) => q2.cmp(&q1),
+            (DyadEnd::SubUnit(_), DyadEnd::Int(_)) => Ordering::Less,
+            (DyadEnd::Int(_), DyadEnd::SubUnit(_)) => Ordering::Greater,
+            (DyadEnd::Int(n1), DyadEnd::Int(n2)) => n1.cmp(&n2),
+        }
+    }
+}
+
+impl PartialOrd for DyadEnd {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Exact sound `DyadInt` enclosure for a point `x ∈ (0, ∞)` (Track 35I).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct DyadBound {
+    pub lo: DyadEnd,
+    pub lo_open: bool,
+    pub hi: DyadEnd,
+    pub hi_open: bool,
+}
+
+impl DyadBound {
+    #[inline(always)]
+    pub const fn point(e: DyadEnd) -> Self {
+        Self {
+            lo: e,
+            lo_open: false,
+            hi: e,
+            hi_open: false,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn all_pos() -> Self {
+        Self {
+            lo: DyadEnd::Zero,
+            lo_open: true,
+            hi: DyadEnd::PosInf,
+            hi_open: true,
+        }
+    }
+
+    #[inline(always)]
+    pub fn exact_point(&self) -> Option<DyadEnd> {
+        if !self.lo_open && !self.hi_open && self.lo == self.hi {
+            Some(self.lo)
+        } else {
+            None
+        }
+    }
+
+    /// Track 35I `early_beta_threshold_cert`:
+    /// `(0, 1]` => `slot == 0` (`Some(true)`), `(1, ∞)` => `slot >= 1` (`Some(false)`).
+    #[inline(always)]
+    pub fn beta_decision(&self) -> Option<bool> {
+        let one = DyadEnd::Int(1);
+        if self.hi <= one {
+            Some(true)
+        } else if self.lo > one || (self.lo == one && self.lo_open) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// Tests whether `1` is proven equal to (`Some(true)`) or strictly outside (`Some(false)`) this bound.
+    #[inline(always)]
+    pub fn eq_one_decision(&self) -> Option<bool> {
+        let one = DyadEnd::Int(1);
+        if !self.lo_open && !self.hi_open && self.lo == one && self.hi == one {
+            Some(true)
+        } else if self.hi < one
+            || (self.hi == one && self.hi_open)
+            || self.lo > one
+            || (self.lo == one && self.lo_open)
+        {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// Track 35I `early_comm_disjoint_image_cert`: returns `true` iff `self ∩ other == ∅`.
+    #[inline(always)]
+    pub fn disjoint(&self, other: &Self) -> bool {
+        self.hi < other.lo
+            || (self.hi == other.lo && (self.hi_open || other.lo_open))
+            || other.hi < self.lo
+            || (other.hi == self.lo && (other.hi_open || self.lo_open))
+    }
+
+    /// Sound intersection of two enclosures of the same exact point.
+    #[inline]
+    pub fn intersect(self, other: Self) -> Self {
+        let (lo, lo_open) = match self.lo.cmp(&other.lo) {
+            core::cmp::Ordering::Greater => (self.lo, self.lo_open),
+            core::cmp::Ordering::Less => (other.lo, other.lo_open),
+            core::cmp::Ordering::Equal => (self.lo, self.lo_open || other.lo_open),
+        };
+        let (hi, hi_open) = match self.hi.cmp(&other.hi) {
+            core::cmp::Ordering::Less => (self.hi, self.hi_open),
+            core::cmp::Ordering::Greater => (other.hi, other.hi_open),
+            core::cmp::Ordering::Equal => (self.hi, self.hi_open || other.hi_open),
+        };
+        if lo > hi || (lo == hi && (lo_open || hi_open)) {
+            self
+        } else {
+            Self {
+                lo,
+                lo_open,
+                hi,
+                hi_open,
+            }
+        }
+    }
+}
 
 pub const DEFAULT_LCP_SCRATCH_CAP: usize = 8192;
 const LCP_ACTIVE_PROBE_STEPS: usize = 256;
@@ -529,6 +679,7 @@ pub struct L1SlabStore {
     pub zmemo: CtlZMemoTable,
     pub cancel_memo: CtlCancelTable,
     pub orbit_memo: CtlOrbitTable,
+    pub core_jet_memo: CtlCoreJetTable,
     pub base_pts: BasePtSlab,
     pub zentries: ZEntrySlab,
     pub bits: BitSlabStore,
@@ -590,6 +741,7 @@ impl L1SlabStore {
 
         let cancel_cap = (cfg.rope_cap / 16).clamp(1024, 16_384);
         let orbit_cap = (cfg.zentry_cap / 16).clamp(4096, 65_536);
+        let core_jet_cap = (cfg.zentry_cap / 16).clamp(4096, 65_536);
         Self {
             ropes,
             rope_uids,
@@ -597,6 +749,7 @@ impl L1SlabStore {
             zmemo: CtlZMemoTable::new(cfg.zmemo_cap),
             cancel_memo: CtlCancelTable::new(cancel_cap),
             orbit_memo: CtlOrbitTable::new(orbit_cap),
+            core_jet_memo: CtlCoreJetTable::new(core_jet_cap),
             base_pts: BasePtSlab::new(cfg.base_pt_cap),
             zentries: ZEntrySlab::new(cfg.zentry_cap),
             bits: BitSlabStore::new(
@@ -648,7 +801,7 @@ impl L1SlabStore {
         }
     }
 
-    pub fn capacity_signature(&self) -> [usize; 15] {
+    pub fn capacity_signature(&self) -> [usize; 16] {
         let (bh, ba, bsj, bl, bm, bt, bd) = self.bits.capacities();
         [
             self.ropes.capacity(),
@@ -657,6 +810,7 @@ impl L1SlabStore {
             self.zmemo.capacity(),
             self.cancel_memo.capacity(),
             self.orbit_memo.capacity(),
+            self.core_jet_memo.capacity(),
             self.base_pts.capacity(),
             self.zentries.capacity(),
             bh,
@@ -686,6 +840,7 @@ impl L1SlabStore {
             self.zmemo.clear();
             self.cancel_memo.clear();
             self.orbit_memo.clear();
+            self.core_jet_memo.clear();
         }
     }
 
@@ -918,7 +1073,43 @@ impl L1SlabStore {
         if idx == ROPE_ID {
             0
         } else {
-            self.ropes[idx as usize].kind_depth.load(Ordering::Relaxed) >> 8
+            (self.ropes[idx as usize].kind_depth.load(Ordering::Relaxed) >> 8) & ROPE_DEPTH_MASK
+        }
+    }
+
+    #[inline(always)]
+    pub fn sh_is_clamped(&self, idx: u32) -> bool {
+        if idx < 3 {
+            false
+        } else {
+            (self.ropes[idx as usize].kind_depth.load(Ordering::Relaxed) & ROPE_FLAG_SH_CLAMPED) != 0
+        }
+    }
+
+    /// Exact non-saturated asymptotic shift `sh_∞(idx)` at `+∞` (`None` iff clamped/overflowed).
+    #[inline(always)]
+    pub fn sh_exact(&self, idx: u32) -> Option<i32> {
+        match idx {
+            ROPE_ID => Some(0),
+            ROPE_X0 => Some(1),
+            ROPE_DEL0_FWD => Some(-1),
+            _ => {
+                if self.sh_is_clamped(idx) {
+                    None
+                } else {
+                    Some(self.ropes[idx as usize].sh.load(Ordering::Relaxed))
+                }
+            }
+        }
+    }
+
+    /// Track 35H exact `O(1)` asymptotic-shift homology check:
+    /// returns `true` iff `sh_∞(p_a) + sh_∞(w_ab) != sh_∞(p_b)` with all three exact (non-clamped).
+    #[inline(always)]
+    pub fn sh_inf_pair_nonzero(&self, p_a: u32, w_ab: u32, p_b: u32) -> bool {
+        match (self.sh_exact(p_a), self.sh_exact(w_ab), self.sh_exact(p_b)) {
+            (Some(sa), Some(sw), Some(sb)) => (sa as i64) + (sw as i64) != (sb as i64),
+            _ => false,
         }
     }
 
@@ -1072,7 +1263,395 @@ impl L1SlabStore {
                 bp_val,
             ));
         }
+        // Track 35I O(1) immortal-constant exact basepoints (ZERO BasePtSlab allocation!):
+        let lo = self.lo(rope);
+        if lo > 0 {
+            return Some((0, BIT_EMPTY, 0));
+        }
+        if self.ts(rope) <= 1 {
+            if let Some(sh) = self.sh_exact(rope) {
+                if sh >= 0 {
+                    return Some((sh, BIT_EMPTY, 0));
+                }
+            }
+        }
+        if lo == 0 {
+            if let Some((0, q0)) = self.lead0_pair(rope) {
+                if q0 <= 1 {
+                    return Some((0, if q0 == 0 { BIT_EMPTY } else { BIT_ZERO }, 0));
+                }
+            }
+        }
         None
+    }
+
+    /// Track 35I exact sound single-endpoint transport through strictly increasing bijection `rope^rev`.
+    #[inline]
+    fn map_dyad_end(
+        &self,
+        e: DyadEnd,
+        open: bool,
+        is_lower: bool,
+        eff_lo: i32,
+        eff_ts: i32,
+        eff_sh: i32,
+        finite_ts: bool,
+        l0_opt: Option<(u32, u32)>,
+    ) -> (DyadEnd, bool) {
+        match e {
+            DyadEnd::Zero => (DyadEnd::Zero, true),
+            DyadEnd::PosInf => (DyadEnd::PosInf, true),
+            DyadEnd::SubUnit(q) => {
+                if eff_lo >= 1 {
+                    return (DyadEnd::SubUnit(q), open);
+                }
+                if let Some((p0, q0)) = l0_opt {
+                    if q >= p0 {
+                        return match (q - p0).checked_add(q0) {
+                            Some(0) => (DyadEnd::Int(1), open),
+                            Some(nq) => (DyadEnd::SubUnit(nq), open),
+                            None => {
+                                if is_lower {
+                                    (DyadEnd::Zero, true)
+                                } else {
+                                    (DyadEnd::SubUnit(u32::MAX), true)
+                                }
+                            }
+                        };
+                    } else if is_lower {
+                        let lb = if q0 == 0 {
+                            DyadEnd::Int(1)
+                        } else {
+                            DyadEnd::SubUnit(q0)
+                        };
+                        return (lb, true);
+                    }
+                }
+                if is_lower {
+                    (DyadEnd::Zero, true)
+                } else if finite_ts && eff_ts >= 1 {
+                    let end = (eff_ts as i64) + (eff_sh as i64);
+                    if end >= 1 {
+                        (DyadEnd::Int(end), true)
+                    } else {
+                        (DyadEnd::PosInf, true)
+                    }
+                } else {
+                    (DyadEnd::PosInf, true)
+                }
+            }
+            DyadEnd::Int(n) => {
+                if n <= (eff_lo as i64) {
+                    return (DyadEnd::Int(n), open);
+                }
+                if finite_ts && n >= (eff_ts as i64) {
+                    let out = n + (eff_sh as i64);
+                    if out >= 1 {
+                        return (DyadEnd::Int(out), open);
+                    }
+                }
+                if is_lower {
+                    if eff_lo == 0 {
+                        if let Some((p0, q0)) = l0_opt {
+                            let lb = if q0 == 0 {
+                                DyadEnd::Int(1)
+                            } else {
+                                DyadEnd::SubUnit(q0)
+                            };
+                            let lb_open = if p0 == 0 && n == 1 { open } else { true };
+                            return (lb, lb_open);
+                        }
+                        (DyadEnd::Zero, true)
+                    } else {
+                        (DyadEnd::Int(eff_lo as i64), true)
+                    }
+                } else {
+                    if eff_lo == 0 && n == 1 {
+                        if let Some((0, q0)) = l0_opt {
+                            let ub = if q0 == 0 {
+                                DyadEnd::Int(1)
+                            } else {
+                                DyadEnd::SubUnit(q0)
+                            };
+                            return (ub, open);
+                        }
+                    }
+                    if finite_ts && eff_ts >= 1 {
+                        let end = (eff_ts as i64) + (eff_sh as i64);
+                        if end >= 1 {
+                            return (DyadEnd::Int(end), true);
+                        }
+                    }
+                    (DyadEnd::PosInf, true)
+                }
+            }
+        }
+    }
+
+    /// Track 35I exact sound `DyadInt` image bound of `b` under `rope^rev` using O(1) `BBox` + `lead0`.
+    #[inline]
+    pub fn apply_rope_to_dyad_bound(&self, rope: u32, rev: bool, b: DyadBound) -> DyadBound {
+        if rope == ROPE_ID {
+            return b;
+        }
+        let sh_opt = self.sh_exact(rope);
+        let raw_lo = self.lo(rope);
+        let raw_ts = self.ts(rope);
+        let (eff_lo, eff_ts, eff_sh, finite_ts) = if let Some(sh) = sh_opt {
+            if raw_ts < (INF_I32 / 2) {
+                if rev {
+                    let ts_r = raw_ts.saturating_add(sh);
+                    (raw_lo, ts_r, -sh, ts_r >= 0 && ts_r < (INF_I32 / 2))
+                } else {
+                    (raw_lo, raw_ts, sh, raw_ts >= 0)
+                }
+            } else {
+                (raw_lo, INF_I32, 0, false)
+            }
+        } else {
+            (raw_lo, INF_I32, 0, false)
+        };
+        let l0_opt = if eff_lo == 0 {
+            self.lead0_pair_dir(rope, rev)
+        } else {
+            None
+        };
+        let (lo, lo_open) = self.map_dyad_end(
+            b.lo, b.lo_open, true, eff_lo, eff_ts, eff_sh, finite_ts, l0_opt,
+        );
+        let (hi, hi_open) = self.map_dyad_end(
+            b.hi, b.hi_open, false, eff_lo, eff_ts, eff_sh, finite_ts, l0_opt,
+        );
+        DyadBound {
+            lo,
+            lo_open,
+            hi,
+            hi_open,
+        }
+    }
+
+    /// Track 35I exact sound `DyadInt` enclosure of `rope^rev(b)` with bounded `Cat`/`Rev` refinement.
+    /// 100% sound for ALL elements of Thompson's group `F` (zero heap allocations!).
+    #[inline]
+    pub fn eval_dyad_bound_rec(
+        &self,
+        mut rope: u32,
+        mut rev: bool,
+        b: DyadBound,
+        budget: u8,
+    ) -> DyadBound {
+        loop {
+            if rope == ROPE_ID {
+                return b;
+            }
+            if self.kind(rope) == RopeKind::Rev {
+                rope = self.left(rope);
+                rev = !rev;
+                continue;
+            }
+            // If querying exact basepoint `1` in forward direction and `base_pt` is cached, use it!
+            let mut cur = self.apply_rope_to_dyad_bound(rope, rev, b);
+            if !rev && b == DyadBound::point(DyadEnd::Int(1)) && rope >= 3 {
+                let bp_val = self.ropes[rope as usize].base_pt_idx.load(Ordering::Acquire);
+                if bp_val >= 2 {
+                    let bp = &self.base_pts.slots[(bp_val - 2) as usize];
+                    let s_out = bp.s_out.load(Ordering::Relaxed);
+                    let bit_idx = bp.bit_idx.load(Ordering::Relaxed);
+                    let bp_bound = if bit_idx == BIT_EMPTY {
+                        DyadBound::point(DyadEnd::Int((s_out as i64) + 1))
+                    } else {
+                        DyadBound {
+                            lo: if s_out == 0 {
+                                DyadEnd::Zero
+                            } else {
+                                DyadEnd::Int(s_out as i64)
+                            },
+                            lo_open: true,
+                            hi: DyadEnd::Int((s_out as i64) + 1),
+                            hi_open: true,
+                        }
+                    };
+                    cur = cur.intersect(bp_bound);
+                }
+            }
+            if budget == 0 || cur.exact_point().is_some() {
+                return cur;
+            }
+            if self.kind(rope) == RopeKind::Cat {
+                let (u1, r1, u2, r2) = if rev {
+                    (self.right(rope), true, self.left(rope), true)
+                } else {
+                    (self.left(rope), false, self.right(rope), false)
+                };
+                let b1 = self.eval_dyad_bound_rec(u1, r1, b, budget - 1);
+                let b2 = self.eval_dyad_bound_rec(u2, r2, b1, budget - 1);
+                return cur.intersect(b2);
+            }
+            return cur;
+        }
+    }
+
+    /// Track 35I exact sound `DyadInt` enclosure for `rope(o) = rope(1)` (strictly O(1), budget = 1).
+    #[inline]
+    pub fn base_dyad_bounds(&self, rope: u32) -> DyadBound {
+        match rope {
+            ROPE_ID => DyadBound::point(DyadEnd::Int(1)),
+            ROPE_X0 => DyadBound::point(DyadEnd::Int(2)),
+            ROPE_DEL0_FWD => DyadBound::point(DyadEnd::SubUnit(1)),
+            _ => self.eval_dyad_bound_rec(rope, false, DyadBound::point(DyadEnd::Int(1)), 1),
+        }
+    }
+
+    /// Track 35I O(1) exact `DyadInt` `Beta` decision (`slot(w(o)) == 0`?):
+    /// 100% sound for ALL of Thompson's group `F`!
+    #[inline]
+    pub fn dyad_beta_decide(&self, w_ab: u32) -> Option<bool> {
+        self.base_dyad_bounds(w_ab).beta_decision()
+    }
+
+    /// Track 35I O(1) exact `DyadInt` `Pair` decision (`p_ja(o) == p_b(o)`?):
+    /// returns `Some(false)` when image intervals are disjoint, `Some(true)` when both collapse to
+    /// the same exact dyadic point, or `None` when intervals overlap. 100% sound for ALL of `F`!
+    #[inline]
+    pub fn dyad_pair_decide(&self, p_ja: u32, p_b: u32) -> Option<bool> {
+        let ba = self.base_dyad_bounds(p_ja);
+        let bb = self.base_dyad_bounds(p_b);
+        if ba.disjoint(&bb) {
+            return Some(false);
+        }
+        if let (Some(ea), Some(eb)) = (ba.exact_point(), bb.exact_point()) {
+            return Some(ea == eb);
+        }
+        None
+    }
+
+    /// Track 35L shift-invariant structural hash for canonical small rope cores (`<= 16` nodes).
+    #[inline]
+    pub fn shift_canon_hash(&self, rope: u32) -> Option<u64> {
+        let lo = self.lo(rope);
+        if lo >= INF_I32 / 2 {
+            return None;
+        }
+        let mut budget = 16u8;
+        self.shift_canon_hash_rec(rope, -lo, &mut budget)
+    }
+
+    fn shift_canon_hash_rec(&self, mut r: u32, mut lift_off: i32, budget: &mut u8) -> Option<u64> {
+        loop {
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            match self.kind(r) {
+                RopeKind::Id => return Some(0x1D00_0000_0000_0001),
+                RopeKind::Lift => {
+                    lift_off = lift_off.checked_add(self.m_or_d(r))?;
+                    r = self.left(r);
+                }
+                RopeKind::BShift => {
+                    let m_rel = self.m_or_d(r).checked_add(lift_off)?;
+                    let k = self.bshift_k(r) as u32;
+                    let tb = self.towards_b(r);
+                    return Some(Self::hash_bshift(m_rel, k, tb));
+                }
+                RopeKind::Rev => {
+                    let ch = self.shift_canon_hash_rec(self.left(r), lift_off, budget)?;
+                    return Some(mix64(0x2E00_55AA ^ ch));
+                }
+                RopeKind::Pow => {
+                    let ch = self.shift_canon_hash_rec(self.left(r), lift_off, budget)?;
+                    let exp = self.pow_exp(r);
+                    return Some(mix64(0x9000_A55A ^ ch.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ exp));
+                }
+                RopeKind::Cat => {
+                    let hl = self.shift_canon_hash_rec(self.left(r), lift_off, budget)?;
+                    let hr = self.shift_canon_hash_rec(self.right(r), lift_off, budget)?;
+                    return Some(mix64(
+                        0xCA70_3511 ^ hl.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ hr,
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Track 35L exact shift-equivalence verifier: returns `true` iff `Lift(a, la) == Lift(b, lb)`
+    /// structurally within `budget` nodes (100% sound, ZERO hash-collision risk!).
+    #[inline]
+    pub fn shift_equiv_ropes(&self, a: u32, lo_a: i32, b: u32, lo_b: i32) -> bool {
+        let (la, lb) = if lo_b >= lo_a {
+            match lo_b.checked_sub(lo_a) {
+                Some(d) => (d, 0),
+                None => return false,
+            }
+        } else {
+            match lo_a.checked_sub(lo_b) {
+                Some(d) => (0, d),
+                None => return false,
+            }
+        };
+        let mut budget = 32u8;
+        self.shift_equiv_rec(a, la, b, lb, &mut budget)
+    }
+
+    fn shift_equiv_rec(
+        &self,
+        mut a: u32,
+        mut la: i32,
+        mut b: u32,
+        mut lb: i32,
+        budget: &mut u8,
+    ) -> bool {
+        loop {
+            if *budget == 0 {
+                return false;
+            }
+            *budget -= 1;
+            while self.kind(a) == RopeKind::Lift {
+                match la.checked_add(self.m_or_d(a)) {
+                    Some(v) => la = v,
+                    None => return false,
+                }
+                a = self.left(a);
+            }
+            while self.kind(b) == RopeKind::Lift {
+                match lb.checked_add(self.m_or_d(b)) {
+                    Some(v) => lb = v,
+                    None => return false,
+                }
+                b = self.left(b);
+            }
+            if a == b {
+                return la == lb;
+            }
+            match (self.kind(a), self.kind(b)) {
+                (RopeKind::Id, RopeKind::Id) => return true,
+                (RopeKind::Rev, RopeKind::Rev) => {
+                    a = self.left(a);
+                    b = self.left(b);
+                }
+                (RopeKind::BShift, RopeKind::BShift) => {
+                    return self.bshift_k(a) == self.bshift_k(b)
+                        && self.towards_b(a) == self.towards_b(b)
+                        && (self.m_or_d(a) as i64) + (la as i64)
+                            == (self.m_or_d(b) as i64) + (lb as i64);
+                }
+                (RopeKind::Pow, RopeKind::Pow) => {
+                    if self.pow_exp(a) != self.pow_exp(b) {
+                        return false;
+                    }
+                    a = self.left(a);
+                    b = self.left(b);
+                }
+                (RopeKind::Cat, RopeKind::Cat) => {
+                    if !self.shift_equiv_rec(self.left(a), la, self.left(b), lb, budget) {
+                        return false;
+                    }
+                    a = self.right(a);
+                    b = self.right(b);
+                }
+                _ => return false,
+            }
+        }
     }
 
     /// O(1) comparison of two canonical (trailing-1-stripped) base points.
@@ -1176,6 +1755,7 @@ impl<'a> RopeCtx<'a> {
         kind: RopeKind,
         towards_b: bool,
         pol_bits: u32,
+        sh_clamped: bool,
         depth: u32,
         left_idx: u32,
         right_idx: u32,
@@ -1232,7 +1812,8 @@ impl<'a> RopeCtx<'a> {
         let kd = (kind as u32)
             | (if towards_b { ROPE_FLAG_TOWARDS_B } else { 0 })
             | (pol_bits & ROPE_POL_MASK)
-            | (depth << 8);
+            | (if sh_clamped { ROPE_FLAG_SH_CLAMPED } else { 0 })
+            | ((depth.min(ROPE_DEPTH_MASK)) << 8);
         s.kind_depth.store(kd, Ordering::Relaxed);
         s.left_idx.store(left_idx, Ordering::Relaxed);
         s.right_idx.store(right_idx, Ordering::Relaxed);
@@ -1291,11 +1872,13 @@ impl<'a> RopeCtx<'a> {
         } else {
             ROPE_FLAG_HAS_POS
         };
+        let sh_clamped = k >= (INF_I32 / 2);
         self.alloc_rope_interned(
             hash,
             RopeKind::BShift,
             towards_b,
             pol,
+            sh_clamped,
             1,
             0,
             0,
@@ -1369,11 +1952,30 @@ impl<'a> RopeCtx<'a> {
             }
         }
         let b_sh = self.store.sh(bi);
+        let b_clamped = self.store.sh_is_clamped(bi);
         let b_ts = self.store.ts(bi);
         let b_lo = self.store.lo(bi);
         let pol = self.store.pol_bits(bi);
         let exp_i64 = exp.min(INF_I32 as u64) as i64;
-        let sh = ((b_sh as i64).saturating_mul(exp_i64)).clamp(-INF_I32 as i64, INF_I32 as i64) as i32;
+        let (sh, sh_clamped) = if b_sh == 0 && !b_clamped {
+            (0i32, false)
+        } else if b_clamped {
+            let s = ((b_sh as i64).saturating_mul(exp_i64))
+                .clamp(-(INF_I32 as i64), INF_I32 as i64) as i32;
+            (s, true)
+        } else {
+            match i64::try_from(exp)
+                .ok()
+                .and_then(|e| (b_sh as i64).checked_mul(e))
+            {
+                Some(prod) if prod.abs() < (INF_I32 as i64 / 2) => (prod as i32, false),
+                _ => {
+                    let s = ((b_sh as i64).saturating_mul(exp_i64))
+                        .clamp(-(INF_I32 as i64), INF_I32 as i64) as i32;
+                    (s, true)
+                }
+            }
+        };
         let ts = if b_sh >= 0 {
             b_ts
         } else {
@@ -1399,6 +2001,7 @@ impl<'a> RopeCtx<'a> {
             RopeKind::Pow,
             false,
             pol,
+            sh_clamped,
             depth,
             owned,
             0,
@@ -1447,6 +2050,7 @@ impl<'a> RopeCtx<'a> {
         let lo = self.store.lo(ri) + d;
         let ts = self.store.ts(ri) + d;
         let sh = self.store.sh(ri);
+        let sh_clamped = self.store.sh_is_clamped(ri);
         let pol = self.store.pol_bits(ri);
         let depth = self.store.depth(ri) + 1;
         let unf = self.store.unfolded_len(ri);
@@ -1461,6 +2065,7 @@ impl<'a> RopeCtx<'a> {
             RopeKind::Lift,
             false,
             pol,
+            sh_clamped,
             depth,
             owned,
             0,
@@ -1516,6 +2121,7 @@ impl<'a> RopeCtx<'a> {
         let lo = self.store.lo(ri);
         let ts = self.store.ts(ri) + self.store.sh(ri);
         let sh = -self.store.sh(ri);
+        let sh_clamped = self.store.sh_is_clamped(ri);
         let pol = L1SlabStore::flip_pol_bits(self.store.pol_bits(ri));
         let depth = self.store.depth(ri) + 1;
         let unf = self.store.unfolded_len(ri);
@@ -1530,6 +2136,7 @@ impl<'a> RopeCtx<'a> {
             RopeKind::Rev,
             false,
             pol,
+            sh_clamped,
             depth,
             owned,
             0,
@@ -1658,8 +2265,15 @@ impl<'a> RopeCtx<'a> {
                 _ => LEAD0_NONE,
             }
         };
-        let ts = self.store.ts(ai).max(self.store.ts(bi) - self.store.sh(ai));
-        let sh = self.store.sh(ai) + self.store.sh(bi);
+        let ts = self
+            .store
+            .ts(ai)
+            .max(self.store.ts(bi).saturating_sub(self.store.sh(ai)));
+        let sh_sum_i64 = (self.store.sh(ai) as i64) + (self.store.sh(bi) as i64);
+        let sh_clamped = self.store.sh_is_clamped(ai)
+            || self.store.sh_is_clamped(bi)
+            || sh_sum_i64.abs() >= (INF_I32 as i64 / 2);
+        let sh = sh_sum_i64.clamp(-(INF_I32 as i64), INF_I32 as i64) as i32;
         let pol = self.store.pol_bits(ai) | self.store.pol_bits(bi);
         let oa = self.take_rope_pass(a);
         let ob = self.take_rope_pass(b);
@@ -1669,6 +2283,7 @@ impl<'a> RopeCtx<'a> {
             RopeKind::Cat,
             false,
             pol,
+            sh_clamped,
             dep,
             oa,
             ob,
@@ -4513,6 +5128,14 @@ impl<'a> L1Worker<'a> {
                 return true;
             }
         }
+        // Track 35I exact DyadInt Beta early exit (`ts <= 1`, `ts + sh <= 1`, `p0 >= 1 && q0 == 0`, Cat bounds!):
+        if let Some(ans) = self.store.dyad_beta_decide(w_ab) {
+            self.stats.dyad_beta_exits += 1;
+            self.stats.beta_o1_skips += 1;
+            self.era.push_rope(w_ab);
+            self.drain_era();
+            return ans;
+        }
         let (s_out, b_out) = self.eval_base_mt(w_ab);
         self.era.push_rope(w_ab);
         self.era.push_bit(b_out);
@@ -4533,6 +5156,28 @@ impl<'a> L1Worker<'a> {
         }
         if rope == ROPE_DEL0_FWD {
             return (0, BIT_ZERO);
+        }
+        // Track 35I O(1) immortal-constant exact basepoints (ZERO BasePtSlab allocation!):
+        let r_lo = self.store.lo(rope);
+        if r_lo > 0 {
+            self.stats.bbox_skips += 1;
+            return (0, BIT_EMPTY);
+        }
+        if self.store.ts(rope) <= 1 {
+            if let Some(sh) = self.store.sh_exact(rope) {
+                if sh >= 0 {
+                    self.stats.bbox_skips += 1;
+                    return (sh, BIT_EMPTY);
+                }
+            }
+        }
+        if r_lo == 0 {
+            if let Some((0, q0)) = self.store.lead0_pair(rope) {
+                if q0 <= 1 {
+                    self.stats.lead0_skips += 1;
+                    return (0, if q0 == 0 { BIT_EMPTY } else { BIT_ZERO });
+                }
+            }
         }
         let slot = &self.store.ropes[rope as usize];
         let mut st = slot.base_pt_idx.load(Ordering::Acquire);
@@ -4676,30 +5321,93 @@ impl<'a> L1Worker<'a> {
         (s_out, stripped)
     }
 
+    /// Exact `1^∞`-aware prefix match helper for `CtlCoreJetTable` (mirrors `try_match_zentry`).
+    #[inline]
+    fn match_pop_against_stk(
+        &mut self,
+        fp: u32,
+        pop_head64: u64,
+        stk: u32,
+        stk_len: &FlatLen,
+        stk_head64: u64,
+    ) -> Option<FlatLen> {
+        if fp == BIT_EMPTY {
+            return Some(FlatLen::ZERO);
+        }
+        let fp_len = self.store.bits.length(fp);
+        if fp_len <= *stk_len {
+            if if fp_len.fits_u64() && fp_len.as_u64() <= 64 {
+                let l8 = fp_len.as_u64() as u8;
+                ((stk_head64 ^ pop_head64) & mask_high_bits(l8)) == 0
+            } else {
+                stk_head64 == pop_head64
+                    && self.ctx().bits().transport_range_sync(
+                        fp,
+                        &FlatLen::ZERO,
+                        stk,
+                        &FlatLen::ZERO,
+                        &fp_len,
+                    )
+            } {
+                Some(fp_len)
+            } else {
+                None
+            }
+        } else {
+            let missing = fp_len.sub_ref(stk_len);
+            if self.store.bits.trail_ones(fp) >= missing
+                && (stk_len.is_zero()
+                    || if stk_len.fits_u64() && stk_len.as_u64() <= 64 {
+                        let l8 = stk_len.as_u64() as u8;
+                        ((stk_head64 ^ pop_head64) & mask_high_bits(l8)) == 0
+                    } else {
+                        self.ctx().bits().transport_range_sync(
+                            fp,
+                            &FlatLen::ZERO,
+                            stk,
+                            &FlatLen::ZERO,
+                            stk_len,
+                        )
+                    })
+            {
+                Some(*stk_len)
+            } else {
+                None
+            }
+        }
+    }
+
     pub fn eval_bbox(
         &mut self,
         mut rope: u32,
         mut rev: bool,
-        s: i32,
+        mut s: i32,
         stk: u32,
     ) -> (i32, u32, u32, u32) {
         if self.era.len() >= 1024 {
             self.drain_era();
         }
-        loop {
+        let stk_was_empty = stk == BIT_EMPTY;
+        let mut out_shift_acc = 0i32;
+        let mut cat_strips = 0u32;
+        let mut orig_cat_rope = 0u32;
+        let mut orig_cat_rev = false;
+        let mut orig_cat_s = 0i32;
+        let mut orig_cat_shift_base = 0i32;
+        let (s_core, push, pop, rem) = loop {
             if self.timed_out {
-                return (s, BIT_EMPTY, BIT_EMPTY, stk);
+                break (s, BIT_EMPTY, BIT_EMPTY, stk);
             }
             if let Some(dl) = self.deadline {
                 if (self.stats.l1_steps & 4095) == 0 && Instant::now() >= dl {
                     self.timed_out = true;
-                    return (s, BIT_EMPTY, BIT_EMPTY, stk);
+                    break (s, BIT_EMPTY, BIT_EMPTY, stk);
                 }
             }
             self.stats.l1_steps += 1;
             self.stats.bbox_steps += 1;
             match self.store.kind(rope) {
-                RopeKind::Id => return (s, BIT_EMPTY, BIT_EMPTY, stk),
+                RopeKind::Id => break (s, BIT_EMPTY, BIT_EMPTY, stk),
                 RopeKind::Rev => {
                     rope = self.store.left(rope);
                     rev = !rev;
@@ -4707,28 +5415,30 @@ impl<'a> L1Worker<'a> {
                 }
                 _ => {}
             }
+            let sh_exact_cur = self.store.sh_exact(rope);
             let (lo, ts, sh) = if rev {
                 (
                     self.store.lo(rope),
-                    self.store.ts(rope) + self.store.sh(rope),
+                    self.store.ts(rope).saturating_add(self.store.sh(rope)),
                     -self.store.sh(rope),
                 )
             } else {
                 (self.store.lo(rope), self.store.ts(rope), self.store.sh(rope))
             };
-            if s < lo || s >= ts {
+            if s < lo || (s >= ts && sh_exact_cur.is_some()) {
                 self.stats.bbox_skips += 1;
                 let s_out = if s < lo { s } else { s + sh };
-                return (s_out, BIT_EMPTY, BIT_EMPTY, stk);
+                break (s_out, BIT_EMPTY, BIT_EMPTY, stk);
             }
             let k = self.store.kind(rope);
             if k == RopeKind::Lift {
-                let child = self.store.left(rope);
+                // Track 35L zero-recursion Lift stripping directly into canonical inner core!
                 let dm = self.store.m_or_d(rope);
-                let (s1, p, pop, rem) = self.eval_bbox(child, rev, s - dm, stk);
-                self.stats.l1_steps += 1;
-                self.stats.bbox_steps += 1;
-                return (s1 + dm, p, pop, rem);
+                out_shift_acc += dm;
+                s -= dm;
+                rope = self.store.left(rope);
+                self.stats.inert_wrapper_strips += 1;
+                continue;
             }
             if k == RopeKind::BShift {
                 let m = self.store.m_or_d(rope);
@@ -4748,13 +5458,13 @@ impl<'a> L1Worker<'a> {
                         let zs = ctx.bits().mk_bit_zeros(&FlatLen::from_u64((bk - r) as u64));
                         ctx.bits().bit_cat(PassIdx::Move(zs), PassIdx::Share(BIT_ONE))
                     };
-                    return (m, push, BIT_EMPTY, stk);
+                    break (m, push, BIT_EMPTY, stk);
                 }
                 self.stats.l1_steps += 1;
                 self.stats.dpda_s0_steps += 1;
                 if eff_bwd {
                     let push = self.ctx().bits().mk_bit_zeros(&FlatLen::from_u64(bk as u64));
-                    return (m, push, BIT_EMPTY, stk);
+                    break (m, push, BIT_EMPTY, stk);
                 }
                 let lz = self.store.bits.lead_zeros(stk);
                 let bk_u = FlatLen::from_u64(bk as u64);
@@ -4765,7 +5475,7 @@ impl<'a> L1Worker<'a> {
                         let rem = ctx.bits().bit_drop(PassIdx::Move(stk), &bk_u);
                         (pop, rem)
                     };
-                    return (m, BIT_EMPTY, pop, rem);
+                    break (m, BIT_EMPTY, pop, rem);
                 }
                 self.stats.dpda_s1_steps += 1;
                 let lz_i32 = lz.as_u64() as i32;
@@ -4783,7 +5493,7 @@ impl<'a> L1Worker<'a> {
                     };
                     (pop, rem)
                 };
-                return (m + bk - lz_i32, BIT_EMPTY, pop, rem);
+                break (m + bk - lz_i32, BIT_EMPTY, pop, rem);
             }
 
             // v0.5.0 Upgrade 1 (Track 33D): Zero-alloc O(1) Left-Boundary Leading-`0` fast-path
@@ -4798,12 +5508,12 @@ impl<'a> L1Worker<'a> {
                     self.stats.lead0_skips += 1;
                     self.stats.bbox_skips += 1;
                     let push = if q0 == 0 { BIT_EMPTY } else { BIT_ZERO };
-                    return (s, push, BIT_EMPTY, stk);
+                    break (s, push, BIT_EMPTY, stk);
                 }
             }
 
             // Breakthrough 2: O(1) flat-slab preallocated Transition-Memo (`CtlOrbitTable`)!
-            // Checked BEFORE interior shortcut so hot states hit in O(1) without jumping.
+            // Checked BEFORE inert stripping & interior shortcut so hot states hit in O(1)!
             // Zero cold-miss overhead: if `memo_head == 0`, this rope has never been memoized!
             let has_memo = self.store.ropes[rope as usize]
                 .memo_head
@@ -4824,7 +5534,7 @@ impl<'a> L1Worker<'a> {
                                 self.era.push_bit(stk);
                                 self.stats.orbit_memo_hits += 1;
                                 self.stats.memo_ztrie_hits += 1;
-                                return (s_out, pu_i, po_i, rm_i);
+                                break (s_out, pu_i, po_i, rm_i);
                             }
                             self.era.push_bit(po_i);
                         }
@@ -4859,7 +5569,7 @@ impl<'a> L1Worker<'a> {
                         };
                         (push, pop, rem)
                     };
-                    return (s, push, pop, rem);
+                    break (s, push, pop, rem);
                 }
             }
 
@@ -4927,11 +5637,204 @@ impl<'a> L1Worker<'a> {
                         self.store.bits.uid(rem),
                     );
                 }
-                return (s_out, push, pop, rem);
+                break (s_out, push, pop, rem);
             }
+
+            // v0.6.0 Upgrade 3A (Track 35L): Exact O(1) Inert-`Cat` Wrapper Stripping (on ZEntry miss)!
+            // Checked AFTER O(1) orbit/lead0/zentry hits so hot memoized wrappers never re-peel,
+            // while cold/one-shot wrappers peel inert children with 0 recursion and 0 compose_tuples!
+            if k == RopeKind::Cat {
+                let (u1, r1, u2, r2) = if rev {
+                    (self.store.right(rope), true, self.store.left(rope), true)
+                } else {
+                    (self.store.left(rope), false, self.store.right(rope), false)
+                };
+                let sh1_exact = self.store.sh_exact(u1);
+                let (lo1, ts1, sh1) = if r1 {
+                    let raw_sh = self.store.sh(u1);
+                    (
+                        self.store.lo(u1),
+                        self.store.ts(u1).saturating_add(raw_sh),
+                        -raw_sh,
+                    )
+                } else {
+                    (self.store.lo(u1), self.store.ts(u1), self.store.sh(u1))
+                };
+                if s < lo1 {
+                    if cat_strips == 0 {
+                        orig_cat_rope = rope;
+                        orig_cat_rev = rev;
+                        orig_cat_s = s;
+                        orig_cat_shift_base = out_shift_acc;
+                    }
+                    cat_strips += 1;
+                    rope = u2;
+                    rev = r2;
+                    self.stats.inert_wrapper_strips += 1;
+                    self.stats.bbox_skips += 1;
+                    continue;
+                }
+                if sh1_exact.is_some() && s >= ts1 {
+                    if cat_strips == 0 {
+                        orig_cat_rope = rope;
+                        orig_cat_rev = rev;
+                        orig_cat_s = s;
+                        orig_cat_shift_base = out_shift_acc;
+                    }
+                    cat_strips += 1;
+                    s += sh1;
+                    rope = u2;
+                    rev = r2;
+                    self.stats.inert_wrapper_strips += 1;
+                    self.stats.bbox_skips += 1;
+                    continue;
+                }
+                let sh2_exact = self.store.sh_exact(u2);
+                let (lo2, ts2, sh2) = if r2 {
+                    let raw_sh = self.store.sh(u2);
+                    (
+                        self.store.lo(u2),
+                        self.store.ts(u2).saturating_add(raw_sh),
+                        -raw_sh,
+                    )
+                } else {
+                    (self.store.lo(u2), self.store.ts(u2), self.store.sh(u2))
+                };
+                if sh1_exact.is_some()
+                    && ts1 < (INF_I32 / 2)
+                    && (ts1 as i64) + (sh1 as i64) <= (lo2 as i64)
+                {
+                    if cat_strips == 0 {
+                        orig_cat_rope = rope;
+                        orig_cat_rev = rev;
+                        orig_cat_s = s;
+                        orig_cat_shift_base = out_shift_acc;
+                    }
+                    cat_strips += 1;
+                    rope = u1;
+                    rev = r1;
+                    self.stats.inert_wrapper_strips += 1;
+                    self.stats.bbox_skips += 1;
+                    continue;
+                }
+                if sh2_exact.is_some() && lo1 >= ts2 {
+                    if cat_strips == 0 {
+                        orig_cat_rope = rope;
+                        orig_cat_rev = rev;
+                        orig_cat_s = s;
+                        orig_cat_shift_base = out_shift_acc;
+                    }
+                    cat_strips += 1;
+                    out_shift_acc += sh2;
+                    rope = u1;
+                    rev = r1;
+                    self.stats.inert_wrapper_strips += 1;
+                    self.stats.bbox_skips += 1;
+                    continue;
+                }
+            }
+
+            // v0.6.0 Upgrade 3B (Track 35L): Flat-Slab Global Cross-Node Shift-Invariant Canonical-Core 1-Jet Cache!
+            // Zero-overhead gate on large DAGs (`rope_live >= 16_384` exits in 1 relaxed load!).
+            let rope_dep = self.store.depth(rope);
+            let core_jet_eligible = rope >= 3
+                && k == RopeKind::Cat
+                && (2..=8).contains(&rope_dep)
+                && self.store.unfolded_len(rope) <= 24
+                && lo < (INF_I32 / 2)
+                && self.store.rope_live.load(Ordering::Relaxed) < 16_384;
+            let mut canon_hash_opt: Option<u64> = None;
+            if core_jet_eligible {
+                canon_hash_opt = self.store.shift_canon_hash(rope);
+                if let Some(ch) = canon_hash_opt {
+                    let s_rel = s - lo;
+                    let stk_lz = self.store.bits.lead_zeros(stk);
+                    let stk_lz_b = if stk_lz.fits_u64() && stk_lz.as_u64() < (ZLEAF_LZ_BUCKET as u64)
+                    {
+                        stk_lz.as_u64() as u32
+                    } else {
+                        ZLEAF_LZ_BUCKET - 1
+                    };
+                    let stk_len = self.store.bits.length(stk);
+                    let stk_head64 = self.store.bits.head64(stk);
+                    let mut cj_hit: Option<(i32, u32, u32, FlatLen)> = None;
+                    let probe_buckets = if stk_lz_b == ZLEAF_LZ_BUCKET {
+                        [ZLEAF_LZ_BUCKET, ZLEAF_LZ_BUCKET]
+                    } else {
+                        [stk_lz_b, ZLEAF_LZ_BUCKET]
+                    };
+                    let n_buckets = if stk_lz_b == ZLEAF_LZ_BUCKET { 1 } else { 2 };
+                    'cj_probe: for &lb in &probe_buckets[..n_buckets] {
+                        let (ways, wlen) = self.store.core_jet_memo.get_ways(ch, rev, s_rel, lb);
+                        for entry in &ways[..wlen] {
+                            if entry.rep_idx == rope {
+                                continue;
+                            }
+                            if !self.try_retain_bit_uid(entry.pop_idx, entry.pop_uid) {
+                                continue;
+                            }
+                            let drop_opt = self.match_pop_against_stk(
+                                entry.pop_idx,
+                                entry.pop_head64,
+                                stk,
+                                &stk_len,
+                                stk_head64,
+                            );
+                            let Some(drop_pos) = drop_opt else {
+                                self.era.push_bit(entry.pop_idx);
+                                continue;
+                            };
+                            if !self.try_retain_bit_uid(entry.push_idx, entry.push_uid) {
+                                self.era.push_bit(entry.pop_idx);
+                                continue;
+                            }
+                            let rep_ok = self.store.try_retain_rope(entry.rep_idx);
+                            if !rep_ok {
+                                self.era.push_bit(entry.push_idx);
+                                self.era.push_bit(entry.pop_idx);
+                                continue;
+                            }
+                            let equiv = self.store.rope_uid(entry.rep_idx) == entry.rep_uid
+                                && self.store.shift_equiv_ropes(
+                                    entry.rep_idx,
+                                    entry.rep_lo,
+                                    rope,
+                                    lo,
+                                );
+                            self.era.push_rope(entry.rep_idx);
+                            if equiv {
+                                cj_hit = Some((
+                                    lo + entry.s_out_rel,
+                                    entry.push_idx,
+                                    entry.pop_idx,
+                                    drop_pos,
+                                ));
+                                break 'cj_probe;
+                            }
+                            self.era.push_bit(entry.push_idx);
+                            self.era.push_bit(entry.pop_idx);
+                        }
+                    }
+                    if let Some((s_out, push, pop, drop_pos)) = cj_hit {
+                        let rem = if drop_pos.is_zero() {
+                            stk
+                        } else if drop_pos == stk_len {
+                            self.era.push_bit(stk);
+                            BIT_EMPTY
+                        } else {
+                            self.ctx().bits().bit_drop(PassIdx::Move(stk), &drop_pos)
+                        };
+                        self.ctx().zentry_insert(rope, rev, s, pop, s_out, push);
+                        self.stats.core_jet_hits += 1;
+                        self.stats.memo_ztrie_hits += 1;
+                        break (s_out, push, pop, rem);
+                    }
+                }
+            }
+
             self.stats.memo_misses += 1;
 
-            if use_orbit && !has_memo && (self.store.depth(rope) >= 3 || k == RopeKind::Pow) {
+            if use_orbit && !has_memo && (rope_dep >= 3 || k == RopeKind::Pow) {
                 rope_uid = self.store.rope_uid(rope);
                 stk_uid = self.store.bits.uid(stk);
             }
@@ -5010,10 +5913,72 @@ impl<'a> L1Worker<'a> {
                     }
                 }
                 self.ctx().zentry_insert(rope, rev, s, res.2, res.0, res.1);
+                if !rev
+                    && s == 0
+                    && stk == BIT_EMPTY
+                    && rope >= 3
+                    && k == RopeKind::Cat
+                    && self.store.ropes[rope as usize]
+                        .base_pt_idx
+                        .load(Ordering::Relaxed)
+                        == 0
+                    && self.store.base_pts.live.load(Ordering::Relaxed)
+                        < self.store.base_pts.capacity() / 2
+                    && self.store.bits.length(res.1) <= FlatLen::from_u64(4096)
+                {
+                    let b_push = self.store.bits.retain(res.1);
+                    let _ = self.ctx().try_install_base_pt(rope, res.0, b_push);
+                }
+                if let Some(ch) = canon_hash_opt {
+                    let lz_b = self.store.zentry_lz_bucket(res.2);
+                    let r_uid = if rope_uid != 0 {
+                        rope_uid
+                    } else {
+                        self.store.rope_uid(rope)
+                    };
+                    let push_uid = self.store.bits.uid(res.1);
+                    let pop_uid = self.store.bits.uid(res.2);
+                    self.store.core_jet_memo.insert(
+                        ch,
+                        rev,
+                        s - lo,
+                        lz_b,
+                        res.0 - lo,
+                        rope,
+                        lo,
+                        r_uid,
+                        res.1,
+                        push_uid,
+                        res.2,
+                        pop_uid,
+                        self.store.bits.head64(res.2),
+                    );
+                    if k == RopeKind::Cat
+                        && rope_dep >= 3
+                        && self.store.pol_bits(rope) == ROPE_POL_MASK
+                    {
+                        let inv_lz_b = self.store.zentry_lz_bucket(res.1);
+                        self.store.core_jet_memo.insert(
+                            ch,
+                            !rev,
+                            res.0 - lo,
+                            inv_lz_b,
+                            s - lo,
+                            rope,
+                            lo,
+                            r_uid,
+                            res.2,
+                            pop_uid,
+                            res.1,
+                            push_uid,
+                            self.store.bits.head64(res.1),
+                        );
+                    }
+                }
                 // Breakthrough 2B: Bidirectional inverse ZEntry insertion for exact cylinder bijection
                 // `(rope, rev, s, pop) -> (s_out, push)` <=> `(rope, !rev, s_out, push) -> (s, pop)`!
                 if k == RopeKind::Cat
-                    && self.store.depth(rope) >= 3
+                    && rope_dep >= 3
                     && self.store.pol_bits(rope) == ROPE_POL_MASK
                     && self.store.rope_live.load(Ordering::Relaxed) < 16_384
                     && self.store.zentries.live.load(Ordering::Relaxed)
@@ -5021,7 +5986,7 @@ impl<'a> L1Worker<'a> {
                 {
                     self.ctx().zentry_insert(rope, !rev, res.0, res.1, s, res.2);
                 }
-                if use_orbit && (self.store.depth(rope) >= 3 || k == RopeKind::Pow) && rope_uid != 0 {
+                if use_orbit && (rope_dep >= 3 || k == RopeKind::Pow) && rope_uid != 0 {
                     self.store.orbit_memo.insert(
                         rope_uid,
                         rev,
@@ -5037,8 +6002,29 @@ impl<'a> L1Worker<'a> {
                     );
                 }
             }
-            return res;
+            break res;
+        };
+        if cat_strips >= 1 && !self.timed_out {
+            let s_orig_out = s_core + (out_shift_acc - orig_cat_shift_base);
+            self.ctx()
+                .zentry_insert(orig_cat_rope, orig_cat_rev, orig_cat_s, pop, s_orig_out, push);
+            if !orig_cat_rev
+                && orig_cat_s == 0
+                && stk_was_empty
+                && orig_cat_rope >= 3
+                && self.store.ropes[orig_cat_rope as usize]
+                    .base_pt_idx
+                    .load(Ordering::Relaxed)
+                    == 0
+                && self.store.base_pts.live.load(Ordering::Relaxed)
+                    < self.store.base_pts.capacity() / 2
+                && self.store.bits.length(push) <= FlatLen::from_u64(4096)
+            {
+                let b_push = self.store.bits.retain(push);
+                let _ = self.ctx().try_install_base_pt(orig_cat_rope, s_orig_out, b_push);
+            }
         }
+        (s_core + out_shift_acc, push, pop, rem)
     }
 
     #[inline(always)]

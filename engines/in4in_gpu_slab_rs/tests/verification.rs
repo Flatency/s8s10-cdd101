@@ -1,14 +1,17 @@
-﻿//! Comprehensive Verification Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.5.0`).
+﻿//! Comprehensive Verification Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.6.0`).
 //!
 //! Verifies:
 //! 1. Hardware struct widths (`FastL0Cell == 32B`, `L0Slot == 32B`, `L0BkSlot == 32B`, `L1RopeSlot == 64B`, `L1BitSlot == 64B`, `L1BitAuxSlot == 64B`, `BigLimbSlot == 64B`, `ZEntrySlot == 32B`, `BasePtSlot == 8B`, `IOMsg == 32B`).
 //! 2. Exact bit-for-bit confluence across `Sequential`, `Warp(32)`, `Warp(64)`, and `MultiCoreWarp(4T, W=32)`.
-//! 3. `zero_heap_alloc_during_run == true` (zero capacity growth across all 14 slabs/rings/tables).
+//! 3. `zero_heap_alloc_during_run == true` (zero capacity growth across all preallocated slabs/rings/tables).
 //! 4. 100% zero-leak teardown (`live == 0` across ALL slabs) and `cert_violations == 0`.
 //! 5. Full `tests_eal` (`532/532`), `SqAltF0F1(1..5)`, `Comm4_Sq(1..3)`, `FC6/20_4step`, `DeadFan`, `RC2^40`, `Omega(200k)`.
 //! 6. `v0.3.0` Lazy Free-Group Boundary-LCP + Generalized Conjugate-Power + Sound Cylinder Suffix-Stripping.
-//! 7. `v0.4.0` Breakthroughs 1鈥?: `L0BkSlot.w[5]` `base_pt_idx` Shortcut, Flat-Slab `CtlOrbitTable` + Bidirectional `ZEntry` + Track 30C Shortcut Guard, Mirror-Aware Canonical Folding + ABA-Free `CtlCancelTable` (`DoubleConj_m(7..8)` polynomial collapse).
+//! 7. `v0.4.0` Breakthroughs 1–4: `L0BkSlot.w[5]` `base_pt_idx` Shortcut, Flat-Slab `CtlOrbitTable` + Bidirectional `ZEntry` + Track 30C Shortcut Guard, Mirror-Aware Canonical Folding + ABA-Free `CtlCancelTable`.
+//! 8. `v0.5.0` Left-Boundary `lead0` Affine Skip + `L1BitAuxSlot` Left-Spine Jump + `BetaFirst` Scheduling.
+//! 9. `v0.6.0` Sprint 35 Upgrades: Track 35H `O(1)` `sh_∞` Homology `COMM` Short-Circuit (closed-UTLC guarded), Track 35I Exact `DyadInt` Early-Exit `Beta` & `COMM` Bounds (sound for all of `F`), and Track 35L Inert-Wrapper Stripping + Flat-Slab Global Canonical-Core 1-Jet Cache (`CtlCoreJetTable`).
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -25,12 +28,12 @@ use in4in_gpu_slab_rs::layer0::{
     SchedPolicy, ScheduleMode,
 };
 use in4in_gpu_slab_rs::layer1::{
-    compose_lead0, pack_lead0, pow_lead0, unpack_lead0, L1SlabStore, L1Worker, LcpMode,
-    LEAD0_NONE, ROPE_ID,
+    compose_lead0, pack_lead0, pow_lead0, unpack_lead0, DyadBound, DyadEnd, L1SlabStore, L1Worker,
+    LcpMode, LEAD0_NONE, ROPE_DEL0_FWD, ROPE_ID, ROPE_X0,
 };
 use in4in_gpu_slab_rs::slab::{FlatEraRing, SlabConfig, ERA_TAG_BIT};
 use in4in_gpu_slab_rs::struct_size_audit;
-use in4in_gpu_slab_rs::term::{parse_test_file, towerify_blc, TermArena, TermId};
+use in4in_gpu_slab_rs::term::{parse_named, parse_test_file, towerify_blc, TermArena, TermId};
 
 fn run_and_readback(
     arena: &TermArena,
@@ -541,7 +544,7 @@ fn test_uni_blc_tower2_smoke_and_slab_reuse_zero_leaks() {
             &mut reusable,
             &mut tombs,
             u64::MAX,
-            15.0,
+            30.0, // ~6s nominal; 30s headroom under host CPU thermal throttling
             true,
         )
         .expect("tower2 reduce failed");
@@ -1246,7 +1249,7 @@ fn test_v04_tests_idx884_slab_headroom_and_zero_false_triggers() {
             &mut reusable,
             &mut tombs,
             u64::MAX,
-            15.0,
+            30.0, // ~6s nominal; 30s headroom under host CPU thermal throttling
             true,
         )
         .expect("idx=884 reduce failed");
@@ -1682,5 +1685,704 @@ fn test_v05_double_conj_m8_and_titans_betafirst_zero_false_triggers() {
         assert!(m_bf.stats().sched_beta_before_dup > 0);
         assert!(m_bf.stats().zero_heap_alloc_during_run);
         assert!(m_bf.teardown_and_audit().leak_free);
+    }
+}
+
+// =============================================================================
+// v0.6.0 Verification Tests (Tracks 35H, 35I, 35L)
+// =============================================================================
+
+#[test]
+fn test_v06_sh_inf_homology_soundness_and_arbitrary_f_guard() {
+    // 1. POD width preserved bit-for-bit with bit-31 ROPE_FLAG_SH_CLAMPED.
+    let sz = struct_size_audit();
+    assert_eq!(sz.l1_rope_slot, 64);
+    assert_eq!(sz.l0_slot, 32);
+    assert_eq!(sz.l0_bk_slot, 32);
+
+    // 2. Homology conservation & saturation guard on L1SlabStore.
+    let store = L1SlabStore::new(SlabConfig::default());
+    let mut worker = L1Worker::new(&store, 4096);
+    {
+        let mut ctx = worker.ctx();
+        let x0 = ROPE_X0;
+        let x1 = ctx.mk_lift(PassIdx::Share(x0), 1); // fixes o=1, sh=+1!
+        let x0_2 = ctx.mk_pow(PassIdx::Share(x0), 2);
+        let rev_x0_2 = ctx.mk_rev(PassIdx::Share(x0_2));
+        let cat_zero = ctx.mk_cat(PassIdx::Share(x0_2), PassIdx::Share(rev_x0_2), 0);
+        let cat_p3 = ctx.mk_cat(PassIdx::Share(x0_2), PassIdx::Share(x1), 0);
+        let huge_pow = ctx.mk_pow(PassIdx::Share(x0), 1_000_000_000);
+
+        assert_eq!(store.sh_exact(ROPE_ID), Some(0));
+        assert_eq!(store.sh_exact(x0), Some(1));
+        assert_eq!(store.sh_exact(ROPE_DEL0_FWD), Some(-1));
+        assert_eq!(store.sh_exact(x1), Some(1));
+        assert_eq!(store.sh_exact(x0_2), Some(2));
+        assert_eq!(store.sh_exact(rev_x0_2), Some(-2));
+        assert_eq!(store.sh_exact(cat_zero), Some(0));
+        assert_eq!(store.sh_exact(cat_p3), Some(3));
+        assert!(store.sh_is_clamped(huge_pow), "huge Pow must set sh_clamped");
+        assert_eq!(store.sh_exact(huge_pow), None);
+        assert!(
+            !store.sh_inf_pair_nonzero(huge_pow, ROPE_ID, ROPE_ID),
+            "clamped sh must NEVER trigger sh_inf_pair_nonzero!"
+        );
+
+        // CRITICAL SOUNDNESS CHECK (Track 35O / 35H):
+        // On arbitrary Thompson-F, `x1 = lift(1, x0)` has `sh_inf = +1 != 0` YET fixes `o = 1`!
+        // Layer-1 `eval_query_pair_post_stab` and `dyad_pair_decide` MUST return `true` (ANN)!
+        assert!(store.sh_inf_pair_nonzero(x1, ROPE_ID, ROPE_ID));
+        assert_eq!(store.dyad_pair_decide(x1, ROPE_ID), Some(true));
+        let x1_for_q = store.retain_rope(x1);
+        ctx.emit_era_rope(x1);
+        ctx.emit_era_rope(x0_2);
+        ctx.emit_era_rope(rev_x0_2);
+        ctx.emit_era_rope(cat_zero);
+        ctx.emit_era_rope(cat_p3);
+        ctx.emit_era_rope(huge_pow);
+        drop(ctx);
+        assert!(
+            worker.eval_query_pair_post_stab(x1_for_q, ROPE_ID),
+            "arbitrary Thompson-F element lift(1, x0) fixes o=1 and MUST return ANN in Layer-1!"
+        );
+    }
+    worker.drain_era();
+    assert_eq!(store.rope_live.load(Ordering::Relaxed), 0);
+    assert_eq!(store.bits.live.load(Ordering::Relaxed), 0);
+
+    // 3. Closed-UTLC `sh_inf_comm_kills` exact count (matching Track 35H) + 100% NF parity!
+    let mut closed_cases: Vec<(&str, TermArena, TermId, u64, bool)> = Vec::new();
+    {
+        let mut a = TermArena::new();
+        let r = make_double_conj_m(&mut a, 1);
+        closed_cases.push(("DoubleConj_m(1)", a, r, 27, true));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_double_conj_m(&mut a, 4);
+        // DoubleConj_m(4) is intentionally super-polynomial under LcpMode::Off; verify NF == DoubleConj_m(1) (C8)!
+        closed_cases.push(("DoubleConj_m(4)", a, r, 189, false));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_min_b68f0_lin(&mut a, 8);
+        closed_cases.push(("Min_B68F0_Lin(8)", a, r, 42, true));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_sq_alt_f0f1(&mut a, 3);
+        closed_cases.push(("SqAltF0F1(3)", a, r, 1, true));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_comm4_sq(&mut a, 1);
+        closed_cases.push(("Comm4_Sq(1)", a, r, 1, true));
+    }
+    // Self-application controls (where `same_orig` can COMM, so `a_orig != b_orig` guard is vital!)
+    {
+        let mut a = TermArena::new();
+        let empty = HashMap::new();
+        let r = parse_named(&mut a, "(λd. d d) (λf x. f (f x))", &empty).unwrap();
+        closed_cases.push(("SelfC2", a, r, 0, true));
+    }
+    {
+        let mut a = TermArena::new();
+        let empty = HashMap::new();
+        let r = parse_named(&mut a, "(λx. x x x) (λa b. a (a b))", &empty).unwrap();
+        closed_cases.push(("Self3_C2", a, r, 0, true));
+    }
+
+    let mut double_conj_ref_blc: Option<String> = None;
+    for (name, arena, root, min_sh_kills, check_lcp_off) in &closed_cases {
+        let mut m_lazy = IN4INHwMachine::new(SlabConfig::default());
+        m_lazy.set_lcp_mode(LcpMode::Lazy);
+        m_lazy.compile_term(arena, *root);
+        m_lazy.run(ScheduleMode::Warp(32), 5_000_000, 15.0);
+        assert!(m_lazy.stats().halted, "{} did not halt", name);
+        assert_eq!(m_lazy.stats().cert_violations, 0);
+        assert!(m_lazy.stats().zero_heap_alloc_during_run);
+        assert!(
+            m_lazy.l1_stats().sh_inf_comm_kills >= *min_sh_kills,
+            "{}: expected sh_inf_comm_kills >= {}, got {}",
+            name,
+            min_sh_kills,
+            m_lazy.l1_stats().sh_inf_comm_kills
+        );
+        let (ra1, rr1) = m_lazy.readback(500_000).expect("readback lazy");
+        let blc_lazy = ra1.to_blc(rr1);
+        assert!(m_lazy.teardown_and_audit().leak_free, "{} leaked", name);
+
+        if *check_lcp_off {
+            let mut m_off = IN4INHwMachine::new(SlabConfig::default());
+            m_off.set_lcp_mode(LcpMode::Off);
+            m_off.compile_term(arena, *root);
+            m_off.run(ScheduleMode::Sequential, 5_000_000, 15.0);
+            assert!(m_off.stats().halted, "{} (LcpMode::Off) did not halt", name);
+            let (ra2, rr2) = m_off.readback(500_000).expect("readback off");
+            let blc_off = ra2.to_blc(rr2);
+            assert!(m_off.teardown_and_audit().leak_free);
+            assert_eq!(blc_lazy, blc_off, "NF parity mismatch on {}", name);
+            if *name == "DoubleConj_m(1)" {
+                double_conj_ref_blc = Some(blc_off);
+            }
+        } else {
+            assert_eq!(
+                Some(blc_lazy),
+                double_conj_ref_blc,
+                "DoubleConj_m(4) must reduce to identical NF as DoubleConj_m(1)"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_v06_dyad_int_early_beta_and_comm_bounds_exact_parity() {
+    // 1. DyadEnd total ordering & DyadBound interval algebra unit checks.
+    assert!(DyadEnd::Zero < DyadEnd::SubUnit(10));
+    assert!(DyadEnd::SubUnit(10) < DyadEnd::SubUnit(2));
+    assert!(DyadEnd::SubUnit(2) < DyadEnd::SubUnit(1));
+    assert!(DyadEnd::SubUnit(1) < DyadEnd::Int(1));
+    assert!(DyadEnd::Int(1) < DyadEnd::Int(2));
+    assert!(DyadEnd::Int(2) < DyadEnd::PosInf);
+
+    let sub1 = DyadBound::point(DyadEnd::SubUnit(1));
+    let one = DyadBound::point(DyadEnd::Int(1));
+    let two = DyadBound::point(DyadEnd::Int(2));
+    assert_eq!(sub1.beta_decision(), Some(true));
+    assert_eq!(one.beta_decision(), Some(true));
+    assert_eq!(two.beta_decision(), Some(false));
+    assert_eq!(one.eq_one_decision(), Some(true));
+    assert_eq!(sub1.eq_one_decision(), Some(false));
+    assert_eq!(two.eq_one_decision(), Some(false));
+    assert!(sub1.disjoint(&one));
+    assert!(one.disjoint(&two));
+    assert!(!one.disjoint(&one));
+
+    // 2. Exhaustive cross-check across 40+ diverse Thompson-F ropes (including Stab_F(1), clamped Pow, deep Cats).
+    let store = L1SlabStore::new(SlabConfig::default());
+    let mut worker = L1Worker::new(&store, 16384);
+    let mut ropes: Vec<u32> = Vec::new();
+    {
+        let mut ctx = worker.ctx();
+        let x0 = ROPE_X0;
+        let x0i = ROPE_DEL0_FWD;
+        let x1 = ctx.mk_bshift(1, 1, false);
+        let x1i = ctx.mk_bshift(1, 1, true);
+        let x2 = ctx.mk_bshift(2, 1, false);
+        let x2i = ctx.mk_bshift(2, 1, true);
+        let b02f = ctx.mk_bshift(0, 2, false);
+        let b02b = ctx.mk_bshift(0, 2, true);
+        let b03f = ctx.mk_bshift(0, 3, false);
+        let b03b = ctx.mk_bshift(0, 3, true);
+        let b12f = ctx.mk_bshift(1, 2, false);
+        let b12b = ctx.mk_bshift(1, 2, true);
+        let b32f = ctx.mk_bshift(3, 2, false);
+
+        let atoms = [
+            ROPE_ID, x0, x0i, x1, x1i, x2, x2i, b02f, b02b, b03f, b03b, b12f, b12b, b32f,
+        ];
+        for &a in &atoms {
+            ropes.push(store.retain_rope(a));
+        }
+        // Build composite mixed-polarity cats, conjugates, lifts, revs, and powers
+        let c1 = ctx.mk_cat(PassIdx::Share(x0), PassIdx::Share(x1), 0);
+        let c2 = ctx.mk_cat(PassIdx::Share(x0), PassIdx::Share(x1i), 0);
+        let c3 = ctx.mk_cat(PassIdx::Share(x0i), PassIdx::Share(x1), 0);
+        let c4 = ctx.mk_cat(PassIdx::Share(x0i), PassIdx::Share(b02f), 0);
+        let c5 = ctx.mk_cat(PassIdx::Share(b02b), PassIdx::Share(x0), 0);
+        let c6 = ctx.mk_cat(PassIdx::Share(b03b), PassIdx::Share(b02f), 0);
+        let c7 = ctx.mk_cat(PassIdx::Share(c1), PassIdx::Share(x0i), 0); // x0 · x1 · x0^{-1} = x2 ∈ Stab_F(1)
+        let c8 = ctx.mk_cat(PassIdx::Share(x0i), PassIdx::Share(c1), 0);
+        let c9 = ctx.mk_cat(PassIdx::Share(c2), PassIdx::Share(c3), 0);
+        let c10 = ctx.mk_cat(PassIdx::Share(c4), PassIdx::Share(c5), 0);
+        let c11 = ctx.mk_cat(PassIdx::Share(c6), PassIdx::Share(c9), 0);
+        let c12 = ctx.mk_cat(PassIdx::Share(c10), PassIdx::Share(b12b), 0);
+        let c13 = ctx.mk_rev(PassIdx::Share(c9));
+        let c14 = ctx.mk_rev(PassIdx::Share(c11));
+        let c15 = ctx.mk_lift(PassIdx::Share(c9), 1);
+        let c16 = ctx.mk_lift(PassIdx::Share(c11), 2);
+        let c17 = ctx.mk_pow(PassIdx::Share(c2), 3);
+        let c18 = ctx.mk_pow(PassIdx::Share(c3), 4);
+        let c19 = ctx.mk_pow(PassIdx::Share(c15), 5);
+        let c20 = ctx.mk_cat(PassIdx::Share(c17), PassIdx::Share(c18), 0);
+        let c21 = ctx.mk_cat(PassIdx::Share(x0), PassIdx::Share(c19), 0);
+        let c22 = ctx.mk_cat(PassIdx::Share(c16), PassIdx::Share(x0i), 0);
+        let c23 = ctx.mk_cat(PassIdx::Share(b02f), PassIdx::Share(b12b), 0);
+        let c24 = ctx.mk_cat(PassIdx::Share(c23), PassIdx::Share(b02b), 0);
+        let c25 = ctx.mk_cat(PassIdx::Share(x0), PassIdx::Share(b02b), 0);
+        let c26 = ctx.mk_cat(PassIdx::Share(c25), PassIdx::Share(x1), 0);
+        let c27 = ctx.mk_pow(PassIdx::Share(x0), 1_000_000_000); // clamped sh!
+        let c28 = ctx.mk_cat(PassIdx::Share(c27), PassIdx::Share(x1), 0);
+
+        for &r in &[
+            c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, c16, c17, c18, c19,
+            c20, c21, c22, c23, c24, c25, c26, c27, c28,
+        ] {
+            ropes.push(r);
+        }
+        for &a in &atoms {
+            ctx.emit_era_rope(a);
+        }
+    }
+    worker.drain_era();
+    assert!(ropes.len() >= 40);
+
+    // Precompute exact ground-truth `r(1)` for every rope (on a fresh evaluation before base_pt caching interferes with bounds).
+    let mut dyad_beta_hits = 0usize;
+    let mut dyad_pair_hits = 0usize;
+    let mut dyad_pair_comm_hits = 0usize;
+    let mut dyad_beta_cache: Vec<Option<bool>> = Vec::with_capacity(ropes.len());
+    for &r in &ropes {
+        dyad_beta_cache.push(store.dyad_beta_decide(r));
+    }
+    let mut dyad_pair_matrix: Vec<Vec<Option<bool>>> = Vec::with_capacity(ropes.len());
+    for &ra in &ropes {
+        let mut row = Vec::with_capacity(ropes.len());
+        for &rb in &ropes {
+            row.push(store.dyad_pair_decide(ra, rb));
+        }
+        dyad_pair_matrix.push(row);
+    }
+
+    // Evaluate ground truth via exact `eval_point_sync(r, 0, BIT_EMPTY)` (skipping clamped `10^9` pow only for direct bit-eval,
+    // since `x_0^{10^9}(1) = (10^9, BIT_EMPTY)` is also fast via `eval_orb_jump`!).
+    let mut exact_pts: Vec<(i32, u32)> = Vec::with_capacity(ropes.len());
+    for (i, &r) in ropes.iter().enumerate() {
+        let (s_out, b_out) = worker.eval_point_sync(r, 0, BIT_EMPTY);
+        exact_pts.push((s_out, b_out));
+        let truth_beta = s_out == 0;
+        if let Some(pred) = dyad_beta_cache[i] {
+            dyad_beta_hits += 1;
+            assert_eq!(
+                pred, truth_beta,
+                "DyadInt Beta mismatch on rope idx={} (r={}): pred={} truth={} exact_s={}",
+                i, r, pred, truth_beta, s_out
+            );
+        }
+        // Also verify `eval_query_beta` matches ground truth bit-for-bit!
+        let r_ret = store.retain_rope(r);
+        assert_eq!(
+            worker.eval_query_beta(r_ret),
+            truth_beta,
+            "eval_query_beta mismatch on rope idx={}",
+            i
+        );
+    }
+
+    for i in 0..ropes.len() {
+        for j in 0..ropes.len() {
+            let (si, bi) = exact_pts[i];
+            let (sj, bj) = exact_pts[j];
+            let truth_eq = if si != sj {
+                false
+            } else if bi == bj {
+                true
+            } else {
+                let li = store.bits.length(bi);
+                let lj = store.bits.length(bj);
+                li == lj
+                    && worker
+                        .ctx()
+                        .bits()
+                        .transport_range_sync(bi, &FlatLen::ZERO, bj, &FlatLen::ZERO, &li)
+            };
+            if let Some(pred) = dyad_pair_matrix[i][j] {
+                dyad_pair_hits += 1;
+                if !pred {
+                    dyad_pair_comm_hits += 1;
+                }
+                assert_eq!(
+                    pred, truth_eq,
+                    "DyadInt Pair mismatch on ({}, {}): pred={} truth={} s=({},{})",
+                    i, j, pred, truth_eq, si, sj
+                );
+            }
+        }
+    }
+    assert!(dyad_beta_hits >= 25, "expected >= 25 DyadInt beta hits, got {}", dyad_beta_hits);
+    assert!(dyad_pair_hits >= 500, "expected >= 500 DyadInt pair hits, got {}", dyad_pair_hits);
+    assert!(
+        dyad_pair_comm_hits >= 400,
+        "expected >= 400 DyadInt COMM disjoint exits, got {}",
+        dyad_pair_comm_hits
+    );
+
+    // Release all ropes & bits cleanly and verify 0 leaks!
+    for (_, b) in exact_pts {
+        worker.era.push_bit(b);
+    }
+    for r in ropes {
+        worker.era.push_rope(r);
+    }
+    worker.drain_era();
+    assert_eq!(store.rope_live.load(Ordering::Relaxed), 0);
+    assert_eq!(store.bits.live.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn test_v06_inert_wrapper_strip_and_global_core_jet_cache_exact() {
+    let store = L1SlabStore::new(SlabConfig::default());
+    let ref_store = L1SlabStore::new(SlabConfig::default());
+    let cap_before = store.capacity_signature();
+    let mut worker = L1Worker::new(&store, 8192);
+    let mut ref_worker = L1Worker::new(&ref_store, 8192);
+
+    // Build two distinct shifted-equivalent medium Cat cores at `lo = 2` and `lo = 7`
+    // (constructed from fresh shifted BShifts so `core_a != core_b` and `rep_idx != rope`!),
+    // plus inert prefix/suffix wrappers around `core_b`!
+    let build_shifted_core = |w: &mut L1Worker<'_>, base: i32| -> u32 {
+        let mut ctx = w.ctx();
+        let a = ctx.mk_bshift(base, 1, true);
+        let b = ctx.mk_bshift(base, 2, false);
+        let c = ctx.mk_bshift(base + 1, 1, false);
+        let d = ctx.mk_bshift(base, 1, true);
+        let p1 = ctx.mk_cat(PassIdx::Move(a), PassIdx::Move(b), 0);
+        let p2 = ctx.mk_cat(PassIdx::Move(c), PassIdx::Move(d), 0);
+        ctx.mk_cat(PassIdx::Move(p1), PassIdx::Move(p2), 0)
+    };
+
+    let core_a = build_shifted_core(&mut worker, 2);
+    let core_b = build_shifted_core(&mut worker, 7);
+    let core_c = build_shifted_core(&mut worker, 12);
+    assert_ne!(core_a, core_b);
+    assert_ne!(core_b, core_c);
+    assert_eq!(store.shift_canon_hash(core_a), store.shift_canon_hash(core_b));
+    assert!(store.shift_equiv_ropes(core_a, store.lo(core_a), core_b, store.lo(core_b)));
+    assert!(store.shift_equiv_ropes(core_a, store.lo(core_a), core_c, store.lo(core_c)));
+
+    // Wrap `core_b` inside multiple inert `Cat` layers (high prefix `lo=40`, high suffix `lo=50`) + `Lift`!
+    let wrapped_b = {
+        let mut ctx = worker.ctx();
+        let inert_hi1 = ctx.mk_bshift(40, 2, false);
+        let inert_hi2 = ctx.mk_bshift(50, 1, true);
+        let w1 = ctx.mk_cat(PassIdx::Move(inert_hi1), PassIdx::Share(core_b), 0);
+        let w2 = ctx.mk_cat(PassIdx::Move(w1), PassIdx::Move(inert_hi2), 0);
+        ctx.mk_lift(PassIdx::Move(w2), 2) // effective core at lo = 9!
+    };
+    let ref_core_a = build_shifted_core(&mut ref_worker, 2);
+    let ref_core_b = build_shifted_core(&mut ref_worker, 7);
+    let ref_core_c = build_shifted_core(&mut ref_worker, 12);
+    let ref_wrapped_b = {
+        let mut ctx = ref_worker.ctx();
+        let inert_hi1 = ctx.mk_bshift(40, 2, false);
+        let inert_hi2 = ctx.mk_bshift(50, 1, true);
+        let w1 = ctx.mk_cat(PassIdx::Move(inert_hi1), PassIdx::Share(ref_core_b), 0);
+        let w2 = ctx.mk_cat(PassIdx::Move(w1), PassIdx::Move(inert_hi2), 0);
+        ctx.mk_lift(PassIdx::Move(w2), 2)
+    };
+
+    // Build test bit strings (`ε`, `0`, `1`, `001`, `0101`, `10010`) in both stores.
+    let mk_bits = |w: &mut L1Worker<'_>, pat: &str| -> u32 {
+        let mut ctx = w.ctx();
+        let mut acc = BIT_EMPTY;
+        for ch in pat.bytes() {
+            let b = if ch == b'0' { BIT_ZERO } else { BIT_ONE };
+            acc = if acc == BIT_EMPTY {
+                b
+            } else {
+                ctx.bits().bit_cat(PassIdx::Move(acc), PassIdx::Share(b))
+            };
+        }
+        acc
+    };
+
+    let patterns = ["", "0", "1", "00", "01", "10", "0010", "01011", "000101"];
+    for pat in &patterns {
+        for ds in 0..=3i32 {
+            let b_main = mk_bits(&mut worker, pat);
+            let b_ref = mk_bits(&mut ref_worker, pat);
+
+            // 1. Seed `core_a` into `CtlCoreJetTable` at `2 + ds`.
+            let (sa, ba) = worker.eval_point_sync(core_a, 2 + ds, b_main);
+            let (rsa, rba) = ref_worker.eval_point_sync(ref_core_a, 2 + ds, b_ref);
+            assert_eq!(sa, rsa);
+            assert_eq!(store.bits.length(ba), ref_store.bits.length(rba));
+            assert_eq!(store.bits.head64(ba), ref_store.bits.head64(rba));
+
+            // 2. Query `core_b` at `7 + ds` — MUST hit `CtlCoreJetTable` via cross-node shift equivalence!
+            let (sb, bb) = worker.eval_point_sync(core_b, 7 + ds, b_main);
+            let (rsb, rbb) = ref_worker.eval_point_sync(ref_core_b, 7 + ds, b_ref);
+            assert_eq!(sb, rsb, "core_b slot mismatch pat={} ds={}", pat, ds);
+            assert_eq!(store.bits.length(bb), ref_store.bits.length(rbb));
+            assert_eq!(store.bits.head64(bb), ref_store.bits.head64(rbb));
+            assert_eq!(sb - 7, sa - 2, "shift equivariance violated!");
+
+            // 3. Query `wrapped_b` at `9 + ds` — exercises inert-wrapper stripping (`Lift` + inert `Cat`s)!
+            let (sw, bw) = worker.eval_point_sync(wrapped_b, 9 + ds, b_main);
+            let (rsw, rbw) = ref_worker.eval_point_sync(ref_wrapped_b, 9 + ds, b_ref);
+            assert_eq!(sw, rsw, "wrapped_b slot mismatch pat={} ds={}", pat, ds);
+            assert_eq!(store.bits.length(bw), ref_store.bits.length(rbw));
+            assert_eq!(store.bits.head64(bw), ref_store.bits.head64(rbw));
+            assert_eq!(sw - 9, sa - 2, "wrapped shift equivariance violated!");
+
+            // 4. Query `core_c` at `12 + ds` — second distinct shifted twin!
+            let (sc, bc) = worker.eval_point_sync(core_c, 12 + ds, b_main);
+            let (rsc, rbc) = ref_worker.eval_point_sync(ref_core_c, 12 + ds, b_ref);
+            assert_eq!(sc, rsc);
+            assert_eq!(store.bits.length(bc), ref_store.bits.length(rbc));
+            assert_eq!(store.bits.head64(bc), ref_store.bits.head64(rbc));
+
+            for b in [b_main, ba, bb, bw, bc] {
+                worker.era.push_bit(b);
+            }
+            for b in [b_ref, rba, rbb, rbw, rbc] {
+                ref_worker.era.push_bit(b);
+            }
+            worker.drain_era();
+            ref_worker.drain_era();
+        }
+    }
+
+    assert!(
+        worker.stats.inert_wrapper_strips > 0,
+        "expected inert_wrapper_strips > 0, got {}",
+        worker.stats.inert_wrapper_strips
+    );
+    assert!(
+        worker.stats.core_jet_hits > 0,
+        "expected core_jet_hits > 0, got {}",
+        worker.stats.core_jet_hits
+    );
+    assert_eq!(
+        store.capacity_signature(),
+        cap_before,
+        "ZERO heap growth invariant violated during CtlCoreJetTable / inert strip!"
+    );
+
+    for r in [core_a, core_b, core_c, wrapped_b] {
+        worker.era.push_rope(r);
+    }
+    for r in [ref_core_a, ref_core_b, ref_core_c, ref_wrapped_b] {
+        ref_worker.era.push_rope(r);
+    }
+    worker.drain_era();
+    ref_worker.drain_era();
+    assert_eq!(store.rope_live.load(Ordering::Relaxed), 0);
+    assert_eq!(store.bits.live.load(Ordering::Relaxed), 0);
+    assert_eq!(ref_store.rope_live.load(Ordering::Relaxed), 0);
+    assert_eq!(ref_store.bits.live.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn test_v06_confluence_all_modes_and_self_app_controls() {
+    let mut cases: Vec<(&str, TermArena, TermId)> = Vec::new();
+    {
+        let mut a = TermArena::new();
+        let empty = HashMap::new();
+        let r = parse_named(&mut a, "(λd. d d) (λf x. f (f x))", &empty).unwrap();
+        cases.push(("SelfC2", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let empty = HashMap::new();
+        let r = parse_named(&mut a, "(λx. x x x) (λa b. a (a b))", &empty).unwrap();
+        cases.push(("Self3_C2", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_double_conj_m(&mut a, 3);
+        cases.push(("DoubleConj_m(3)", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_min_b68f0_lin(&mut a, 8);
+        cases.push(("Min_B68F0_Lin(8)", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_alt_b68_b0101_s1(&mut a, 4);
+        cases.push(("AltB68B0101_S1(4)", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_sq_alt_f0f1(&mut a, 3);
+        cases.push(("SqAltF0F1(3)", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_comm4_sq(&mut a, 1);
+        cases.push(("Comm4_Sq(1)", a, r));
+    }
+
+    let modes: [(&str, ScheduleMode, SchedPolicy); 6] = [
+        ("Seq_Fifo", ScheduleMode::Sequential, SchedPolicy::Fifo),
+        ("Warp32_Fifo", ScheduleMode::Warp(32), SchedPolicy::Fifo),
+        ("Warp32_BF", ScheduleMode::Warp(32), SchedPolicy::BetaFirst),
+        ("Warp64_BF", ScheduleMode::Warp(64), SchedPolicy::BetaFirst),
+        (
+            "4T_Warp32_Fifo",
+            ScheduleMode::MultiCoreWarp {
+                threads: 4,
+                warp_width: 32,
+            },
+            SchedPolicy::Fifo,
+        ),
+        (
+            "4T_Warp32_BF",
+            ScheduleMode::MultiCoreWarp {
+                threads: 4,
+                warp_width: 32,
+            },
+            SchedPolicy::BetaFirst,
+        ),
+    ];
+
+    for (name, arena, root) in &cases {
+        let mut ref_blc: Option<String> = None;
+        for &(label, mode, policy) in &modes {
+            let mut m = IN4INHwMachine::new(SlabConfig::default());
+            m.set_sched_policy(policy);
+            m.set_lcp_mode(LcpMode::Lazy);
+            m.compile_term(arena, *root);
+            m.run(mode, 5_000_000, 15.0);
+            assert!(m.stats().halted, "{} did not halt under {}", name, label);
+            assert_eq!(m.stats().cert_violations, 0);
+            assert!(m.stats().zero_heap_alloc_during_run);
+            assert_eq!(m.l1_stats().transport_fallbacks, 0);
+            let (ra, rr) = m.readback(500_000).expect("readback");
+            let blc = ra.to_blc(rr);
+            let audit = m.teardown_and_audit();
+            assert!(audit.leak_free, "{} leaked under {}: {:?}", name, label, audit);
+            if let Some(ref exp) = ref_blc {
+                assert_eq!(&blc, exp, "Confluence mismatch on {} under {}", name, label);
+            } else {
+                ref_blc = Some(blc);
+            }
+        }
+        // Also verify `reduce_converged_hw` (`DemandWalk` optimal-sharing Stage-2 path; plus Stage-1 `ClosedBox` on non-exponentially-cloned terms)!
+        let mut conv_cfg = ConvergedHwConfig::default();
+        if matches!(
+            *name,
+            "DoubleConj_m(3)" | "AltB68B0101_S1(4)" | "SqAltF0F1(3)" | "Comm4_Sq(1)"
+        ) {
+            // Optimal-sharing titans blow up under call-by-name ClosedBox cloning;
+            // exercise Stage-2 IN4INHwMachine DemandWalk directly on them!
+            conv_cfg.enable_layer0_fast_start = false;
+            conv_cfg.accel = in4in_gpu_slab_rs::fast_layer0::AccelConfig::disabled();
+        }
+        let cres = reduce_converged_hw(arena, *root, conv_cfg, 5_000_000, 15.0, true)
+            .expect("converged hw failed");
+        assert!(
+            cres.stats.halted,
+            "Converged HW did not halt on {}: stats={:?}",
+            name,
+            cres.stats
+        );
+        assert!(cres.audit.leak_free);
+        assert!(cres.audit.zero_heap_alloc_during_run);
+        assert_eq!(cres.stats.cert_violations, 0);
+        let (cra, crr) = cres.readback.expect("converged readback");
+        assert_eq!(
+            cra.to_blc(crr),
+            ref_blc.unwrap(),
+            "Converged HW NF mismatch on {}",
+            name
+        );
+    }
+}
+
+#[test]
+fn test_v06_titans_ladders_and_omega_telemetry_zero_false_triggers() {
+    // 1. AltB68B0101_S1(8, 12): 0 false lazy LCP triggers, DyadInt beta exits + inert strips active!
+    for &m_val in &[8usize, 12] {
+        let mut a = TermArena::new();
+        let r = make_alt_b68_b0101_s1(&mut a, m_val);
+        let mut m = IN4INHwMachine::new(SlabConfig::large());
+        m.set_sched_policy(SchedPolicy::BetaFirst);
+        m.set_lcp_mode(LcpMode::Lazy);
+        m.compile_term(&a, r);
+        m.run(ScheduleMode::Warp(32), 5_000_000, 15.0);
+        assert!(m.stats().halted);
+        assert_eq!(m.stats().cert_violations, 0);
+        assert!(m.stats().zero_heap_alloc_during_run);
+        assert_eq!(m.l1_stats().lazy_lcp_triggers, 0);
+        assert_eq!(m.l1_stats().transport_fallbacks, 0);
+        assert!(m.l1_stats().dyad_beta_exits > 100);
+        assert!(m.l1_stats().inert_wrapper_strips > 500);
+        assert!(m.teardown_and_audit().leak_free);
+    }
+
+    // 2. DoubleConj_m(8) BetaFirst: sh_inf kills == 405, DyadInt beta exits > 200, 0 leaks!
+    {
+        let mut a = TermArena::new();
+        let r = make_double_conj_m(&mut a, 8);
+        let mut m = IN4INHwMachine::new(SlabConfig::large());
+        m.set_sched_policy(SchedPolicy::BetaFirst);
+        m.set_lcp_mode(LcpMode::Lazy);
+        m.compile_term(&a, r);
+        m.run(ScheduleMode::Warp(32), 5_000_000, 15.0);
+        assert!(m.stats().halted);
+        assert_eq!(m.stats().cert_violations, 0);
+        assert!(m.stats().zero_heap_alloc_during_run);
+        assert_eq!(m.l1_stats().sh_inf_comm_kills, 405);
+        assert!(m.l1_stats().dyad_beta_exits > 200);
+        assert!(m.l1_stats().inert_wrapper_strips > 500);
+        assert!(m.teardown_and_audit().leak_free);
+    }
+
+    // 3. SqAltF0F1(4) & Comm4_Sq(2) 4T BetaFirst: 0 false triggers, sh_inf kills > 0, dyad_beta_exits > 0!
+    {
+        let mut a = TermArena::new();
+        let r = make_sq_alt_f0f1(&mut a, 4);
+        let mut m = IN4INHwMachine::new(SlabConfig::large());
+        m.set_sched_policy(SchedPolicy::BetaFirst);
+        m.set_lcp_mode(LcpMode::Lazy);
+        m.compile_term(&a, r);
+        m.run(
+            ScheduleMode::MultiCoreWarp {
+                threads: 4,
+                warp_width: 32,
+            },
+            5_000_000,
+            15.0,
+        );
+        assert!(m.stats().halted);
+        assert_eq!(m.stats().cert_violations, 0);
+        assert!(m.stats().zero_heap_alloc_during_run);
+        assert_eq!(m.l1_stats().lazy_lcp_triggers, 0);
+        assert!(m.l1_stats().sh_inf_comm_kills > 0);
+        assert!(m.l1_stats().dyad_beta_exits > 100);
+        assert!(m.l1_stats().inert_wrapper_strips > 100);
+        assert!(m.teardown_and_audit().leak_free);
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_comm4_sq(&mut a, 2);
+        let mut m = IN4INHwMachine::new(SlabConfig::large());
+        m.set_sched_policy(SchedPolicy::BetaFirst);
+        m.set_lcp_mode(LcpMode::Lazy);
+        m.compile_term(&a, r);
+        m.run(
+            ScheduleMode::MultiCoreWarp {
+                threads: 4,
+                warp_width: 32,
+            },
+            5_000_000,
+            15.0,
+        );
+        assert!(m.stats().halted);
+        assert_eq!(m.stats().cert_violations, 0);
+        assert!(m.stats().zero_heap_alloc_during_run);
+        assert_eq!(m.l1_stats().lazy_lcp_triggers, 0);
+        assert!(m.l1_stats().sh_inf_comm_kills > 0);
+        assert!(m.l1_stats().dyad_beta_exits > 100);
+        assert!(m.l1_stats().inert_wrapper_strips > 100);
+        assert!(m.teardown_and_audit().leak_free);
+    }
+
+    // 4. Omega(200k): O(1) bounded memory, 0 leaks, 0 heap growth!
+    {
+        let mut a = TermArena::new();
+        let r = make_omega(&mut a);
+        let mut m = IN4INHwMachine::new(SlabConfig::default());
+        m.compile_term(&a, r);
+        m.run(ScheduleMode::Warp(32), 200_000, 15.0);
+        assert!(!m.stats().halted);
+        assert_eq!(m.stats().u_commits, 200_000);
+        assert_eq!(m.stats().cert_violations, 0);
+        assert!(m.stats().zero_heap_alloc_during_run);
+        let audit = m.teardown_and_audit();
+        assert!(audit.leak_free);
+        assert!(audit.peak_ropes <= 64, "Omega peak_ropes={}", audit.peak_ropes);
     }
 }

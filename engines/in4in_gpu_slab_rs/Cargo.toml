@@ -1,8 +1,8 @@
 [package]
 name = "in4in_gpu_slab_rs"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
-description = "Candidate 101 (s8s10-cdd101) Track 34K: Flagship Pure-Rust Flat-Slab Engine IN4IN-HW v0.5.0 (O(1) Leading-0 Affine Skip Metadata in 64B L1RopeSlot + Flat-Slab LeftSpineJump Fast-Path + BetaFirst Canonical Scheduling + v0.4.0 Breakthroughs)"
+description = "Candidate 101 (s8s10-cdd101) Track 36Q: Flagship Pure-Rust Flat-Slab Engine IN4IN-HW v0.6.0 (35H O(1) Asymptotic-Shift Homology COMM Short-Circuit + 35I Exact DyadInt Early-Exit Beta/COMM Bounds + 35L Inert-Wrapper Stripping & Flat-Slab Global Canonical-Core 1-Jet Cache + v0.5.0 Breakthroughs)"
 
 [dependencies]
 

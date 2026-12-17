@@ -1430,6 +1430,221 @@ impl CtlOrbitTable {
 }
 
 // =============================================================================
+// `CTL_CORE_JET` (Track 35L): Lock-Free Flat Seqlock Global Canonical-Core 1-Jet Cache
+// =============================================================================
+
+#[derive(Copy, Clone, Debug, Default)]
+pub struct CoreJetEntry {
+    pub s_out_rel: i32,
+    pub rep_idx: u32,
+    pub rep_lo: i32,
+    pub rep_uid: u64,
+    pub push_idx: u32,
+    pub push_uid: u64,
+    pub pop_idx: u32,
+    pub pop_uid: u64,
+    pub pop_head64: u64,
+}
+
+struct CoreJetSlot {
+    seq: AtomicU32,
+    s_rel_rev: AtomicU32,
+    lz_bucket: AtomicU32,
+    s_out_rel: AtomicU32,
+    rep_idx: AtomicU32,
+    rep_lo: AtomicU32,
+    push_idx: AtomicU32,
+    pop_idx: AtomicU32,
+    canon_hash: AtomicU64,
+    rep_uid: AtomicU64,
+    push_uid: AtomicU64,
+    pop_uid: AtomicU64,
+    pop_head64: AtomicU64,
+}
+
+impl CoreJetSlot {
+    fn new_empty() -> Self {
+        Self {
+            seq: AtomicU32::new(0),
+            s_rel_rev: AtomicU32::new(0),
+            lz_bucket: AtomicU32::new(0),
+            s_out_rel: AtomicU32::new(0),
+            rep_idx: AtomicU32::new(0),
+            rep_lo: AtomicU32::new(0),
+            push_idx: AtomicU32::new(0),
+            pop_idx: AtomicU32::new(0),
+            canon_hash: AtomicU64::new(0),
+            rep_uid: AtomicU64::new(0),
+            push_uid: AtomicU64::new(0),
+            pop_uid: AtomicU64::new(0),
+            pop_head64: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Lock-free 2-way associative seqlock global cross-node 1-jet cache (Track 35L).
+/// Maps shift-invariant canonical core signature `(canon_hash, s_rel_rev, lz_bucket)`
+/// to a representative `(rep_idx, rep_uid, rep_lo)` and its exact 1-jet `(s_out_rel, push, pop)`.
+/// Holds ZERO owned RCs (100% leak-free, ABA-safe via monotonic UIDs + exact structural check!).
+pub struct CtlCoreJetTable {
+    slots: Vec<CoreJetSlot>,
+    mask: usize,
+}
+
+impl CtlCoreJetTable {
+    pub fn new(capacity_pow2: usize) -> Self {
+        let cap = capacity_pow2.max(256).next_power_of_two();
+        let mut slots = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            slots.push(CoreJetSlot::new_empty());
+        }
+        Self {
+            slots,
+            mask: cap - 1,
+        }
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.slots.capacity()
+    }
+
+    #[inline(always)]
+    fn base_idx(&self, canon_hash: u64, want_key: u32, lz_bucket: u32) -> usize {
+        let h = mix64(
+            canon_hash
+                ^ ((want_key as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                ^ ((lz_bucket as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)),
+        );
+        (h as usize) & self.mask
+    }
+
+    #[inline]
+    pub fn get_ways(
+        &self,
+        canon_hash: u64,
+        rev: bool,
+        s_rel: i32,
+        lz_bucket: u32,
+    ) -> ([CoreJetEntry; 2], usize) {
+        let want_key = ((s_rel << 1) | (rev as i32)) as u32;
+        let base = self.base_idx(canon_hash, want_key, lz_bucket);
+        let mut out = [CoreJetEntry::default(); 2];
+        let mut len = 0usize;
+        for way in 0..2 {
+            let slot = &self.slots[(base + way) & self.mask];
+            let s1 = slot.seq.load(Ordering::Acquire);
+            if s1 == 0 || (s1 & 1) != 0 {
+                continue;
+            }
+            let ch = slot.canon_hash.load(Ordering::Relaxed);
+            let wk = slot.s_rel_rev.load(Ordering::Relaxed);
+            let lb = slot.lz_bucket.load(Ordering::Relaxed);
+            if ch != canon_hash || wk != want_key || lb != lz_bucket {
+                continue;
+            }
+            let entry = CoreJetEntry {
+                s_out_rel: slot.s_out_rel.load(Ordering::Relaxed) as i32,
+                rep_idx: slot.rep_idx.load(Ordering::Relaxed),
+                rep_lo: slot.rep_lo.load(Ordering::Relaxed) as i32,
+                rep_uid: slot.rep_uid.load(Ordering::Relaxed),
+                push_idx: slot.push_idx.load(Ordering::Relaxed),
+                push_uid: slot.push_uid.load(Ordering::Relaxed),
+                pop_idx: slot.pop_idx.load(Ordering::Relaxed),
+                pop_uid: slot.pop_uid.load(Ordering::Relaxed),
+                pop_head64: slot.pop_head64.load(Ordering::Relaxed),
+            };
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = slot.seq.load(Ordering::Acquire);
+            if s1 == s2 && entry.rep_idx >= 3 && entry.rep_uid != 0 {
+                out[len] = entry;
+                len += 1;
+            }
+        }
+        (out, len)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn insert(
+        &self,
+        canon_hash: u64,
+        rev: bool,
+        s_rel: i32,
+        lz_bucket: u32,
+        s_out_rel: i32,
+        rep_idx: u32,
+        rep_lo: i32,
+        rep_uid: u64,
+        push_idx: u32,
+        push_uid: u64,
+        pop_idx: u32,
+        pop_uid: u64,
+        pop_head64: u64,
+    ) {
+        if rep_idx < 3 || rep_uid == 0 {
+            return;
+        }
+        let want_key = ((s_rel << 1) | (rev as i32)) as u32;
+        let base = self.base_idx(canon_hash, want_key, lz_bucket);
+        let s0 = &self.slots[base];
+        let way = if s0.seq.load(Ordering::Relaxed) == 0 {
+            0
+        } else {
+            let s1 = &self.slots[(base + 1) & self.mask];
+            if s1.seq.load(Ordering::Relaxed) == 0 {
+                1
+            } else if s0.canon_hash.load(Ordering::Relaxed) == canon_hash
+                && s0.s_rel_rev.load(Ordering::Relaxed) == want_key
+                && s0.lz_bucket.load(Ordering::Relaxed) == lz_bucket
+                && s0.pop_uid.load(Ordering::Relaxed) == pop_uid
+            {
+                0
+            } else if s1.canon_hash.load(Ordering::Relaxed) == canon_hash
+                && s1.s_rel_rev.load(Ordering::Relaxed) == want_key
+                && s1.lz_bucket.load(Ordering::Relaxed) == lz_bucket
+                && s1.pop_uid.load(Ordering::Relaxed) == pop_uid
+            {
+                1
+            } else {
+                ((rep_uid ^ pop_uid ^ (want_key as u64)) as usize) & 1
+            }
+        };
+        let slot = &self.slots[(base + way) & self.mask];
+        let seq = slot.seq.load(Ordering::Relaxed);
+        if (seq & 1) != 0 {
+            return;
+        }
+        if slot
+            .seq
+            .compare_exchange(seq, seq.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        slot.canon_hash.store(canon_hash, Ordering::Relaxed);
+        slot.s_rel_rev.store(want_key, Ordering::Relaxed);
+        slot.lz_bucket.store(lz_bucket, Ordering::Relaxed);
+        slot.s_out_rel.store(s_out_rel as u32, Ordering::Relaxed);
+        slot.rep_idx.store(rep_idx, Ordering::Relaxed);
+        slot.rep_lo.store(rep_lo as u32, Ordering::Relaxed);
+        slot.rep_uid.store(rep_uid, Ordering::Relaxed);
+        slot.push_idx.store(push_idx, Ordering::Relaxed);
+        slot.push_uid.store(push_uid, Ordering::Relaxed);
+        slot.pop_idx.store(pop_idx, Ordering::Relaxed);
+        slot.pop_uid.store(pop_uid, Ordering::Relaxed);
+        slot.pop_head64.store(pop_head64, Ordering::Relaxed);
+        slot.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    pub fn clear(&self) {
+        for s in &self.slots {
+            s.seq.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+// =============================================================================
 // `FlatEraRing`: Fixed-Capacity Preallocated Ring Buffer for Iterative `CTL_ERA`
 // =============================================================================
 
