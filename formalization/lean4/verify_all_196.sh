@@ -187,6 +187,14 @@ MODULES=(
   ThompsonFGroupGeometryBK
   MyhillNerodeDynamicBKEntropy
   Sprint37DualSummitMaster
+  OrientedStCASProof
+  LiftedNonIdCrossBoxProof
+  ExpCopyTaxQuasiPolyProof
+  Boss1SurgicalFalsifier
+  OneRunLoopCancelBreaker
+  PiecewiseTreeSubDAGSharing
+  OnlineMatrixSLPBKEngine
+  GeometricHalfConjectureAProof
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)

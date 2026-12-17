@@ -1,6 +1,6 @@
-# `s8s10-cdd101` — Local, Schedule-Independent Optimal $\lambda$-Reduction Bookkeeping (Candidate Release v4.5)
+# `s8s10-cdd101` — Local, Schedule-Independent Optimal $\lambda$-Reduction Bookkeeping (Candidate Release v4.6)
 
-> **中文导读 / Chinese README:** [README.zh-CN.md](./README.zh-CN.md) · **9-Page POPL-Style Paper Draft PDF (ZH):** [docs/The_Complexity_of_Optimal_Bookkeeping_zh.pdf](./docs/The_Complexity_of_Optimal_Bookkeeping_zh.pdf) · **Paper A & Paper B Certified Blueprints:** [PAPER_A_BLUEPRINT.md](./docs/PAPER_A_BLUEPRINT.md) · [PAPER_B_BLUEPRINT.md](./docs/PAPER_B_BLUEPRINT.md) · **Latest Master Syntheses (Sprints 31–37):** [Sprint 31](./docs/sprint31_10track_master_synthesis.md) · [Sprint 32](./docs/sprint32_10track_master_synthesis.md) · [Sprint 33](./docs/sprint33_10track_master_synthesis.md) · [Sprint 34](./docs/sprint34_12track_master_synthesis.md) · [Sprint 35](./docs/sprint35_24track_grand_math_synthesis.md) · [Sprint 36](./docs/sprint36_24track_dungeon_endgame_synthesis.md) · **[Sprint 37 (16-Track Dual-Summit Synthesis)](./docs/sprint37_16track_dual_summit_synthesis.md)**
+> **中文导读 / Chinese README:** [README.zh-CN.md](./README.zh-CN.md) · **9-Page POPL-Style Paper Draft PDF (ZH):** [docs/The_Complexity_of_Optimal_Bookkeeping_zh.pdf](./docs/The_Complexity_of_Optimal_Bookkeeping_zh.pdf) · **Paper A & Paper B Certified Blueprints:** [PAPER_A_BLUEPRINT.md](./docs/PAPER_A_BLUEPRINT.md) · [PAPER_B_BLUEPRINT.md](./docs/PAPER_B_BLUEPRINT.md) · **Latest Master Syntheses (Sprints 31–38):** [Sprint 31](./docs/sprint31_10track_master_synthesis.md) · [Sprint 32](./docs/sprint32_10track_master_synthesis.md) · [Sprint 33](./docs/sprint33_10track_master_synthesis.md) · [Sprint 34](./docs/sprint34_12track_master_synthesis.md) · [Sprint 35](./docs/sprint35_24track_grand_math_synthesis.md) · [Sprint 36](./docs/sprint36_24track_dungeon_endgame_synthesis.md) · [Sprint 37](./docs/sprint37_16track_dual_summit_synthesis.md) · **[Sprint 38 (8-Track Surgical Boss-Kill Synthesis)](./docs/sprint38_8track_boss_kill_synthesis.md)**
 
 `s8s10-cdd101` (*Candidate 101*) is a research release of an **efficient, strictly local, schedule-independent optimal $\lambda$-reduction bookkeeping (BK) architecture** for the full untyped $\lambda$-calculus (**UTLC**) on polarized 10-tag interaction nets (**S8S10**: `lam`, `app`, `lapp`, `frc`, `nfrc±`, `dup±`, `era±`), developed on top of [Flatency/lamping-formalization](https://github.com/Flatency/lamping-formalization) and [Flatency/interaction_nets_s8s10_bookkeeping_proposition](https://github.com/Flatency/interaction_nets_s8s10_bookkeeping_proposition).
 
@@ -8,26 +8,22 @@
 
 ---
 
-### Headline Highlights (v4.5 — Sprint 37: Upstream PR #27, 188/188 Zero-`sorry` Lean Modules, Dual-Summit Refinements & `PAPER_B_BLUEPRINT.md`, and `in4in_gpu_slab_rs v0.7.0`)
+### Headline Highlights (v4.6 — Sprint 38: 196/196 Zero-`sorry` Lean Modules, Honest 0/1 Boss-Kill Surgical Barriers, `ORLC38` All-Time Speedup Records & Deterministic Zero-KR `MatrixSLP`)
 
-- **Upstream `s8s10-bookkeeping` Clean Revision & PR #27 (`[机证]`)**:
-  - Submitted [Flatency/interaction_nets_s8s10_bookkeeping_proposition#27](https://github.com/Flatency/interaction_nets_s8s10_bookkeeping_proposition/pull/27) adding 3 upstream modules (`47,246` lines, `1,163` theorems: `AllLAPPGrandSlam.lean`, `MixedPlacementMaskRead.lean`, `PlacementTrichotomy.lean`), passing 100% of upstream CI gates (`lake --wfail build S8S10`, `verify.py audit`, `verify.py full`).
-- **Unified 188-Module Zero-`sorry` Lean 4.24.0 Formalization (`formalization/lean4/`, `[机证]`)**:
-  - **`188` modules / `719,503` lines / `18,434` public theorems + `5,455` private = `23,889` total theorems**, `Init`/`Std`-only (**`159` standalone + `29` live upstream `s8s10-bookkeeping` bridges**, zero Mathlib, `0` errors, `0` warnings, `0` `sorry`, `0` custom axioms, `0` `native_decide`).
-  - **14 New Machine-Checked Standalone Modules in v4.5 (Sprint 37: `+28,772` lines, `+1,205` pub / `+1,237` total theorems)**:
-    - **Summit Gem 1 Attack & Mine-Clearing (`37A–37F`)**:
-      - **`OpenS8S10PathLegalityAttack.lean` (`37A`)**: Constructively `[证伪]` naive edge-level `Open_S8S10_PathLegality` via 2-step linear term `termMLin`, and refines it to the semantically guarded atomic lemma **`Open_LiftedS8S10_NonIdCrossBoxImpossibility`** (`0` violations across 20 adversarial checks; still implies unconditional 6th-degree `DetPolyRAM`).
-      - **`PolarizedLambdaBoxTopology.lean` (`37B`)** & **`StCASPieceAdversarialBreaker.lean` (`37D`)**: Proves bipartite polarity + Kirchhoff + non-negative static box-depth window `[0, lamDepth(t)]` + odd-$\beta$ drift invariance across all 25 S8S10 rules; **`StCAS_piece ≤ 1` survives `2,635 / 2,635` adversarial runs** (6 schedules × 7 extreme families including `Y/Θ/Z/Ack(3,2)/uni.blc`), revealing 100% directional collapse (`64.45%` exact inverse cancellation + `35.55%` collinear `PA2 ∘ PA1` merge; S8S10 polarity/box-depth never generates the `StCAS = 2` reverse order `PA1 ∘ PA2`).
-      - **`BohmApproximantCopyRankStCAS.lean` (`37C`)**: Proves exact `r_min(Ω_u) = u - 2 = Θ(u)` and infinite linear separation `r_min = Θ(u)` vs `StCAS_piece = 1` on strongly normalizing `Omega_SN(k)`, permanently ruling out non-recursive Böhm multi-type shortcuts.
-      - **`BreakpointSupportIntervalAlgebra.lean` (`37E`)** & **`BFLWCopyTaxAndLowerBoundDuality.lean` (`37F`)**: Certifies $O(1)$ exact dyadic support interval algebra `SuppBox` (`[lo_dy, hi_dy)`) + `RopeExpr.stripCore` cascade collapse, and proves exact ternary duality `HasExpCopyTax ⇒ DetQuasiPolyRAM ∧ ¬Slit_L1` (every super-polylog dynamic cell-probe lower bound collapses back to narrow slit `L1`).
-    - **Summit Gem 2, Gap U4 Breakthrough & Pure-$F^+$ Bridge (`37G, 37I–37L`)**:
-      - **`DyadPrefixOnlineBreaker.lean` (`37G`)**, **`DyadPrefixPotentialConjectureA.lean` (`37I`)** & **`ActiveCoreRedTeamBreaker.lean` (`37K`)**: Certifies 4-component deterministic Word-RAM potential $T_{\mathrm{RAM}} = O((n+u+Q_{\mathrm{active\_core}}+Q_{\mathrm{dual}})\log N)$, confirms `Q_active_core = O(u)` across 12 adversarial UTLC families (`37/37` runs, `max Q/|V| = 1.650`, tree-level stripping captures `>97.9%`), collapses controlled 2D sub-slot wrapper SLPs to exact linear `OLS = 0.832` (`12.18×` speedup), and surgically isolates the last 3 residual causes of `AltS1` `PairQuery` (deep `sh = 0` loop cancellation blindness, right-wrapper input guard tightening, and periodic `1`-runs near $2.25 - 2^{-t}$).
-      - **`OnlineContextSLPU4Height.lean` (`37J`)**: `[证伪]` 1-hole `Context-SLP`/Top-Tree on 4-power-free reconvergent DAGs (`5.27–7.82 log₂|D|` real UTLC blowup), unconditionally proves **2-hole/$k$-hole `MatrixSLP` breaks Gap U4** (`Fib(500): 499 → 16`, `TM(100): 100 → 10`, real UTLC flattened to `1.49–3.11 log₂|D|`), and proves 100% Fermat-LCM collision failure for randomized $w = \Theta(\log N)$ Karp–Rabin.
-      - **`PureFPlusReferenceOracleBridge.lean` (`37L`)**: Proves `pureFPlusOracle_eq_refOracle` + 26-rule preservation with kernel-level `0`-mismatch verification across all `36J` `CompPolMixMachine` counterexamples, `36I` `T5`, and `36L` `mixedArgGate`.
-    - **Deep Group Geometry, Dynamic Information Theory & Dual-Paper Architecture (`37M–37O`)**:
-      - **`ThompsonFGroupGeometryBK.lean` (`37M`, `4,602` lines / `194` theorems)**: Unconditionally proves the coset Schreier graph $\Gamma(F, \mathrm{Stab}_F(1)) \simeq \mathrm{Dyad}_{>0}$ is **Følner amenable** (despite exponential growth $\ge 2^n$), decoupling any non-amenability of $F$ into the $\mathrm{Stab}_F(1)$ fiber.
-      - **`MyhillNerodeDynamicBKEntropy.lean` (`37N`)** & **`Sprint37DualSummitMaster.lean` (`37O`)**: Unifies `36O`'s `projR` with `36E`'s local-`id` stripping as sound coarsenings of the Myhill–Nerode dynamic quotient $\mathcal{H}/{\sim_{G,e}}$, proves exact BLC trace Kolmogorov bound $K(\mathrm{trace}) \le |t|_{\mathrm{BLC}} + O(\log u)$, and certifies the clean Paper A / Paper B decoupling ([PAPER_B_BLUEPRINT.md](./docs/PAPER_B_BLUEPRINT.md)).
-  - **Foundation from v4.2–v4.4 (Sprints 31–36, `174` modules preserved byte-for-byte)**: includes unconditional `allLAPP` `O1–O4` + physical machine grand slam (`36K`), constructive `T5` refutation & `maskRead` repair (`36I`), Placement Trichotomy (`36L`), unconditional `R_cm = 0` (`36B`/`36M`), `Stab_F(1) ≅ F × F` (`36O`), zero-Mathlib `Nat` Razborov (1992) two-sided-error `R_{1/3}(DISJ_k) = Ω(k)`, and `GrandUnifiedBKMathTheory.lean` (`35X`).
+- **Unified 196-Module Zero-`sorry` Lean 4.24.0 Formalization (`formalization/lean4/`, `[机证]`)**:
+  - **`196` modules / `727,153` lines / `18,713` public theorems + `5,461` private = `24,174` total theorems**, `Init`/`Std`-only (**`167` standalone + `29` live upstream `s8s10-bookkeeping` bridges**, zero Mathlib, `0` errors, `0` warnings, `0` `sorry`, `0` custom axioms, `0` `native_decide`).
+  - **8 New Machine-Checked Standalone Modules in v4.6 (Sprint 38: `+7,650` lines, `+279` pub / `+6` priv = `+285` total theorems; honest 0/1 Boss-kill verdict — neither Boss 1 nor Boss 2 unconditionally killed, so Minor `+0.1`)**:
+    - **Boss 1 Surgical Barrier & Frontier Sharpening (`38A–38D`)**:
+      - **`OrientedStCASProof.lean` (`38A`)**: Proves the **0-axiom impossibility theorem** (`theorem_no_local_per_wire_invariant_closes_stcas`: because `PA1 ∘ PA1` itself amplifies with `P=6`, no purely per-wire invariant can prove `StCAS_piece ≤ 1`), and replaces it with a **2-bit Kirchhoff node potential `φ ∈ {0, 1, 2}`** sealing all 6 amplifiers (`88/88` zero violations), leaving only `OpenObligation_UTLC_CommutatorBirthPotentialAlignment`.
+      - **`LiftedNonIdCrossBoxProof.lean` (`38B`)** & **`Boss1SurgicalFalsifier.lean` (`38D`)**: Kernel-level `[证伪]` of `37A`'s `Open_LiftedS8S10_NonIdCrossBoxImpossibility` via 25-node, 7-step pure-`beta` closed term **`termMRef`** (`ab_in = (-1,-1) ≠ (0,0)`), sharpening to the surviving atomic lemma **`Open_LiftedS8S10_NoCaseA_NonIdAb0Beta`** (`18/18` non-id `ab_in=(0,0)` betas trigger `caseB` lift; still implies 6th-degree `DetPolyRAM`); `38D` confirms `0 / 828` `PA1 ∘ PA2` / `StCAS_piece ≥ 2` breaches across `1,530` dualized-`B68` / Plotkin CBV-CBN CPS / $\eta$-expanded runs (proving duality and CPS preserve `fnDepth < argDepth`).
+      - **`ExpCopyTaxQuasiPolyProof.lean` (`38C`)**: Proves exponential relaxation — even allowing $O(\log(n+u+2))$ self-sharing amplifications (`OpenFrontier_ClosedUTLC_LogBoundedSelfSharing`) still unconditionally implies **`FullUTLC_DetQuasiPolyRAM`** and closes narrow slit `L1` (`895/895` shared `ab=(0,0)` reconvergences across `43,003` `Cat` ops mirror-cancel with `0` amplification).
+    - **Boss 2 All-Time Records, In-Support Non-Affine Barrier & Zero-KR `MatrixSLP` (`38E–38H`)**:
+      - **`OneRunLoopCancelBreaker.lean` (`38E`)** & **`PiecewiseTreeSubDAGSharing.lean` (`38F`)**: `ORLC38` sets all-time speedup records (`0/30` mismatches): **`AltS1(4..12)` `3.45–4.25×` vs `OJ31`** (`138,302 → 40,105`), **`DoubleConj(1..5)` `5.13–8.26×`** (`0.69 ops/u`), **`AltS1 beta_ops` `17.5×`** (`OLS = 1.141`, $\Theta(u)$), and **controlled `sh=0` stabilizer loop `35.10×` collapse** (`26,534 → 756`, exact $\Theta(u)$). Crucially `[证伪]` local piecewise/cylinder-tree (`PieceTree38`, `OLS = 1.910`) collapse of `AltS1` by isolating the sole remaining $\Theta(m^3) = \Theta(u^{3/2})$ bucket `1run_to_giant_exp_slope`: in-support queries `(2, 001^k 0101)` ($k < t$) produce distinct exponentially exploding non-affine bit-lengths (`45 → 33,314,042`, `~26×`/step), proving any sub-$u^{3/2}$ breakthrough requires global DAG reassociation / algebraic cancellation.
+      - **`OnlineMatrixSLPBKEngine.lean` (`38G`)**: Certifies deterministic **zero-Karp–Rabin `MatrixSLP` `equal`** across **`11,783` exact queries** (`0` mismatches, online height `1.31–3.11 log₂|D|`, `avgSt = 1.00–1.02` across all 14 benchmarks; ablating `CANON_LC` explodes to `1,333`).
+      - **`GeometricHalfConjectureAProof.lean` (`38H`)**: Unconditionally proves `Q_dual = O(n+u)` and anchor-split decomposition, constructs `ChainedBilatPureF(m)` proving both `CG-1` and `CG-2` are essential, and reduces the geometric half of Conjecture A to the single open lemma **`UTLC-CG2`**.
+  - **Upstream `s8s10-bookkeeping` Clean Revision & PR #27 (v4.5, `[机证]`)**:
+    - Submitted [Flatency/interaction_nets_s8s10_bookkeeping_proposition#27](https://github.com/Flatency/interaction_nets_s8s10_bookkeeping_proposition/pull/27) adding 3 upstream modules (`47,246` lines, `1,163` theorems: `AllLAPPGrandSlam.lean`, `MixedPlacementMaskRead.lean`, `PlacementTrichotomy.lean`), passing 100% of upstream CI gates (`lake --wfail build S8S10`, `verify.py audit`, `verify.py full`).
+  - **Foundation from v4.2–v4.5 (Sprints 31–37, `188` modules preserved byte-for-byte)**: includes `StCAS_piece ≤ 1` (`2,635/2,635` runs, `37D`), 2-hole `MatrixSLP` breaking Gap U4 (`37J`), coset Schreier graph Følner amenability (`37M`), `PAPER_B_BLUEPRINT.md` (`37O`), unconditional `allLAPP` `O1–O4` + physical machine grand slam (`36K`), constructive `T5` refutation & `maskRead` repair (`36I`), Placement Trichotomy (`36L`), unconditional `R_cm = 0` (`36B`/`36M`), `Stab_F(1) ≅ F × F` (`36O`), zero-Mathlib `Nat` Razborov (1992) two-sided-error `R_{1/3}(DISJ_k) = Ω(k)`, and `GrandUnifiedBKMathTheory.lean` (`35X`).
 - **Flagship Zero-`unsafe` Flat-Slab Rust Engine `in4in_gpu_slab_rs` (`engines/in4in_gpu_slab_rs`, `v0.7.0`, `#![forbid(unsafe_code)]`, `0` external crates, `0` warnings, `36/36` tests PASS `[已证]`/`[实测]`)**:
   - Preserves all 10 GPU/ASIC POD struct widths bit-for-bit (`L0Slot=32B`, `L1RopeSlot/L1BitSlot/BigLimbSlot=64B`, `IOMsg=32B`), `0` runtime heap growth, `0` leaks across all 32 preallocated slab/ring/table capacities (`60/60` benchmarks).
   - Integrates both Sprint 36 `AltS1` breakthroughs at `0` extra POD bytes: **`36G` exact `BetaQuery` half-space dualization** (`(U·V)(o) ≤ o ↔ U(o) ≤ V⁻¹(o)`, lock-free `CtlBetaThreshTable` + `CtlRevBasePtTable`, giant-DAG guarded) and **`36E` prefix-guarded online local-`id` forwarding** (`CtlLocalIdForwardTable` + `O(1)` sub-slot `lead0` stripping + `head64` fast paths).
@@ -70,12 +66,12 @@ s8s10-cdd101/
 │   └── deltanets_baseline_rs/                 # Faithful ΔK-Nets (arXiv:2505.20314v4) Rust baseline
 ├── formalization/
 │   └── lean4/
-│       ├── lean_pkg/                          # 188 unified zero-sorry Lean 4.24.0 modules (719,503 lines, 18,434 pub / 23,889 tot)
-│       ├── verify_all_188.ps1                 # Windows one-command offline verifier (159 standalone + 29 upstream bridges)
-│       ├── verify_all_188.sh                  # Linux/macOS one-command offline verifier
+│       ├── lean_pkg/                          # 196 unified zero-sorry Lean 4.24.0 modules (727,153 lines, 18,713 pub / 24,174 tot)
+│       ├── verify_all_196.ps1                 # Windows one-command offline verifier (167 standalone + 29 upstream bridges)
+│       ├── verify_all_196.sh                  # Linux/macOS one-command offline verifier
 │       └── TRACK_A_UNIFIED_MANIFEST.md        # Original Track A upstream integration manifest
 ├── prototypes/                                # Python research prototypes
-└── docs/                                      # POPL PDF, Architecture PDF, Paper A & B Blueprints, Sprint 19–37 syntheses & reports
+└── docs/                                      # POPL PDF, Architecture PDF, Paper A & B Blueprints, Sprint 19–38 syntheses & reports
 ```
 
 ---
@@ -94,25 +90,25 @@ cd ../pure_fplus_ls10_rs && cargo test --release -- --test-threads=1
 cd ../in4in_vulkan_spirv_rtl/cycle_sim && cargo run --release
 ```
 
-### 2. Verify All 188 Zero-`sorry` Lean 4.24.0 Modules (Offline)
-Requires Lean `v4.24.0` (no Mathlib, no network access). `159` modules are 100% standalone (`Init`/`Std`-only); `29` bridge modules compile directly against [Flatency/interaction_nets_s8s10_bookkeeping_proposition](https://github.com/Flatency/interaction_nets_s8s10_bookkeeping_proposition):
+### 2. Verify All 196 Zero-`sorry` Lean 4.24.0 Modules (Offline)
+Requires Lean `v4.24.0` (no Mathlib, no network access). `167` modules are 100% standalone (`Init`/`Std`-only); `29` bridge modules compile directly against [Flatency/interaction_nets_s8s10_bookkeeping_proposition](https://github.com/Flatency/interaction_nets_s8s10_bookkeeping_proposition):
 ```powershell
-# Windows PowerShell (159 standalone; add -UpstreamS8S10Lib <path> for all 188/188)
-powershell -NoProfile -ExecutionPolicy Bypass -File .\formalization\lean4\verify_all_188.ps1
+# Windows PowerShell (167 standalone; add -UpstreamS8S10Lib <path> for all 196/196)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\formalization\lean4\verify_all_196.ps1
 ```
 ```bash
-# Linux / macOS (159 standalone; set S8S10_UPSTREAM_LIB=<path> for all 188/188)
-bash ./formalization/lean4/verify_all_188.sh
+# Linux / macOS (167 standalone; set S8S10_UPSTREAM_LIB=<path> for all 196/196)
+bash ./formalization/lean4/verify_all_196.sh
 ```
 
 ---
 
-## Honest Remaining Open Frontier (`[开放]`, Sharpened in `Sprint37DualSummitMaster.lean`)
+## Honest Remaining Open Frontier (`[开放]`, Sharpened in Sprint 38)
 
-With upstream [PR #27](https://github.com/Flatency/interaction_nets_s8s10_bookkeeping_proposition/pull/27) closing `allLAPP` `O1–O4` + `T5`/`maskRead` + Placement Trichotomy in upstream CI, **`37C`** ruling out non-recursive Böhm multi-type shortcuts, **`37J`** breaking Gap U4 via 2-hole `MatrixSLP`, and **`37M`** proving coset Schreier graph Følner amenability, the remaining open frontier is sharpened to **2 surgical atomic targets**:
+With Sprint 38's 0-axiom per-wire impossibility (`38A`), `termMRef` refutation of `37A` (`38B`), $O(\log u)$ self-sharing `DetQuasiPolyRAM` relaxation (`38C`), `ORLC38`'s in-support exponential non-affine length barrier (`38E`), deterministic zero-KR `MatrixSLP` (`38G`), and `Q_dual = O(n+u)` (`38H`), the remaining open frontier is narrowed to **2 surgical atomic targets**:
 
-1. **Summit Gem 1 — Unconditional Full-UTLC `DetPolyRAM(n+u)` / `DetQuasiPolyRAM(n+u)`**: `StCAS_piece ≤ 1` survived **`2,635 / 2,635`** adversarial closed-UTLC runs (`37D`), with 100% of balanced merges collapsing via exact inverse cancellation (`64.45%`) or collinear `PA2 ∘ PA1` merge (`35.55%`). The sole remaining atomic obligation is proving S8S10's polarity/box-depth orientation forbids reverse-order `PA1 ∘ PA2` (equivalently `37A`'s semantically guarded **`Open_LiftedS8S10_NonIdCrossBoxImpossibility`**).
-2. **Summit Gem 2 — Deterministic Near-Linear Conjecture A (`AltB68B0101_S1` & Full UTLC)**: `Q_active_core = O(u)` survived `37/37` adversarial runs across 12 UTLC families (`37K`) and `37I` proved $T_{\mathrm{RAM}} = O((n+u+Q_{\mathrm{active\_core}}+Q_{\mathrm{dual}})\log N)$. Closing `AltS1` to $\widetilde{O}(u)$ reduces to the 3 residual causes pinpointed by `37G` (mod-2 `1`-run compression completing `PK_Z2Z` + internal cancellation support tightening for deep `sh = 0` stabilizer loops $U_t = L_t \cdot R_t$).
+1. **Boss 1 — Unconditional Full-UTLC `DetPolyRAM(n+u)` / `DetQuasiPolyRAM(n+u)`**: Purely per-wire invariants are provably impossible (`38A`) and `termMRef` refutes the unguarded `37A` lemma (`38B`). The surviving exact atomic obligations are `38A`'s 2-bit Kirchhoff potential alignment (`OpenObligation_UTLC_CommutatorBirthPotentialAlignment`), `38B`'s **`Open_LiftedS8S10_NoCaseA_NonIdAb0Beta`** (`18/18` verified), or `38C`'s exponentially weaker **`OpenFrontier_ClosedUTLC_LogBoundedSelfSharing`** (sufficient for `DetQuasiPolyRAM` & closing slit `L1`).
+2. **Boss 2 — Deterministic Near-Linear Conjecture A (`AltB68B0101_S1` & Full UTLC)**: `ORLC38` (`38E`) proves no local piecewise/cylinder-tree evaluator can break $\Theta(u^{3/2})$ on `AltS1` due to in-support exponential non-affine bit-lengths (`1run_to_giant_exp_slope`), so sub-$u^{3/2}$ requires global DAG reassociation / algebraic cancellation; on the geometric half, `38H` reduces Conjecture A to the single open lemma **`UTLC-CG2`**.
 
 ---
 
