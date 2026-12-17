@@ -1645,6 +1645,482 @@ impl CtlCoreJetTable {
 }
 
 // =============================================================================
+// `CTL_BETA_THRESH` (Track 36G): Lock-Free Flat Seqlock BetaQuery 1-Jet Cache
+// =============================================================================
+
+struct BetaThreshSlot {
+    seq: AtomicU32,
+    ans: AtomicU32, // 0 = false, 1 = true
+    rope_uid: AtomicU64,
+}
+
+impl BetaThreshSlot {
+    fn new_empty() -> Self {
+        Self {
+            seq: AtomicU32::new(0),
+            ans: AtomicU32::new(0),
+            rope_uid: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Lock-free 2-way associative seqlock table caching exact `BetaQuery(w) := (slot(w(o)) == 0)`
+/// keyed by monotonic ABA-free `rope_uid` (ZERO owned RCs, ZERO heap growth, 100% leak-free!).
+pub struct CtlBetaThreshTable {
+    slots: Vec<BetaThreshSlot>,
+    mask: usize,
+}
+
+impl CtlBetaThreshTable {
+    pub fn new(capacity_pow2: usize) -> Self {
+        let cap = capacity_pow2.max(256).next_power_of_two();
+        let mut slots = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            slots.push(BetaThreshSlot::new_empty());
+        }
+        Self {
+            slots,
+            mask: cap - 1,
+        }
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.slots.capacity()
+    }
+
+    #[inline(always)]
+    fn base_idx(&self, rope_uid: u64) -> usize {
+        (mix64(rope_uid.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xBE7A_3667) as usize) & self.mask
+    }
+
+    #[inline]
+    pub fn get(&self, rope_uid: u64) -> Option<bool> {
+        if rope_uid == 0 {
+            return None;
+        }
+        let base = self.base_idx(rope_uid);
+        for way in 0..2 {
+            let slot = &self.slots[(base + way) & self.mask];
+            let s1 = slot.seq.load(Ordering::Acquire);
+            if s1 == 0 || (s1 & 1) != 0 {
+                continue;
+            }
+            let ru = slot.rope_uid.load(Ordering::Relaxed);
+            if ru != rope_uid {
+                continue;
+            }
+            let ans = slot.ans.load(Ordering::Relaxed) != 0;
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = slot.seq.load(Ordering::Acquire);
+            if s1 == s2 {
+                return Some(ans);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn insert(&self, rope_uid: u64, ans: bool) {
+        if rope_uid == 0 {
+            return;
+        }
+        let base = self.base_idx(rope_uid);
+        let s0 = &self.slots[base];
+        let way = if s0.seq.load(Ordering::Relaxed) == 0
+            || s0.rope_uid.load(Ordering::Relaxed) == rope_uid
+        {
+            0
+        } else {
+            let s1 = &self.slots[(base + 1) & self.mask];
+            if s1.seq.load(Ordering::Relaxed) == 0
+                || s1.rope_uid.load(Ordering::Relaxed) == rope_uid
+            {
+                1
+            } else {
+                (rope_uid as usize) & 1
+            }
+        };
+        let slot = &self.slots[(base + way) & self.mask];
+        let seq = slot.seq.load(Ordering::Relaxed);
+        if (seq & 1) != 0 {
+            return;
+        }
+        if slot
+            .seq
+            .compare_exchange(seq, seq.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        slot.rope_uid.store(rope_uid, Ordering::Relaxed);
+        slot.ans.store(u32::from(ans), Ordering::Relaxed);
+        slot.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    pub fn clear(&self) {
+        for s in &self.slots {
+            s.seq.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+// =============================================================================
+// `CTL_REV_BASE_PT` (Track 36G): Lock-Free Flat Seqlock Reverse Base-Point Cache
+// =============================================================================
+
+struct RevBasePtSlot {
+    seq: AtomicU32,
+    s_out: AtomicU32,
+    bit_idx: AtomicU32,
+    rope_uid: AtomicU64,
+    bit_uid: AtomicU64,
+}
+
+impl RevBasePtSlot {
+    fn new_empty() -> Self {
+        Self {
+            seq: AtomicU32::new(0),
+            s_out: AtomicU32::new(0),
+            bit_idx: AtomicU32::new(0),
+            rope_uid: AtomicU64::new(0),
+            bit_uid: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Lock-free 2-way associative seqlock table caching `rope^{-1}(o) = (s_out, bit_idx, bit_uid)`
+/// for `BetaQuery` Half-Space Dualization (`U(o) <= V^{-1}(o)`), avoiding `mk_rev` allocations!
+/// Holds ZERO owned RCs (100% leak-free, ABA-safe via monotonic UIDs!).
+pub struct CtlRevBasePtTable {
+    slots: Vec<RevBasePtSlot>,
+    mask: usize,
+}
+
+impl CtlRevBasePtTable {
+    pub fn new(capacity_pow2: usize) -> Self {
+        let cap = capacity_pow2.max(256).next_power_of_two();
+        let mut slots = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            slots.push(RevBasePtSlot::new_empty());
+        }
+        Self {
+            slots,
+            mask: cap - 1,
+        }
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.slots.capacity()
+    }
+
+    #[inline(always)]
+    fn base_idx(&self, rope_uid: u64) -> usize {
+        (mix64(rope_uid.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ 0x2E7B_A5E0) as usize) & self.mask
+    }
+
+    #[inline]
+    pub fn get(&self, rope_uid: u64) -> Option<(i32, u32, u64)> {
+        if rope_uid == 0 {
+            return None;
+        }
+        let base = self.base_idx(rope_uid);
+        for way in 0..2 {
+            let slot = &self.slots[(base + way) & self.mask];
+            let s1 = slot.seq.load(Ordering::Acquire);
+            if s1 == 0 || (s1 & 1) != 0 {
+                continue;
+            }
+            let ru = slot.rope_uid.load(Ordering::Relaxed);
+            if ru != rope_uid {
+                continue;
+            }
+            let s_out = slot.s_out.load(Ordering::Relaxed) as i32;
+            let b_idx = slot.bit_idx.load(Ordering::Relaxed);
+            let b_uid = slot.bit_uid.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = slot.seq.load(Ordering::Acquire);
+            if s1 == s2 {
+                return Some((s_out, b_idx, b_uid));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn insert(&self, rope_uid: u64, s_out: i32, bit_idx: u32, bit_uid: u64) {
+        if rope_uid == 0 {
+            return;
+        }
+        let base = self.base_idx(rope_uid);
+        let s0 = &self.slots[base];
+        let way = if s0.seq.load(Ordering::Relaxed) == 0
+            || s0.rope_uid.load(Ordering::Relaxed) == rope_uid
+        {
+            0
+        } else {
+            let s1 = &self.slots[(base + 1) & self.mask];
+            if s1.seq.load(Ordering::Relaxed) == 0
+                || s1.rope_uid.load(Ordering::Relaxed) == rope_uid
+            {
+                1
+            } else {
+                (rope_uid as usize) & 1
+            }
+        };
+        let slot = &self.slots[(base + way) & self.mask];
+        let seq = slot.seq.load(Ordering::Relaxed);
+        if (seq & 1) != 0 {
+            return;
+        }
+        if slot
+            .seq
+            .compare_exchange(seq, seq.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        slot.rope_uid.store(rope_uid, Ordering::Relaxed);
+        slot.s_out.store(s_out as u32, Ordering::Relaxed);
+        slot.bit_idx.store(bit_idx, Ordering::Relaxed);
+        slot.bit_uid.store(bit_uid, Ordering::Relaxed);
+        slot.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    pub fn clear(&self) {
+        for s in &self.slots {
+            s.seq.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+// =============================================================================
+// `CTL_LOCAL_ID_FWD` (Track 36E): Lock-Free Flat Seqlock Local-`id` Forwarding Table
+// =============================================================================
+
+pub const FWD_KIND_NONE: u32 = 0;
+/// Left wrapper `u1` is local `id` on `(s, guard_pop)`: `(rope, rev, s, stk) == (target, target_rev, s + in_shift, stk)` with `+ out_shift`!
+pub const FWD_KIND_LEFT_ID: u32 = 1;
+/// Right wrapper `u2` is local `id` on `(out_s, guard_pop)`: evaluate `(target, target_rev, s, stk)`, if output lands in `(out_s, guard_pop*)`, return directly!
+pub const FWD_KIND_RIGHT_ID: u32 = 2;
+
+#[derive(Copy, Clone, Debug, Default)]
+pub struct LocalIdFwdEntry {
+    pub fwd_kind: u32,
+    pub target_rev: bool,
+    pub target_idx: u32,
+    pub target_uid: u64,
+    pub in_shift: i32,
+    pub out_shift_or_s: i32,
+    pub guard_pop_idx: u32,
+    pub guard_pop_uid: u64,
+    pub guard_pop_head64: u64,
+}
+
+struct LocalIdFwdSlot {
+    seq: AtomicU32,
+    s_in_rev: AtomicU32,
+    lz_bucket: AtomicU32,
+    /// bits 0..2: `fwd_kind`, bit 2: `target_rev`
+    flags: AtomicU32,
+    target_idx: AtomicU32,
+    in_shift: AtomicU32,
+    out_shift_or_s: AtomicU32,
+    guard_pop_idx: AtomicU32,
+    rope_uid: AtomicU64,
+    target_uid: AtomicU64,
+    guard_pop_uid: AtomicU64,
+    guard_pop_head64: AtomicU64,
+}
+
+impl LocalIdFwdSlot {
+    fn new_empty() -> Self {
+        Self {
+            seq: AtomicU32::new(0),
+            s_in_rev: AtomicU32::new(0),
+            lz_bucket: AtomicU32::new(0),
+            flags: AtomicU32::new(0),
+            target_idx: AtomicU32::new(0),
+            in_shift: AtomicU32::new(0),
+            out_shift_or_s: AtomicU32::new(0),
+            guard_pop_idx: AtomicU32::new(0),
+            rope_uid: AtomicU64::new(0),
+            target_uid: AtomicU64::new(0),
+            guard_pop_uid: AtomicU64::new(0),
+            guard_pop_head64: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Lock-free 2-way associative seqlock prefix-guarded online local-`id` forwarding table (Track 36E).
+/// Caches `(rope_uid, rev, s, lz_bucket) -> active_core` forwarding aliases with path compression!
+/// Holds ZERO owned RCs (100% leak-free, ABA-safe via monotonic `rope_uid` + `bit_uid` validation!).
+pub struct CtlLocalIdForwardTable {
+    slots: Vec<LocalIdFwdSlot>,
+    mask: usize,
+}
+
+impl CtlLocalIdForwardTable {
+    pub fn new(capacity_pow2: usize) -> Self {
+        let cap = capacity_pow2.max(256).next_power_of_two();
+        let mut slots = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            slots.push(LocalIdFwdSlot::new_empty());
+        }
+        Self {
+            slots,
+            mask: cap - 1,
+        }
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.slots.capacity()
+    }
+
+    #[inline(always)]
+    fn base_idx(&self, rope_uid: u64, want_key: u32, lz_bucket: u32) -> usize {
+        let h = mix64(
+            rope_uid.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ ((want_key as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+                ^ ((lz_bucket as u64).wrapping_mul(0x94d0_49bb_1331_11eb)),
+        );
+        (h as usize) & self.mask
+    }
+
+    #[inline]
+    pub fn get_ways(
+        &self,
+        rope_uid: u64,
+        rev: bool,
+        s: i32,
+        lz_bucket: u32,
+    ) -> ([LocalIdFwdEntry; 2], usize) {
+        let mut out = [LocalIdFwdEntry::default(); 2];
+        if rope_uid == 0 {
+            return (out, 0);
+        }
+        let want_key = ((s << 1) | (rev as i32)) as u32;
+        let base = self.base_idx(rope_uid, want_key, lz_bucket);
+        let mut len = 0usize;
+        for way in 0..2 {
+            let slot = &self.slots[(base + way) & self.mask];
+            let s1 = slot.seq.load(Ordering::Acquire);
+            if s1 == 0 || (s1 & 1) != 0 {
+                continue;
+            }
+            let ru = slot.rope_uid.load(Ordering::Relaxed);
+            let wk = slot.s_in_rev.load(Ordering::Relaxed);
+            let lb = slot.lz_bucket.load(Ordering::Relaxed);
+            if ru != rope_uid || wk != want_key || lb != lz_bucket {
+                continue;
+            }
+            let fl = slot.flags.load(Ordering::Relaxed);
+            let entry = LocalIdFwdEntry {
+                fwd_kind: fl & 3,
+                target_rev: ((fl >> 2) & 1) != 0,
+                target_idx: slot.target_idx.load(Ordering::Relaxed),
+                target_uid: slot.target_uid.load(Ordering::Relaxed),
+                in_shift: slot.in_shift.load(Ordering::Relaxed) as i32,
+                out_shift_or_s: slot.out_shift_or_s.load(Ordering::Relaxed) as i32,
+                guard_pop_idx: slot.guard_pop_idx.load(Ordering::Relaxed),
+                guard_pop_uid: slot.guard_pop_uid.load(Ordering::Relaxed),
+                guard_pop_head64: slot.guard_pop_head64.load(Ordering::Relaxed),
+            };
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = slot.seq.load(Ordering::Acquire);
+            if s1 == s2 && entry.fwd_kind != FWD_KIND_NONE && entry.target_uid != 0 {
+                out[len] = entry;
+                len += 1;
+            }
+        }
+        (out, len)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn insert(
+        &self,
+        rope_uid: u64,
+        rev: bool,
+        s: i32,
+        lz_bucket: u32,
+        fwd_kind: u32,
+        target_idx: u32,
+        target_uid: u64,
+        target_rev: bool,
+        in_shift: i32,
+        out_shift_or_s: i32,
+        guard_pop_idx: u32,
+        guard_pop_uid: u64,
+        guard_pop_head64: u64,
+    ) {
+        if rope_uid == 0 || target_uid == 0 || fwd_kind == FWD_KIND_NONE {
+            return;
+        }
+        let want_key = ((s << 1) | (rev as i32)) as u32;
+        let base = self.base_idx(rope_uid, want_key, lz_bucket);
+        let s0 = &self.slots[base];
+        let way = if s0.seq.load(Ordering::Relaxed) == 0 {
+            0
+        } else {
+            let s1 = &self.slots[(base + 1) & self.mask];
+            if s1.seq.load(Ordering::Relaxed) == 0 {
+                1
+            } else if s0.rope_uid.load(Ordering::Relaxed) == rope_uid
+                && s0.s_in_rev.load(Ordering::Relaxed) == want_key
+                && s0.lz_bucket.load(Ordering::Relaxed) == lz_bucket
+                && s0.guard_pop_uid.load(Ordering::Relaxed) == guard_pop_uid
+            {
+                0
+            } else if s1.rope_uid.load(Ordering::Relaxed) == rope_uid
+                && s1.s_in_rev.load(Ordering::Relaxed) == want_key
+                && s1.lz_bucket.load(Ordering::Relaxed) == lz_bucket
+                && s1.guard_pop_uid.load(Ordering::Relaxed) == guard_pop_uid
+            {
+                1
+            } else {
+                ((rope_uid ^ guard_pop_uid ^ (want_key as u64)) as usize) & 1
+            }
+        };
+        let slot = &self.slots[(base + way) & self.mask];
+        let seq = slot.seq.load(Ordering::Relaxed);
+        if (seq & 1) != 0 {
+            return;
+        }
+        if slot
+            .seq
+            .compare_exchange(seq, seq.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let fl = (fwd_kind & 3) | (u32::from(target_rev) << 2);
+        slot.rope_uid.store(rope_uid, Ordering::Relaxed);
+        slot.s_in_rev.store(want_key, Ordering::Relaxed);
+        slot.lz_bucket.store(lz_bucket, Ordering::Relaxed);
+        slot.flags.store(fl, Ordering::Relaxed);
+        slot.target_idx.store(target_idx, Ordering::Relaxed);
+        slot.target_uid.store(target_uid, Ordering::Relaxed);
+        slot.in_shift.store(in_shift as u32, Ordering::Relaxed);
+        slot.out_shift_or_s
+            .store(out_shift_or_s as u32, Ordering::Relaxed);
+        slot.guard_pop_idx.store(guard_pop_idx, Ordering::Relaxed);
+        slot.guard_pop_uid.store(guard_pop_uid, Ordering::Relaxed);
+        slot.guard_pop_head64
+            .store(guard_pop_head64, Ordering::Relaxed);
+        slot.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    pub fn clear(&self) {
+        for s in &self.slots {
+            s.seq.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+// =============================================================================
 // `FlatEraRing`: Fixed-Capacity Preallocated Ring Buffer for Iterative `CTL_ERA`
 // =============================================================================
 

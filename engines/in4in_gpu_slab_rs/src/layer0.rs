@@ -1650,6 +1650,22 @@ impl L0CoreState {
                 self.ready_waits.push_back((wait_id, s_c == 0));
                 return;
             }
+            if shared.store.rope_live.load(Ordering::Relaxed) < 32_768 {
+                if let Some(ans) = shared
+                    .store
+                    .beta_thresh_memo
+                    .get(shared.store.rope_uid(w_ab))
+                {
+                    self.l1_stats.l1_steps += 1;
+                    self.l1_stats.query_beta_steps += 1;
+                    self.l1_stats.beta_thresh_hits += 1;
+                    self.l1_stats.beta_o1_skips += 1;
+                    self.era.push_rope(w_ab);
+                    self.stats.io_inline_fast += 1;
+                    self.ready_waits.push_back((wait_id, ans));
+                    return;
+                }
+            }
             if let Some((s_o1, b_o1)) = self.ctx(shared).try_apply_o1(w_ab, false, 0, BIT_EMPTY) {
                 let _ = self.ctx(shared).try_install_base_pt(w_ab, s_o1, b_o1);
                 self.l1_stats.l0_bp_shortcut_hits += 1;
@@ -2401,6 +2417,21 @@ impl L0CoreState {
                 self.era.push_rope(w_ab);
                 self.stats.io_inline_fast += 1;
                 return s_c == 0;
+            }
+            if shared.store.rope_live.load(Ordering::Relaxed) < 32_768 {
+                if let Some(ans) = shared
+                    .store
+                    .beta_thresh_memo
+                    .get(shared.store.rope_uid(w_ab))
+                {
+                    self.l1_stats.l1_steps += 1;
+                    self.l1_stats.query_beta_steps += 1;
+                    self.l1_stats.beta_thresh_hits += 1;
+                    self.l1_stats.beta_o1_skips += 1;
+                    self.era.push_rope(w_ab);
+                    self.stats.io_inline_fast += 1;
+                    return ans;
+                }
             }
         }
         worker.eval_query_beta(w_ab)
@@ -3973,7 +4004,7 @@ impl IN4INHwMachine {
         &self.l0.l1_stats
     }
 
-    fn capacity_snapshot(&self) -> ([usize; 16], [usize; 13]) {
+    fn capacity_snapshot(&self) -> ([usize; 19], [usize; 13]) {
         (
             self.shared.store.capacity_signature(),
             [

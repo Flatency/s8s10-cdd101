@@ -192,7 +192,21 @@ $modules = @(
     "SuperlinearGlobalJetRedTeam",
     "DeterministicOnlineBaseSpaceConjectureA",
     "PaperA_CertifiedSpecBlueprint",
-    "Sprint36DungeonEndgameMaster"
+    "Sprint36DungeonEndgameMaster",
+    "OpenS8S10PathLegalityAttack",
+    "PolarizedLambdaBoxTopology",
+    "BohmApproximantCopyRankStCAS",
+    "StCASPieceAdversarialBreaker",
+    "BreakpointSupportIntervalAlgebra",
+    "BFLWCopyTaxAndLowerBoundDuality",
+    "DyadPrefixOnlineBreaker",
+    "DyadPrefixPotentialConjectureA",
+    "OnlineContextSLPU4Height",
+    "ActiveCoreRedTeamBreaker",
+    "PureFPlusReferenceOracleBridge",
+    "ThompsonFGroupGeometryBK",
+    "MyhillNerodeDynamicBKEntropy",
+    "Sprint37DualSummitMaster"
 )
 if ($includeBridge) {
     $modules += "RAMCostCertificate"
@@ -231,11 +245,11 @@ if ($includeLampingBridge) {
 $leanVer = (& $LeanExe --version 2>&1 | Out-String).Trim()
 Write-Host "Lean compiler: $leanVer"
 if ($includeLampingBridge) {
-    Write-Host "=== Compiling ALL 174/174 Lean 4 modules (145 standalone + 29 upstream bridges) ==="
+    Write-Host "=== Compiling ALL 188/188 Lean 4 modules (159 standalone + 29 upstream bridges) ==="
 } elseif ($includeBridge) {
-    Write-Host "=== Compiling 147/174 Lean 4 modules (145 standalone + 2 S8S10 bridges; pass -UpstreamLampingLib for 174/174) ==="
+    Write-Host "=== Compiling 161/188 Lean 4 modules (159 standalone + 2 S8S10 bridges; pass -UpstreamLampingLib for 188/188) ==="
 } else {
-    Write-Host "=== Compiling 145/145 standalone Lean 4 modules (pass -UpstreamS8S10Lib <path> for all 174/174) ==="
+    Write-Host "=== Compiling 159/159 standalone Lean 4 modules (pass -UpstreamS8S10Lib <path> for all 188/188) ==="
 }
 
 $totalLines = 0

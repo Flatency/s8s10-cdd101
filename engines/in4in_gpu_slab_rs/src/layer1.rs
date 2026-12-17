@@ -14,8 +14,9 @@ use std::time::Instant;
 use crate::bigint::{mask_high_bits, mix64, FlatLen};
 use crate::bits::{BitCtx, BitSlabStore, LocalL1Stats, PassIdx, BIT_EMPTY, BIT_ONE, BIT_ZERO};
 use crate::slab::{
-    CancelMemoVal, CtlCancelTable, CtlCoreJetTable, CtlMemoTable, CtlOrbitTable, CtlZMemoTable,
-    FlatEraRing, MemoProbeMatch, SlabConfig, ERA_TAG_BIT, ERA_TAG_ROPE, MEMO_UNINTERNED,
+    CancelMemoVal, CtlBetaThreshTable, CtlCancelTable, CtlCoreJetTable, CtlLocalIdForwardTable,
+    CtlMemoTable, CtlOrbitTable, CtlRevBasePtTable, CtlZMemoTable, FlatEraRing, MemoProbeMatch,
+    SlabConfig, ERA_TAG_BIT, ERA_TAG_ROPE, FWD_KIND_LEFT_ID, MEMO_UNINTERNED,
 };
 
 pub const INF_I32: i32 = 1_000_000_000;
@@ -680,6 +681,9 @@ pub struct L1SlabStore {
     pub cancel_memo: CtlCancelTable,
     pub orbit_memo: CtlOrbitTable,
     pub core_jet_memo: CtlCoreJetTable,
+    pub beta_thresh_memo: CtlBetaThreshTable,
+    pub rev_base_pt_memo: CtlRevBasePtTable,
+    pub local_id_fwd_memo: CtlLocalIdForwardTable,
     pub base_pts: BasePtSlab,
     pub zentries: ZEntrySlab,
     pub bits: BitSlabStore,
@@ -742,6 +746,9 @@ impl L1SlabStore {
         let cancel_cap = (cfg.rope_cap / 16).clamp(1024, 16_384);
         let orbit_cap = (cfg.zentry_cap / 16).clamp(4096, 65_536);
         let core_jet_cap = (cfg.zentry_cap / 16).clamp(4096, 65_536);
+        let beta_thresh_cap = (cfg.rope_cap / 8).clamp(4096, 65_536);
+        let rev_base_pt_cap = (cfg.rope_cap / 8).clamp(4096, 65_536);
+        let local_id_fwd_cap = (cfg.zentry_cap / 8).clamp(4096, 131_072);
         Self {
             ropes,
             rope_uids,
@@ -750,6 +757,9 @@ impl L1SlabStore {
             cancel_memo: CtlCancelTable::new(cancel_cap),
             orbit_memo: CtlOrbitTable::new(orbit_cap),
             core_jet_memo: CtlCoreJetTable::new(core_jet_cap),
+            beta_thresh_memo: CtlBetaThreshTable::new(beta_thresh_cap),
+            rev_base_pt_memo: CtlRevBasePtTable::new(rev_base_pt_cap),
+            local_id_fwd_memo: CtlLocalIdForwardTable::new(local_id_fwd_cap),
             base_pts: BasePtSlab::new(cfg.base_pt_cap),
             zentries: ZEntrySlab::new(cfg.zentry_cap),
             bits: BitSlabStore::new(
@@ -801,7 +811,7 @@ impl L1SlabStore {
         }
     }
 
-    pub fn capacity_signature(&self) -> [usize; 16] {
+    pub fn capacity_signature(&self) -> [usize; 19] {
         let (bh, ba, bsj, bl, bm, bt, bd) = self.bits.capacities();
         [
             self.ropes.capacity(),
@@ -811,6 +821,9 @@ impl L1SlabStore {
             self.cancel_memo.capacity(),
             self.orbit_memo.capacity(),
             self.core_jet_memo.capacity(),
+            self.beta_thresh_memo.capacity(),
+            self.rev_base_pt_memo.capacity(),
+            self.local_id_fwd_memo.capacity(),
             self.base_pts.capacity(),
             self.zentries.capacity(),
             bh,
@@ -841,6 +854,9 @@ impl L1SlabStore {
             self.cancel_memo.clear();
             self.orbit_memo.clear();
             self.core_jet_memo.clear();
+            self.beta_thresh_memo.clear();
+            self.rev_base_pt_memo.clear();
+            self.local_id_fwd_memo.clear();
         }
     }
 
@@ -5103,6 +5119,103 @@ impl<'a> L1Worker<'a> {
         eq
     }
 
+    /// Evaluates `(rope^rev)(0, ε)` (canonical base point `o = 1`), using `eval_base_mt` for
+    /// forward ropes and `CtlRevBasePtTable` for reverse ropes (ZERO `mk_rev` allocations!).
+    pub fn eval_base_dir(&mut self, mut rope: u32, mut rev: bool) -> (i32, u32) {
+        while self.store.kind(rope) == RopeKind::Rev {
+            rope = self.store.left(rope);
+            rev = !rev;
+        }
+        if !rev {
+            return self.eval_base_mt(rope);
+        }
+        self.stats.l1_steps += 1;
+        if rope == ROPE_ID {
+            return (0, BIT_EMPTY);
+        }
+        if rope == ROPE_X0 {
+            return (0, BIT_ZERO);
+        }
+        if rope == ROPE_DEL0_FWD {
+            return (1, BIT_EMPTY);
+        }
+        let r_lo = self.store.lo(rope);
+        if r_lo > 0 {
+            self.stats.bbox_skips += 1;
+            return (0, BIT_EMPTY);
+        }
+        if let Some(sh) = self.store.sh_exact(rope) {
+            let ts_rev = self.store.ts(rope).saturating_add(sh);
+            if ts_rev <= 1 && -sh >= 0 {
+                self.stats.bbox_skips += 1;
+                return (-sh, BIT_EMPTY);
+            }
+        }
+        if r_lo == 0 {
+            if let Some((0, q0)) = self.store.lead0_pair_dir(rope, true) {
+                if q0 <= 1 {
+                    self.stats.lead0_skips += 1;
+                    return (0, if q0 == 0 { BIT_EMPTY } else { BIT_ZERO });
+                }
+            }
+        }
+        let r_uid = self.store.rope_uid(rope);
+        if let Some((s_c, b_i, b_u)) = self.store.rev_base_pt_memo.get(r_uid) {
+            if self.try_retain_bit_uid(b_i, b_u) {
+                self.stats.memo_base_hits += 1;
+                return (s_c, b_i);
+            }
+        }
+        let (so, push, pop, rem) = if self.store.kind(rope) == RopeKind::Cat {
+            let r = self.store.right(rope);
+            let l = self.store.left(rope);
+            let r_uid_right = self.store.rope_uid(r);
+            if let Some((sr, br_i, br_u)) = self.store.rev_base_pt_memo.get(r_uid_right) {
+                if self.try_retain_bit_uid(br_i, br_u) {
+                    self.stats.l0_bp_shortcut_hits += 1;
+                    let (so2, push2, pop2, rem2) = self.eval_bbox(l, true, sr, br_i);
+                    (so2, push2, pop2, rem2)
+                } else {
+                    self.eval_bbox(rope, true, 0, BIT_EMPTY)
+                }
+            } else {
+                self.eval_bbox(rope, true, 0, BIT_EMPTY)
+            }
+        } else {
+            self.eval_bbox(rope, true, 0, BIT_EMPTY)
+        };
+        let stripped = {
+            let mut ctx = self.ctx();
+            let cat_b = if rem == BIT_EMPTY {
+                push
+            } else if push == BIT_EMPTY {
+                rem
+            } else {
+                ctx.bits().bit_cat(PassIdx::Move(push), PassIdx::Move(rem))
+            };
+            let st_b = ctx.bits().bit_strip_ones(PassIdx::Move(cat_b));
+            ctx.emit_era_bit(pop);
+            st_b
+        };
+        if !self.timed_out {
+            let slen = self.store.bits.length(stripped);
+            let slen_bits = slen.bit_len();
+            if slen_bits > LCP_EXP_BIT_DISENGAGE_BITS {
+                self.store.note_bit_len(slen_bits);
+            }
+            if slen > self.stats.max_bit_len {
+                self.stats.max_bit_len = slen;
+            }
+            if so > self.stats.max_slot {
+                self.stats.max_slot = so;
+            }
+            self.store
+                .rev_base_pt_memo
+                .insert(r_uid, so, stripped, self.store.bits.uid(stripped));
+        }
+        (so, stripped)
+    }
+
     pub fn eval_query_beta(&mut self, w_ab: u32) -> bool {
         self.stats.l1_steps += 1;
         self.stats.query_beta_steps += 1;
@@ -5136,13 +5249,164 @@ impl<'a> L1Worker<'a> {
             self.drain_era();
             return ans;
         }
-        let (s_out, b_out) = self.eval_base_mt(w_ab);
+        // Track 36G BetaQuery 1-jet threshold cache (`w.uid -> bool`), gated on `< 32_768` live ropes:
+        let use_beta_cache = self.store.rope_live.load(Ordering::Relaxed) < 32_768;
+        let w_uid = if use_beta_cache {
+            self.store.rope_uid(w_ab)
+        } else {
+            0
+        };
+        if use_beta_cache {
+            if let Some(ans) = self.store.beta_thresh_memo.get(w_uid) {
+                self.stats.beta_thresh_hits += 1;
+                self.stats.beta_o1_skips += 1;
+                self.era.push_rope(w_ab);
+                self.drain_era();
+                return ans;
+            }
+        }
+
+        // Track 36G Step 1: Exact O(1) trailing `lo >= 1` suffix stripping (ZERO rope allocations!):
+        // Since any V with `lo(V) >= 1` fixes `(0, 1]`, `(U · V)(o) <= o <=> U(o) <= V^{-1}(o) = o`.
+        let (mut cur, mut cur_rev) = (w_ab, false);
+        for _ in 0..8 {
+            while self.store.kind(cur) == RopeKind::Rev {
+                cur = self.store.left(cur);
+                cur_rev = !cur_rev;
+            }
+            if self.store.kind(cur) == RopeKind::Cat {
+                let (u, ru, v) = if cur_rev {
+                    (self.store.right(cur), true, self.store.left(cur))
+                } else {
+                    (self.store.left(cur), false, self.store.right(cur))
+                };
+                if self.store.lo(v) >= 1 {
+                    self.stats.beta_lo_strips += 1;
+                    cur = u;
+                    cur_rev = ru;
+                    while self.store.kind(cur) == RopeKind::Rev {
+                        cur = self.store.left(cur);
+                        cur_rev = !cur_rev;
+                    }
+                    if cur == ROPE_ID || self.store.lo(cur) > 0 {
+                        self.store.beta_thresh_memo.insert(w_uid, true);
+                        self.era.push_rope(w_ab);
+                        self.drain_era();
+                        return true;
+                    }
+                    if let Some(sh) = self.store.sh_exact(cur) {
+                        let (ts_eff, sh_eff) = if cur_rev {
+                            (self.store.ts(cur).saturating_add(sh), -sh)
+                        } else {
+                            (self.store.ts(cur), sh)
+                        };
+                        if ts_eff == 0 {
+                            let ans0 = sh_eff == 0;
+                            self.store.beta_thresh_memo.insert(w_uid, ans0);
+                            self.era.push_rope(w_ab);
+                            self.drain_era();
+                            return ans0;
+                        }
+                    }
+                    if !cur_rev {
+                        if let Some(ans0) = self.store.dyad_beta_decide(cur) {
+                            self.stats.dyad_beta_exits += 1;
+                            self.store.beta_thresh_memo.insert(w_uid, ans0);
+                            self.era.push_rope(w_ab);
+                            self.drain_era();
+                            return ans0;
+                        }
+                        if cur >= 3 {
+                            let bp = self.store.ropes[cur as usize]
+                                .base_pt_idx
+                                .load(Ordering::Acquire);
+                            if bp >= 2 {
+                                let s_c = self.store.base_pts.slots[(bp - 2) as usize]
+                                    .s_out
+                                    .load(Ordering::Relaxed);
+                                let ans0 = s_c == 0;
+                                self.stats.memo_base_hits += 1;
+                                self.store.beta_thresh_memo.insert(w_uid, ans0);
+                                self.era.push_rope(w_ab);
+                                self.drain_era();
+                                return ans0;
+                            }
+                            if let Some(ans0) =
+                                self.store.beta_thresh_memo.get(self.store.rope_uid(cur))
+                            {
+                                self.stats.beta_thresh_hits += 1;
+                                self.store.beta_thresh_memo.insert(w_uid, ans0);
+                                self.era.push_rope(w_ab);
+                                self.drain_era();
+                                return ans0;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            break;
+        }
+        while self.store.kind(cur) == RopeKind::Rev {
+            cur = self.store.left(cur);
+            cur_rev = !cur_rev;
+        }
+
+        // Track 36G Step 2: Exact `BetaQuery` Half-Space Dualization:
+        //   `slot((U · V)(o)) == 0  <==>  (U · V)(o) <= o  <==>  U(o) <= V^{-1}(o)`!
+        // Evaluates BOTH halves solely at the canonical origin `o = (0, ε)` so `base_pt` &
+        // `rev_base_pt` caches stay maximally shared across all `BetaQuery` and `PairQuery` calls!
+        // Gated on `use_beta_cache && !exp_bit_regime` so giant >32k-rope / exponential-bit runs
+        // (`idx=884`, `Comm4_Sq(3..4)`) avoid cold reverse-direction ZEntry misses!
+        if use_beta_cache
+            && !self.store.exp_bit_regime.load(Ordering::Relaxed)
+            && self.store.kind(cur) == RopeKind::Cat
+        {
+            let (u, ru, v, rv) = if cur_rev {
+                (self.store.right(cur), true, self.store.left(cur), true)
+            } else {
+                (self.store.left(cur), false, self.store.right(cur), false)
+            };
+            if self.store.depth(v) >= 2 {
+                self.stats.beta_dual_splits += 1;
+                let (s_l, b_l) = self.eval_base_dir(u, ru);
+                let (s_r, b_r) = self.eval_base_dir(v, !rv);
+                let ans = self.ctx().bits().cmp_canon_point(s_l, b_l, s_r, b_r)
+                    != core::cmp::Ordering::Greater;
+                self.era.push_bit(b_l);
+                self.era.push_bit(b_r);
+                self.stats.l1_steps += 1;
+                self.stats.query_beta_steps += 1;
+                if !self.timed_out {
+                    self.store.beta_thresh_memo.insert(w_uid, ans);
+                    if !cur_rev && cur != w_ab {
+                        self.store
+                            .beta_thresh_memo
+                            .insert(self.store.rope_uid(cur), ans);
+                    }
+                }
+                self.era.push_rope(w_ab);
+                self.drain_era();
+                return ans;
+            }
+        }
+
+        let (s_out, b_out) = self.eval_base_dir(cur, cur_rev);
+        let ans = s_out == 0;
+        if !self.timed_out {
+            self.store.beta_thresh_memo.insert(w_uid, ans);
+            if !cur_rev && cur != w_ab {
+                self.store
+                    .beta_thresh_memo
+                    .insert(self.store.rope_uid(cur), ans);
+            }
+        }
         self.era.push_rope(w_ab);
         self.era.push_bit(b_out);
         self.stats.l1_steps += 1;
         self.stats.query_beta_steps += 1;
         self.drain_era();
-        s_out == 0
+        ans
     }
 
     /// Lock-free spin-coalesced `eval_base` using `L1RopeSlot.base_pt_idx: AtomicU32` (ZERO Mutex/Condvar!).
@@ -5394,7 +5658,9 @@ impl<'a> L1Worker<'a> {
         let mut orig_cat_rev = false;
         let mut orig_cat_s = 0i32;
         let mut orig_cat_shift_base = 0i32;
-        let (s_core, push, pop, rem) = loop {
+        let mut min_guard_pop: u32 = BIT_EMPTY;
+        let mut retained_fwd_rope: u32 = ROPE_ID;
+        let (s_core, mut push, mut pop, mut rem) = loop {
             if self.timed_out {
                 break (s, BIT_EMPTY, BIT_EMPTY, stk);
             }
@@ -5674,6 +5940,47 @@ impl<'a> L1Worker<'a> {
                     self.stats.bbox_skips += 1;
                     continue;
                 }
+                // Track 36E: O(1) Sub-slot dyadic-prefix local-`id` stripping via packed `lead0`
+                // (`p0 == q0` at `s == lo1` => `u1` is literal `id` on sub-slot `(lo1, 0^{p0}*)` = `(lo1, lo1 + 2^{-p0}]`)!
+                if use_orbit && s == lo1 {
+                    if let Some((p0, q0)) = self.store.lead0_pair_dir(u1, r1) {
+                        if p0 == q0 && (p0 == 0 || self.store.bits.lead_zeros_ge_u32(stk, p0)) {
+                            if cat_strips == 0 {
+                                orig_cat_rope = rope;
+                                orig_cat_rev = rev;
+                                orig_cat_s = s;
+                                orig_cat_shift_base = out_shift_acc;
+                            }
+                            cat_strips += 1;
+                            if p0 > 0 {
+                                let g_pop = if p0 == 1 {
+                                    BIT_ZERO
+                                } else {
+                                    self.ctx()
+                                        .bits()
+                                        .mk_bit_zeros(&FlatLen::from_u64(p0 as u64))
+                                };
+                                if min_guard_pop == BIT_EMPTY
+                                    || self.store.bits.length(g_pop)
+                                        > self.store.bits.length(min_guard_pop)
+                                {
+                                    if min_guard_pop >= 3 {
+                                        self.era.push_bit(min_guard_pop);
+                                    }
+                                    min_guard_pop = g_pop;
+                                } else {
+                                    self.era.push_bit(g_pop);
+                                }
+                            }
+                            rope = u2;
+                            rev = r2;
+                            self.stats.lead0_skips += 1;
+                            self.stats.inert_wrapper_strips += 1;
+                            self.stats.bbox_skips += 1;
+                            continue;
+                        }
+                    }
+                }
                 if sh1_exact.is_some() && s >= ts1 {
                     if cat_strips == 0 {
                         orig_cat_rope = rope;
@@ -5730,6 +6037,117 @@ impl<'a> L1Worker<'a> {
                     rev = r1;
                     self.stats.inert_wrapper_strips += 1;
                     self.stats.bbox_skips += 1;
+                    continue;
+                }
+            }
+
+            // v0.7.0 Upgrade 2 (Track 36E): Prefix-Guarded Online Local-`id` / Pure-Shift Core Forwarding
+            // (`CtlLocalIdForwardTable`) with Path Compression!
+            // Collapses `Θ(m)`-deep sub-slot local-`id` & pure-shift wrapper cascades `U_t · ... · U_1 · H`
+            // straight to the shared active core `H` in O(1) with ZERO wasted speculative work!
+            if k == RopeKind::Cat && rope >= 3 && use_orbit {
+                let fwd_ruid = if rope_uid != 0 {
+                    rope_uid
+                } else {
+                    let u = self.store.rope_uid(rope);
+                    rope_uid = u;
+                    u
+                };
+                let stk_lz = self.store.bits.lead_zeros(stk);
+                let stk_lz_b = if stk_lz.fits_u64() && stk_lz.as_u64() < (ZLEAF_LZ_BUCKET as u64) {
+                    stk_lz.as_u64() as u32
+                } else {
+                    ZLEAF_LZ_BUCKET - 1
+                };
+                let stk_len = self.store.bits.length(stk);
+                let stk_head64 = self.store.bits.head64(stk);
+                let probe_buckets = if stk_lz_b == ZLEAF_LZ_BUCKET {
+                    [ZLEAF_LZ_BUCKET, ZLEAF_LZ_BUCKET]
+                } else {
+                    [stk_lz_b, ZLEAF_LZ_BUCKET]
+                };
+                let n_buckets = if stk_lz_b == ZLEAF_LZ_BUCKET { 1 } else { 2 };
+                let mut left_fwd_hit: Option<(u32, bool, i32, i32, u32)> = None;
+                'fwd_probe: for &lb in &probe_buckets[..n_buckets] {
+                    let (ways, wlen) = self
+                        .store
+                        .local_id_fwd_memo
+                        .get_ways(fwd_ruid, rev, s, lb);
+                    for entry in &ways[..wlen] {
+                        if entry.fwd_kind != FWD_KIND_LEFT_ID || entry.target_idx == rope {
+                            continue;
+                        }
+                        if !self.try_retain_bit_uid(entry.guard_pop_idx, entry.guard_pop_uid) {
+                            continue;
+                        }
+                        let matched = self
+                            .match_pop_against_stk(
+                                entry.guard_pop_idx,
+                                entry.guard_pop_head64,
+                                stk,
+                                &stk_len,
+                                stk_head64,
+                            )
+                            .is_some();
+                        if !matched {
+                            self.era.push_bit(entry.guard_pop_idx);
+                            continue;
+                        }
+                        let tgt_ok = if entry.target_idx < 3 {
+                            (entry.target_idx as u64) == entry.target_uid
+                        } else if self.store.try_retain_rope(entry.target_idx) {
+                            if self.store.rope_uid(entry.target_idx) == entry.target_uid {
+                                true
+                            } else {
+                                self.era.push_rope(entry.target_idx);
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if tgt_ok {
+                            left_fwd_hit = Some((
+                                entry.target_idx,
+                                entry.target_rev,
+                                entry.in_shift,
+                                entry.out_shift_or_s,
+                                entry.guard_pop_idx,
+                            ));
+                            break 'fwd_probe;
+                        }
+                        self.era.push_bit(entry.guard_pop_idx);
+                    }
+                }
+                if let Some((tgt_idx, tgt_rev, in_sh, out_sh, g_pop)) = left_fwd_hit {
+                    if cat_strips == 0 {
+                        orig_cat_rope = rope;
+                        orig_cat_rev = rev;
+                        orig_cat_s = s;
+                        orig_cat_shift_base = out_shift_acc;
+                    }
+                    cat_strips += 1;
+                    if g_pop != BIT_EMPTY {
+                        if min_guard_pop == BIT_EMPTY
+                            || self.store.bits.length(g_pop)
+                                > self.store.bits.length(min_guard_pop)
+                        {
+                            if min_guard_pop >= 3 {
+                                self.era.push_bit(min_guard_pop);
+                            }
+                            min_guard_pop = g_pop;
+                        } else {
+                            self.era.push_bit(g_pop);
+                        }
+                    }
+                    if retained_fwd_rope >= 3 {
+                        self.era.push_rope(retained_fwd_rope);
+                    }
+                    retained_fwd_rope = if tgt_idx >= 3 { tgt_idx } else { ROPE_ID };
+                    s += in_sh;
+                    out_shift_acc += out_sh;
+                    rope = tgt_idx;
+                    rev = tgt_rev;
+                    self.stats.local_id_fwd_hits += 1;
                     continue;
                 }
             }
@@ -5838,6 +6256,7 @@ impl<'a> L1Worker<'a> {
                 rope_uid = self.store.rope_uid(rope);
                 stk_uid = self.store.bits.uid(stk);
             }
+            let mut fwd_install_left: Option<(u32, bool, i32, u32)> = None;
             let mut res = if k == RopeKind::Pow {
                 let base = self.store.left(rope);
                 let exp = self.store.pow_exp(rope);
@@ -5861,8 +6280,137 @@ impl<'a> L1Worker<'a> {
                 };
                 let t2 = self.eval_bbox(u2, r2, t1.0, stk1);
                 self.stats.l1_steps += 1;
+                if !self.timed_out && use_orbit && rope >= 3 {
+                    // Local-`id` (delta == 0) OR local pure slot-shift (pop == push, delta = t1.0 - s)!
+                    let u1_pure_shift =
+                        t1.1 == t1.2 || self.ctx().bits().bit_eq_sync(t1.1, t1.2);
+                    if u1_pure_shift {
+                        let g_pop = self.store.bits.retain(t1.2);
+                        fwd_install_left = Some((u2, r2, t1.0 - s, g_pop));
+                    }
+                }
                 self.ctx().compose_tuples(t1, t2)
             };
+
+            if let Some((u2, r2, u1_delta, g_pop)) = fwd_install_left {
+                let r_uid = if rope_uid != 0 {
+                    rope_uid
+                } else {
+                    let u = self.store.rope_uid(rope);
+                    rope_uid = u;
+                    u
+                };
+                let mut tgt = u2;
+                let mut tgt_rev = r2;
+                let mut in_sh = u1_delta;
+                let mut out_sh = 0i32;
+                loop {
+                    match self.store.kind(tgt) {
+                        RopeKind::Rev => {
+                            tgt = self.store.left(tgt);
+                            tgt_rev = !tgt_rev;
+                        }
+                        RopeKind::Lift => {
+                            let dm = self.store.m_or_d(tgt);
+                            in_sh -= dm;
+                            out_sh += dm;
+                            tgt = self.store.left(tgt);
+                        }
+                        _ => break,
+                    }
+                }
+                let mut final_guard = g_pop;
+                // Path-compress through `tgt` if `tgt` itself already forwards via `LEFT_ID`!
+                if tgt >= 3 {
+                    let tgt_uid = self.store.rope_uid(tgt);
+                    let res2_len = self.store.bits.length(res.2);
+                    let res2_h64 = self.store.bits.head64(res.2);
+                    let res2_lz = self.store.bits.lead_zeros(res.2);
+                    let res2_lz_b =
+                        if res2_lz.fits_u64() && res2_lz.as_u64() < (ZLEAF_LZ_BUCKET as u64) {
+                            res2_lz.as_u64() as u32
+                        } else {
+                            ZLEAF_LZ_BUCKET - 1
+                        };
+                    let pb = if res2_lz_b == ZLEAF_LZ_BUCKET {
+                        [ZLEAF_LZ_BUCKET, ZLEAF_LZ_BUCKET]
+                    } else {
+                        [res2_lz_b, ZLEAF_LZ_BUCKET]
+                    };
+                    let nb = if res2_lz_b == ZLEAF_LZ_BUCKET { 1 } else { 2 };
+                    'pc_left: for &lb in &pb[..nb] {
+                        let (ways, wlen) = self.store.local_id_fwd_memo.get_ways(
+                            tgt_uid,
+                            tgt_rev,
+                            s + in_sh,
+                            lb,
+                        );
+                        for sub in &ways[..wlen] {
+                            if sub.fwd_kind != FWD_KIND_LEFT_ID || sub.target_idx == rope {
+                                continue;
+                            }
+                            if !self.try_retain_bit_uid(sub.guard_pop_idx, sub.guard_pop_uid) {
+                                continue;
+                            }
+                            let ok = self
+                                .match_pop_against_stk(
+                                    sub.guard_pop_idx,
+                                    sub.guard_pop_head64,
+                                    res.2,
+                                    &res2_len,
+                                    res2_h64,
+                                )
+                                .is_some();
+                            if ok {
+                                let tgt2_live = if sub.target_idx < 3 {
+                                    (sub.target_idx as u64) == sub.target_uid
+                                } else {
+                                    self.store.rope_uid(sub.target_idx) == sub.target_uid
+                                };
+                                if tgt2_live {
+                                    tgt = sub.target_idx;
+                                    tgt_rev = sub.target_rev;
+                                    in_sh += sub.in_shift;
+                                    out_sh += sub.out_shift_or_s;
+                                    if self.store.bits.length(sub.guard_pop_idx)
+                                        > self.store.bits.length(final_guard)
+                                    {
+                                        self.era.push_bit(final_guard);
+                                        final_guard = sub.guard_pop_idx;
+                                    } else {
+                                        self.era.push_bit(sub.guard_pop_idx);
+                                    }
+                                    break 'pc_left;
+                                }
+                            }
+                            self.era.push_bit(sub.guard_pop_idx);
+                        }
+                    }
+                }
+                let tgt_uid = if tgt < 3 {
+                    tgt as u64
+                } else {
+                    self.store.rope_uid(tgt)
+                };
+                let lz_b = self.store.zentry_lz_bucket(final_guard);
+                self.store.local_id_fwd_memo.insert(
+                    r_uid,
+                    rev,
+                    s,
+                    lz_b,
+                    FWD_KIND_LEFT_ID,
+                    tgt,
+                    tgt_uid,
+                    tgt_rev,
+                    in_sh,
+                    out_sh,
+                    final_guard,
+                    self.store.bits.uid(final_guard),
+                    self.store.bits.head64(final_guard),
+                );
+                self.stats.local_id_fwd_installs += 1;
+                self.era.push_bit(final_guard);
+            }
 
             if !self.timed_out {
                 // Lazy hot-node trigger + 100%-sound cylinder common-suffix stripping ONLY when short-bit / LCP active!
@@ -6004,6 +6552,42 @@ impl<'a> L1Worker<'a> {
             }
             break res;
         };
+        if retained_fwd_rope >= 3 {
+            self.era.push_rope(retained_fwd_rope);
+        }
+        if min_guard_pop != BIT_EMPTY {
+            let g_len = self.store.bits.length(min_guard_pop);
+            let p_len = self.store.bits.length(pop);
+            if g_len > p_len && !self.timed_out {
+                let extra = g_len.sub_ref(&p_len);
+                let ext = self
+                    .ctx()
+                    .bits()
+                    .bit_drop(PassIdx::Share(min_guard_pop), &p_len);
+                let new_push = if push == BIT_EMPTY {
+                    ext
+                } else if ext == BIT_EMPTY {
+                    push
+                } else {
+                    self.ctx()
+                        .bits()
+                        .bit_cat(PassIdx::Move(push), PassIdx::Move(ext))
+                };
+                let rem_len = self.store.bits.length(rem);
+                let new_rem = if extra >= rem_len {
+                    self.era.push_bit(rem);
+                    BIT_EMPTY
+                } else {
+                    self.ctx().bits().bit_drop(PassIdx::Move(rem), &extra)
+                };
+                self.era.push_bit(pop);
+                pop = min_guard_pop;
+                push = new_push;
+                rem = new_rem;
+            } else {
+                self.era.push_bit(min_guard_pop);
+            }
+        }
         if cat_strips >= 1 && !self.timed_out {
             let s_orig_out = s_core + (out_shift_acc - orig_cat_shift_base);
             self.ctx()

@@ -244,6 +244,11 @@ pub struct LocalL1Stats {
     pub dyad_comm_exits: u64,
     pub inert_wrapper_strips: u64,
     pub core_jet_hits: u64,
+    pub beta_dual_splits: u64,
+    pub beta_lo_strips: u64,
+    pub beta_thresh_hits: u64,
+    pub local_id_fwd_hits: u64,
+    pub local_id_fwd_installs: u64,
     pub max_bit_len: FlatLen,
     pub max_slot: i32,
     pub l1_slot_touches: u64,
@@ -320,6 +325,11 @@ impl LocalL1Stats {
         self.dyad_comm_exits += other.dyad_comm_exits;
         self.inert_wrapper_strips += other.inert_wrapper_strips;
         self.core_jet_hits += other.core_jet_hits;
+        self.beta_dual_splits += other.beta_dual_splits;
+        self.beta_lo_strips += other.beta_lo_strips;
+        self.beta_thresh_hits += other.beta_thresh_hits;
+        self.local_id_fwd_hits += other.local_id_fwd_hits;
+        self.local_id_fwd_installs += other.local_id_fwd_installs;
         if other.max_bit_len > self.max_bit_len {
             self.max_bit_len = other.max_bit_len;
         }
@@ -4399,6 +4409,16 @@ impl<'a> BitCtx<'a> {
         if la != self.store.length(b) {
             return false;
         }
+        if la.fits_u64() && la.as_u64() <= 64 {
+            let m = mask_high_bits(la.as_u64() as u8);
+            return ((self.store.head64(a) ^ self.store.head64(b)) & m) == 0;
+        }
+        if self.store.h1(a) != self.store.h1(b)
+            || self.store.h2(a) != self.store.h2(b)
+            || self.store.head64(a) != self.store.head64(b)
+        {
+            return false;
+        }
         self.transport_range_sync(a, &FlatLen::ZERO, b, &FlatLen::ZERO, &la)
     }
 
@@ -4409,6 +4429,13 @@ impl<'a> BitCtx<'a> {
         }
         let pl = self.store.length(pref);
         if pl > self.store.length(full) {
+            return false;
+        }
+        if pl.fits_u64() && pl.as_u64() <= 64 {
+            let m = mask_high_bits(pl.as_u64() as u8);
+            return ((self.store.head64(pref) ^ self.store.head64(full)) & m) == 0;
+        }
+        if self.store.head64(pref) != self.store.head64(full) {
             return false;
         }
         self.transport_range_sync(pref, &FlatLen::ZERO, full, &FlatLen::ZERO, &pl)
@@ -4450,5 +4477,84 @@ impl<'a> BitCtx<'a> {
         let span = limit.sub_ref(&FlatLen::ONE).mul_ref(&ul);
         let lcp = self.transport_lcp_sync(s, &FlatLen::ZERO, s, &ul, &span);
         FlatLen::ONE.add_ref(&lcp.div_rem(&ul).0)
+    }
+
+    /// Exact total order on canonical (trailing-`1`-stripped) bit-streams `a · 1^∞` vs `b · 1^∞`
+    /// inside `(0, 1]`, for Track 36G `BetaQuery` Half-Space Dualization (`U(o) <= V^{-1}(o)`).
+    /// Zero heap allocation; works for arbitrary `> 10^{182}`-bit streams!
+    #[inline]
+    pub fn cmp_canon_bits(&mut self, a: u32, b: u32) -> core::cmp::Ordering {
+        use core::cmp::Ordering;
+        debug_assert!(
+            self.store.trail_ones(a).is_zero() && self.store.trail_ones(b).is_zero(),
+            "cmp_canon_bits requires trailing-1-stripped canonical bit-streams"
+        );
+        if a == b {
+            return Ordering::Equal;
+        }
+        if a == BIT_EMPTY {
+            return Ordering::Greater;
+        }
+        if b == BIT_EMPTY {
+            return Ordering::Less;
+        }
+        let lza = self.store.lead_zeros(a);
+        let lzb = self.store.lead_zeros(b);
+        if lza != lzb {
+            return if lza > lzb {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+        }
+        let la = self.store.length(a);
+        let lb = self.store.length(b);
+        let min_l = if la <= lb { la } else { lb };
+        let ha = self.store.head64(a);
+        let hb = self.store.head64(b);
+        if min_l.fits_u64() && min_l.as_u64() <= 64 {
+            let m = mask_high_bits(min_l.as_u64() as u8);
+            let ma = ha & m;
+            let mb = hb & m;
+            if ma != mb {
+                return ma.cmp(&mb);
+            }
+            // One is a prefix of the other; shorter stripped stream has implicit `1^∞` > `0`!
+            return lb.cmp(&la);
+        }
+        if ha != hb {
+            return ha.cmp(&hb);
+        }
+        if la == lb
+            && self.store.h1(a) == self.store.h1(b)
+            && self.store.h2(a) == self.store.h2(b)
+            && self.transport_range_sync(a, &FlatLen::ZERO, b, &FlatLen::ZERO, &la)
+        {
+            return Ordering::Equal;
+        }
+        let lcp = self.transport_lcp_sync(a, &FlatLen::ZERO, b, &FlatLen::ZERO, &min_l);
+        if lcp == min_l {
+            return lb.cmp(&la);
+        }
+        if self.transport_range_sync(a, &lcp, BIT_ZERO, &FlatLen::ZERO, &FlatLen::ONE) {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        }
+    }
+
+    /// Exact total order on canonical points `(sa, ba)` vs `(sb, bb)` in `CanonPoint ≃ D_{>0}`.
+    #[inline]
+    pub fn cmp_canon_point(
+        &mut self,
+        sa: i32,
+        ba: u32,
+        sb: i32,
+        bb: u32,
+    ) -> core::cmp::Ordering {
+        if sa != sb {
+            return sa.cmp(&sb);
+        }
+        self.cmp_canon_bits(ba, bb)
     }
 }

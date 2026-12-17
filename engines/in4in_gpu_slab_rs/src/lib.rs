@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
-//! Candidate 101 (`s8s10-cdd101`) Track 36Q: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.6.0`)
+//! Candidate 101 (`s8s10-cdd101`) Track 37H: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.7.0`)
 //!
 //! Next-Generation Flagship Hardware-First Converged Flat-Slab Engine:
 //! - 100% Safe (`#![forbid(unsafe_code)]`), Zero-Dependency, Zero-Heap-Per-Node
 //! - Bit-for-bit preserved 10 GPU/ASIC POD struct widths (`FastL0Cell=32B`, `L0Slot=32B`,
 //!   `L0BkSlot=32B`, `L1RopeSlot=64B`, `L1BitSlot=64B`, `L1BitAuxSlot=64B`, `BigLimbSlot=64B`,
 //!   `ZEntrySlot=32B`, `BasePtSlot=8B`, `IOMsg=32B`)
+//! - `v0.7.0` Upgrade 1 (`36G`): Exact `BetaQuery` Half-Space Dualization `(U·V)(o) ≤ o ↔ U(o) ≤ V⁻¹(o)` + Trailing `lo ≥ 1` Stripping + Flat-Slab `CtlBetaThreshTable` & `CtlRevBasePtTable`
+//! - `v0.7.0` Upgrade 2 (`36E`): Prefix-Guarded Online Local-`id` Core Forwarding (`CtlLocalIdForwardTable`) with Path Compression & Exact `1^∞`-Aware Cylinder Guard Specialization
 //! - 32B Pure Layer-0 Speculative Fast-Start (`fast_layer0.rs`) with `ClosedBox` + `DynClone` + `EagerEra` + `DemandWalk`
 //! - `v0.6.0` Upgrade 1 (`35H`): `O(1)` Asymptotic-Shift Homology `sh_∞(Q_rel) ≠ 0` Instant `COMM` Short-Circuit (saturation-guarded inside `64B` `L1RopeSlot` + closed-UTLC `orig_id` guard)
 //! - `v0.6.0` Upgrade 2 (`35I`): Exact `DyadInt` / `BBox` Early-Exit `Beta` & `COMM` Image-Interval Bounds (100% sound for ALL of Thompson-$F$)

@@ -173,6 +173,20 @@ MODULES=(
   DeterministicOnlineBaseSpaceConjectureA
   PaperA_CertifiedSpecBlueprint
   Sprint36DungeonEndgameMaster
+  OpenS8S10PathLegalityAttack
+  PolarizedLambdaBoxTopology
+  BohmApproximantCopyRankStCAS
+  StCASPieceAdversarialBreaker
+  BreakpointSupportIntervalAlgebra
+  BFLWCopyTaxAndLowerBoundDuality
+  DyadPrefixOnlineBreaker
+  DyadPrefixPotentialConjectureA
+  OnlineContextSLPU4Height
+  ActiveCoreRedTeamBreaker
+  PureFPlusReferenceOracleBridge
+  ThompsonFGroupGeometryBK
+  MyhillNerodeDynamicBKEntropy
+  Sprint37DualSummitMaster
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)

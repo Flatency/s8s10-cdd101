@@ -1,4 +1,4 @@
-﻿//! Comprehensive Verification Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.6.0`).
+﻿//! Comprehensive Verification Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.7.0`).
 //!
 //! Verifies:
 //! 1. Hardware struct widths (`FastL0Cell == 32B`, `L0Slot == 32B`, `L0BkSlot == 32B`, `L1RopeSlot == 64B`, `L1BitSlot == 64B`, `L1BitAuxSlot == 64B`, `BigLimbSlot == 64B`, `ZEntrySlot == 32B`, `BasePtSlot == 8B`, `IOMsg == 32B`).
@@ -2384,5 +2384,426 @@ fn test_v06_titans_ladders_and_omega_telemetry_zero_false_triggers() {
         let audit = m.teardown_and_audit();
         assert!(audit.leak_free);
         assert!(audit.peak_ropes <= 64, "Omega peak_ropes={}", audit.peak_ropes);
+    }
+}
+
+// =============================================================================
+// v0.7.0 Verification Tests (Track 37H: 36G BetaQuery Dualization + 36E Local-id Forwarding)
+// =============================================================================
+
+#[test]
+fn test_v07_beta_query_half_space_dualization_exact_parity() {
+    use core::cmp::Ordering as CmpOrd;
+    let store = L1SlabStore::new(SlabConfig::compact());
+    let cap_before = store.capacity_signature();
+    let mut w = L1Worker::new(&store, 4096);
+
+    // 1. Verify exact total order `cmp_canon_bits` & `cmp_canon_point` (including > 100-bit streams!)
+    {
+        let b_empty = BIT_EMPTY; // 1^∞ = 1
+        let b_0 = BIT_ZERO; // 01^∞ = 1/2
+        let b_00 = w.ctx().bits().mk_bit_lit_msb(0b00u64 << 62, 2); // 1/4
+        let b_010 = w.ctx().bits().mk_bit_lit_msb(0b010u64 << 61, 3); // 3/8
+        let b_10 = w.ctx().bits().mk_bit_lit_msb(0b10u64 << 62, 2); // 3/4
+        let z100 = w.ctx().bits().mk_bit_zeros(&FlatLen::from_u64(100)); // 2^{-100}
+        let z100_10 = {
+            let mut ctx = w.ctx();
+            let t = ctx.bits().mk_bit_lit_msb(0b10u64 << 62, 2);
+            ctx.bits().bit_cat(PassIdx::Share(z100), PassIdx::Move(t))
+        };
+        // Exact ascending order: z100_10 < z100 < b_00 < b_010 < b_0 < b_10 < b_empty!
+        // Wait: z100 = 0^{100} · 1^∞ = 2^{-100}, while z100_10 = 0^{100} 10 · 1^∞ = 2^{-100} * (3/4) < 2^{-100}!
+        let ordered = [z100_10, z100, b_00, b_010, b_0, b_10, b_empty];
+        for i in 0..ordered.len() {
+            for j in 0..ordered.len() {
+                let got = w.ctx().bits().cmp_canon_bits(ordered[i], ordered[j]);
+                let exp = i.cmp(&j);
+                assert_eq!(got, exp, "cmp_canon_bits mismatch for i={} j={}", i, j);
+            }
+        }
+        assert_eq!(
+            w.ctx().bits().cmp_canon_point(0, b_empty, 1, z100_10),
+            CmpOrd::Less
+        );
+        assert_eq!(
+            w.ctx().bits().cmp_canon_point(2, b_0, 2, b_empty),
+            CmpOrd::Less
+        );
+        for &b in &[b_00, b_010, b_10, z100, z100_10] {
+            w.era.push_bit(b);
+        }
+        w.drain_era();
+    }
+
+    // 2. Build a diverse corpus of 36+ depth>=2 Cat(U, V) ropes (including lo(V)>=1 suffixes, Rev, Lift, Stab_F(1))
+    //    and cross-check `eval_query_beta` (36G dualization + lo-strip + thresh cache) vs direct `eval_point_sync`!
+    let mut ropes: Vec<u32> = Vec::new();
+    {
+        let mut ctx = w.ctx();
+        let x0 = ctx.mk_bshift(0, 1, false);
+        let d0 = ctx.mk_bshift(0, 1, true);
+        let x1 = ctx.mk_bshift(1, 1, false);
+        let d1 = ctx.mk_bshift(1, 1, true);
+        let x2 = ctx.mk_bshift(2, 1, false);
+        let d2 = ctx.mk_bshift(2, 1, true);
+        let x0_2 = ctx.mk_bshift(0, 2, false);
+        let d0_2 = ctx.mk_bshift(0, 2, true);
+
+        // Depth-3 mixed-polarity building blocks with lo=0, ts>=2, sh=0 so DyadInt returns None
+        // and 36G Half-Space Dualization (`U(o) <= V^{-1}(o)`) MUST fire!
+        let u_a = ctx.mk_cat(PassIdx::Share(x0), PassIdx::Share(d1), 0); // x0 · x1^-1 (lo=0, sh=0)
+        let u_b = ctx.mk_cat(PassIdx::Share(d0), PassIdx::Share(x1), 0); // x0^-1 · x1 (lo=0, sh=0)
+        let u_c = ctx.mk_cat(PassIdx::Share(x0_2), PassIdx::Share(d0_2), 0);
+        let u_d = ctx.mk_cat(PassIdx::Share(u_a), PassIdx::Share(u_b), 0);
+        let u_e = ctx.mk_cat(PassIdx::Share(u_b), PassIdx::Share(u_a), 0);
+        let u_f = ctx.mk_cat(PassIdx::Share(u_a), PassIdx::Share(x2), 0);
+        let u_f2 = ctx.mk_cat(PassIdx::Move(u_f), PassIdx::Share(d2), 0);
+        let u_g = ctx.mk_cat(PassIdx::Share(u_d), PassIdx::Share(u_e), 0);
+        let hi_suf = ctx.mk_cat(PassIdx::Share(x1), PassIdx::Share(d2), 0); // lo = 1!
+        let hi_suf2 = ctx.mk_cat(PassIdx::Share(x2), PassIdx::Share(d1), 0); // lo = 1!
+
+        let blocks = [u_a, u_b, u_d, u_e, u_f2, u_g];
+        for &a in &blocks {
+            for &b in &blocks {
+                let ab = ctx.mk_cat(PassIdx::Share(a), PassIdx::Share(b), 0);
+                ropes.push(ab);
+            }
+            // Also test trailing lo>=1 suffix stripping (must trigger beta_lo_strips!)
+            let with_hi = ctx.mk_cat(PassIdx::Share(a), PassIdx::Share(hi_suf), 0);
+            let with_hi2 = ctx.mk_cat(PassIdx::Move(with_hi), PassIdx::Share(hi_suf2), 0);
+            ropes.push(with_hi2);
+        }
+
+        for r in [x0, d0, x1, d1, x2, d2, x0_2, d0_2, u_a, u_b, u_c, u_d, u_e, u_f2, u_g, hi_suf, hi_suf2]
+        {
+            ctx.emit_era_rope(r);
+        }
+    }
+    w.drain_era();
+
+    let mut checked = 0usize;
+    for &r in &ropes {
+        // First call: exercises 36G dualization / lo-strip BEFORE `eval_point_sync` caches `base_pt`!
+        let r1 = store.retain_rope(r);
+        let got1 = w.eval_query_beta(r1);
+        // Second call: exercises CtlBetaThreshTable hit!
+        let r2 = store.retain_rope(r);
+        let got2 = w.eval_query_beta(r2);
+        // Cross-check against direct exact `eval_point_sync(r, 0, BIT_EMPTY)`!
+        let (s_ref, b_ref) = w.eval_point_sync(r, 0, BIT_EMPTY);
+        w.era.push_bit(b_ref);
+        let exp = s_ref == 0;
+        assert_eq!(got1, exp, "36G BetaQuery dualization mismatch on rope {}", r);
+        assert_eq!(got2, exp, "36G BetaThresh cache mismatch on rope {}", r);
+        checked += 1;
+    }
+    for r in ropes {
+        w.era.push_rope(r);
+    }
+    w.drain_era();
+
+    assert!(checked >= 40);
+    assert!(
+        w.stats.beta_dual_splits > 0,
+        "Expected beta_dual_splits > 0, got {}",
+        w.stats.beta_dual_splits
+    );
+    assert!(
+        w.stats.beta_thresh_hits > 0,
+        "Expected beta_thresh_hits > 0, got {}",
+        w.stats.beta_thresh_hits
+    );
+    assert_eq!(cap_before, store.capacity_signature(), "Zero heap growth violated!");
+    assert_eq!(store.rope_live.load(Ordering::Relaxed), 0);
+    assert_eq!(store.bits.live.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn test_v07_local_id_forwarding_soundness_and_adversarial_traps() {
+    let store = L1SlabStore::new(SlabConfig::compact());
+    let store_ref = L1SlabStore::new(SlabConfig::compact());
+    let cap_before = store.capacity_signature();
+    let mut w = L1Worker::new(&store, 4096);
+    let mut w_ref = L1Worker::new(&store_ref, 4096);
+
+    // Build a depth-6 local-`id` wrapper cascade `g = U_6 · ... · U_1 · H` where each
+    // `U_i = x_2^2 · M_i · x_2^{-2}` is literal `id` on `(2, "01*")` and `(2, "1*")` (`[2.25, +∞)`),
+    // yet acts NON-TRIVIALLY on the adversarial trap `(2, "00*")` (`[2, 2.25)`)!
+    let build_cascade = |wk: &mut L1Worker<'_>, with_trivial_h: bool| -> u32 {
+        let mut ctx = wk.ctx();
+        let x2_3 = ctx.mk_bshift(2, 3, false);
+        let d2_3 = ctx.mk_bshift(2, 3, true);
+        let h = if with_trivial_h {
+            // Short-pop_H trap: H is `id` on all of slot 2 (`lo(H) = 3`), while U_1 is only `id` on `(2, "01*")`!
+            ctx.mk_bshift(3, 1, false)
+        } else {
+            // Non-trivial active core H with deep breakpoints INSIDE `(2, "01*")`!
+            // `x_2^2` maps `(2, "01" · r) -> (3, r)`, where `x_3^2` splits `r` on `"00*" / "01*" / "1*"`!
+            let a = ctx.mk_bshift(2, 2, false);
+            let b = ctx.mk_bshift(3, 2, false);
+            let c = ctx.mk_bshift(2, 2, true);
+            let ab = ctx.mk_cat(PassIdx::Move(a), PassIdx::Move(b), 0);
+            ctx.mk_cat(PassIdx::Move(ab), PassIdx::Move(c), 0)
+        };
+        let mut cur = h;
+        for i in 1..=6i32 {
+            // `U_i = x_2^{2+i} · (x_2 · x_3^{-1}) · x_2^{-(2+i)}` (with `x_2^3` base):
+            // On `(2, "01" · r)`: `x_2^3` maps to `(4, r)`, where `x_2 · x_3^{-1}` is LITERAL `id`
+            // (`x_2(4, r) = (5, r)`, `x_3^{-1}(5, r) = (4, r)`), then `x_2^{-3}` maps back to `(2, "01" · r)`!
+            // Yet on the adversarial trap `(2, "000" · r)`: `x_2^3` maps to `(2, r)`, where `x_2 · x_3^{-1}` is NON-TRIVIAL!
+            let u_a = ctx.mk_bshift(2, i, false);
+            let u_b = ctx.mk_bshift(3, i, true);
+            let mid = ctx.mk_cat(PassIdx::Move(u_a), PassIdx::Move(u_b), 0);
+            let c1 = ctx.mk_cat(PassIdx::Share(x2_3), PassIdx::Move(mid), 0);
+            let u_i = ctx.mk_cat(PassIdx::Move(c1), PassIdx::Share(d2_3), 0);
+            cur = ctx.mk_cat(PassIdx::Move(u_i), PassIdx::Move(cur), 0);
+        }
+        ctx.emit_era_rope(x2_3);
+        ctx.emit_era_rope(d2_3);
+        cur
+    };
+
+    for &trivial_h in &[false, true] {
+        let g = build_cascade(&mut w, trivial_h);
+        let g_ref = build_cascade(&mut w_ref, trivial_h);
+        w.drain_era();
+        w_ref.drain_era();
+
+        // First probe multiple distinct points inside the local-`id` cylinder `(2, "01*")` and `(2, "1*")`,
+        // then immediately probe adversarial trap points inside `(2, "00*")` where `U_i` is NOT `id`!
+        let patterns: &[(u64, u8)] = &[
+            (0b01000u64 << 59, 5),
+            (0b01010u64 << 59, 5),
+            (0b01100u64 << 59, 5),
+            (0b01110u64 << 59, 5),
+            (0b10000u64 << 59, 5),
+            (0b10100u64 << 59, 5),
+            // Adversarial traps inside `(2, "00*")`!
+            (0b00000u64 << 59, 5),
+            (0b00010u64 << 59, 5),
+            (0b00100u64 << 59, 5),
+            (0b00110u64 << 59, 5),
+            (0b0u64 << 63, 1), // "0" = "0111..." (1^∞ boundary!)
+            (0b00u64 << 62, 2), // "00" = "00111..."
+        ];
+        for &(bits_val, blen) in patterns {
+            let b1 = w.ctx().bits().mk_bit_lit_msb(bits_val, blen);
+            let b2 = w_ref.ctx().bits().mk_bit_lit_msb(bits_val, blen);
+            let (s1, o1) = w.eval_point_sync(g, 2, b1);
+            // Reference: clear forwarding table before every call so it evaluates raw without forwarding!
+            store_ref.local_id_fwd_memo.clear();
+            let (s2, o2) = w_ref.eval_point_sync(g_ref, 2, b2);
+            assert_eq!(
+                s1, s2,
+                "Local-id forwarding slot mismatch (trivial_h={}, blen={})",
+                trivial_h, blen
+            );
+            assert_eq!(store.bits.length(o1), store_ref.bits.length(o2));
+            assert_eq!(store.bits.h1(o1), store_ref.bits.h1(o2));
+            assert_eq!(store.bits.h2(o1), store_ref.bits.h2(o2));
+            w.era.push_bit(b1);
+            w.era.push_bit(o1);
+            w_ref.era.push_bit(b2);
+            w_ref.era.push_bit(o2);
+        }
+        w.era.push_rope(g);
+        w_ref.era.push_rope(g_ref);
+        w.drain_era();
+        w_ref.drain_era();
+    }
+
+    assert!(
+        w.stats.local_id_fwd_installs > 0,
+        "Expected local_id_fwd_installs > 0, got {}",
+        w.stats.local_id_fwd_installs
+    );
+    assert!(
+        w.stats.local_id_fwd_hits > 0,
+        "Expected local_id_fwd_hits > 0, got {}",
+        w.stats.local_id_fwd_hits
+    );
+    assert_eq!(cap_before, store.capacity_signature(), "Zero heap growth violated!");
+    assert_eq!(store.rope_live.load(Ordering::Relaxed), 0);
+    assert_eq!(store.bits.live.load(Ordering::Relaxed), 0);
+    assert_eq!(store_ref.rope_live.load(Ordering::Relaxed), 0);
+    assert_eq!(store_ref.bits.live.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn test_v07_alt_b68_b0101_s1_4_8_12_16_exact_nf_parity_and_telemetry() {
+    for &m_val in &[4usize, 8, 12, 16] {
+        let mut a = TermArena::new();
+        let r = make_alt_b68_b0101_s1(&mut a, m_val);
+        let cfg = if m_val >= 12 {
+            SlabConfig::large()
+        } else {
+            SlabConfig::default()
+        };
+
+        // Run in Warp(32) Fifo
+        let mut m_fifo = IN4INHwMachine::new(cfg);
+        m_fifo.set_lcp_mode(LcpMode::Lazy);
+        m_fifo.set_sched_policy(SchedPolicy::Fifo);
+        m_fifo.compile_term(&a, r);
+        m_fifo.run(ScheduleMode::Warp(32), 5_000_000, 30.0);
+        assert!(m_fifo.stats().halted, "AltB68B0101_S1({}) Fifo did not halt", m_val);
+        assert_eq!(m_fifo.stats().cert_violations, 0);
+        assert!(m_fifo.stats().zero_heap_alloc_during_run);
+        assert_eq!(m_fifo.l1_stats().transport_fallbacks, 0);
+        assert!(
+            m_fifo.l1_stats().beta_dual_splits > 0,
+            "AltB68B0101_S1({}) expected beta_dual_splits > 0",
+            m_val
+        );
+        assert!(
+            m_fifo.l1_stats().local_id_fwd_installs > 0,
+            "AltB68B0101_S1({}) expected local_id_fwd_installs > 0",
+            m_val
+        );
+        if m_val >= 8 {
+            assert_eq!(
+                m_fifo.l1_stats().lazy_lcp_triggers,
+                0,
+                "AltB68B0101_S1({}) must have 0 false lazy LCP triggers!",
+                m_val
+            );
+        }
+        let (rb_a, rb_r) = m_fifo.readback(500_000).expect("readback fifo");
+        let blc_fifo = rb_a.to_blc(rb_r);
+        assert!(m_fifo.teardown_and_audit().leak_free);
+
+        // Run in Warp(32) BetaFirst and verify exact bit-for-bit NF parity!
+        let mut m_bf = IN4INHwMachine::new(cfg);
+        m_bf.set_lcp_mode(LcpMode::Lazy);
+        m_bf.set_sched_policy(SchedPolicy::BetaFirst);
+        m_bf.compile_term(&a, r);
+        m_bf.run(ScheduleMode::Warp(32), 5_000_000, 30.0);
+        assert!(m_bf.stats().halted, "AltB68B0101_S1({}) BF did not halt", m_val);
+        assert_eq!(m_bf.stats().cert_violations, 0);
+        assert!(m_bf.stats().zero_heap_alloc_during_run);
+        assert_eq!(m_bf.l1_stats().transport_fallbacks, 0);
+        let (rb_a2, rb_r2) = m_bf.readback(500_000).expect("readback bf");
+        let blc_bf = rb_a2.to_blc(rb_r2);
+        assert!(m_bf.teardown_and_audit().leak_free);
+        assert_eq!(
+            blc_fifo, blc_bf,
+            "AltB68B0101_S1({}) Fifo vs BetaFirst NF mismatch!",
+            m_val
+        );
+    }
+}
+
+#[test]
+fn test_v07_confluence_all_modes_and_hard_invariants() {
+    // 1. Verify all 10 hardware POD struct widths bit-for-bit preserved!
+    let sz = struct_size_audit();
+    assert_eq!(sz.fast_l0_cell, 32);
+    assert_eq!(sz.l0_slot, 32);
+    assert_eq!(sz.l0_bk_slot, 32);
+    assert_eq!(sz.l1_rope_slot, 64);
+    assert_eq!(sz.l1_bit_slot, 64);
+    assert_eq!(sz.l1_bit_aux_slot, 64);
+    assert_eq!(sz.big_limb_slot, 64);
+    assert_eq!(sz.z_entry_slot, 32);
+    assert_eq!(sz.base_pt_slot, 8);
+    assert_eq!(sz.io_msg, 32);
+
+    // 2. Full 7-mode confluence across flagship terms
+    let mut cases: Vec<(&str, TermArena, TermId)> = Vec::new();
+    {
+        let mut a = TermArena::new();
+        let r = make_alt_b68_b0101_s1(&mut a, 4);
+        cases.push(("AltB68B0101_S1(4)", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_double_conj_m(&mut a, 3);
+        cases.push(("DoubleConj_m(3)", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_min_b68f0_lin(&mut a, 8);
+        cases.push(("Min_B68F0_Lin(8)", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_sq_alt_f0f1(&mut a, 3);
+        cases.push(("SqAltF0F1(3)", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_comm4_sq(&mut a, 1);
+        cases.push(("Comm4_Sq(1)", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_dead_fan(&mut a, 4);
+        cases.push(("DeadFan(4)", a, r));
+    }
+
+    let modes: &[(ScheduleMode, SchedPolicy)] = &[
+        (ScheduleMode::Sequential, SchedPolicy::Fifo),
+        (ScheduleMode::Warp(32), SchedPolicy::Fifo),
+        (ScheduleMode::Warp(32), SchedPolicy::BetaFirst),
+        (ScheduleMode::Warp(64), SchedPolicy::BetaFirst),
+        (
+            ScheduleMode::MultiCoreWarp {
+                threads: 4,
+                warp_width: 32,
+            },
+            SchedPolicy::Fifo,
+        ),
+        (
+            ScheduleMode::MultiCoreWarp {
+                threads: 4,
+                warp_width: 32,
+            },
+            SchedPolicy::BetaFirst,
+        ),
+    ];
+
+    for (name, arena, root) in &cases {
+        let mut ref_blc: Option<String> = None;
+        for &(mode, policy) in modes {
+            let mut m = IN4INHwMachine::new(SlabConfig::default());
+            m.set_lcp_mode(LcpMode::Lazy);
+            m.set_sched_policy(policy);
+            m.compile_term(arena, *root);
+            m.run(mode, 5_000_000, 30.0);
+            assert!(m.stats().halted, "v0.7.0 {} {:?}/{:?} did not halt", name, mode, policy);
+            assert_eq!(m.stats().cert_violations, 0);
+            assert!(m.stats().zero_heap_alloc_during_run);
+            let (rb_a, rb_r) = m.readback(500_000).expect("readback");
+            let blc = rb_a.to_blc(rb_r);
+            assert!(m.teardown_and_audit().leak_free, "leak on {}", name);
+            if let Some(ref exp) = ref_blc {
+                assert_eq!(&blc, exp, "v0.7.0 confluence mismatch on {} {:?}/{:?}", name, mode, policy);
+            } else {
+                ref_blc = Some(blc);
+            }
+        }
+        // 7th mode: Converged DemandWalk (Stage-2 optimal-sharing on titans)
+        let mut cfg = ConvergedHwConfig::default();
+        cfg.slab = SlabConfig::default();
+        if matches!(
+            *name,
+            "DoubleConj_m(3)" | "AltB68B0101_S1(4)" | "SqAltF0F1(3)" | "Comm4_Sq(1)"
+        ) {
+            cfg.enable_layer0_fast_start = false;
+            cfg.accel = in4in_gpu_slab_rs::fast_layer0::AccelConfig::disabled();
+        }
+        let res = reduce_converged_hw(arena, *root, cfg, 5_000_000, 30.0, true)
+            .expect("converged reduce failed");
+        assert!(res.stats.halted);
+        assert_eq!(res.stats.cert_violations, 0);
+        assert!(res.audit.zero_heap_alloc_during_run);
+        assert!(res.audit.leak_free);
+        let (rb_a, rb_r) = res.readback.expect("readback");
+        assert_eq!(
+            &rb_a.to_blc(rb_r),
+            ref_blc.as_ref().unwrap(),
+            "v0.7.0 DemandWalk confluence mismatch on {}",
+            name
+        );
     }
 }
