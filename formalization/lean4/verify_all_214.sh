@@ -207,6 +207,12 @@ MODULES=(
   AltS1PointEvalLowerBound
   AltS1ReassocLowerBound
   AltS1HigherExponentEscalation
+  StrictSupportLaminarProof
+  PortQuotientAlignmentProof
+  Type1CrossLoopEliminationProof
+  Type2DoubleBetaEliminationProof
+  Boss1SurvivingRoutesFalsifier
+  Boss1DirectStepInductionBridge
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)

@@ -1,6 +1,6 @@
-# `s8s10-cdd101` — Local, Schedule-Independent Optimal $\lambda$-Reduction Bookkeeping (Candidate Release v4.8)
+# `s8s10-cdd101` — Local, Schedule-Independent Optimal $\lambda$-Reduction Bookkeeping (Candidate Release v4.9)
 
-> **中文导读 / Chinese README:** [README.zh-CN.md](./README.zh-CN.md) · **9-Page POPL-Style Paper Draft PDF (ZH):** [docs/The_Complexity_of_Optimal_Bookkeeping_zh.pdf](./docs/The_Complexity_of_Optimal_Bookkeeping_zh.pdf) · **Paper A & Paper B Certified Blueprints:** [PAPER_A_BLUEPRINT.md](./docs/PAPER_A_BLUEPRINT.md) · [PAPER_B_BLUEPRINT.md](./docs/PAPER_B_BLUEPRINT.md) · **Latest Master Syntheses (Sprints 31–40):** [Sprint 31](./docs/sprint31_10track_master_synthesis.md) · [Sprint 32](./docs/sprint32_10track_master_synthesis.md) · [Sprint 33](./docs/sprint33_10track_master_synthesis.md) · [Sprint 34](./docs/sprint34_12track_master_synthesis.md) · [Sprint 35](./docs/sprint35_24track_grand_math_synthesis.md) · [Sprint 36](./docs/sprint36_24track_dungeon_endgame_synthesis.md) · [Sprint 37](./docs/sprint37_16track_dual_summit_synthesis.md) · [Sprint 38](./docs/sprint38_8track_boss_kill_synthesis.md) · [Sprint 39](./docs/sprint39_6track_paradigm_shift_synthesis.md) · **[Sprint 40 (6-Track Boss-1 Endgame & Boss-2 $\Omega(u^{3/2})$ Lower-Bound Fortress Synthesis)](./docs/sprint40_6track_boss1_and_lowerbound_fortress_synthesis.md)**
+> **中文导读 / Chinese README:** [README.zh-CN.md](./README.zh-CN.md) · **9-Page POPL-Style Paper Draft PDF (ZH):** [docs/The_Complexity_of_Optimal_Bookkeeping_zh.pdf](./docs/The_Complexity_of_Optimal_Bookkeeping_zh.pdf) · **Paper A & Paper B Certified Blueprints:** [PAPER_A_BLUEPRINT.md](./docs/PAPER_A_BLUEPRINT.md) · [PAPER_B_BLUEPRINT.md](./docs/PAPER_B_BLUEPRINT.md) · **Latest Master Syntheses (Sprints 31–41):** [Sprint 31](./docs/sprint31_10track_master_synthesis.md) · [Sprint 32](./docs/sprint32_10track_master_synthesis.md) · [Sprint 33](./docs/sprint33_10track_master_synthesis.md) · [Sprint 34](./docs/sprint34_12track_master_synthesis.md) · [Sprint 35](./docs/sprint35_24track_grand_math_synthesis.md) · [Sprint 36](./docs/sprint36_24track_dungeon_endgame_synthesis.md) · [Sprint 37](./docs/sprint37_16track_dual_summit_synthesis.md) · [Sprint 38](./docs/sprint38_8track_boss_kill_synthesis.md) · [Sprint 39](./docs/sprint39_6track_paradigm_shift_synthesis.md) · [Sprint 40](./docs/sprint40_6track_boss1_and_lowerbound_fortress_synthesis.md) · **[Sprint 41 (6-Track Boss-1 Siege & Semantic Paradigm Pivot Synthesis)](./docs/sprint41_6track_boss1_siege_synthesis.md)**
 
 `s8s10-cdd101` (*Candidate 101*) is a research release of an **efficient, strictly local, schedule-independent optimal $\lambda$-reduction bookkeeping (BK) architecture** for the full untyped $\lambda$-calculus (**UTLC**) on polarized 10-tag interaction nets (**S8S10**: `lam`, `app`, `lapp`, `frc`, `nfrc±`, `dup±`, `era±`), developed on top of [Flatency/lamping-formalization](https://github.com/Flatency/lamping-formalization) and [Flatency/interaction_nets_s8s10_bookkeeping_proposition](https://github.com/Flatency/interaction_nets_s8s10_bookkeeping_proposition).
 
@@ -8,20 +8,20 @@
 
 ---
 
-### Headline Highlights (v4.8 — Sprint 40: 208/208 Zero-`sorry` Lean Modules, Completed Boss-2 $\Omega(u^{3/2})$ Lower-Bound Fortress + 7-Tier Strict Model Separation, & Boss-1 Final Minefield Clearance)
+### Headline Highlights (v4.9 — Sprint 41: 214/214 Zero-`sorry` Lean Modules, Boss-1 Semantic Paradigm Pivot, `dup_lam` Non-Backward-Transport Immunity, & Concrete 25-Rule `PieceDAG` Bridge)
 
-- **Unified 208-Module Zero-`sorry` Lean 4.24.0 Formalization (`formalization/lean4/`, `[机证]`)**:
-  - **`208` modules / `739,669` lines / `19,175` public theorems + `5,492` private = `24,667` total theorems**, `Init`/`Std`-only (**`179` standalone + `29` live upstream `s8s10-bookkeeping` bridges**, zero Mathlib, `0` errors, `0` warnings, `0` `sorry`, `0` custom axioms, `0` `native_decide`).
-  - **6 New Machine-Checked Standalone Modules in v4.8 (Sprint 40: `+7,245` lines, `+262` pub / `+13` priv = `+275` total theorems; Boss-2 Lower-Bound Fortress 100% completed, Boss-1 not yet unconditionally closed so Minor `+0.1`)**:
-    - **Boss 2 $\Omega(u^{3/2})$ Lower-Bound Fortress & 7-Tier Strict Separation (`40D–40F`)**:
-      - **`AltS1PointEvalLowerBound.lean` (`40D`)**: Constructive unconditional $\Omega(u^{3/2})$ lower bound (`(2·Cost)²·164³ ≥ u(m)³`) across all schedules for `Model_LocalPieceEval` (arbitrary local piece tables, `0/1`-runs, `TailGerm`, persistent cylinder trees) **and** bidirectional meet-in-the-middle `BiDirMiMEvaluator`, constructively separating them from Conjecture A.
-      - **`AltS1ReassocLowerBound.lean` (`40E`)**: Machine-proves `theorem_twisted_conjugate_chain_irreducible` (associative re-parenthesization, free-group inverse cancellation, conjugate factoring, disjoint-support Thompson shift commutation, and AVL rebalancing cannot compress active leaves/active `Cat` below `3m / 3m-1`), yielding an unconditional $\Omega(u^{3/2})$ lower bound for `Model_ReassocEval` and a **7-tier strict separation chain** (`PerNodeMemo ⊊ JetMemo ⊊ ShiftJetMemo ⊊ GlobalJetMemo ⊊ Model_LocalPieceEval ⊊ Model_ReassocEval ⊊ ConjectureA_Polylog`).
-      - **`AltS1HigherExponentEscalation.lean` (`40F`)**: 40 terminating escalation families confirm none exceeds $\Theta(u^{3/2})$; machine-proves **$d=2$ Pareto optimality** uniquely maximizing $(d+1)/d = 3/2$ and explains the finite-$m \le 13$ apparent slope inflation (`~2.1`).
-    - **Boss 1 Final Minefield Clearance & Isolation of the Last 2 Unbroken Routes (`40A–40C`)**:
-      - **`ProofNoCaseATwoSubcases.lean` (`40C`)**: Kernel-level **schedule-universal `[证伪]` of `Open_LiftedS8S10_NoCaseA_NonIdAb0Beta`** (and `Open_NoOriginFixing_NonIdAb0Beta`) via closed 59-node, 56-step UTLC witness **`B68_Flip`** triggering the same 74-token `caseA` `BETA` edge across all 5 schedules (`wB68Flip ∈ F_L ∩ [F, F] \ {1}`, support `[1/16, 1/4]`), while confirming Subcase 1 (`NonDropOrigin`: `w(1) ≥ 1`) has `0` violations across `416,291+` edges.
-      - **`GenBirthPotentialQuinticProof.lean` (`40A`)**: 0-axiom kernel-level **`[证伪]`** of any node-level potential `φ : Node → Nat` (`C1_D2_SZ3` step-22 self-loop), isolating **Unbroken Route 1**: intrinsic **strict dyadic support containment (`StrictSub`)** (`161/161` = 100%, `K = 2` even at `lamDepth = 6`, zero node/port potential and zero `M6`, yielding **Quartic `DetPolyRAM (deg 4)`**) and port-quotient potential `PortId = Node × BoxOffset` (`0` cycles, `max path = 2`, yielding **Quintic `DetPolyRAM (deg 5)`**).
-      - **`LogBoundedEvenFeedbackProof.lean` (`40B`)**: Isolates **Unbroken Route 2**: across `281` runs (including all 9 `StCAS = 2` `App_C1_SZ3` families) and `697` `dup_ann` cross-loops, `428/428` `ab=(0,0)` have `P=1` and global `max_evenFeedbackRank = 0` (`0/697`), with a machine-checked two-channel decomposition reducing Full-UTLC `DetQuasiPolyRAM` + closing slit `L1` to **`OpenFrontier_TwoChannelLogBounded`**.
-  - **Foundation from v4.2–v4.7 (Sprints 31–39, `202` modules preserved byte-for-byte)**: includes Sprint 39 (`39F` 0-axiom `App_C1_SZ3` refutation of `StCAS_piece ≤ 1` + `M6`-free `GenPhiOK B` quintic rescue, `39E` unique `beta` orientation reversal, `39D` `open0` `caseB` preservation + `SELF_SUB I` refutation, `39A–39C` `ReAssoc39`/`DualEnd39` records & 100% `AltS1` schedule invariance), Sprint 38 (`38A` 0-axiom per-wire barrier & 2-bit Kirchhoff potential, `38B` `termMRef` refutation, `38C` $O(\log u)$ `DetQuasiPolyRAM`, `38E` `ORLC38` `3.45–8.26×` / `17.5×` beta / `35.1×` `sh=0` loop, `38G` `11,783` zero-KR `MatrixSLP` equal, `38H` `UTLC-CG2`), upstream [PR #27](https://github.com/Flatency/interaction_nets_s8s10_bookkeeping_proposition/pull/27), 2-hole `MatrixSLP` (`37J`), Schreier Følner amenability (`37M`), `PAPER_B_BLUEPRINT.md` (`37O`), unconditional `allLAPP` `O1–O4` grand slam (`36K`), `T5` refutation (`36I`), unconditional `R_cm = 0` (`36B`/`36M`), `Stab_F(1) ≅ F × F` (`36O`), zero-Mathlib Razborov (1992) `R_{1/3}(DISJ_k) = Ω(k)`, and `GrandUnifiedBKMathTheory.lean` (`35X`).
+- **Unified 214-Module Zero-`sorry` Lean 4.24.0 Formalization (`formalization/lean4/`, `[机证]`)**:
+  - **`214` modules / `746,813` lines / `19,396` public theorems + `5,492` private = `24,888` total theorems**, `Init`/`Std`-only (**`185` standalone + `29` live upstream `s8s10-bookkeeping` bridges**, zero Mathlib, `0` errors, `0` warnings, `0` `sorry`, `0` custom axioms, `0` `native_decide`).
+  - **6 New Machine-Checked Standalone Modules in v4.9 (Sprint 41: `+7,144` lines, `+221` pub / `+0` priv = `+221` total theorems; Boss-1 not unconditionally closed so Minor `+0.1`)**:
+    - **Historic Paradigm Pivot — End of Syntactic `Cat`-DAG Proxies (`41E`, `[证伪]` + `[机证]`)**:
+      - **`Boss1SurvivingRoutesFalsifier.lean` (`41E`)**: Across `1,608` clean closed-UTLC runs (`112,578` steps), refutes **3/4** surviving syntactic `Cat`-DAG proxies at kernel level: closed family **`NestSZ3_d`** (`size = 34d - 1`, `u = 26d + 1`) drives linear unbounded `StCAS_piece = d + 1` (`2..6` for `d = 1..5`) and `evenFeedbackRank = type2DoubleBetaRank = d - 1` (`Θ(n) ≫ O(log u)`), while **`Comm4_Sq`** triggers **`59` `PortPhi` cycles / `70` self-loops** (`theorem_port_potential_impossible_on_comm4_sq`). Crucially, on `NestSZ3_d1..d5`, true semantic affine piece count **`P_max = 8` stays strictly constant** — proving syntactic `Cat`-DAG Strahler ranks are exponentially loose and future Boss-1 proofs must target **semantic `P_max` / `w_sem` directly**.
+    - **Structural Immunity, Refutations, & Concrete 25-Rule Bridge (`41A–41D, 41F`)**:
+      - **`StrictSupportLaminarProof.lean` (`41A`)**: `[证伪]` of global strict-support laminarity alongside machine-checked proofs that conjugation and lifting preserve laminarity.
+      - **`PortQuotientAlignmentProof.lean` (`41B`)**: `[证伪]` of local non-mutating port potential updates on `dup_ann` + full 25-rule decomposition.
+      - **`Type1CrossLoopEliminationProof.lean` (`41C`)**: Machine-proves **S8S10 `dup_lam` Non-Backward-Transport immunity** (`wB68Flip` routed outward to `lam.0`, writing exact `.id` on `dupPos.0`/`dupNeg.0` and 4 internal edges), explaining **`0 / 3,648`** nontrivial `ab=(0,0)` active pairs on `dupPos.0` and `0 / 805` Type-I cross-loops across `1,889` runs.
+      - **`Type2DoubleBetaEliminationProof.lean` (`41D`)**: Exact 6-condition `iff` characterization of Type-II double-beta feedback obstruction + audit across `737` runs (`0 / 264`).
+      - **`Boss1DirectStepInductionBridge.lean` (`41F`)**: Zero-gap concrete **25-rule S8S10-to-`PieceDAG`** step-induction master bridge (`2,200` lines, `64` theorems).
+  - **Foundation from v4.2–v4.8 (Sprints 31–40, `208` modules preserved byte-for-byte)**: includes Sprint 40 (completed Boss-2 $\Omega(u^{3/2})$ Lower-Bound Fortress: `40D` `Model_LocalPieceEval + BiDirMiM`, `40E` `Model_ReassocEval` + 7-tier strict separation, `40F` $d=2$ Pareto optimality; `40C` schedule-universal `B68_Flip` refutation of `NoCaseA_NonIdAb0Beta`; `40A` node-potential refutation; `40B` two-channel decomposition), Sprint 39 (`39F` 0-axiom `App_C1_SZ3` refutation of `StCAS_piece ≤ 1` + `M6`-free `GenPhiOK B` quintic rescue, `39E` unique `beta` orientation reversal, `39D` `open0` `caseB` preservation + `SELF_SUB I` refutation, `39A–39C` `ReAssoc39`/`DualEnd39` records & 100% `AltS1` schedule invariance), Sprint 38 (`38A` 0-axiom per-wire barrier & 2-bit Kirchhoff potential, `38B` `termMRef` refutation, `38C` $O(\log u)$ `DetQuasiPolyRAM`, `38E` `ORLC38` `3.45–8.26×` / `17.5×` beta / `35.1×` `sh=0` loop, `38G` `11,783` zero-KR `MatrixSLP` equal, `38H` `UTLC-CG2`), upstream [PR #27](https://github.com/Flatency/interaction_nets_s8s10_bookkeeping_proposition/pull/27), 2-hole `MatrixSLP` (`37J`), Schreier Følner amenability (`37M`), `PAPER_B_BLUEPRINT.md` (`37O`), unconditional `allLAPP` `O1–O4` grand slam (`36K`), `T5` refutation (`36I`), unconditional `R_cm = 0` (`36B`/`36M`), `Stab_F(1) ≅ F × F` (`36O`), zero-Mathlib Razborov (1992) `R_{1/3}(DISJ_k) = Ω(k)`, and `GrandUnifiedBKMathTheory.lean` (`35X`).
 - **Flagship Zero-`unsafe` Flat-Slab Rust Engine `in4in_gpu_slab_rs` (`engines/in4in_gpu_slab_rs`, `v0.7.0`, `#![forbid(unsafe_code)]`, `0` external crates, `0` warnings, `36/36` tests PASS `[已证]`/`[实测]`)**:
   - Preserves all 10 GPU/ASIC POD struct widths bit-for-bit (`L0Slot=32B`, `L1RopeSlot/L1BitSlot/BigLimbSlot=64B`, `IOMsg=32B`), `0` runtime heap growth, `0` leaks across all 32 preallocated slab/ring/table capacities (`60/60` benchmarks).
   - Integrates both Sprint 36 `AltS1` breakthroughs at `0` extra POD bytes: **`36G` exact `BetaQuery` half-space dualization** (`(U·V)(o) ≤ o ↔ U(o) ≤ V⁻¹(o)`, lock-free `CtlBetaThreshTable` + `CtlRevBasePtTable`, giant-DAG guarded) and **`36E` prefix-guarded online local-`id` forwarding** (`CtlLocalIdForwardTable` + `O(1)` sub-slot `lead0` stripping + `head64` fast paths).
@@ -64,12 +64,12 @@ s8s10-cdd101/
 │   └── deltanets_baseline_rs/                 # Faithful ΔK-Nets (arXiv:2505.20314v4) Rust baseline
 ├── formalization/
 │   └── lean4/
-│       ├── lean_pkg/                          # 208 unified zero-sorry Lean 4.24.0 modules (739,669 lines, 19,175 pub / 24,667 tot)
-│       ├── verify_all_208.ps1                 # Windows one-command offline verifier (179 standalone + 29 upstream bridges)
-│       ├── verify_all_208.sh                  # Linux/macOS one-command offline verifier
+│       ├── lean_pkg/                          # 214 unified zero-sorry Lean 4.24.0 modules (746,813 lines, 19,396 pub / 24,888 tot)
+│       ├── verify_all_214.ps1                 # Windows one-command offline verifier (185 standalone + 29 upstream bridges)
+│       ├── verify_all_214.sh                  # Linux/macOS one-command offline verifier
 │       └── TRACK_A_UNIFIED_MANIFEST.md        # Original Track A upstream integration manifest
 ├── prototypes/                                # Python research prototypes
-└── docs/                                      # POPL PDF, Architecture PDF, Paper A & B Blueprints, Sprint 19–40 syntheses & reports
+└── docs/                                      # POPL PDF, Architecture PDF, Paper A & B Blueprints, Sprint 19–41 syntheses & reports
 ```
 
 ---
@@ -88,25 +88,25 @@ cd ../pure_fplus_ls10_rs && cargo test --release -- --test-threads=1
 cd ../in4in_vulkan_spirv_rtl/cycle_sim && cargo run --release
 ```
 
-### 2. Verify All 208 Zero-`sorry` Lean 4.24.0 Modules (Offline)
-Requires Lean `v4.24.0` (no Mathlib, no network access). `179` modules are 100% standalone (`Init`/`Std`-only); `29` bridge modules compile directly against [Flatency/interaction_nets_s8s10_bookkeeping_proposition](https://github.com/Flatency/interaction_nets_s8s10_bookkeeping_proposition):
+### 2. Verify All 214 Zero-`sorry` Lean 4.24.0 Modules (Offline)
+Requires Lean `v4.24.0` (no Mathlib, no network access). `185` modules are 100% standalone (`Init`/`Std`-only); `29` bridge modules compile directly against [Flatency/interaction_nets_s8s10_bookkeeping_proposition](https://github.com/Flatency/interaction_nets_s8s10_bookkeeping_proposition):
 ```powershell
-# Windows PowerShell (179 standalone; add -UpstreamS8S10Lib <path> for all 208/208)
-powershell -NoProfile -ExecutionPolicy Bypass -File .\formalization\lean4\verify_all_208.ps1
+# Windows PowerShell (185 standalone; add -UpstreamS8S10Lib <path> for all 214/214)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\formalization\lean4\verify_all_214.ps1
 ```
 ```bash
-# Linux / macOS (179 standalone; set S8S10_UPSTREAM_LIB=<path> for all 208/208)
-bash ./formalization/lean4/verify_all_208.sh
+# Linux / macOS (185 standalone; set S8S10_UPSTREAM_LIB=<path> for all 214/214)
+bash ./formalization/lean4/verify_all_214.sh
 ```
 
 ---
 
-## Honest Remaining Open Frontier (`[开放]`, Sharpened in Sprint 40)
+## Honest Remaining Open Frontier (`[开放]`, Sharpened in Sprint 41)
 
-With Sprint 40's completion of the Boss-2 $\Omega(u^{3/2})$ Lower-Bound Fortress across `Model_LocalPieceEval + BiDirMiM` (`40D`), `Model_ReassocEval` with 7-tier strict separation (`40E`), and $d=2$ Pareto optimality (`40F`), plus Boss-1 refutation of node-level potentials (`40A`) and schedule-universal `B68_Flip` refutation of `NoCaseA_NonIdAb0Beta` (`40C`), the remaining open frontier is narrowed to **2 surgical atomic targets**:
+With Sprint 41's `41E` refutation of 3/4 syntactic `Cat`-DAG proxies (`NestSZ3_d` driving linear `StCAS_piece = d+1` and `evenFeedbackRank = d-1` while keeping true semantic `P_max = 8` strictly constant, and `Comm4_Sq` yielding `59` `PortPhi` cycles), `41C`'s proof of `dup_lam` Non-Backward-Transport immunity (`0/3,648` on `dupPos.0`), and `41F`'s concrete 25-rule S8S10-to-`PieceDAG` bridge, the remaining open frontier is narrowed to **2 surgical atomic targets**:
 
-1. **Boss 1 — Unconditional Full-UTLC `DetPolyRAM(n+u)` / `DetQuasiPolyRAM(n+u)`**: Node-level potentials (`40A`) and `NoCaseA_NonIdAb0Beta` (`40C`) are refuted, leaving **exactly 2 unbroken routes**: (a) `40A`'s edge-intrinsic **strict dyadic support containment (`StrictSub`, `161/161` `K=2`)** yielding **Quartic `DetPolyRAM (deg 4)`** (or port-quotient `PortId = Node × BoxOffset` yielding Quintic `deg 5`), and (b) `40B`'s two-channel **`OpenFrontier_TwoChannelLogBounded`** (`0/697` even-feedback rank) yielding Full-UTLC `DetQuasiPolyRAM` & closing slit `L1`.
-2. **Boss 2 — Deterministic Near-Linear Conjecture A (`AltB68B0101_S1` & Full UTLC)**: Unconditional $\Omega(u^{3/2})$ lower bounds now seal all 6 restricted model tiers up through `Model_ReassocEval` (`40D–40F`); breaking Conjecture A requires genuinely super-reassociative global algebraic compression (e.g. beyond twisted conjugate chains and `38H`'s `UTLC-CG2`), or lifting the lower bound to general RAM/cell-probe models.
+1. **Boss 1 — Unconditional Full-UTLC `DetPolyRAM(n+u)` / `DetQuasiPolyRAM(n+u)`**: Syntactic `Cat`-DAG Strahler proxies (`StCAS_piece`, `StrictSub`, `PortPhi`, Type-II `evenFeedbackRank`) are decisively retired (`41E`); the next attack must establish invariants **directly on true semantic `P_max(G)` / `w_sem` (actual breakpoint sets)**, leveraging `41C`'s `dup_lam` Non-Backward-Transport immunity and `41F`'s 25-rule concrete bridge.
+2. **Boss 2 — Deterministic Near-Linear Conjecture A (`AltB68B0101_S1` & Full UTLC)**: Unconditional $\Omega(u^{3/2})$ lower bounds seal all 6 restricted model tiers up through `Model_ReassocEval` (`40D–40F`); breaking Conjecture A requires genuinely super-reassociative global algebraic compression (beyond twisted conjugate chains and `38H`'s `UTLC-CG2`), or lifting the lower bound to general RAM/cell-probe models.
 
 ---
 
