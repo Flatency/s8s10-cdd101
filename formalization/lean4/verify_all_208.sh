@@ -201,6 +201,12 @@ MODULES=(
   ProofNoCaseANonIdAb0Beta
   ProofLogSelfSharingQuasiPoly
   ProofCommutatorBirthAlignment
+  GenBirthPotentialQuinticProof
+  LogBoundedEvenFeedbackProof
+  ProofNoCaseATwoSubcases
+  AltS1PointEvalLowerBound
+  AltS1ReassocLowerBound
+  AltS1HigherExponentEscalation
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)
