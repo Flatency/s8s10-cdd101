@@ -195,6 +195,12 @@ MODULES=(
   PiecewiseTreeSubDAGSharing
   OnlineMatrixSLPBKEngine
   GeometricHalfConjectureAProof
+  GlobalDAGReassocBreaker
+  MeetInMiddlePairDualization
+  AltS1ScheduleInvarianceAudit
+  ProofNoCaseANonIdAb0Beta
+  ProofLogSelfSharingQuasiPoly
+  ProofCommutatorBirthAlignment
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)
