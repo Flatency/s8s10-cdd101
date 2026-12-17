@@ -1,6 +1,6 @@
-# `s8s10-cdd101` — Local, Schedule-Independent Optimal $\lambda$-Reduction Bookkeeping (Candidate Release v4.9)
+# `s8s10-cdd101` — Local, Schedule-Independent Optimal $\lambda$-Reduction Bookkeeping (Candidate Release v4.10)
 
-> **中文导读 / Chinese README:** [README.zh-CN.md](./README.zh-CN.md) · **9-Page POPL-Style Paper Draft PDF (ZH):** [docs/The_Complexity_of_Optimal_Bookkeeping_zh.pdf](./docs/The_Complexity_of_Optimal_Bookkeeping_zh.pdf) · **Paper A & Paper B Certified Blueprints:** [PAPER_A_BLUEPRINT.md](./docs/PAPER_A_BLUEPRINT.md) · [PAPER_B_BLUEPRINT.md](./docs/PAPER_B_BLUEPRINT.md) · **Latest Master Syntheses (Sprints 31–41):** [Sprint 31](./docs/sprint31_10track_master_synthesis.md) · [Sprint 32](./docs/sprint32_10track_master_synthesis.md) · [Sprint 33](./docs/sprint33_10track_master_synthesis.md) · [Sprint 34](./docs/sprint34_12track_master_synthesis.md) · [Sprint 35](./docs/sprint35_24track_grand_math_synthesis.md) · [Sprint 36](./docs/sprint36_24track_dungeon_endgame_synthesis.md) · [Sprint 37](./docs/sprint37_16track_dual_summit_synthesis.md) · [Sprint 38](./docs/sprint38_8track_boss_kill_synthesis.md) · [Sprint 39](./docs/sprint39_6track_paradigm_shift_synthesis.md) · [Sprint 40](./docs/sprint40_6track_boss1_and_lowerbound_fortress_synthesis.md) · **[Sprint 41 (6-Track Boss-1 Siege & Semantic Paradigm Pivot Synthesis)](./docs/sprint41_6track_boss1_siege_synthesis.md)**
+> **中文导读 / Chinese README:** [README.zh-CN.md](./README.zh-CN.md) · **9-Page POPL-Style Paper Draft PDF (ZH):** [docs/The_Complexity_of_Optimal_Bookkeeping_zh.pdf](./docs/The_Complexity_of_Optimal_Bookkeeping_zh.pdf) · **Paper A & Paper B Certified Blueprints:** [PAPER_A_BLUEPRINT.md](./docs/PAPER_A_BLUEPRINT.md) · [PAPER_B_BLUEPRINT.md](./docs/PAPER_B_BLUEPRINT.md) · **Latest Master Syntheses (Sprints 31–42):** [Sprint 31](./docs/sprint31_10track_master_synthesis.md) · [Sprint 32](./docs/sprint32_10track_master_synthesis.md) · [Sprint 33](./docs/sprint33_10track_master_synthesis.md) · [Sprint 34](./docs/sprint34_12track_master_synthesis.md) · [Sprint 35](./docs/sprint35_24track_grand_math_synthesis.md) · [Sprint 36](./docs/sprint36_24track_dungeon_endgame_synthesis.md) · [Sprint 37](./docs/sprint37_16track_dual_summit_synthesis.md) · [Sprint 38](./docs/sprint38_8track_boss_kill_synthesis.md) · [Sprint 39](./docs/sprint39_6track_paradigm_shift_synthesis.md) · [Sprint 40](./docs/sprint40_6track_boss1_and_lowerbound_fortress_synthesis.md) · [Sprint 41](./docs/sprint41_6track_boss1_siege_synthesis.md) · **[Sprint 42 (6-Track Pure-Semantic Boss-1 Synthesis)](./docs/sprint42_6track_semantic_boss1_synthesis.md)**
 
 `s8s10-cdd101` (*Candidate 101*) is a research release of an **efficient, strictly local, schedule-independent optimal $\lambda$-reduction bookkeeping (BK) architecture** for the full untyped $\lambda$-calculus (**UTLC**) on polarized 10-tag interaction nets (**S8S10**: `lam`, `app`, `lapp`, `frc`, `nfrc±`, `dup±`, `era±`), developed on top of [Flatency/lamping-formalization](https://github.com/Flatency/lamping-formalization) and [Flatency/interaction_nets_s8s10_bookkeeping_proposition](https://github.com/Flatency/interaction_nets_s8s10_bookkeeping_proposition).
 
@@ -8,20 +8,20 @@
 
 ---
 
-### Headline Highlights (v4.9 — Sprint 41: 214/214 Zero-`sorry` Lean Modules, Boss-1 Semantic Paradigm Pivot, `dup_lam` Non-Backward-Transport Immunity, & Concrete 25-Rule `PieceDAG` Bridge)
+### Headline Highlights (v4.10 — Sprint 42: 220/220 Zero-`sorry` Lean Modules Crossing 25,000 Theorems, Pure-Semantic Single-Bump `osc_ff ≤ 1`, & Semantic-Quotient `SemStCAS ≤ 2`)
 
-- **Unified 214-Module Zero-`sorry` Lean 4.24.0 Formalization (`formalization/lean4/`, `[机证]`)**:
-  - **`214` modules / `746,813` lines / `19,396` public theorems + `5,492` private = `24,888` total theorems**, `Init`/`Std`-only (**`185` standalone + `29` live upstream `s8s10-bookkeeping` bridges**, zero Mathlib, `0` errors, `0` warnings, `0` `sorry`, `0` custom axioms, `0` `native_decide`).
-  - **6 New Machine-Checked Standalone Modules in v4.9 (Sprint 41: `+7,144` lines, `+221` pub / `+0` priv = `+221` total theorems; Boss-1 not unconditionally closed so Minor `+0.1`)**:
-    - **Historic Paradigm Pivot — End of Syntactic `Cat`-DAG Proxies (`41E`, `[证伪]` + `[机证]`)**:
-      - **`Boss1SurvivingRoutesFalsifier.lean` (`41E`)**: Across `1,608` clean closed-UTLC runs (`112,578` steps), refutes **3/4** surviving syntactic `Cat`-DAG proxies at kernel level: closed family **`NestSZ3_d`** (`size = 34d - 1`, `u = 26d + 1`) drives linear unbounded `StCAS_piece = d + 1` (`2..6` for `d = 1..5`) and `evenFeedbackRank = type2DoubleBetaRank = d - 1` (`Θ(n) ≫ O(log u)`), while **`Comm4_Sq`** triggers **`59` `PortPhi` cycles / `70` self-loops** (`theorem_port_potential_impossible_on_comm4_sq`). Crucially, on `NestSZ3_d1..d5`, true semantic affine piece count **`P_max = 8` stays strictly constant** — proving syntactic `Cat`-DAG Strahler ranks are exponentially loose and future Boss-1 proofs must target **semantic `P_max` / `w_sem` directly**.
-    - **Structural Immunity, Refutations, & Concrete 25-Rule Bridge (`41A–41D, 41F`)**:
-      - **`StrictSupportLaminarProof.lean` (`41A`)**: `[证伪]` of global strict-support laminarity alongside machine-checked proofs that conjugation and lifting preserve laminarity.
-      - **`PortQuotientAlignmentProof.lean` (`41B`)**: `[证伪]` of local non-mutating port potential updates on `dup_ann` + full 25-rule decomposition.
-      - **`Type1CrossLoopEliminationProof.lean` (`41C`)**: Machine-proves **S8S10 `dup_lam` Non-Backward-Transport immunity** (`wB68Flip` routed outward to `lam.0`, writing exact `.id` on `dupPos.0`/`dupNeg.0` and 4 internal edges), explaining **`0 / 3,648`** nontrivial `ab=(0,0)` active pairs on `dupPos.0` and `0 / 805` Type-I cross-loops across `1,889` runs.
-      - **`Type2DoubleBetaEliminationProof.lean` (`41D`)**: Exact 6-condition `iff` characterization of Type-II double-beta feedback obstruction + audit across `737` runs (`0 / 264`).
-      - **`Boss1DirectStepInductionBridge.lean` (`41F`)**: Zero-gap concrete **25-rule S8S10-to-`PieceDAG`** step-induction master bridge (`2,200` lines, `64` theorems).
-  - **Foundation from v4.2–v4.8 (Sprints 31–40, `208` modules preserved byte-for-byte)**: includes Sprint 40 (completed Boss-2 $\Omega(u^{3/2})$ Lower-Bound Fortress: `40D` `Model_LocalPieceEval + BiDirMiM`, `40E` `Model_ReassocEval` + 7-tier strict separation, `40F` $d=2$ Pareto optimality; `40C` schedule-universal `B68_Flip` refutation of `NoCaseA_NonIdAb0Beta`; `40A` node-potential refutation; `40B` two-channel decomposition), Sprint 39 (`39F` 0-axiom `App_C1_SZ3` refutation of `StCAS_piece ≤ 1` + `M6`-free `GenPhiOK B` quintic rescue, `39E` unique `beta` orientation reversal, `39D` `open0` `caseB` preservation + `SELF_SUB I` refutation, `39A–39C` `ReAssoc39`/`DualEnd39` records & 100% `AltS1` schedule invariance), Sprint 38 (`38A` 0-axiom per-wire barrier & 2-bit Kirchhoff potential, `38B` `termMRef` refutation, `38C` $O(\log u)$ `DetQuasiPolyRAM`, `38E` `ORLC38` `3.45–8.26×` / `17.5×` beta / `35.1×` `sh=0` loop, `38G` `11,783` zero-KR `MatrixSLP` equal, `38H` `UTLC-CG2`), upstream [PR #27](https://github.com/Flatency/interaction_nets_s8s10_bookkeeping_proposition/pull/27), 2-hole `MatrixSLP` (`37J`), Schreier Følner amenability (`37M`), `PAPER_B_BLUEPRINT.md` (`37O`), unconditional `allLAPP` `O1–O4` grand slam (`36K`), `T5` refutation (`36I`), unconditional `R_cm = 0` (`36B`/`36M`), `Stab_F(1) ≅ F × F` (`36O`), zero-Mathlib Razborov (1992) `R_{1/3}(DISJ_k) = Ω(k)`, and `GrandUnifiedBKMathTheory.lean` (`35X`).
+- **Unified 220-Module Zero-`sorry` Lean 4.24.0 Formalization (`formalization/lean4/`, `[机证]`)**:
+  - **`220` modules / `755,984` lines / `19,836` public theorems + `5,493` private = `25,329` total theorems** (crossing the **25,000-theorem** milestone!), `Init`/`Std`-only (**`191` standalone + `29` live upstream `s8s10-bookkeeping` bridges**, zero Mathlib, `0` errors, `0` warnings, `0` `sorry`, `0` custom axioms, `0` `native_decide`).
+  - **6 New Machine-Checked Standalone Modules in v4.10 (Sprint 42: `+9,171` lines, `+440` pub / `+1` priv = `+441` total theorems; Boss-1 not unconditionally closed so Minor `+0.1`)**:
+    - **Pure-Semantic Single-Bump Law & Semantic-Quotient `SemStCAS` Breakthrough (`42A` + `42D`, `[机证]` + `[实测]`)**:
+      - **`SemanticPMaxGrowthHunter.lean` (`42A`)**: Across `557/557` closed-UTLC runs (`48` monster families + `126` grid sweeps + `383` evolutionary searches explicitly maximizing `P_max_ff`), every single `[F, F]` commutator satisfies pure-semantic single-bump **`osc_ff ≤ 1`** (`P_max_ff ≤ 9` on all 48 families, evolutionary peak `18`) — sharply separated from `BFLW_QBF(2..4)` (`P_ff = 33 → 65 → 129`, `osc_ff = 8 → 16 → 32`).
+      - **`SemanticQuotientStCASProof.lean` (`42D`)**: Dissects `NestSZ3_d(1..5)` and discovers that the entire linear `syn_StCAS = 2..6` chain computes the **exact same single group element `g_8 ∈ [F, F]`** (and `g_8⁻¹`). Defining **`SemStCAS`** on the semantic quotient DAG `D / ≡_F`, proves `SemStCAS ≤ StCAS_piece`, unconditional `R_cm = 0`, `SemStCAS = O(1) ⇒ DetPolyRAM`, `SemStCAS = O(log u) ⇒ DetQuasiPolyRAM`, and infinite separation `theorem_nestSZ3_separation` (`StCAS_piece = d+1 → ∞` vs **`SemStCAS = 2, P_max = 8`**); empirically collapses all `41E` red-team families to **`SemStCAS ≤ 2`** vs `BFLW` linear growth **`4 → 5 → 6`**.
+    - **Semantic Potential, Hierarchical SLP Piece-Count, Belk–Brown Geometry, & 3-Way Trichotomy (`42B, 42C, 42E, 42F`)**:
+      - **`SemanticBreakpointSumPotential.lean` (`42B`, `3,673` lines, `237` theorems)**: Machine-proves directly on `PAHomeo` that `20/25` `ERA+DEMAND` rules are strictly non-amplifying (`ΔΦ_bp ≤ 0`), while honestly isolating the `6` copying rules (including `beta`/`dup_ann`) and periodic-ladder overflow.
+      - **`SemanticLadderPieceCountProof.lean` (`42C`)**: Machine-proves exponential separation between raw `P_max ≥ 2^k+1` and `P_lad = 2` on `(x_0 x_2)^{2^k}`, while `[证伪]` flat 1D periodic `P_lad` on `SqAltF0F1(2)` (nested 2nd-order slope jumps, `6,554` pieces from only `82` distinct transitions) — confirming **hierarchical/SLP piece count** is required.
+      - **`BelkBrownSemanticWidthProof.lean` (`42E`)**: Machine-proves Belk–Brown forest-diagram subadditivity `c_BB(g∘h) ≤ c_BB(g)+c_BB(h)` and `B ≤ 2·c_BB`, separating closed-UTLC **1D deep vine growth** from `BFLW`'s constant-depth **bushy exponential doubling** (`c_BB = 26·2^n + 2`).
+      - **`SemanticPLadBoss1Trichotomy.lean` (`42F`)**: Machine-proves the non-vacuous **3-way semantic Boss-1 trichotomy** and unified convergence master theorem.
+  - **Foundation from v4.2–v4.9 (Sprints 31–41, `214` modules preserved byte-for-byte)**: includes Sprint 41 (`41E` `NestSZ3_d` & `Comm4_Sq` refuting 3/4 syntactic `Cat`-DAG proxies while `P_max = 8` stays constant, `41C` `dup_lam` Non-Backward-Transport immunity `0/3,648` on `dupPos.0`, `41F` concrete 25-rule S8S10-to-`PieceDAG` bridge, `41A/41B/41D`), Sprint 40 (completed Boss-2 $\Omega(u^{3/2})$ Lower-Bound Fortress: `40D` `Model_LocalPieceEval + BiDirMiM`, `40E` `Model_ReassocEval` + 7-tier strict separation, `40F` $d=2$ Pareto optimality; `40C` schedule-universal `B68_Flip` refutation of `NoCaseA_NonIdAb0Beta`; `40A` node-potential refutation; `40B` two-channel decomposition), Sprint 39 (`39F` 0-axiom `App_C1_SZ3` refutation of `StCAS_piece ≤ 1` + `M6`-free `GenPhiOK B` quintic rescue, `39E` unique `beta` orientation reversal, `39D` `open0` `caseB` preservation + `SELF_SUB I` refutation, `39A–39C` `ReAssoc39`/`DualEnd39` records & 100% `AltS1` schedule invariance), Sprint 38 (`38A` 0-axiom per-wire barrier & 2-bit Kirchhoff potential, `38B` `termMRef` refutation, `38C` $O(\log u)$ `DetQuasiPolyRAM`, `38E` `ORLC38` `3.45–8.26×` / `17.5×` beta / `35.1×` `sh=0` loop, `38G` `11,783` zero-KR `MatrixSLP` equal, `38H` `UTLC-CG2`), upstream [PR #27](https://github.com/Flatency/interaction_nets_s8s10_bookkeeping_proposition/pull/27), 2-hole `MatrixSLP` (`37J`), Schreier Følner amenability (`37M`), `PAPER_B_BLUEPRINT.md` (`37O`), unconditional `allLAPP` `O1–O4` grand slam (`36K`), `T5` refutation (`36I`), unconditional `R_cm = 0` (`36B`/`36M`), `Stab_F(1) ≅ F × F` (`36O`), zero-Mathlib Razborov (1992) `R_{1/3}(DISJ_k) = Ω(k)`, and `GrandUnifiedBKMathTheory.lean` (`35X`).
 - **Flagship Zero-`unsafe` Flat-Slab Rust Engine `in4in_gpu_slab_rs` (`engines/in4in_gpu_slab_rs`, `v0.7.0`, `#![forbid(unsafe_code)]`, `0` external crates, `0` warnings, `36/36` tests PASS `[已证]`/`[实测]`)**:
   - Preserves all 10 GPU/ASIC POD struct widths bit-for-bit (`L0Slot=32B`, `L1RopeSlot/L1BitSlot/BigLimbSlot=64B`, `IOMsg=32B`), `0` runtime heap growth, `0` leaks across all 32 preallocated slab/ring/table capacities (`60/60` benchmarks).
   - Integrates both Sprint 36 `AltS1` breakthroughs at `0` extra POD bytes: **`36G` exact `BetaQuery` half-space dualization** (`(U·V)(o) ≤ o ↔ U(o) ≤ V⁻¹(o)`, lock-free `CtlBetaThreshTable` + `CtlRevBasePtTable`, giant-DAG guarded) and **`36E` prefix-guarded online local-`id` forwarding** (`CtlLocalIdForwardTable` + `O(1)` sub-slot `lead0` stripping + `head64` fast paths).
@@ -64,12 +64,12 @@ s8s10-cdd101/
 │   └── deltanets_baseline_rs/                 # Faithful ΔK-Nets (arXiv:2505.20314v4) Rust baseline
 ├── formalization/
 │   └── lean4/
-│       ├── lean_pkg/                          # 214 unified zero-sorry Lean 4.24.0 modules (746,813 lines, 19,396 pub / 24,888 tot)
-│       ├── verify_all_214.ps1                 # Windows one-command offline verifier (185 standalone + 29 upstream bridges)
-│       ├── verify_all_214.sh                  # Linux/macOS one-command offline verifier
+│       ├── lean_pkg/                          # 220 unified zero-sorry Lean 4.24.0 modules (755,984 lines, 19,836 pub / 25,329 tot)
+│       ├── verify_all_220.ps1                 # Windows one-command offline verifier (191 standalone + 29 upstream bridges)
+│       ├── verify_all_220.sh                  # Linux/macOS one-command offline verifier
 │       └── TRACK_A_UNIFIED_MANIFEST.md        # Original Track A upstream integration manifest
 ├── prototypes/                                # Python research prototypes
-└── docs/                                      # POPL PDF, Architecture PDF, Paper A & B Blueprints, Sprint 19–41 syntheses & reports
+└── docs/                                      # POPL PDF, Architecture PDF, Paper A & B Blueprints, Sprint 19–42 syntheses & reports
 ```
 
 ---
@@ -88,24 +88,24 @@ cd ../pure_fplus_ls10_rs && cargo test --release -- --test-threads=1
 cd ../in4in_vulkan_spirv_rtl/cycle_sim && cargo run --release
 ```
 
-### 2. Verify All 214 Zero-`sorry` Lean 4.24.0 Modules (Offline)
-Requires Lean `v4.24.0` (no Mathlib, no network access). `185` modules are 100% standalone (`Init`/`Std`-only); `29` bridge modules compile directly against [Flatency/interaction_nets_s8s10_bookkeeping_proposition](https://github.com/Flatency/interaction_nets_s8s10_bookkeeping_proposition):
+### 2. Verify All 220 Zero-`sorry` Lean 4.24.0 Modules (Offline)
+Requires Lean `v4.24.0` (no Mathlib, no network access). `191` modules are 100% standalone (`Init`/`Std`-only); `29` bridge modules compile directly against [Flatency/interaction_nets_s8s10_bookkeeping_proposition](https://github.com/Flatency/interaction_nets_s8s10_bookkeeping_proposition):
 ```powershell
-# Windows PowerShell (185 standalone; add -UpstreamS8S10Lib <path> for all 214/214)
-powershell -NoProfile -ExecutionPolicy Bypass -File .\formalization\lean4\verify_all_214.ps1
+# Windows PowerShell (191 standalone; add -UpstreamS8S10Lib <path> for all 220/220)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\formalization\lean4\verify_all_220.ps1
 ```
 ```bash
-# Linux / macOS (185 standalone; set S8S10_UPSTREAM_LIB=<path> for all 214/214)
-bash ./formalization/lean4/verify_all_214.sh
+# Linux / macOS (191 standalone; set S8S10_UPSTREAM_LIB=<path> for all 220/220)
+bash ./formalization/lean4/verify_all_220.sh
 ```
 
 ---
 
-## Honest Remaining Open Frontier (`[开放]`, Sharpened in Sprint 41)
+## Honest Remaining Open Frontier (`[开放]`, Sharpened in Sprint 42)
 
-With Sprint 41's `41E` refutation of 3/4 syntactic `Cat`-DAG proxies (`NestSZ3_d` driving linear `StCAS_piece = d+1` and `evenFeedbackRank = d-1` while keeping true semantic `P_max = 8` strictly constant, and `Comm4_Sq` yielding `59` `PortPhi` cycles), `41C`'s proof of `dup_lam` Non-Backward-Transport immunity (`0/3,648` on `dupPos.0`), and `41F`'s concrete 25-rule S8S10-to-`PieceDAG` bridge, the remaining open frontier is narrowed to **2 surgical atomic targets**:
+With Sprint 42's pure-semantic reconstruction (`42A`'s `557/557` closed-UTLC single-bump invariant `osc_ff ≤ 1` vs `BFLW` `8→16→32`, `42D`'s semantic-quotient `SemStCAS ≤ 2` collapsing `NestSZ3_d` and all `41E` red-team families vs `BFLW` `4→5→6`, `42B`'s `20/25` `PAHomeo` non-amplifying rules, `42C`'s flat-1D vs hierarchical SLP separation, `42E`'s Belk–Brown 1D vine vs bushy `BFLW` separation, and `42F`'s 3-way semantic trichotomy), the remaining open frontier is narrowed to **2 surgical atomic targets**:
 
-1. **Boss 1 — Unconditional Full-UTLC `DetPolyRAM(n+u)` / `DetQuasiPolyRAM(n+u)`**: Syntactic `Cat`-DAG Strahler proxies (`StCAS_piece`, `StrictSub`, `PortPhi`, Type-II `evenFeedbackRank`) are decisively retired (`41E`); the next attack must establish invariants **directly on true semantic `P_max(G)` / `w_sem` (actual breakpoint sets)**, leveraging `41C`'s `dup_lam` Non-Backward-Transport immunity and `41F`'s 25-rule concrete bridge.
+1. **Boss 1 — Unconditional Full-UTLC `DetPolyRAM(n+u)` / `DetQuasiPolyRAM(n+u)`**: Establish a machine-checked step-inductive proof of either **semantic-quotient `SemStCAS(G) = O(log u)`** (`42D`), **pure-semantic single-bump `osc_ff ≤ 1`** (`42A`), or **hierarchical/SLP piece count `P_SLP = poly(n+u)`** (`42C`/`42E`) across all reachable closed-UTLC S8S10 nets.
 2. **Boss 2 — Deterministic Near-Linear Conjecture A (`AltB68B0101_S1` & Full UTLC)**: Unconditional $\Omega(u^{3/2})$ lower bounds seal all 6 restricted model tiers up through `Model_ReassocEval` (`40D–40F`); breaking Conjecture A requires genuinely super-reassociative global algebraic compression (beyond twisted conjugate chains and `38H`'s `UTLC-CG2`), or lifting the lower bound to general RAM/cell-probe models.
 
 ---

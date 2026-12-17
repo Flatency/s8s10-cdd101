@@ -213,6 +213,12 @@ MODULES=(
   Type2DoubleBetaEliminationProof
   Boss1SurvivingRoutesFalsifier
   Boss1DirectStepInductionBridge
+  SemanticPMaxGrowthHunter
+  SemanticBreakpointSumPotential
+  SemanticLadderPieceCountProof
+  SemanticQuotientStCASProof
+  BelkBrownSemanticWidthProof
+  SemanticPLadBoss1Trichotomy
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)

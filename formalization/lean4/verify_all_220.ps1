@@ -232,7 +232,13 @@ $modules = @(
     "Type1CrossLoopEliminationProof",
     "Type2DoubleBetaEliminationProof",
     "Boss1SurvivingRoutesFalsifier",
-    "Boss1DirectStepInductionBridge"
+    "Boss1DirectStepInductionBridge",
+    "SemanticPMaxGrowthHunter",
+    "SemanticBreakpointSumPotential",
+    "SemanticLadderPieceCountProof",
+    "SemanticQuotientStCASProof",
+    "BelkBrownSemanticWidthProof",
+    "SemanticPLadBoss1Trichotomy"
 )
 if ($includeBridge) {
     $modules += "RAMCostCertificate"
@@ -271,11 +277,11 @@ if ($includeLampingBridge) {
 $leanVer = (& $LeanExe --version 2>&1 | Out-String).Trim()
 Write-Host "Lean compiler: $leanVer"
 if ($includeLampingBridge) {
-    Write-Host "=== Compiling ALL 214/214 Lean 4 modules (185 standalone + 29 upstream bridges) ==="
+    Write-Host "=== Compiling ALL 220/220 Lean 4 modules (191 standalone + 29 upstream bridges) ==="
 } elseif ($includeBridge) {
-    Write-Host "=== Compiling 187/214 Lean 4 modules (185 standalone + 2 S8S10 bridges; pass -UpstreamLampingLib for 214/214) ==="
+    Write-Host "=== Compiling 193/220 Lean 4 modules (191 standalone + 2 S8S10 bridges; pass -UpstreamLampingLib for 220/220) ==="
 } else {
-    Write-Host "=== Compiling 185/185 standalone Lean 4 modules (pass -UpstreamS8S10Lib <path> for all 214/214) ==="
+    Write-Host "=== Compiling 191/191 standalone Lean 4 modules (pass -UpstreamS8S10Lib <path> for all 220/220) ==="
 }
 
 $totalLines = 0
