@@ -1,8 +1,11 @@
 /-
   Sprint 43 — Track 43B (`Candidate 101` / `s8s10-cdd101`)
   Pure-Semantic Boss-1 Geometry:
-  Prove `osc(g)` + `S_max` Bound Implies `B(g)` & Hierarchical `P_slp(g)` Bound
-  ⇒ Unconditional `Full-UTLC DetPolyRAM`!
+  Bound piece counts by direction changes and the log-slope band.
+  Track 43B's historical names containing "osc" refer to Track 43C's
+  turns (sign changes of jumps), not to sign changes of the exponents.
+  The descriptor count in Part 3 does not establish a lossless SLP bound.
+  Part 4 is conditional on the two independent OscSlopeNetModel couplings.
 
   Standalone `Init`-only Lean `4.24.0` formalization (zero extra modules,
   zero custom postulates, strictly standard kernel rules).
@@ -351,9 +354,13 @@ theorem flipsFrom_cons_same (d : Bool) (ds : List Bool) :
     · have h' : d₂ ≠ d := Ne.symm h
       simp [h, h', hrec]
 
-/-- Slope-sign oscillation count `osc(es)`: number of direction flips in `stepDirs es`. -/
-def oscSeq (es : List Int) : Nat :=
+/-- Direction changes of log-slopes. With unequal neighbours this counts the
+    sign changes of the nonzero jumps, as in Track 43C turns. -/
+def turnsSeq (es : List Int) : Nat :=
   dirFlips (stepDirs es)
+
+/-- Compatibility name for the original 43B API. -/
+abbrev oscSeq := turnsSeq
 
 /-- Canonical reduced log-slope profile of a piecewise-affine homeomorphism `g ∈ F`:
     `B(g) + 1` maximal affine pieces with slopes `2^{e_0}, ..., 2^{e_B}` and `e_i ≠ e_{i+1}`. -/
@@ -372,9 +379,12 @@ def numPieces (g : PiecewiseAffineHomeo) : Nat :=
 def breakpoints (g : PiecewiseAffineHomeo) : Nat :=
   g.slopes.length - 1
 
-/-- Slope-sign oscillation count `osc(g)`. -/
-def osc (g : PiecewiseAffineHomeo) : Nat :=
-  oscSeq g.slopes
+/-- Count turns, even if all log-slopes have the same sign. -/
+def turns (g : PiecewiseAffineHomeo) : Nat :=
+  turnsSeq g.slopes
+
+/-- Compatibility name. The 43A/43C sign count cannot be substituted. -/
+abbrev osc := turns
 
 /-- Every log-slope of `g` lies in `[-S, S]`. -/
 def boundedSlope (g : PiecewiseAffineHomeo) (S : Nat) : Prop :=
@@ -508,7 +518,7 @@ theorem decomposeRuns_spec (es : List Int) (hne : es ≠ []) (hno : NoAdjEq es) 
   | cons x rest =>
     cases rest with
     | nil =>
-      refine ⟨by simp [decomposeRuns], by simp [decomposeRuns, oscSeq, stepDirs, dirFlips], ?_⟩
+      refine ⟨by simp [decomposeRuns], by simp [decomposeRuns, oscSeq, turnsSeq, stepDirs, dirFlips], ?_⟩
       intro r hr
       simp only [decomposeRuns, List.mem_singleton] at hr
       subst hr
@@ -520,7 +530,7 @@ theorem decomposeRuns_spec (es : List Int) (hne : es ≠ []) (hno : NoAdjEq es) 
       · simp only [decomposeRuns]
         rw [hlen]
         have hosc : oscSeq (x :: y :: ys) = flipsFrom (decide (x < y)) (stepDirs (x :: y :: ys)) := by
-          simp only [oscSeq, stepDirs]
+          simp only [oscSeq, turnsSeq, stepDirs]
           exact (flipsFrom_cons_same (decide (x < y)) (stepDirs (y :: ys))).symm
         omega
       · intro r hr
@@ -532,11 +542,11 @@ theorem decomposeRuns_spec (es : List Int) (hne : es ≠ []) (hno : NoAdjEq es) 
         | tail _ hmem =>
           exact hrest r hmem
 
-/-- Sharp piece-count bound: `g.numPieces ≤ (g.osc + 1) * (2 * S + 1)`. -/
+/-- Sharp piece-count bound: `g.numPieces ≤ (g.turns + 1) * (2 * S + 1)`. -/
 theorem theorem_osc_and_maxSlope_bound_pieces_sharp
     (g : PiecewiseAffineHomeo) (S : Nat)
     (hBand : g.boundedSlope S) :
-    g.numPieces ≤ (g.osc + 1) * (2 * S + 1) := by
+    g.numPieces ≤ (g.turns + 1) * (2 * S + 1) := by
   have hspec := decomposeRuns_spec g.slopes g.nonempty g.noAdjEq
   rcases hspec with ⟨hflat, hlen, hruns⟩
   have hpiece : g.numPieces = sumNat ((decomposeRuns g.slopes).map List.length) := by
@@ -561,32 +571,32 @@ theorem theorem_osc_and_maxSlope_bound_pieces_sharp
   exact hsum
 
 /-- **Theorem 2 (`theorem_osc_and_maxSlope_bound_breakpoints`)**:
-    For EVERY piecewise-affine homeomorphism `g` with `osc(g) ≤ K` and `∀ e ∈ g.slopes, |e| ≤ S`:
+    For EVERY piecewise-affine homeomorphism `g` with `turns(g) ≤ K` and `∀ e ∈ g.slopes, |e| ≤ S`:
       `B(g) ≤ (2 * K + 2) * (2 * S + 1)`.
     (No `BFLW` `2^d` bushy explosion is ever possible at bounded `osc` + bounded `S`.) -/
 theorem theorem_osc_and_maxSlope_bound_breakpoints
     (g : PiecewiseAffineHomeo) (K S : Nat)
-    (hOsc : g.osc ≤ K)
+    (hOsc : g.turns ≤ K)
     (hBand : g.boundedSlope S) :
     g.breakpoints ≤ (2 * K + 2) * (2 * S + 1) := by
   have hsharp := theorem_osc_and_maxSlope_bound_pieces_sharp g S hBand
   have hbp : g.breakpoints ≤ g.numPieces := Nat.sub_le g.slopes.length 1
-  have hk : g.osc + 1 ≤ 2 * K + 2 := by omega
-  have hmul : (g.osc + 1) * (2 * S + 1) ≤ (2 * K + 2) * (2 * S + 1) :=
+  have hk : g.turns + 1 ≤ 2 * K + 2 := by omega
+  have hmul : (g.turns + 1) * (2 * S + 1) ≤ (2 * K + 2) * (2 * S + 1) :=
     Nat.mul_le_mul_right (2 * S + 1) hk
   omega
 
 /-- Full-cycle corollary: even if `K` counts full up-down oscillation cycles
-    (so `g.osc ≤ 2 * K + 1` direction flips), `B(g) ≤ (2 * K + 2) * (2 * S + 1)` STILL holds! -/
+    (so `g.turns ≤ 2 * K + 1` direction flips), `B(g) ≤ (2 * K + 2) * (2 * S + 1)` STILL holds! -/
 theorem theorem_full_cycle_osc_bound_breakpoints
     (g : PiecewiseAffineHomeo) (K S : Nat)
-    (hCycle : g.osc ≤ 2 * K + 1)
+    (hCycle : g.turns ≤ 2 * K + 1)
     (hBand : g.boundedSlope S) :
     g.breakpoints ≤ (2 * K + 2) * (2 * S + 1) := by
   have hsharp := theorem_osc_and_maxSlope_bound_pieces_sharp g S hBand
   have hbp : g.breakpoints ≤ g.numPieces := Nat.sub_le g.slopes.length 1
-  have hk : g.osc + 1 ≤ 2 * K + 2 := by omega
-  have hmul : (g.osc + 1) * (2 * S + 1) ≤ (2 * K + 2) * (2 * S + 1) :=
+  have hk : g.turns + 1 ≤ 2 * K + 2 := by omega
+  have hmul : (g.turns + 1) * (2 * S + 1) ≤ (2 * K + 2) * (2 * S + 1) :=
     Nat.mul_le_mul_right (2 * S + 1) hk
   omega
 
@@ -595,8 +605,7 @@ theorem theorem_full_cycle_osc_bound_breakpoints
 -- PART 3: COMPRESSED MONOTONE-LADDER / SLP ATOMS & THEOREM 3
 -- =============================================================================
 
-/-- A compressed monotone-ladder / SLP atom representing a single strictly monotone run
-    of log-slopes (e.g., an arithmetic/periodic affine ladder generated by repeated squaring). -/
+/-- Shape descriptor of one monotone run. A decoder also needs a rule for its gaps. -/
 structure MonotoneLadderAtom where
   dir        : Bool   -- `true` = increasing, `false` = decreasing
   startSlope : Int    -- starting log-slope `e_start`
@@ -609,7 +618,7 @@ structure MonotoneLadderAtom where
 def atomSLPSize (a : MonotoneLadderAtom) : Nat :=
   a.templateSz + (ilog2 a.startSlope.natAbs + 1) + (ilog2 a.runLen + 1) + 1
 
-/-- A hierarchical monotone-ladder SLP decomposition of a piecewise-affine homeomorphism. -/
+/-- List of run descriptors. The size below charges headers and template sizes. -/
 abbrev MonotoneSLPDecomp := List MonotoneLadderAtom
 
 /-- Total SLP size `P_slp(D)` of a monotone-ladder SLP decomposition. -/
@@ -713,16 +722,16 @@ theorem compileRunsToSLP_atom_bound (cTpl S : Nat) (runs : List (List Int))
                (fun r' hr' => hBand r' (by simp [hr'])) a htail
 
 /-- **Theorem 3 (`theorem_osc_and_expSlope_slp_bound`)**:
-    For EVERY piecewise-affine homeomorphism `g` with `osc(g) ≤ K` and `∀ e ∈ g.slopes, |e| ≤ S`,
-    its constructive monotone-ladder SLP compilation `D` covers all `g.numPieces` pieces and satisfies:
+    For EVERY piecewise-affine homeomorphism `g` with `turns(g) ≤ K` and `∀ e ∈ g.slopes, |e| ≤ S`,
+    the descriptors account for all pieces by length. No decoding claim is made:
       `P_slp(D) ≤ (cTpl + 4) * (K + 1) * (ilog2 (S + 2) + 1)`.
     Even when `S` grows exponentially (`S ≤ 2^{poly(n+u)}`), `P_slp(D)` remains `O(poly(n+u))`! -/
 theorem theorem_osc_and_expSlope_slp_bound
     (g : PiecewiseAffineHomeo) (K S cTpl : Nat)
-    (hOsc : g.osc ≤ K)
+    (hOsc : g.turns ≤ K)
     (hBand : g.boundedSlope S) :
     ∃ D : MonotoneSLPDecomp,
-      D.length = g.osc + 1 ∧
+      D.length = g.turns + 1 ∧
       slpUnfoldedPieces D = g.numPieces ∧
       pSlpSize D ≤ (cTpl + 4) * (K + 1) * (ilog2 (S + 2) + 1) := by
   have hspec := decomposeRuns_spec g.slopes g.nonempty g.noAdjEq
@@ -750,12 +759,12 @@ theorem theorem_osc_and_expSlope_slp_bound
       exact hatom a ha
     have hsum := sumNat_le_length_mul_bound (D.map atomSLPSize) ((cTpl + 4) * (ilog2 (S + 2) + 1)) hmap
     simp only [List.length_map] at hsum
-    have hDlen : D.length = g.osc + 1 := by
+    have hDlen : D.length = g.turns + 1 := by
       rw [compileRunsToSLP_length, hlen]
       rfl
     rw [hDlen] at hsum
-    have hk : g.osc + 1 ≤ K + 1 := by omega
-    have hmul : (g.osc + 1) * ((cTpl + 4) * (ilog2 (S + 2) + 1))
+    have hk : g.turns + 1 ≤ K + 1 := by omega
+    have hmul : (g.turns + 1) * ((cTpl + 4) * (ilog2 (S + 2) + 1))
         ≤ (K + 1) * ((cTpl + 4) * (ilog2 (S + 2) + 1)) :=
       Nat.mul_le_mul_right _ hk
     have hcomm : (K + 1) * ((cTpl + 4) * (ilog2 (S + 2) + 1))
@@ -763,11 +772,11 @@ theorem theorem_osc_and_expSlope_slp_bound
       rw [Nat.mul_left_comm, Nat.mul_assoc]
     omega
 
-/-- Polynomial `P_slp` corollary under polynomial `osc(g)` and EXPONENTIAL `S ≤ 2^{C_s * N^m}`! -/
+/-- Polynomial `P_slp` corollary under polynomial `turns(g)` and EXPONENTIAL `S ≤ 2^{C_s * N^m}`! -/
 theorem theorem_poly_osc_and_exp_slope_implies_poly_pslp
     (g : PiecewiseAffineHomeo) (N C_o k C_s m cTpl : Nat)
     (hN : 1 ≤ N)
-    (hOsc : g.osc ≤ C_o * N ^ k)
+    (hOsc : g.turns ≤ C_o * N ^ k)
     (hExpS : ∃ S : Nat, g.boundedSlope S ∧ S ≤ 2 ^ (C_s * N ^ m)) :
     ∃ D : MonotoneSLPDecomp,
       slpUnfoldedPieces D = g.numPieces ∧
@@ -830,9 +839,9 @@ structure ClosedTerm where
   closed : term.ClosedAt 0
 
 /-- Semantic interaction-net execution model parameterized by the pure-semantic
-    geometry invariants `osc(G)` (max slope-sign oscillation count) and `S_max(G)`
+    geometry invariants `osc(G)` (max log-slope direction-change count) and `S_max(G)`
     (max absolute log-slope), coupled to the hierarchical monotone-ladder SLP width
-    `P_slp(G)` (justified by Theorem 3) and certificate bit-size `CertSize(G)`. -/
+    `P_slp(G)` (additional hypothesis) and certificate bit-size `CertSize(G)`. -/
 structure OscSlopeNetModel where
   State    : Type
   Reach    : ClosedTerm → Nat → State → Prop
@@ -842,7 +851,7 @@ structure OscSlopeNetModel where
   certBits : State → Nat
   cSlp     : Nat
   cCert    : Nat
-  /-- Theorem 3 structural coupling: `P_slp(G) ≤ cSlp * (osc(G) + 1) * (log₂(S_max(G) + 2) + 1)`. -/
+  /-- Additional encoding hypothesis, independent of the descriptor count: `P_slp(G) ≤ cSlp * (osc(G) + 1) * (log₂(S_max(G) + 2) + 1)`. -/
   pSlp_le_osc_logS : ∀ ct u G, Reach ct u G →
     pSlp G ≤ cSlp * (osc G + 1) * (ilog2 (sMax G + 2) + 1)
   /-- Certificate bit-size coupling: `CertSize(G) ≤ cCert * (P_slp(G) + 1) * (log₂(S_max(G) + 2) + 1) * (n + u + 1)`. -/
@@ -860,7 +869,7 @@ def FullUTLC_DetPolyRAM (M : OscSlopeNetModel) : Prop :=
     M.Reach ct u G →
     FullUTLC_RAMCost M ct u G ≤ C * (ct.term.size + u + 1) ^ d
 
-/-- Polynomial slope-sign oscillation bound: `osc(G) = O((n + u + 1)^k)`. -/
+/-- Polynomial log-slope direction-change bound: `osc(G) = O((n + u + 1)^k)`. -/
 def PolyOscBound (M : OscSlopeNetModel) : Prop :=
   ∃ (C_o k : Nat), ∀ (ct : ClosedTerm) (u : Nat) (G : M.State),
     M.Reach ct u G →
@@ -891,7 +900,7 @@ theorem expSlopeBound_implies_polyLogSlopeBound (M : OscSlopeNetModel)
   omega
 
 /-- **Theorem 4 (`theorem_poly_osc_implies_full_utlc_detpolyram`)**:
-    Unconditionally bridges `osc(G) = O((n + u)^k)` + `log₂(S_max(G) + 2) = O((n + u)^m)`
+    Under the model couplings, combines `osc(G) = O((n + u)^k)` + `log₂(S_max(G) + 2) = O((n + u)^m)`
     ⇒ **`Full-UTLC DetPolyRAM`** with explicit degree `2 * k + 3 * m + 3`! -/
 theorem theorem_poly_osc_implies_full_utlc_detpolyram (M : OscSlopeNetModel)
     (hOsc : PolyOscBound M)
@@ -997,16 +1006,16 @@ theorem theorem_poly_osc_and_exp_slope_implies_full_utlc_detpolyram (M : OscSlop
 -- PART 5: CONSTRUCTIVE NON-VACUITY WITNESSES & TRACK 43B MASTER CAPSTONE
 -- =============================================================================
 
-/-- **Witness 1 (Why `BFLW` MUST explode `osc(g)` at constant `S = 2`)**:
+/-- **Witness 1 (Why `BFLW` MUST explode `turns(g)` at constant `S = 2`)**:
     For ANY piecewise-affine homeomorphism `g` with constant slope bound `S = 2`
-    and `B(g) ≥ 2^d` breakpoints, Theorem 2 forces `2^d ≤ 5 * (osc(g) + 1)`
-    (and `2^d ≤ (2 * osc(g) + 2) * 5`), so `osc(g)` MUST grow exponentially! -/
+    and `B(g) ≥ 2^d` breakpoints, Theorem 2 forces `2^d ≤ 5 * (turns(g) + 1)`
+    (and `2^d ≤ (2 * turns(g) + 2) * 5`), so `turns(g)` MUST grow exponentially! -/
 theorem witness_bflw_forced_osc_explosion (g : PiecewiseAffineHomeo) (d : Nat)
     (hS : g.boundedSlope 2)
     (hExpBP : 2 ^ d ≤ g.breakpoints) :
-    2 ^ d ≤ 5 * (g.osc + 1) ∧ 2 ^ d ≤ (2 * g.osc + 2) * 5 := by
+    2 ^ d ≤ 5 * (g.turns + 1) ∧ 2 ^ d ≤ (2 * g.turns + 2) * 5 := by
   have h1 := theorem_osc_and_maxSlope_bound_pieces_sharp g 2 hS
-  have h2 := theorem_osc_and_maxSlope_bound_breakpoints g g.osc 2 (Nat.le_refl g.osc) hS
+  have h2 := theorem_osc_and_maxSlope_bound_breakpoints g g.turns 2 (Nat.le_refl g.turns) hS
   have hbp : g.breakpoints ≤ g.numPieces := Nat.sub_le g.slopes.length 1
   omega
 
@@ -1117,15 +1126,15 @@ def mkExpSlopeMonoHomeo (k : Nat) : PiecewiseAffineHomeo where
 
 theorem witness_exp_slope_linear_slp (k : Nat) :
     (mkExpSlopeMonoHomeo k).breakpoints = 2 ^ k ∧
-    (mkExpSlopeMonoHomeo k).osc = 0 ∧
+    (mkExpSlopeMonoHomeo k).turns = 0 ∧
     (mkExpSlopeMonoHomeo k).boundedSlope (2 ^ k) ∧
     ∃ D : MonotoneSLPDecomp,
       slpUnfoldedPieces D = 2 ^ k + 1 ∧
       pSlpSize D ≤ 5 * (k + 2) := by
   have hlen : (mkExpSlopeMonoHomeo k).slopes.length = 2 ^ k + 1 :=
     mkIncLadderFrom_length 0 (2 ^ k)
-  have hosc : (mkExpSlopeMonoHomeo k).osc = 0 := by
-    unfold PiecewiseAffineHomeo.osc oscSeq mkExpSlopeMonoHomeo
+  have hosc : (mkExpSlopeMonoHomeo k).turns = 0 := by
+    unfold PiecewiseAffineHomeo.turns turnsSeq mkExpSlopeMonoHomeo
     exact dirFlips_eq_zero_of_all_true _ (mkIncLadderFrom_stepDirs_all_true 0 (2 ^ k))
   have hband : (mkExpSlopeMonoHomeo k).boundedSlope (2 ^ k) := by
     intro e he
@@ -1143,7 +1152,7 @@ theorem witness_exp_slope_linear_slp (k : Nat) :
     exact Nat.le_trans hpslp hmul
 
 /-- Concrete non-vacuous `OscSlopeNetModel` witness with `osc = n + u` and `S_max = 2^(n + u)`
-    demonstrating that Theorem 4 is non-vacuous and unconditionally yields `FullUTLC_DetPolyRAM`. -/
+    illustrating the assumptions of Theorem 4 on an abstract numerical model. -/
 def concreteExpSlopePolyOscModel : OscSlopeNetModel where
   State := Nat × Nat
   Reach := fun ct u G => G = (ct.term.size, u)
@@ -1184,18 +1193,18 @@ theorem witness_concrete_model_detPolyRAM :
       concreteExpSlopePolyOscModel hOsc hExp⟩
 
 /-- **Track 43B Grand Master Capstone (`track43b_oscillation_bound_implies_polyram_master`)**:
-    Packages all four unconditional pure-semantic Boss-1 geometry theorems + non-vacuity witnesses. -/
+    Packages the geometric counts and conditional model implications. -/
 theorem track43b_oscillation_bound_implies_polyram_master :
     -- (1) Theorem 1: Monotone run length bounded by `2 * S + 1`
     (∀ (es : List Int) (S : Nat), StrictlyMono es → InSlopeBand S es → es.length ≤ 2 * S + 1) ∧
-    -- (2) Theorem 2: Bounded `osc(g) ≤ K` + bounded `S` ⇒ `B(g) ≤ (2*K + 2) * (2*S + 1)`
+    -- (2) Theorem 2: Bounded `turns(g) ≤ K` + bounded `S` ⇒ `B(g) ≤ (2*K + 2) * (2*S + 1)`
     (∀ (g : PiecewiseAffineHomeo) (K S : Nat),
-      g.osc ≤ K → g.boundedSlope S → g.breakpoints ≤ (2 * K + 2) * (2 * S + 1)) ∧
+      g.turns ≤ K → g.boundedSlope S → g.breakpoints ≤ (2 * K + 2) * (2 * S + 1)) ∧
     -- (3) Theorem 3: Monotone-ladder SLP size `P_slp(g) ≤ (cTpl + 4) * (K + 1) * (log₂(S + 2) + 1)`
     (∀ (g : PiecewiseAffineHomeo) (K S cTpl : Nat),
-      g.osc ≤ K → g.boundedSlope S →
+      g.turns ≤ K → g.boundedSlope S →
       ∃ D : MonotoneSLPDecomp,
-        D.length = g.osc + 1 ∧
+        D.length = g.turns + 1 ∧
         slpUnfoldedPieces D = g.numPieces ∧
         pSlpSize D ≤ (cTpl + 4) * (K + 1) * (ilog2 (S + 2) + 1)) ∧
     -- (4) Theorem 4: `osc(G) = O((n+u)^k)` + `log₂(S_max + 2) = O((n+u)^m)` ⇒ `Full-UTLC DetPolyRAM`
@@ -1207,5 +1216,40 @@ theorem track43b_oscillation_bound_implies_polyram_master :
    theorem_osc_and_expSlope_slp_bound,
    theorem_poly_osc_implies_full_utlc_detpolyram,
    witness_concrete_model_detPolyRAM.2.2⟩
+
+/-! ### Scope of the descriptor bound -/
+
+/-- Every decoder of the original fields fails on some strictly increasing
+    run. The two test runs even agree on their last exponent. -/
+theorem no_uniform_run_decoder (c : Nat) :
+    ¬ ∃ decode : MonotoneLadderAtom → List Int,
+      ∀ (xs : List Int) (hne : xs ≠ []), StrictlyInc xs →
+        decode (compileRunToAtom c xs hne) = xs := by
+  rintro ⟨decode, h⟩
+  have a := h [0,1,3] (by decide) (by simp [StrictlyInc])
+  have b := h [0,2,3] (by decide) (by simp [StrictlyInc])
+  have eq : ([0,1,3] : List Int) = [0,2,3] := a.symm.trans b
+  exact absurd eq (by decide)
+
+/-- Unit steps are one possible lossless template. This concerns exponents only. -/
+def unitRun (a : MonotoneLadderAtom) : List Int :=
+  (List.range a.runLen).map (fun (i : Nat) =>
+    if a.dir then a.startSlope + (i : Int) else a.startSlope - (i : Int))
+
+/-- Check the template on every run before using only its descriptor. -/
+theorem decode_runs (decode : MonotoneLadderAtom → List Int)
+    (c : Nat) (rs : List (List Int)) (hne : ∀ r ∈ rs, r ≠ [])
+    (ok : ∀ r, ∀ hr : r ∈ rs, decode (compileRunToAtom c r (hne r hr)) = r) :
+    (compileRunsToSLP c rs hne).map decode = rs := by
+  induction rs with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [compileRunsToSLP, List.map_cons]
+    rw [ok x (by simp)]
+    exact congrArg (List.cons x) (ih _ (fun r hr => ok r (List.mem_cons_of_mem _ hr)))
+
+theorem unitRun_examples :
+    unitRun (compileRunToAtom 0 [2,1,0] (by decide)) = [2,1,0] ∧
+    unitRun (compileRunToAtom 0 [0,1,3] (by decide)) ≠ [0,1,3] := by decide
 
 end S8S10.OscillationBoundImpliesPolyRAM
