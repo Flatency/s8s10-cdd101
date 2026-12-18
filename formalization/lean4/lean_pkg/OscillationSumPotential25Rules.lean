@@ -4607,4 +4607,80 @@ theorem track43c_oscillation_sum_potential_master :
     theorem_20_era_demand_strictly_non_amplifying_TV0.2,
     SemNet.two_mul_phiOsc_le_phiTV0⟩⟩
 
+
+namespace AnchoredBreakpoints
+/- Count the possible jump at 0 too. This fixes ordinary P's failure
+   to be exactly invariant under lift at nonzero initial exponent. -/
+def anchored (f : PAHomeo) : Nat := B f + if f.a0 = 0 then 0 else 1
+
+theorem anchored_lift (f : PAHomeo) (m : Nat) : anchored (f.lift m) = anchored f := by
+  cases m with
+  | zero => rfl
+  | succ k =>
+    unfold anchored
+    rw [PAHomeo.lift_a0_pos, if_pos rfl, Nat.add_zero]
+    by_cases h : f.a0 = 0
+    · rw [if_pos h, B_lift_eq_of_a0_zero _ h, Nat.add_zero]
+    · rw [if_neg h]
+      simp only [B, PAHomeo.lift, dif_neg h, List.length_cons, shiftKnots, List.length_map]
+
+theorem anchored_inv (f : PAHomeo) : anchored f.inv = anchored f := by
+  simp [anchored, B_inv, a0_inv]
+
+theorem anchored_comp (f h : PAHomeo) :
+    anchored (f.comp h) ≤ anchored f + anchored h := by
+  have hs := (theorem_unconditional_rcm_zero_all_F f h).1
+  unfold P at hs
+  unfold anchored
+  rw [PAHomeo.a0_comp]
+  split <;> split <;> split <;> omega
+
+private theorem knot_bound (ks' : List (Dyad × Int)) (hn : AllNonzeroJumps ks') :
+    ks'.length ≤ sumAbsJumps ks' := by
+  induction ks' with
+  | nil => exact Nat.le_refl _
+  | cons p l ih =>
+    rcases p with ⟨x,j⟩
+    have a := ih hn.2
+    have b := hn.1
+    simp only [List.length_cons, sumAbsJumps]
+    omega
+
+theorem sandwich (f : PAHomeo) : P f ≤ anchored f + 1 ∧ anchored f ≤ TV0 f := by
+  have h : B f ≤ TV f := knot_bound f.knots f.nonzero
+  unfold P anchored TV0
+  split <;> omega
+
+
+/-- Both the piece count and the 43B direction-change count are
+    controlled directly by variation, without going through osc. -/
+theorem turns_bound (f : PAHomeo) :
+    turns f ≤ B f ∧ B f ≤ TV f ∧ P f ≤ TV0 f + 1 := by
+  have e := countSignFlips_le_pred_length (f.knots.map Prod.snd)
+  rw [List.length_map] at e
+  exact ⟨Nat.le_trans e (Nat.sub_le _ _), knot_bound f.knots f.nonzero,
+    Nat.le_trans (sandwich f).1 (Nat.add_le_add_right (sandwich f).2 1)⟩
+
+-- Log slopes 0,1,2,1,2,1,2,1,2,-1,0. The last finite interval
+-- has length 32 and exactly compensates for the expansion to its left.
+private def sampleKnots : List (Dyad × Int) :=
+  [(Dyad.ofNat 1, 1), (Dyad.ofNat 2, 1), (Dyad.ofNat 3, -1),
+   (Dyad.ofNat 4, 1), (Dyad.ofNat 5, -1), (Dyad.ofNat 6, 1),
+   (Dyad.ofNat 7, -1), (Dyad.ofNat 8, 1), (Dyad.ofNat 9, -3),
+   (Dyad.ofNat 41, 1)]
+
+private def sample : PAHomeo := ⟨sampleKnots, by
+  simp only [StrictlyPosSorted, sampleKnots, ChainLt]
+  decide, by simp [sampleKnots, AllNonzeroJumps]⟩
+
+/-- The 43B piece estimate would be false with the 43A/C sign count.
+    This geometric regression asserts no closed-term reachability. -/
+theorem sign_count_is_insufficient :
+    ∃ f : PAHomeo, f.a0 = 0 ∧ f.tailShift = Dyad.zero ∧
+      (∀ e ∈ slopeList f, e.natAbs ≤ 2) ∧ osc f = 1 ∧ turns f = 8 ∧
+      P f = 11 ∧ (osc f + 1) * (2 * 2 + 1) < P f := by
+  exact ⟨sample, by decide +kernel⟩
+
+end AnchoredBreakpoints
+
 end S8S10.OscillationSumPotential25Rules
