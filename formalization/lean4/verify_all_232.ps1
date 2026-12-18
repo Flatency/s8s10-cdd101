@@ -244,7 +244,13 @@ $modules = @(
     "OscillationSumPotential25Rules",
     "SemStCASBoundednessProof",
     "HierarchicalSLPPieceCountProof",
-    "UnifiedSemanticBoss1Master"
+    "UnifiedSemanticBoss1Master",
+    "ConjShSqFFLaserFalsifier",
+    "S8S10NoFFSelfSquaring",
+    "ConjShPolarityObstruction",
+    "SemanticDiamondDepthHierarchy",
+    "PSlpCompositionLawProof",
+    "ClosedUTLCProvenanceBridge"
 )
 if ($includeBridge) {
     $modules += "RAMCostCertificate"
@@ -283,11 +289,11 @@ if ($includeLampingBridge) {
 $leanVer = (& $LeanExe --version 2>&1 | Out-String).Trim()
 Write-Host "Lean compiler: $leanVer"
 if ($includeLampingBridge) {
-    Write-Host "=== Compiling ALL 226/226 Lean 4 modules (197 standalone + 29 upstream bridges) ==="
+    Write-Host "=== Compiling ALL 232/232 Lean 4 modules (203 standalone + 29 upstream bridges) ==="
 } elseif ($includeBridge) {
-    Write-Host "=== Compiling 199/226 Lean 4 modules (197 standalone + 2 S8S10 bridges; pass -UpstreamLampingLib for 226/226) ==="
+    Write-Host "=== Compiling 205/232 Lean 4 modules (203 standalone + 2 S8S10 bridges; pass -UpstreamLampingLib for 232/232) ==="
 } else {
-    Write-Host "=== Compiling 197/197 standalone Lean 4 modules (pass -UpstreamS8S10Lib <path> for all 226/226) ==="
+    Write-Host "=== Compiling 203/203 standalone Lean 4 modules (pass -UpstreamS8S10Lib <path> for all 232/232) ==="
 }
 
 $totalLines = 0
