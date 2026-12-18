@@ -15,13 +15,16 @@ if __name__=='__main__':
     run(*py,'Relation/tower.py',*extra)
     run(*py,'BetaGeneral/matrix.py',*extra)
     run(*py,'Lineage/replay.py')
+    run(*py,'Hardness/rack.py',*extra)
+    for witness in ('Falsify/direct.py','Falsify/witness.py'):
+        run(*py,witness,*([os.environ['BK_ROOT']] if external else []))
     if external:run(*py,'Lineage/survey.py',os.environ['BK_ROOT'])
     run(*py,'Dynamic/test.py','2','3','4')
     run(*py,'Dynamic/test.py')
     run(*py,'Relation/check.py')
     if '--lean' in sys.argv:
         lean=['lean','+leanprover/lean4:v4.24.0']
-        for f in ['Relation/Order.lean','Relation/Tower.lean','Lineage/Probe.lean','Main/Visits.lean']:
+        for f in ['Relation/Order.lean','Relation/Tower.lean','Lineage/Probe.lean','Main/Visits.lean','Hardness/Rack.lean']:
             run(*lean,f)
         if external:
             pkg=Path(os.environ['CDD_REPO']).resolve()/'formalization/lean4/lean_pkg'
