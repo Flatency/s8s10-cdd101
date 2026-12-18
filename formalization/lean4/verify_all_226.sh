@@ -219,6 +219,12 @@ MODULES=(
   SemanticQuotientStCASProof
   BelkBrownSemanticWidthProof
   SemanticPLadBoss1Trichotomy
+  SemanticGemsFalsifier
+  OscillationBoundImpliesPolyRAM
+  OscillationSumPotential25Rules
+  SemStCASBoundednessProof
+  HierarchicalSLPPieceCountProof
+  UnifiedSemanticBoss1Master
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)
