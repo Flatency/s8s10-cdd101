@@ -1321,4 +1321,183 @@ theorem track43d_semstcas_boundedness_master (S : SemDomain) :
   · exact fun D B0 K W hK => theorem_const_Vff_implies_detPolyRAM D B0 K W hK
   · exact fun D B0 W hNoSh => theorem_noAmpSharing_implies_detQuasiPolyRAM D B0 W hNoSh
 
+/-! ## Piece counts from local overlap
+
+For an amplifying result already present below a join we can reuse the
+bound for that occurrence, even if intervening compositions shrink P.
+Only a fresh result needs a new budget. This argument does not use
+path simplicity or Strahler rank. The bounds are for P of one value. -/
+
+namespace PieceEnvelope
+variable {S : SemDomain}
+
+/-- Number of distinct amplifying outputs, with one slot for the base case. -/
+def mass (t : SemTree S) : Nat := t.ampClasses.length + 1
+
+/-- Require room for the two child budgets only at a fresh amplification. -/
+def Fits (f : Nat → Nat) : SemTree S → Prop
+  | .atom _ => True
+  | .unary _ t => Fits f t
+  | .cat a b l r =>
+    Fits f l ∧ Fits f r ∧
+    (isAmpPair S a b = true → S.comp a b ∉ l.ampList ++ r.ampList →
+      f (mass l) + f (mass r) ≤ f (mass (.cat a b l r)))
+
+private theorem children (a b : S.G) (l r : SemTree S) :
+    mass l ≤ mass (.cat a b l r) ∧ mass r ≤ mass (.cat a b l r) := by
+  constructor
+  · apply Nat.add_le_add_right
+    apply length_dedupList_le_of_subset
+    intro x hx
+    by_cases ha : isAmpPair S a b = true <;> simp [SemTree.ampList, ha, hx]
+  · apply Nat.add_le_add_right
+    apply length_dedupList_le_of_subset
+    intro x hx
+    by_cases ha : isAmpPair S a b = true <;> simp [SemTree.ampList, ha, hx]
+
+private theorem bound_aux (f : Nat → Nat) (mono : ∀ {x y}, x ≤ y → f x ≤ f y)
+    (pos : 1 ≤ f 1) (t : SemTree S) {B : Nat}
+    (hc : t.SemConsistent) (hb : t.BaseBound B) (hf : Fits f t) :
+    S.P t.val - 1 ≤ (B - 1) * f (mass t) ∧
+    ∀ x ∈ t.ampList, S.P x - 1 ≤ (B - 1) * f (mass t) := by
+  induction t with
+  | atom g =>
+    constructor
+    · exact Nat.le_trans (Nat.sub_le_sub_right hb 1) (Nat.le_mul_of_pos_right _ pos)
+    · simp [SemTree.ampList]
+  | unary g t ih =>
+    obtain ⟨hv,hs⟩ := ih hc.2 hb.2 hf
+    exact ⟨by change S.P g - 1 ≤ _; rw [hc.1]; exact hv, hs⟩
+  | cat a b l r il ir =>
+    rcases hc with ⟨el,er,cl,cr⟩
+    rcases hb with ⟨base,bl,br⟩
+    rcases hf with ⟨fl,fr,join⟩
+    obtain ⟨L,ls⟩ := il cl bl fl
+    obtain ⟨R,rs⟩ := ir cr br fr
+    rw [el] at L
+    rw [er] at R
+    let t := SemTree.cat a b l r
+    obtain ⟨ml,mr⟩ := children a b l r
+    have xl := Nat.mul_le_mul_left (B - 1) (mono ml)
+    have xr := Nat.mul_le_mul_left (B - 1) (mono mr)
+    have old : ∀ x ∈ l.ampList ++ r.ampList, S.P x - 1 ≤ (B - 1) * f (mass t) := by
+      intro x hx
+      rcases List.mem_append.mp hx with h | h
+      · exact Nat.le_trans (ls x h) xl
+      · exact Nat.le_trans (rs x h) xr
+    have root : S.P (S.comp a b) - 1 ≤ (B - 1) * f (mass t) := by
+      by_cases seen : S.comp a b ∈ l.ampList ++ r.ampList
+      · exact old _ seen
+      by_cases amp : isAmpPair S a b = true
+      · have h := Nat.mul_le_mul_left (B - 1) (join amp seen)
+        rw [Nat.mul_add] at h
+        exact Nat.le_trans (S.P_comp_subadd a b) (Nat.le_trans (Nat.add_le_add L R) h)
+      cases ab : S.isAb0 (S.comp a b) with
+      | false =>
+        have p : 1 ≤ f (mass t) := Nat.le_trans pos (mono (Nat.succ_pos _))
+        exact Nat.le_trans (Nat.sub_le_sub_right (base ab) 1) (Nat.le_mul_of_pos_right _ p)
+      | true =>
+        have h : S.P (S.comp a b) ≤ max (S.P a) (S.P b) :=
+          Nat.le_of_not_lt (fun h => amp (by simp [isAmpPair, ab, h]))
+        have hl := Nat.le_trans L xl
+        have hr := Nat.le_trans R xr
+        dsimp only [t]
+        omega
+    refine ⟨root, ?_⟩
+    intro x hx
+    simp only [SemTree.ampList] at hx
+    split at hx
+    · rcases List.mem_cons.mp hx with rfl | h
+      · exact root
+      · exact old x h
+    · exact old x hx
+
+/-- The class cover may include duplicates. No restriction on repeated classes along a path. -/
+theorem bound (f : Nat → Nat) (mono : ∀ {x y}, x ≤ y → f x ≤ f y)
+    (pos : 1 ≤ f 1) (t : SemTree S) {B : Nat}
+    (hc : t.SemConsistent) (hb : t.BaseBound B) (hf : Fits f t)
+    (V : List S.G) (hv : ∀ x ∈ t.ampList, x ∈ V) :
+    S.P t.val ≤ 1 + (B - 1) * f (V.length + 1) := by
+  have card : t.ampClasses.length ≤ V.length :=
+    nodup_length_le_of_subset t.nodup_ampClasses
+      (fun x h => hv x ((mem_dedupList_iff x _).mp h))
+  have hm : mass t ≤ V.length + 1 := Nat.add_le_add_right card 1
+  have h := Nat.le_trans (bound_aux f mono pos t hc hb hf).1
+    (Nat.mul_le_mul_left _ (mono hm))
+  omega
+
+theorem fits_linear (t : SemTree S) (hn : ¬ t.HasAmpSharing) : Fits id t := by
+  induction t with
+  | atom => trivial
+  | unary _ _ ih => exact ih hn
+  | cat a b l r il ir =>
+    refine ⟨il (fun h => hn (.inl h)), ir (fun h => hn (.inr (.inl h))), ?_⟩
+    intro amp fresh
+    have dis : ∀ x ∈ l.ampList, x ∉ r.ampList :=
+      fun x hl hr => hn (.inr (.inr ⟨amp, .inr ⟨x,hl,hr⟩⟩))
+    have h : S.comp a b ∉ dedupList (l.ampList ++ r.ampList) :=
+      fun e => fresh ((mem_dedupList_iff _ _).mp e)
+    simp only [id, mass, SemTree.ampClasses, SemTree.ampList, amp, ↓reduceIte]
+    rw [dedupList, if_neg h, List.length_cons, length_dedupList_append_of_disjoint _ _ dis]
+    omega
+
+/-- With the hypotheses of theorem_noAmpSharing_implies_detQuasiPolyRAM,
+    piece count grows at most linearly in the number of covered classes for fixed B. -/
+theorem linear {D : RopeDAG S} {B : Nat} (W : QuotientWitness D B)
+    (hn : ∀ i, ¬ (W.deriv i).HasAmpSharing) (i : Fin D.n) :
+    S.P (sem D i) ≤ 1 + (B - 1) * (W.V_ff.length + 1) := by
+  rw [← W.hval i]
+  exact bound id (fun h => h) (Nat.le_refl 1) _ (W.hcons i) (W.hbase i)
+    (fits_linear _ (hn i)) W.V_ff (W.hamp_in_Vff i)
+
+/-- At a fresh amplifying join, allow overlap of up to half the
+    smaller child's mass at *every* depth. -/
+def HalfOverlap : SemTree S → Prop
+  | .atom _ => True
+  | .unary _ t => HalfOverlap t
+  | .cat a b l r =>
+    HalfOverlap l ∧ HalfOverlap r ∧
+    (isAmpPair S a b = true → S.comp a b ∉ l.ampList ++ r.ampList →
+      2 * max (mass l) (mass r) + min (mass l) (mass r) ≤ 2 * mass (.cat a b l r))
+
+private theorem sq_aux {a b c : Nat} (hab : b ≤ a) (h : 2*a+b ≤ 2*c) :
+    a*a + b*b ≤ c*c := by
+  have step : b ≤ 2*(c-a) := by omega
+  have ac : a ≤ c := by omega
+  have s1 := Nat.mul_le_mul_right b step
+  have s2 := Nat.mul_le_mul_left (c-a) (show 2*b ≤ c+a by omega)
+  rw [Nat.mul_assoc] at s1
+  rw [Nat.mul_left_comm, Nat.mul_add (c-a), Nat.sub_mul c a c,
+    Nat.sub_mul c a a, Nat.mul_comm a c] at s2
+  have s3 := Nat.mul_le_mul_right a ac
+  have s4 := Nat.mul_le_mul_left c ac
+  omega
+
+theorem fits_quadratic (t : SemTree S) (h : HalfOverlap t) :
+    Fits (fun x => x*x) t := by
+  induction t with
+  | atom => trivial
+  | unary _ _ ih => exact ih h
+  | cat a b l r il ir =>
+    refine ⟨il h.1, ir h.2.1, ?_⟩
+    intro amp fresh
+    have step := h.2.2 amp fresh
+    cases Nat.le_total (mass r) (mass l) with
+    | inl e =>
+      rw [Nat.max_eq_left e, Nat.min_eq_right e] at step
+      exact sq_aux e step
+    | inr e =>
+      rw [Nat.max_eq_right e, Nat.min_eq_left e] at step
+      rw [Nat.add_comm]
+      exact sq_aux e step
+
+theorem quadratic (t : SemTree S) {B : Nat}
+    (hc : t.SemConsistent) (hb : t.BaseBound B) (ho : HalfOverlap t)
+    (V : List S.G) (hv : ∀ x ∈ t.ampList, x ∈ V) :
+    S.P t.val ≤ 1 + (B - 1) * ((V.length + 1) * (V.length + 1)) :=
+  bound (fun x => x*x) (fun h => Nat.mul_le_mul h h) (Nat.le_refl 1)
+    t hc hb (fits_quadratic t ho) V hv
+
+end PieceEnvelope
+
 end S8S10.SemStCASBoundednessProof
