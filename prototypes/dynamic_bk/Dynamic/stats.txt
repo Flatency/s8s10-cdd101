@@ -1,0 +1,12 @@
+2 fifo 339 56 3114 418 6503 134 953 6 Counter({'beta': 5})
+2 lifo 339 56 3382 418 6503 134 953 6 Counter({'beta': 5})
+2 random 339 56 3124 418 6503 134 953 6 Counter({'beta': 5})
+3 fifo 485 252 8851 1130 61950 496 2186 6 Counter({'beta': 9})
+3 lifo 485 252 9367 1130 61950 496 2186 6 Counter({'beta': 9})
+3 random 485 252 8510 1130 61950 496 2186 6 Counter({'beta': 9})
+4 fifo 746 1676 39407 2841 710370 1983 3345 6 Counter({'beta': 13})
+4 lifo 746 1676 42086 2841 710370 1983 3345 6 Counter({'beta': 13})
+4 random 746 1676 37196 2841 718784 1983 3345 6 Counter({'beta': 13})
+witness OK
+Counter({'steps': 86753, 'beta': 12187, 'dup_comm': 10543, 'dup_ann': 10072, 'beta_fallback': 6}) None
+Counter({'steps': 410231, 'dup_ann': 54207, 'dup_comm': 50299, 'beta': 48233, 'beta_fallback': 94}) None
