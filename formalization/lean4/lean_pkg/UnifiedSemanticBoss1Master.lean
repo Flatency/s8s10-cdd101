@@ -1,6 +1,6 @@
 /-!
 # Sprint 43 — Track 43F (`Candidate 101` / `s8s10-cdd101`):
-# Pure-Semantic Boss-1 Master Unifier — Concrete 25-Rule S8S10 Bridge for
+# Pure-Semantic Boss-1 Master Unifier — Projected 25-Rule S8S10 Bounds for
 # `osc`, `SemStCAS`, `c_BB_lad`, and Hierarchical `P_slp`
 
 Standalone `Init`-only Lean `4.24.0` formalization (zero third-party libraries,
@@ -9,14 +9,14 @@ standard Lean 4 kernel foundations only).
 ## Architecture
 - **Part 0:** Constructive `log2Nat`, exponential dominance (`pow2_beats_poly`,
   `exp_beats_quasipoly`), and `NodupNat` pigeonhole utilities.
-- **Part 1:** Concrete polarized 10-tag, 25-rule S8S10 machine (`UTLC`, `ClosedTerm`,
+- **Part 1:** Polarized 10-tag, 25-rule allocation model (`UTLC`, `ClosedTerm`,
   `PosTag`, `NegTag`, `NodeTag`, `Rule25`, `S8S10Node`, `Wire`, `S8S10Net`,
   `translate : ClosedTerm → S8S10Net`, `S8S10Step`, `S8S10Trace`) wired directly onto
   an embedded pure-semantic `SemanticRopeDAG` (ZERO syntactic `Cat`-DAG proxies!).
   Unconditional proofs of `theorem_25rule_table_exhaustive`,
   `theorem_translate_wellformed_and_semantic_init`, and
   `theorem_concrete_25rule_linear_dag_growth` (`|D_u| ≤ n + 8 * u + 1`, `R_cm = 0`).
-- **Part 2:** Unified concrete complexity targets on `S8S10Trace u (translate ct) N`:
+- **Part 2:** Conditional complexity targets on `machine.Reaches ct u N`:
   `FullUTLC_DetPolyRAM_Deg`, `FullUTLC_DetPolyRAM`, `FullUTLC_DetQuasiPolyRAM`, `Slit_L1`.
 - **Part 3 (Pathway 1 — `42A / 43B / 43C`):** `osc` + `S_max` ⇒ `P_slp` ⇒ `FullUTLC_DetPolyRAM`.
 - **Part 4 (Pathway 2 — `42D / 43D`):** Unconditional acyclicity of `G_amp(D / ≡_F)`,
@@ -1183,7 +1183,7 @@ theorem dagExtension_size {k : Nat} {D1 D2 : SemanticRopeDAG} (hext : DAGExtensi
   | consLeaf _ _ _ _ _ _ _ ih => rw [ih, SemanticRopeDAG.appendLeaf_size]; omega
   | consCat _ _ _ _ _ _ _ _ _ _ _ _ ih => rw [ih, SemanticRopeDAG.appendCat_size]; omega
 
-/-- Concrete 25-rule S8S10 active-pair step relation `S8S10Step r N N'`. -/
+/-- Allocation abstraction of a step (omits connectivity and rewiring) `S8S10Step r N N'`. -/
 inductive S8S10Step (r : Rule25) (N N' : S8S10Net) : Prop where
   | mk (posNode negNode : S8S10Node) (activeWire : Wire)
        (pos_mem : posNode ∈ N.nodes)
@@ -1196,7 +1196,7 @@ inductive S8S10Step (r : Rule25) (N N' : S8S10Net) : Prop where
        (dag_ext : DAGExtension allocCount N.dag N'.dag) :
        S8S10Step r N N'
 
-/-- Step-count indexed multi-step concrete 25-rule S8S10 reduction trace. -/
+/-- Step-count indexed multi-step allocation trace. -/
 inductive S8S10Trace : Nat → S8S10Net → S8S10Net → Prop where
   | refl (N : S8S10Net) : S8S10Trace 0 N N
   | step {u : Nat} {N1 N2 N3 : S8S10Net} (r : Rule25)
@@ -1299,43 +1299,163 @@ theorem theorem_concrete_25rule_linear_dag_growth (ct : ClosedTerm) (u : Nat) {N
     PART 2: Unified Concrete Complexity Targets on 25-Rule S8S10 Traces
     ============================================================================ -/
 
-/-- Unified deterministic RAM work model for `u`-step concrete 25-rule S8S10 execution
+/-- Proposed semantic cost proxy for `u`-step concrete 25-rule S8S10 execution
     using hierarchical SLP wire representation of width `N.maxPSlp`:
     `(u + 1) * (N.maxPSlp + 1) * (n + u + 1)`. -/
 def SemanticRAMCost (N : S8S10Net) (n u : Nat) : Nat :=
   (u + 1) * (N.maxPSlp + 1) * (n + u + 1)
 
-/-- Degree-indexed Full-UTLC `DetPolyRAM` on concrete 25-rule S8S10 traces. -/
+/-! ### Execution domain
+
+The allocation relation alone permits an arbitrary leaf at the first step.
+Keep it for DAG growth, but quantify the cost statements over the outputs
+of ONE fixed finitely branching machine, including all of its schedules.
+
+An application to the reducer still needs to supply the actual transition
+system, prove its projection correct (including all shape and metadata
+invariants), and relate SemanticRAMCost to work. The lists below specify
+reachability only. No enumeration cost or algorithm is assumed. -/
+
+structure ProjectedMachine where
+  State : Type
+  init : ClosedTerm → State
+  next : State → List State
+  project : State → S8S10Net
+  initial : ∀ ct, project (init ct) = translate ct
+  step : ∀ s t, t ∈ next s → ∃ r, S8S10Step r (project s) (project t)
+
+namespace ProjectedMachine
+variable (M : ProjectedMachine)
+
+def outputs : Nat → M.State → List S8S10Net
+  | 0, s => [M.project s]
+  | u+1, s => (M.next s).flatMap (outputs u)
+
+def Reaches (ct : ClosedTerm) (u : Nat) (N : S8S10Net) : Prop :=
+  N ∈ M.outputs u (M.init ct)
+
+theorem reaches_zero (ct : ClosedTerm) : M.Reaches ct 0 (translate ct) := by
+  simp [Reaches, outputs, M.initial]
+
+theorem toTrace (ct : ClosedTerm) (u : Nat) {N : S8S10Net} (h : M.Reaches ct u N) :
+    S8S10Trace u (translate ct) N := by
+  unfold Reaches at h
+  rw [← M.initial ct]
+  generalize M.init ct = s at *
+  induction u generalizing s with
+  | zero =>
+    rw [outputs, List.mem_singleton] at h
+    rw [h]
+    exact .refl _
+  | succ u ih =>
+    rw [outputs, List.mem_flatMap] at h
+    obtain ⟨t, ht, tail⟩ := h
+    obtain ⟨r, hr⟩ := M.step s t ht
+    exact .step r hr (ih t tail)
+
+private def sumWidths : List S8S10Net → Nat
+  | [] => 0
+  | N :: ns => N.maxPSlp + sumWidths ns
+
+private theorem le_sumWidths {N : S8S10Net} {ns : List S8S10Net} (h : N ∈ ns) :
+    N.maxPSlp ≤ sumWidths ns := by
+  induction ns with
+  | nil => cases h
+  | cons x xs ih =>
+    rw [sumWidths]
+    rcases List.mem_cons.mp h with rfl | ht
+    · exact Nat.le_add_right _ _
+    · exact Nat.le_trans (ih ht) (Nat.le_add_left _ _)
+
+/-- A finite bound for fixed input and fuel, with no growth rate asserted. -/
+theorem fixed_input_finite (ct : ClosedTerm) (u : Nat) :
+    ∃ b, ∀ N, M.Reaches ct u N → N.maxPSlp ≤ b :=
+  ⟨sumWidths (M.outputs u (M.init ct)), fun _ h => le_sumWidths h⟩
+
+end ProjectedMachine
+
+namespace RawTraceRegression
+
+def ii : ClosedTerm := ⟨.app (.lam (.var 0)) (.lam (.var 0)), by
+  simp [UTLC.IsClosed, UTLC.IsClosedAt]⟩
+
+theorem unbounded (k : Nat) :
+    ∃ N, S8S10Trace 1 (translate ii) N ∧ N.maxPSlp = k+1 := by
+  let st := compileUTLC ii.term 0 initCompileState
+  let D := st.net.dag
+  let m : SemMeta := ⟨1, k+1, abZero, k, 0, k+1, k⟩
+  have hp : 1 ≤ m.pieces := Nat.succ_pos k
+  have ho : m.pSlp ≤ (m.osc+1)*(m.maxSlopeLog+2) := by dsimp [m]; omega
+  have hs : m.pSlp ≤ m.pieces := Nat.le_refl _
+  have hb : m.pSlp ≤ 2*m.cBBLad+1 := by dsimp [m]; omega
+  have hc : ∀ (j : Nat) (nj : SemNode), D.nodes[j]? = some nj → nj.info.semId = m.semId → nj.info = m := by
+    intro j nj hj he
+    obtain ⟨ab, rfl, rfl⟩ := st.init_leaves j nj hj
+    exact absurd he (by change ¬ (0 : Nat) = 1; decide)
+  let D' := D.appendLeaf m hp ho hs hb hc
+  let w : Wire := ⟨(0,0), (0,0), .pos, .neg, 0, 0, D.size⟩
+  let N : S8S10Net := ⟨[], [w], D', 1, by
+    intro z hz
+    have : z = w := List.mem_singleton.mp hz
+    subst z
+    change D.size < (D.appendLeaf m hp ho hs hb hc).size
+    rw [SemanticRopeDAG.appendLeaf_size]
+    exact Nat.lt_succ_self _⟩
+  have ext : DAGExtension 1 D D' :=
+    .consLeaf m hp ho hs hb hc (.nil _)
+  have step : S8S10Step .lam_app (translate ii) N :=
+    .mk ⟨2, .posTag .lam, 0, 0, false⟩ ⟨1, .negTag .app, 0, 0, false⟩
+      ⟨(1,0), (1,2), .pos, .neg, 0, 0, 1⟩
+      (by decide) (by decide) (by decide) rfl rfl 1 (by decide) ext
+  refine ⟨N, .step _ step (.refl _), ?_⟩
+  have get : D'.nodes[D.size]? = some (.leaf m) :=
+    getElem?_append_singleton_eq D.nodes (.leaf m)
+  change max 0 (D'.pSlpOf D.size) = k+1
+  simp [SemanticRopeDAG.pSlpOf, SemanticRopeDAG.infoOf, get, SemNode.info, m]
+
+/-- No fixed machine in the new interface has the spurious one-step
+    behaviour of the allocation relation, even on the single term I I. -/
+theorem raw_strict (M : ProjectedMachine) :
+    ∃ N, S8S10Trace 1 (translate ii) N ∧ ¬ M.Reaches ii 1 N := by
+  obtain ⟨b, hb⟩ := M.fixed_input_finite ii 1
+  obtain ⟨N, h, he⟩ := unbounded b
+  exact ⟨N, h, fun hn => by have := hb N hn; omega⟩
+
+end RawTraceRegression
+
+variable (machine : ProjectedMachine)
+
+/-- Degree-indexed Full-UTLC `DetPolyRAM` on projected machine traces. -/
 def FullUTLC_DetPolyRAM_Deg (deg : Nat) : Prop :=
   ∃ C : Nat, 0 < C ∧
     ∀ (ct : ClosedTerm) (u : Nat) (N : S8S10Net),
-      S8S10Trace u (translate ct) N →
+      machine.Reaches ct u N →
       SemanticRAMCost N ct.term.size u ≤ C * (ct.term.size + u + 1) ^ deg
 
-/-- Full-UTLC `DetPolyRAM` on concrete 25-rule S8S10 traces. -/
+/-- Full-UTLC `DetPolyRAM` on projected machine traces. -/
 def FullUTLC_DetPolyRAM : Prop :=
-  ∃ deg : Nat, FullUTLC_DetPolyRAM_Deg deg
+  ∃ deg : Nat, FullUTLC_DetPolyRAM_Deg machine deg
 
-/-- Full-UTLC `DetQuasiPolyRAM` on concrete 25-rule S8S10 traces. -/
+/-- Full-UTLC `DetQuasiPolyRAM` on projected machine traces. -/
 def FullUTLC_DetQuasiPolyRAM : Prop :=
   ∃ c b : Nat,
     ∀ (ct : ClosedTerm) (u : Nat) (N : S8S10Net),
-      S8S10Trace u (translate ct) N →
+      machine.Reaches ct u N →
       SemanticRAMCost N ct.term.size u ≤
         (ct.term.size + u + 2) ^ (c * log2Nat (ct.term.size + u + 2) + b)
 
-/-- Exponential Lower-Bound Slit `L1` on concrete 25-rule S8S10 traces:
+/-- Exponential Lower-Bound Slit `L1` on projected machine traces:
     a polynomial-budget family of closed-UTLC traces achieving `2^s ≤ N.maxPSlp`
     (equivalently, non-compressible exponential semantic width in `poly(s)` steps). -/
 def Slit_L1 : Prop :=
   ∃ A r : Nat, ∀ s : Nat,
     ∃ (ct : ClosedTerm) (u : Nat) (N : S8S10Net),
-      S8S10Trace u (translate ct) N ∧
+      machine.Reaches ct u N ∧
       ct.term.size + u ≤ A * (s + 1) ^ r ∧
       2 ^ s ≤ N.maxPSlp
 
 /-- `FullUTLC_DetQuasiPolyRAM` permanently shuts exponential `Slit_L1`. -/
-theorem theorem_quasipoly_shuts_slitL1 (hqp : FullUTLC_DetQuasiPolyRAM) : ¬ Slit_L1 := by
+theorem theorem_quasipoly_shuts_slitL1 (hqp : FullUTLC_DetQuasiPolyRAM machine) : ¬ Slit_L1 machine := by
   intro hslit
   rcases hqp with ⟨c, b, hcost⟩
   rcases hslit with ⟨A, r, hfam⟩
@@ -1377,7 +1497,7 @@ theorem theorem_quasipoly_shuts_slitL1 (hqp : FullUTLC_DetQuasiPolyRAM) : ¬ Sli
 def PolyPSlpBound : Prop :=
   ∃ C d : Nat, 0 < C ∧
     ∀ (ct : ClosedTerm) (u : Nat) (N : S8S10Net),
-      S8S10Trace u (translate ct) N →
+      machine.Reaches ct u N →
       N.maxPSlp ≤ C * (ct.term.size + u + 1) ^ d
 
 /-- Concrete Pathway 1 hypothesis (`PolyOscAndExpSlopeBound`):
@@ -1385,7 +1505,7 @@ def PolyPSlpBound : Prop :=
 def PolyOscAndExpSlopeBound : Prop :=
   ∃ C_osc d_osc C_slp d_slp : Nat, 0 < C_osc ∧ 0 < C_slp ∧
     ∀ (ct : ClosedTerm) (u : Nat) (N : S8S10Net),
-      S8S10Trace u (translate ct) N →
+      machine.Reaches ct u N →
       N.maxOsc ≤ C_osc * (ct.term.size + u + 1) ^ d_osc ∧
       N.maxSlopeLog ≤ C_slp * (ct.term.size + u + 1) ^ d_slp
 
@@ -1394,9 +1514,9 @@ def PolyOscAndExpSlopeBound : Prop :=
     of degree `d + 2` with constant `C + 1`. -/
 theorem theorem_pslp_poly_implies_detPolyRAM_deg {C d : Nat} (hC : 0 < C)
     (hbound : ∀ (ct : ClosedTerm) (u : Nat) (N : S8S10Net),
-      S8S10Trace u (translate ct) N →
+      machine.Reaches ct u N →
       N.maxPSlp ≤ C * (ct.term.size + u + 1) ^ d) :
-    FullUTLC_DetPolyRAM_Deg (d + 2) := by
+    FullUTLC_DetPolyRAM_Deg machine (d + 2) := by
   refine ⟨C + 1, by omega, ?_⟩
   intro ct u N htr
   have h1 := hbound ct u N htr
@@ -1429,14 +1549,14 @@ theorem theorem_pslp_poly_implies_detPolyRAM_deg {C d : Nat} (hC : 0 < C)
     1. `PolyPSlpBound` (`P_slp(G) = poly(n + u)`), AND
     2. `FullUTLC_DetPolyRAM`! -/
 theorem theorem_pathway1_osc_and_exp_slope_implies_poly_pslp_and_detPolyRAM
-    (h : PolyOscAndExpSlopeBound) :
-    PolyPSlpBound ∧ FullUTLC_DetPolyRAM := by
+    (h : PolyOscAndExpSlopeBound machine) :
+    PolyPSlpBound machine ∧ FullUTLC_DetPolyRAM machine := by
   rcases h with ⟨C_osc, d_osc, C_slp, d_slp, hCosc, hCslp, hbd⟩
   let C_out := (C_osc + 1) * (C_slp + 2)
   let d_out := d_osc + d_slp
   have hCout_pos : 0 < C_out := Nat.mul_pos (by omega) (by omega)
   have hpslp : ∀ (ct : ClosedTerm) (u : Nat) (N : S8S10Net),
-      S8S10Trace u (translate ct) N →
+      machine.Reaches ct u N →
       N.maxPSlp ≤ C_out * (ct.term.size + u + 1) ^ d_out := by
     intro ct u N htr
     rcases hbd ct u N htr with ⟨hosc_max, hslp_max⟩
@@ -1481,18 +1601,18 @@ theorem theorem_pathway1_osc_and_exp_slope_implies_poly_pslp_and_detPolyRAM
     rw [hp_eq]
     exact Nat.le_trans hlaw (hprod_eq ▸ hmul)
   exact ⟨⟨C_out, d_out, hCout_pos, hpslp⟩,
-         ⟨d_out + 2, theorem_pslp_poly_implies_detPolyRAM_deg hCout_pos hpslp⟩⟩
+         ⟨d_out + 2, theorem_pslp_poly_implies_detPolyRAM_deg machine hCout_pos hpslp⟩⟩
 
 /-- **Cubic Specialization of Pathway 1**:
     `osc(G) = O(1)` and `log₂ S_max(G) = O(n + u)` ⇒ **Cubic `FullUTLC_DetPolyRAM_Deg 3`**! -/
 theorem theorem_pathway1_const_osc_linear_logslope_cubic
     (C_osc C_slp : Nat) (hCosc : 0 < C_osc) (hCslp : 0 < C_slp)
     (hbd : ∀ (ct : ClosedTerm) (u : Nat) (N : S8S10Net),
-      S8S10Trace u (translate ct) N →
+      machine.Reaches ct u N →
       N.maxOsc ≤ C_osc ∧ N.maxSlopeLog ≤ C_slp * (ct.term.size + u + 1)) :
-    FullUTLC_DetPolyRAM_Deg 3 := by
+    FullUTLC_DetPolyRAM_Deg machine 3 := by
   have h1 : ∀ (ct : ClosedTerm) (u : Nat) (N : S8S10Net),
-      S8S10Trace u (translate ct) N →
+      machine.Reaches ct u N →
       N.maxPSlp ≤ ((C_osc + 1) * (C_slp + 2)) * (ct.term.size + u + 1) ^ 1 := by
     intro ct u N htr
     rcases hbd ct u N htr with ⟨hosc_max, hslp_max⟩
@@ -1522,7 +1642,7 @@ theorem theorem_pathway1_const_osc_linear_logslope_cubic
       unfold SemanticRopeDAG.pSlpOf SemanticRopeDAG.infoOf; rw [hnd]
     rw [hp_eq, Nat.pow_one, Nat.mul_assoc]
     exact Nat.le_trans hlaw hmul
-  exact theorem_pslp_poly_implies_detPolyRAM_deg (Nat.mul_pos (by omega) (by omega)) h1
+  exact theorem_pslp_poly_implies_detPolyRAM_deg machine (Nat.mul_pos (by omega) (by omega)) h1
 
 /-! ============================================================================
     PART 4: PATHWAY 2 (`42D / 43D`) — `G_amp(D / ≡_F)` Unconditional Acyclicity,
@@ -2013,7 +2133,7 @@ theorem theorem_semTree_piece_bound {D : SemanticRopeDAG} {B0 : Nat}
     a path-simple, non-self-squaring semantic derivation tree in `D / ≡_F`. -/
 def NoFFSelfSquaring (B0 : Nat) : Prop :=
   ∀ (ct : ClosedTerm) (u : Nat) (N : S8S10Net),
-    S8S10Trace u (translate ct) N →
+    machine.Reaches ct u N →
     BasePieceBound N.dag B0 ∧
     ∀ w ∈ N.wires, ∃ T : SemTree N.dag (N.dag.semIdOf w.ropeId),
       T.PathSimple ∧ T.NoSelfSquaring
@@ -2021,7 +2141,7 @@ def NoFFSelfSquaring (B0 : Nat) : Prop :=
 /-- Concrete 25-rule logarithmic `SemStCAS` bound (`ConcreteHasLogSemStCAS B0`). -/
 def ConcreteHasLogSemStCAS (B0 : Nat) : Prop :=
   ∃ c b : Nat, ∀ (ct : ClosedTerm) (u : Nat) (N : S8S10Net),
-    S8S10Trace u (translate ct) N →
+    machine.Reaches ct u N →
     BasePieceBound N.dag B0 ∧
     ∀ w ∈ N.wires, ∃ T : SemTree N.dag (N.dag.semIdOf w.ropeId),
       T.PathSimple ∧ T.rank ≤ c * log2Nat (ct.term.size + u + 2) + b
@@ -2029,7 +2149,7 @@ def ConcreteHasLogSemStCAS (B0 : Nat) : Prop :=
 /-- Concrete 25-rule constant `SemStCAS = O(1)` bound (`SemStCAS_O1 B0`). -/
 def SemStCAS_O1 (B0 : Nat) : Prop :=
   ∃ K : Nat, ∀ (ct : ClosedTerm) (u : Nat) (N : S8S10Net),
-    S8S10Trace u (translate ct) N →
+    machine.Reaches ct u N →
     BasePieceBound N.dag B0 ∧
     ∀ w ∈ N.wires, ∃ T : SemTree N.dag (N.dag.semIdOf w.ropeId),
       T.PathSimple ∧ T.rank ≤ K
@@ -2038,12 +2158,12 @@ def SemStCAS_O1 (B0 : Nat) : Prop :=
     `NoFFSelfSquaring B0` + unconditional linear 25-rule DAG growth immediately implies
     `SemStCAS ≤ log2Nat(n + u + 2) + 4` (`ConcreteHasLogSemStCAS B0`). -/
 theorem theorem_pathway2_no_ff_self_squaring_implies_log_semStCAS {B0 : Nat}
-    (hnosq : NoFFSelfSquaring B0) :
-    ConcreteHasLogSemStCAS B0 := by
+    (hnosq : NoFFSelfSquaring machine B0) :
+    ConcreteHasLogSemStCAS machine B0 := by
   refine ⟨1, 4, ?_⟩
   intro ct u N htr
   rcases hnosq ct u N htr with ⟨hB0, htrees⟩
-  have hgrow := (theorem_concrete_25rule_linear_dag_growth ct u htr).2.1
+  have hgrow := (theorem_concrete_25rule_linear_dag_growth ct u (machine.toTrace ct u htr)).2.1
   refine ⟨hB0, ?_⟩
   intro w hw
   rcases htrees w hw with ⟨T, hsimp, hns⟩
@@ -2061,19 +2181,19 @@ theorem theorem_pathway2_no_ff_self_squaring_implies_log_semStCAS {B0 : Nat}
     `ConcreteHasLogSemStCAS B0` IMMEDIATELY implies:
     `FullUTLC_DetQuasiPolyRAM ∧ ¬ Slit_L1`! -/
 theorem theorem_pathway2_log_semStCAS_implies_quasipoly_and_shuts_slitL1 {B0 : Nat}
-    (hlog : ConcreteHasLogSemStCAS B0) :
-    FullUTLC_DetQuasiPolyRAM ∧ ¬ Slit_L1 := by
+    (hlog : ConcreteHasLogSemStCAS machine B0) :
+    FullUTLC_DetQuasiPolyRAM machine ∧ ¬ Slit_L1 machine := by
   rcases hlog with ⟨c, b, hbd⟩
   -- For any X = n + u + 2 ≥ 2:
   -- D.size + 1 ≤ 9 * (n + u + 1) + 1 ≤ 9 * X ≤ X^4 (since 2^4 = 16 ≥ 9, and X ≥ 2 => 9*X ≤ 16*X? Wait: 9*X ≤ X^5 since X^4 ≥ 16 ≥ 9!)
   -- And B0 + 1 ≤ 2^(B0 + 1) ≤ X^(B0 + 1).
   -- So (u + 1) * (maxPSlp + 1) * (n + u + 1) ≤ X^2 * (B0 * (X^5)^(c*log2 X + b) + 1)
   --   ≤ X^(5*c * log2 X + (5*b + B0 + 4)).
-  have hqp : FullUTLC_DetQuasiPolyRAM := by
+  have hqp : FullUTLC_DetQuasiPolyRAM machine := by
     refine ⟨5 * c, 5 * b + B0 + 5, ?_⟩
     intro ct u N htr
     rcases hbd ct u N htr with ⟨hB0, htrees⟩
-    have hgrow := (theorem_concrete_25rule_linear_dag_growth ct u htr).2.1
+    have hgrow := (theorem_concrete_25rule_linear_dag_growth ct u (machine.toTrace ct u htr)).2.1
     let X := ct.term.size + u + 2
     have hX2 : 2 ≤ X := by omega
     have h9_le_X4 : 9 ≤ X ^ 4 := by
@@ -2141,22 +2261,22 @@ theorem theorem_pathway2_log_semStCAS_implies_quasipoly_and_shuts_slitL1 {B0 : N
       rw [Nat.mul_add, ← Nat.mul_assoc]
       omega
     exact Nat.le_trans hmul2 (hexp_eq ▸ Nat.pow_le_pow_right (by omega) hexp_le)
-  exact ⟨hqp, theorem_quasipoly_shuts_slitL1 hqp⟩
+  exact ⟨hqp, theorem_quasipoly_shuts_slitL1 machine hqp⟩
 
 /-- **PATHWAY 2C MASTER THEOREM (`theorem_pathway2_semStCAS_O1_implies_detPolyRAM`)**:
     `SemStCAS_O1 B0` (`SemStCAS ≤ K` constant) IMMEDIATELY implies `FullUTLC_DetPolyRAM`! -/
 theorem theorem_pathway2_semStCAS_O1_implies_detPolyRAM {B0 : Nat}
-    (ho1 : SemStCAS_O1 B0) :
-    PolyPSlpBound ∧ FullUTLC_DetPolyRAM := by
+    (ho1 : SemStCAS_O1 machine B0) :
+    PolyPSlpBound machine ∧ FullUTLC_DetPolyRAM machine := by
   rcases ho1 with ⟨K, hbd⟩
   let C_out := (B0 + 1) * 10 ^ K
   have hCout_pos : 0 < C_out := Nat.mul_pos (by omega) (Nat.one_le_pow K 10 (by omega))
   have hpslp : ∀ (ct : ClosedTerm) (u : Nat) (N : S8S10Net),
-      S8S10Trace u (translate ct) N →
+      machine.Reaches ct u N →
       N.maxPSlp ≤ C_out * (ct.term.size + u + 1) ^ K := by
     intro ct u N htr
     rcases hbd ct u N htr with ⟨hB0, htrees⟩
-    have hgrow := (theorem_concrete_25rule_linear_dag_growth ct u htr).2.1
+    have hgrow := (theorem_concrete_25rule_linear_dag_growth ct u (machine.toTrace ct u htr)).2.1
     let X := ct.term.size + u + 1
     have hD_le : N.dag.size + 1 ≤ 10 * X := by omega
     apply maxOverWires_le
@@ -2184,7 +2304,7 @@ theorem theorem_pathway2_semStCAS_O1_implies_detPolyRAM {B0 : Nat}
     change nd.info.pSlp ≤ ((B0 + 1) * 10 ^ K) * X ^ K
     omega
   exact ⟨⟨C_out, K, hCout_pos, hpslp⟩,
-         ⟨K + 2, theorem_pslp_poly_implies_detPolyRAM_deg hCout_pos hpslp⟩⟩
+         ⟨K + 2, theorem_pslp_poly_implies_detPolyRAM_deg machine hCout_pos hpslp⟩⟩
 
 /-! ============================================================================
     PART 5: PATHWAY 3 (Hierarchical `P_slp` — `42C / 43E`) &
@@ -2194,10 +2314,10 @@ theorem theorem_pathway2_semStCAS_O1_implies_detPolyRAM {B0 : Nat}
 /-- **PATHWAY 3A MASTER THEOREM (`theorem_pathway3_poly_pslp_implies_detPolyRAM`)**:
     On the concrete 25-rule S8S10 machine, `PolyPSlpBound` IMMEDIATELY implies
     `FullUTLC_DetPolyRAM`! -/
-theorem theorem_pathway3_poly_pslp_implies_detPolyRAM (h : PolyPSlpBound) :
-    FullUTLC_DetPolyRAM := by
+theorem theorem_pathway3_poly_pslp_implies_detPolyRAM (h : PolyPSlpBound machine) :
+    FullUTLC_DetPolyRAM machine := by
   rcases h with ⟨C, d, hC, hbd⟩
-  exact ⟨d + 2, theorem_pslp_poly_implies_detPolyRAM_deg hC hbd⟩
+  exact ⟨d + 2, theorem_pslp_poly_implies_detPolyRAM_deg machine hC hbd⟩
 
 -- -----------------------------------------------------------------------------
 -- Strict Separation: Hierarchical `P_slp` Strictly Dominates Flat 1D `P_lad`
@@ -2381,20 +2501,20 @@ theorem theorem_pathway3_pslp_strictly_stronger_than_flat_plad :
 def PolyCBBLadBound : Prop :=
   ∃ C d : Nat, 0 < C ∧
     ∀ (ct : ClosedTerm) (u : Nat) (N : S8S10Net),
-      S8S10Trace u (translate ct) N →
+      machine.Reaches ct u N →
       N.maxCBBLad ≤ C * (ct.term.size + u + 1) ^ d
 
 /-- **PATHWAY 4 MASTER THEOREM (`theorem_pathway4_poly_cbb_lad_implies_detPolyRAM`)**:
     On the concrete 25-rule S8S10 machine, `PolyCBBLadBound` IMMEDIATELY implies:
     1. `PolyPSlpBound` (via the unconditional Belk-Brown bound `P_slp ≤ 2 * c_BB_lad + 1`), AND
     2. `FullUTLC_DetPolyRAM`! -/
-theorem theorem_pathway4_poly_cbb_lad_implies_detPolyRAM (h : PolyCBBLadBound) :
-    PolyPSlpBound ∧ FullUTLC_DetPolyRAM := by
+theorem theorem_pathway4_poly_cbb_lad_implies_detPolyRAM (h : PolyCBBLadBound machine) :
+    PolyPSlpBound machine ∧ FullUTLC_DetPolyRAM machine := by
   rcases h with ⟨C, d, hC, hbd⟩
   let C_out := 2 * C + 1
   have hCout_pos : 0 < C_out := by omega
   have hpslp : ∀ (ct : ClosedTerm) (u : Nat) (N : S8S10Net),
-      S8S10Trace u (translate ct) N →
+      machine.Reaches ct u N →
       N.maxPSlp ≤ C_out * (ct.term.size + u + 1) ^ d := by
     intro ct u N htr
     have hcbb := hbd ct u N htr
@@ -2420,7 +2540,7 @@ theorem theorem_pathway4_poly_cbb_lad_implies_detPolyRAM (h : PolyCBBLadBound) :
     change nd.info.pSlp ≤ (2 * C + 1) * X ^ d
     omega
   exact ⟨⟨C_out, d, hCout_pos, hpslp⟩,
-         ⟨d + 2, theorem_pslp_poly_implies_detPolyRAM_deg hCout_pos hpslp⟩⟩
+         ⟨d + 2, theorem_pslp_poly_implies_detPolyRAM_deg machine hCout_pos hpslp⟩⟩
 
 /-! ============================================================================
     PART 6: Retirement Certificate (`NestSZ3_d` Separation), 4-Way Collapse,
@@ -2502,26 +2622,25 @@ theorem theorem_retirement_certificate_nestSZ3_separation :
     2. `(NoFFSelfSquaring B0 ∨ ConcreteHasLogSemStCAS B0)
         → FullUTLC_DetQuasiPolyRAM ∧ ¬ Slit_L1`. -/
 theorem theorem_four_pathway_unified_collapse (B0 : Nat) :
-    ((PolyOscAndExpSlopeBound ∨ SemStCAS_O1 B0 ∨ PolyPSlpBound ∨ PolyCBBLadBound) →
-      FullUTLC_DetPolyRAM) ∧
-    ((NoFFSelfSquaring B0 ∨ ConcreteHasLogSemStCAS B0) →
-      FullUTLC_DetQuasiPolyRAM ∧ ¬ Slit_L1) := by
+    ((PolyOscAndExpSlopeBound machine ∨ SemStCAS_O1 machine B0 ∨ PolyPSlpBound machine ∨ PolyCBBLadBound machine) →
+      FullUTLC_DetPolyRAM machine) ∧
+    ((NoFFSelfSquaring machine B0 ∨ ConcreteHasLogSemStCAS machine B0) →
+      FullUTLC_DetQuasiPolyRAM machine ∧ ¬ Slit_L1 machine) := by
   constructor
   · intro h
     rcases h with h1 | h2 | h3 | h4
-    · exact (theorem_pathway1_osc_and_exp_slope_implies_poly_pslp_and_detPolyRAM h1).2
-    · exact (theorem_pathway2_semStCAS_O1_implies_detPolyRAM h2).2
-    · exact theorem_pathway3_poly_pslp_implies_detPolyRAM h3
-    · exact (theorem_pathway4_poly_cbb_lad_implies_detPolyRAM h4).2
+    · exact (theorem_pathway1_osc_and_exp_slope_implies_poly_pslp_and_detPolyRAM machine h1).2
+    · exact (theorem_pathway2_semStCAS_O1_implies_detPolyRAM machine h2).2
+    · exact theorem_pathway3_poly_pslp_implies_detPolyRAM machine h3
+    · exact (theorem_pathway4_poly_cbb_lad_implies_detPolyRAM machine h4).2
   · intro h
     rcases h with hns | hlog
-    · exact theorem_pathway2_log_semStCAS_implies_quasipoly_and_shuts_slitL1
-        (theorem_pathway2_no_ff_self_squaring_implies_log_semStCAS hns)
-    · exact theorem_pathway2_log_semStCAS_implies_quasipoly_and_shuts_slitL1 hlog
+    · exact theorem_pathway2_log_semStCAS_implies_quasipoly_and_shuts_slitL1 machine
+        (theorem_pathway2_no_ff_self_squaring_implies_log_semStCAS machine hns)
+    · exact theorem_pathway2_log_semStCAS_implies_quasipoly_and_shuts_slitL1 machine hlog
 
 /-- **TRACK 43F GRAND MASTER CAPSTONE (`track43f_unified_semantic_boss1_master`)**:
-    Unifies the complete post-Sprint-42 Pure-Semantic Boss-1 Architecture directly on
-    `41F`'s concrete 25-rule polarized `S8S10Net` machine (ZERO syntactic `Cat`-DAG proxies):
+    Conditional semantic cost implications for any fixed projected machine:
     1. Concrete 25-rule S8S10 foundation (`theorem_25rule_table_exhaustive`,
        `theorem_translate_wellformed_and_semantic_init`, `theorem_concrete_25rule_linear_dag_growth`),
     2. **Pathway 1 (`42A/43B/43C`)**: `PolyOscAndExpSlopeBound ⇒ PolyPSlpBound ∧ FullUTLC_DetPolyRAM`,
@@ -2538,25 +2657,25 @@ theorem track43f_unified_semantic_boss1_master (B0 : Nat) :
     (∀ ct : ClosedTerm, (translate ct).dag.size = ct.term.size + 1 ∧
       (translate ct).maxOsc = 0 ∧ (translate ct).maxPSlp ≤ 1) ∧
     (∀ (ct : ClosedTerm) (u : Nat) (N : S8S10Net),
-      S8S10Trace u (translate ct) N →
+      machine.Reaches ct u N →
       N.dag.size ≤ ct.term.size + 8 * u + 1 ∧
       (∀ (i l r : Nat) (m : SemMeta), N.dag.nodes[i]? = some (SemNode.cat l r m) →
         m.pieces + 1 ≤ N.dag.pieceCount l + N.dag.pieceCount r)) ∧
     -- (2) Pathway 1: osc + S_max ⇒ P_slp ⇒ DetPolyRAM
-    (PolyOscAndExpSlopeBound → PolyPSlpBound ∧ FullUTLC_DetPolyRAM) ∧
+    (PolyOscAndExpSlopeBound machine → PolyPSlpBound machine ∧ FullUTLC_DetPolyRAM machine) ∧
     -- (3) Pathway 2: Unconditional G_amp acyclicity + SemStCAS bridges
     ((∀ D c, ¬ AmpPath D c c) ∧
-     (NoFFSelfSquaring B0 → ConcreteHasLogSemStCAS B0 ∧ FullUTLC_DetQuasiPolyRAM ∧ ¬ Slit_L1) ∧
-     (SemStCAS_O1 B0 → PolyPSlpBound ∧ FullUTLC_DetPolyRAM)) ∧
+     (NoFFSelfSquaring machine B0 → ConcreteHasLogSemStCAS machine B0 ∧ FullUTLC_DetQuasiPolyRAM machine ∧ ¬ Slit_L1 machine) ∧
+     (SemStCAS_O1 machine B0 → PolyPSlpBound machine ∧ FullUTLC_DetPolyRAM machine)) ∧
     -- (4) Pathway 3: Hierarchical P_slp ⇒ DetPolyRAM + strict dominance over flat 1D P_lad
-    ((PolyPSlpBound → FullUTLC_DetPolyRAM) ∧
+    ((PolyPSlpBound machine → FullUTLC_DetPolyRAM machine) ∧
      (∀ c d, ∃ k, (nestedProgSLP k).size = k + 1 ∧
        ∀ L : Flat1DLadder, L.expand = (nestedProgSLP k).expand → c * (k + 1) ^ d < L.flatPLad)) ∧
     -- (5) Pathway 4: Vine-compressed Belk-Brown c_BB_lad ⇒ P_slp ⇒ DetPolyRAM
-    (PolyCBBLadBound → PolyPSlpBound ∧ FullUTLC_DetPolyRAM) ∧
+    (PolyCBBLadBound machine → PolyPSlpBound machine ∧ FullUTLC_DetPolyRAM machine) ∧
     -- (6) Unified 4-way collapse & NestSZ3_d Retirement Certificate
-    (((PolyOscAndExpSlopeBound ∨ SemStCAS_O1 B0 ∨ PolyPSlpBound ∨ PolyCBBLadBound) →
-        FullUTLC_DetPolyRAM) ∧
+    (((PolyOscAndExpSlopeBound machine ∨ SemStCAS_O1 machine B0 ∨ PolyPSlpBound machine ∨ PolyCBBLadBound machine) →
+        FullUTLC_DetPolyRAM machine) ∧
      (∀ B, ∃ d, B < (nestSZ3Profile d).synStCASPiece ∧
                 B < (nestSZ3Profile d).synEvenFeedback ∧
                 B < (nestSZ3Profile d).synPortPhiMin) ∧
@@ -2566,23 +2685,23 @@ theorem track43f_unified_semantic_boss1_master (B0 : Nat) :
            (nestSZ3Profile d).semCBBLad ≤ 19)) := by
   refine ⟨⟨theorem_25rule_table_exhaustive.1, theorem_25rule_table_exhaustive.2.2⟩,
           ?_, ?_,
-          theorem_pathway1_osc_and_exp_slope_implies_poly_pslp_and_detPolyRAM,
+          theorem_pathway1_osc_and_exp_slope_implies_poly_pslp_and_detPolyRAM machine,
           ⟨theorem_gamp_quotient_unconditionally_acyclic, ?_,
-           theorem_pathway2_semStCAS_O1_implies_detPolyRAM⟩,
-          ⟨theorem_pathway3_poly_pslp_implies_detPolyRAM,
+           theorem_pathway2_semStCAS_O1_implies_detPolyRAM machine⟩,
+          ⟨theorem_pathway3_poly_pslp_implies_detPolyRAM machine,
            theorem_pathway3_pslp_strictly_stronger_than_flat_plad.2.2⟩,
-          theorem_pathway4_poly_cbb_lad_implies_detPolyRAM,
-          ⟨(theorem_four_pathway_unified_collapse B0).1,
+          theorem_pathway4_poly_cbb_lad_implies_detPolyRAM machine,
+          ⟨(theorem_four_pathway_unified_collapse machine B0).1,
            theorem_retirement_certificate_nestSZ3_separation.1, ?_⟩⟩
   · intro ct
     have h := theorem_translate_wellformed_and_semantic_init ct
     exact ⟨h.1, h.2.1, h.2.2.2.1⟩
   · intro ct u N htr
-    have h := theorem_concrete_25rule_linear_dag_growth ct u htr
+    have h := theorem_concrete_25rule_linear_dag_growth ct u (machine.toTrace ct u htr)
     exact ⟨h.1, h.2.2.1⟩
   · intro hns
-    have hlog := theorem_pathway2_no_ff_self_squaring_implies_log_semStCAS hns
-    have hqp := theorem_pathway2_log_semStCAS_implies_quasipoly_and_shuts_slitL1 hlog
+    have hlog := theorem_pathway2_no_ff_self_squaring_implies_log_semStCAS machine hns
+    have hqp := theorem_pathway2_log_semStCAS_implies_quasipoly_and_shuts_slitL1 machine hlog
     exact ⟨hlog, hqp.1, hqp.2⟩
   · intro d
     have h := theorem_retirement_certificate_nestSZ3_separation.2 d
