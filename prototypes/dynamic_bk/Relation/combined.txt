@@ -1,0 +1,17 @@
+matrix 1 2 (47, 0, 0) {'beta': 17} {'maxruns': 5, 'cat': 32, 'k': 36, 'maxmin': 3}
+matrix 2 16 (154, 9, 1) {'beta': 48, 'fan': 10} {'maxruns': 7, 'cat': 123, 'k': 163, 'maxmin': 5}
+matrix 3 2 (322, 26, 4) {'beta': 94, 'fan': 30} {'maxruns': 9, 'cat': 273, 'k': 381, 'maxmin': 5}
+matrix 4 2 (551, 51, 9) {'beta': 155, 'fan': 60} {'maxruns': 11, 'cat': 482, 'k': 690, 'maxmin': 5}
+matrix 8 2 (2077, 231, 49) {'beta': 549, 'fan': 280} {'maxruns': 19, 'cat': 1908, 'k': 2836, 'maxmin': 5}
+matrix 16 2 (8057, 975, 225) {'beta': 2057, 'fan': 1200} {'maxruns': 35, 'cat': 7592, 'k': 11496, 'maxmin': 5}
+matrix 32 2 (31729, 3999, 961) {'beta': 7953, 'fan': 4960} {'maxruns': 67, 'cat': 30288, 'k': 46288, 'maxmin': 5}
+closed terms 2000 {'steps': 86753, 'beta': 12156, 'fan': 19623, 'peak_scans': 0, 'gap_fan': 992, 'tree_fan': 992, 'gap_beta': 31, 'tree_beta': 31} {'gap_fan': ([[[[[[[[2]], 1], [1]]]], [[[[[[[2, 0], 2], 0]]]]]], [[[0], [[0], [1]]]]], 'random', 25), 'gap_beta': ([[[[[[[[[[[[1, [2]]], 0]], [1, 0]], 1]], 1]], [0]]], [[[1], [[1], [0]]]]], 'fifo', 29)}
+Alt 2 fifo (339, 45, 12) {'beta': 160, 'fan': 28, 'gap_fan': 29, 'tree_fan': 26, 'gap_beta': 5, 'tree_beta': 5, 'peak_fan': 3} {'flat': 3114, 'rounds': 10, 'scanned': 398, 'jumps': 17, 'jump_input': 110}
+Alt 2 lifo (339, 45, 12) {'beta': 160, 'fan': 28, 'gap_fan': 29, 'tree_fan': 26, 'gap_beta': 5, 'tree_beta': 5, 'peak_fan': 3} {'flat': 3382, 'rounds': 10, 'scanned': 398, 'jumps': 17, 'jump_input': 110}
+Alt 2 random (339, 45, 12) {'beta': 160, 'fan': 28, 'gap_fan': 29, 'tree_fan': 26, 'gap_beta': 5, 'tree_beta': 5, 'peak_fan': 3} {'flat': 3124, 'rounds': 10, 'scanned': 398, 'jumps': 17, 'jump_input': 110}
+Alt 3 fifo (485, 77, 21) {'beta': 196, 'fan': 48, 'gap_fan': 50, 'tree_fan': 36, 'gap_beta': 10, 'tree_beta': 10, 'peak_fan': 14} {'flat': 8851, 'rounds': 229, 'scanned': 22410, 'jumps': 390, 'jump_input': 7737}
+Alt 3 lifo (485, 77, 21) {'beta': 196, 'fan': 48, 'gap_fan': 50, 'tree_fan': 36, 'gap_beta': 10, 'tree_beta': 10, 'peak_fan': 14} {'flat': 9367, 'rounds': 229, 'scanned': 22410, 'jumps': 390, 'jump_input': 7737}
+Alt 3 random (485, 77, 21) {'beta': 196, 'fan': 48, 'gap_fan': 50, 'tree_fan': 36, 'gap_beta': 10, 'tree_beta': 10, 'peak_fan': 14} {'flat': 8510, 'rounds': 229, 'scanned': 22410, 'jumps': 390, 'jump_input': 7737}
+Alt 4 fifo (746, 111, 30) {'beta': 315, 'fan': 66, 'gap_beta': 15, 'tree_beta': 12, 'gap_fan': 75, 'tree_fan': 36, 'peak_fan': 39, 'peak_beta': 3} {'flat': 39407, 'rounds': 1794, 'scanned': 668001, 'jumps': 1875, 'jump_input': 122441}
+Alt 4 lifo (746, 111, 30) {'beta': 315, 'fan': 66, 'gap_fan': 75, 'tree_fan': 36, 'gap_beta': 15, 'tree_beta': 12, 'peak_fan': 39, 'peak_beta': 3} {'flat': 42086, 'rounds': 1794, 'scanned': 668001, 'jumps': 1875, 'jump_input': 122441}
+Alt 4 random (746, 111, 30) {'beta': 315, 'fan': 66, 'gap_beta': 15, 'tree_beta': 12, 'gap_fan': 75, 'tree_fan': 36, 'peak_fan': 39, 'peak_beta': 3} {'flat': 37196, 'rounds': 1794, 'scanned': 675109, 'jumps': 1875, 'jump_input': 122441}

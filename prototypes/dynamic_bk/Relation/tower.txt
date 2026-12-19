@@ -1,0 +1,18 @@
+tower 1 (25, 1, 0) {'beta': 11, 'fan': 1} {'cat': 28, 'k': 42, 'maxmin': 3, 'maxruns': 5}
+tower 2 (33, 2, 0) {'beta': 15, 'fan': 2} {'cat': 44, 'k': 74, 'maxmin': 5, 'maxruns': 5}
+tower 3 (41, 3, 0) {'beta': 19, 'fan': 3} {'cat': 60, 'k': 106, 'maxmin': 5, 'maxruns': 5}
+tower 4 (49, 4, 0) {'beta': 23, 'fan': 4} {'cat': 76, 'k': 138, 'maxmin': 5, 'maxruns': 5}
+tower 5 (57, 5, 0) {'beta': 27, 'fan': 5} {'cat': 92, 'k': 170, 'maxmin': 5, 'maxruns': 5}
+tower 6 (65, 6, 0) {'beta': 31, 'fan': 6} {'cat': 108, 'k': 202, 'maxmin': 5, 'maxruns': 5}
+tower 7 (73, 7, 0) {'beta': 35, 'fan': 7} {'cat': 124, 'k': 234, 'maxmin': 5, 'maxruns': 5}
+tower 8 (81, 8, 0) {'beta': 39, 'fan': 8} {'cat': 140, 'k': 266, 'maxmin': 5, 'maxruns': 5}
+tower 9 (89, 9, 0) {'beta': 43, 'fan': 9} {'cat': 156, 'k': 298, 'maxmin': 5, 'maxruns': 5}
+tower 10 (97, 10, 0) {'beta': 47, 'fan': 10} {'cat': 172, 'k': 330, 'maxmin': 5, 'maxruns': 5}
+tower 11 (105, 11, 0) {'beta': 51, 'fan': 11} {'cat': 188, 'k': 362, 'maxmin': 5, 'maxruns': 5}
+tower 12 (113, 12, 0) {'beta': 55, 'fan': 12} {'cat': 204, 'k': 394, 'maxmin': 5, 'maxruns': 5}
+tower 32 (273, 32, 0) {'beta': 135, 'fan': 32} {'cat': 524, 'k': 1034, 'maxmin': 5, 'maxruns': 5, 'radius': 1}
+tower 64 (529, 64, 0) {'beta': 263, 'fan': 64} {'cat': 1036, 'k': 2006, 'maxmin': 5, 'maxruns': 5, 'radius': 30}
+tower 128 (1041, 128, 0) {'beta': 519, 'fan': 128} {'cat': 2060, 'k': 3932, 'maxmin': 5, 'maxruns': 5, 'radius': 92}
+tower 256 (2065, 256, 0) {'beta': 1031, 'fan': 256} {'cat': 4108, 'k': 7778, 'maxmin': 5, 'maxruns': 5, 'radius': 217}
+tower 512 (4113, 512, 0) {'beta': 2055, 'fan': 512} {'cat': 8204, 'k': 15466, 'maxmin': 5, 'maxruns': 5, 'radius': 469}
+tower 1024 (8209, 1024, 0) {'beta': 4103, 'fan': 1024} {'cat': 16396, 'k': 30834, 'maxmin': 5, 'maxruns': 5, 'radius': 977}
