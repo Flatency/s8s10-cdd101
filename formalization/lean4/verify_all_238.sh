@@ -231,6 +231,12 @@ MODULES=(
   SemanticDiamondDepthHierarchy
   PSlpCompositionLawProof
   ClosedUTLCProvenanceBridge
+  OrderCutsAutomataEquiv
+  BetaFreeHybridSoundness
+  AffineRunCutAutomata
+  ATGMultiCutAndCodeBK
+  InterfaceSeparationAndFusion
+  ConcreteProjectedS8S10Machine
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)
