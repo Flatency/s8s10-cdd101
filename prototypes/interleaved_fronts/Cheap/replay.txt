@@ -1,0 +1,11 @@
+direction (106, 100, 1) (51, 12, 5) {'high': 2, 'same': 6, 'work': 118, 'hit': 33, 'probe': 9, 'low': 2} forced fallback 9
+direction (107, 122, -1) (58, 14, 7) {'high': 2, 'same': 2, 'work': 205, 'hit': 64, 'probe': 17, 'low': 4} forced fallback 17
+omega fifo (60000, 19998, 10000) {'high': 10000, 'same': 19998}
+omega lifo (60000, 19999, 10000) {'high': 10000, 'same': 19999}
+omega random (60000, 19998, 10000) {'high': 10000, 'same': 19998}
+Alt 2 finished (339, 45, 12)
+Alt 3 first unresolved PN at step 408
+Alt 4 first unresolved PN at step 581
+Alt 8 first unresolved PN at step 1059
+closed 2000 {'work': 26205, 'hit': 9342, 'probe': 3077, 'steps': 86753, 'ann': 10072, 'comm': 10543, 'beta': 12187, 'high': 9767, 'same': 7771, 'low': 77, 'pa_high': 21}
+closed 5000 {'work': 137124, 'hit': 54021, 'probe': 16391, 'steps': 410231, 'ann': 54207, 'comm': 50299, 'beta': 48233, 'same': 40819, 'high': 47296, 'low': 259, 'pa_high': 96}

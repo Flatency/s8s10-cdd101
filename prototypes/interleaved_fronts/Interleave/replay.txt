@@ -1,0 +1,19 @@
+witness 297 (297, 61, 45) {'work': 226, 'hit': 52, 'probe': 20, 'high': 4, 'reflection': 61, 'low': 6, 'direct': 18, 'path': 3}
+witness 787 (787, 134, 244) {'work': 946, 'hit': 308, 'probe': 131, 'high': 35, 'reflection': 134, 'low': 10, 'direct': 58, 'path': 20}
+witness 739 (739, 155, 278) {'high': 57, 'work': 891, 'hit': 259, 'probe': 103, 'low': 5, 'direct': 107, 'reflection': 155, 'path': 11, 'pa_high': 21}
+witness 69 (69, 12, 14) {'high': 14, 'reflection': 12}
+four witnesses {'work': 2063, 'hit': 619, 'probe': 254, 'high': 110, 'reflection': 362, 'low': 21, 'direct': 183, 'path': 34, 'pa_high': 21}
+finished 2 (339, 45, 12) {'work': 108, 'hit': 20, 'probe': 7, 'reflection': 45, 'direct': 5, 'low': 2}
+limit 3 (453, 72, 18) dup_comm {'work': 350, 'hit': 44, 'probe': 10, 'reflection': 72, 'low': 1, 'direct': 8, 'extra': 1}
+limit 4 (698, 104, 26) dup_comm {'work': 376, 'hit': 52, 'probe': 14, 'reflection': 104, 'low': 1, 'direct': 12, 'extra': 1}
+limit 8 (1622, 265, 58) dup_comm {'work': 480, 'hit': 88, 'probe': 30, 'reflection': 265, 'low': 1, 'direct': 28, 'extra': 1}
+limit 16 (4150, 748, 122) dup_comm {'work': 688, 'hit': 164, 'probe': 62, 'reflection': 748, 'low': 1, 'direct': 60, 'extra': 1}
+limit 32 (11938, 2353, 250) dup_comm {'work': 1104, 'hit': 321, 'probe': 126, 'reflection': 2353, 'low': 1, 'direct': 124, 'extra': 1}
+opposite comparisons (106, 100, 1) {'high': 2, 'reflection': 12, 'work': 38, 'hit': 8, 'low': 2, 'probe': 3}
+opposite comparisons (107, 122, -1) {'high': 2, 'reflection': 14, 'work': 47, 'hit': 8, 'low': 4, 'probe': 3, 'direct': 2}
+omega fifo (60000, 19998, 10000) {'high': 10000, 'reflection': 19998}
+omega lifo (60000, 19999, 10000) {'high': 10000, 'reflection': 19999}
+omega random (60000, 19998, 10000) {'high': 10000, 'reflection': 19998}
+random
+closed 2000 {'reflection': 10072, 'steps': 86753, 'ann': 10072, 'comm': 10543, 'beta': 12187, 'high': 9767, 'work': 5034, 'hit': 1313, 'probe': 772, 'low': 77, 'direct': 4, 'pa_high': 21}
+closed 5000 {'work': 19246, 'hit': 5450, 'probe': 2990, 'steps': 410231, 'ann': 54207, 'comm': 50299, 'beta': 48233, 'reflection': 54207, 'high': 47296, 'low': 259, 'pa_high': 96, 'direct': 13}
