@@ -1,0 +1,8 @@
+all four UTLC constants checked at 257 low and 5 high points each
+40 independent group/Boolean tests, up to four quantified variables
+base raw A 0 SLP 46 layered 227 depth 24 init 1466 total 963 ANN 76 test (123, 1) 9/8 False
+base raw E 0 SLP 49 layered 254 depth 26 init 1602 total 1047 ANN 82 test (131, 1) 1 True
+base cert AE ('|', ('&', 0, 1), ('&', ('!', 0), ('!', 1))) SLP 97 layered 686 depth 50 init 3716 total 2346 ANN 179 test (227, 1) 1 True
+strict cert AE ('|', ('&', 0, 1), ('&', ('!', 0), ('!', 1))) SLP 99 layered 727 depth 52 init 3900 total 2446 ANN 181 test (235, 1) 7/8 True
+base cert EA ('|', ('&', 0, 1), ('&', ('!', 0), ('!', 1))) SLP 97 layered 684 depth 50 init 3706 total 2339 ANN 178 test (227, 1) 9/8 False
+strict cert EA ('|', ('&', 0, 1), ('&', ('!', 0), ('!', 1))) SLP 99 layered 725 depth 52 init 3890 total 2439 ANN 180 test (235, 1) 9/8 False
