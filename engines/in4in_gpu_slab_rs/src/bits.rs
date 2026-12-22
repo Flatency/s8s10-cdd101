@@ -255,6 +255,15 @@ pub struct LocalL1Stats {
     pub orig_comm_kills: u64,
     pub sl2_comm_kills: u64,
     pub l1a_key_ann_hits: u64,
+    pub rw_id_ann_hits: u64,
+    pub gramcut_ann_hits: u64,
+    pub gramcut_comm_hits: u64,
+    pub gramcut_dir_hits: u64,
+    pub gramcut_ops: u64,
+    pub gramcut_fallbacks: u64,
+    pub gramcut_max_g: u32,
+    pub beta_xw_coalesced: u64,
+    pub wait_pair_avoided: u64,
     pub max_bit_len: FlatLen,
     pub max_slot: i32,
     pub l1_slot_touches: u64,
@@ -342,6 +351,17 @@ impl LocalL1Stats {
         self.orig_comm_kills += other.orig_comm_kills;
         self.sl2_comm_kills += other.sl2_comm_kills;
         self.l1a_key_ann_hits += other.l1a_key_ann_hits;
+        self.rw_id_ann_hits += other.rw_id_ann_hits;
+        self.gramcut_ann_hits += other.gramcut_ann_hits;
+        self.gramcut_comm_hits += other.gramcut_comm_hits;
+        self.gramcut_dir_hits += other.gramcut_dir_hits;
+        self.gramcut_ops += other.gramcut_ops;
+        self.gramcut_fallbacks += other.gramcut_fallbacks;
+        if other.gramcut_max_g > self.gramcut_max_g {
+            self.gramcut_max_g = other.gramcut_max_g;
+        }
+        self.beta_xw_coalesced += other.beta_xw_coalesced;
+        self.wait_pair_avoided += other.wait_pair_avoided;
         if other.max_bit_len > self.max_bit_len {
             self.max_bit_len = other.max_bit_len;
         }

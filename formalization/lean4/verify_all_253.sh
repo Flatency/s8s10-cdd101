@@ -247,6 +247,11 @@ MODULES=(
   LocalRankSoundnessAndGramCut
   ClosedUTLCATGToW1Bridge
   ReachableOddHoleAndActiveFront
+  GermsOpNetSoundnessAndWExtBound
+  CompressedQuotientAndFourRuleSqFF
+  CanonicalQuotientGramCut
+  LazyTreeMuxAndCopyTaxBarrier
+  ReachableCliqueScalingAndOddHole
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)

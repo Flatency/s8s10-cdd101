@@ -1,4 +1,4 @@
-﻿//! Comprehensive Verification Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.8.0`).
+﻿//! Comprehensive Verification Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.8.1`).
 //!
 //! Verifies:
 //! 1. Hardware struct widths (`FastL0Cell == 32B`, `L0Slot == 32B`, `L0BkSlot == 32B`, `L1RopeSlot == 64B`, `L1BitSlot == 64B`, `L1BitAuxSlot == 64B`, `BigLimbSlot == 64B`, `ZEntrySlot == 32B`, `BasePtSlot == 8B`, `IOMsg == 32B`).
@@ -24,12 +24,15 @@ use in4in_gpu_slab_rs::benchmarks::{
 use in4in_gpu_slab_rs::bigint::FlatLen;
 use in4in_gpu_slab_rs::bits::{BitCtx, BitSlabStore, LocalL1Stats, PassIdx, BIT_EMPTY, BIT_ONE, BIT_ZERO};
 use in4in_gpu_slab_rs::layer0::{
-    reduce_converged_hw, reduce_converged_hw_reusable, ConvergedHwConfig, IN4INHwMachine,
-    SchedPolicy, ScheduleMode, V08Config,
+    reduce_converged_hw, reduce_converged_hw_reusable, BetaFreeMode, ConvergedHwConfig,
+    IN4INHwMachine, SchedPolicy, ScheduleMode, V081Config, V08Config,
 };
 use in4in_gpu_slab_rs::layer1::{
     compose_lead0, pack_lead0, pow_lead0, unpack_lead0, Cut64, DyadBound, DyadEnd, L1SlabStore,
     L1Worker, LcpMode, LEAD0_NONE, ROPE_DEL0_FWD, ROPE_ID, ROPE_X0,
+};
+use in4in_gpu_slab_rs::rank_gramcut::{
+    cmp_concrete_stack, concrete_eval_word, rw_inv, RankGramCutEngine, RW_ID, RW_SHIFT1, RW_X1,
 };
 use in4in_gpu_slab_rs::slab::{FlatEraRing, SlabConfig, ERA_TAG_BIT};
 use in4in_gpu_slab_rs::struct_size_audit;
@@ -3315,4 +3318,754 @@ fn test_v08_exp_l1a_key_ann_and_racktest_counterexamples_parity() {
         assert!(m.teardown_and_audit().leak_free);
     }
     assert!(total_kan > 1_000, "Expected > 1000 L1A key ANN hits, got {}", total_kan);
+}
+
+// =============================================================================
+// v0.8.1 Verification Tests (Track 48F: Proved-Sound max_ts+1 RankWord + Exact
+// Barrier-Decomposed GramRope + Stackless Cut64 + Adversarial & Monster Audits)
+// =============================================================================
+
+fn build_t44(arena: &mut TermArena) -> TermId {
+    let empty = HashMap::new();
+    parse_named(
+        arena,
+        "(λf x. f x) (λu. u u) ((λf. (λc. (λb. (λa. f a) b) c) (f (λv. v))) (λx. (λg. g x) (λy. x ((λh. h y) (λz. y)))))",
+        &empty,
+    )
+    .expect("parse T44")
+}
+
+fn build_nest_sz3(arena: &mut TermArena, depth: usize) -> TermId {
+    let mut env = HashMap::new();
+    let empty = HashMap::new();
+    env.insert("I".into(), parse_named(arena, "λx. x", &empty).unwrap());
+    let mut cur = parse_named(
+        arena,
+        "(λf x. f x) (λu. u u) ((λf. f (f I)) (λx. (λg. g x) (λy. (λh. h y) (λz. y))))",
+        &env,
+    )
+    .expect("parse NestSZ3 base");
+    for _ in 1..depth {
+        env.insert("CUR".into(), cur);
+        cur = parse_named(
+            arena,
+            "(λf x. f x) (λu. u u) ((λf. f (f I)) (λx. (λg. g x) (λy. CUR ((λh. h y) (λz. y)))))",
+            &env,
+        )
+        .expect("parse NestSZ3 nested");
+    }
+    assert!(arena.is_closed(cur), "NestSZ3({}) must be closed", depth);
+    cur
+}
+
+fn build_old_ld_variant(arena: &mut TermArena, swap_inner_args: bool) -> TermId {
+    // OLD_LD     = [[[0, [0, 0]]], [[[[[[[1, [1, 0]]]], [[[2, 0], [1, 0]]]], 1]]]]
+    // t_old_swap = [[[0, [0, 0]]], [[[[[[[1, [1, 0]]]], [[[1, 0], [2, 0]]]], 1]]]]
+    let v0 = arena.var(0);
+    let v1 = arena.var(1);
+    let v2 = arena.var(2);
+    let xx = arena.app(v0, v0);
+    let x_xx = arena.app(v0, xx);
+    let left = arena.lam(x_xx);
+
+    let a10 = arena.app(v1, v0);
+    let a1_10 = arena.app(v1, a10);
+    let f1_in = arena.lam(a1_10);
+    let f1 = arena.lam(f1_in);
+    let p10 = arena.app(v1, v0);
+    let p20 = arena.app(v2, v0);
+    let inner_app = if swap_inner_args {
+        arena.app(p10, p20)
+    } else {
+        arena.app(p20, p10)
+    };
+    let f2 = arena.lam(inner_app);
+    let f12 = arena.app(f1, f2);
+    let body = arena.app(f12, v1);
+    let right_in = arena.lam(body);
+    let right = arena.lam(right_in);
+    let root = arena.app(left, right);
+    assert!(arena.is_closed(root), "old_ld/t_old_swap must be closed");
+    root
+}
+
+#[test]
+fn test_v081_rank_gramcut_unit_barrier_and_adversarial_off_by_one_soundness() {
+    use core::cmp::Ordering as CmpOrd;
+
+    // 1. Verify all 10 GPU POD struct widths remain bit-for-bit unchanged (0 extra bytes!)
+    let sz = struct_size_audit();
+    assert_eq!(sz.fast_l0_cell, 32);
+    assert_eq!(sz.l0_slot, 32);
+    assert_eq!(sz.l0_bk_slot, 32);
+    assert_eq!(sz.l1_rope_slot, 64);
+    assert_eq!(sz.l1_bit_slot, 64);
+    assert_eq!(sz.l1_bit_aux_slot, 64);
+    assert_eq!(sz.big_limb_slot, 64);
+    assert_eq!(sz.z_entry_slot, 32);
+    assert_eq!(sz.base_pt_slot, 8);
+    assert_eq!(sz.io_msg, 32);
+
+    // 2. Verify default `V081Config::v081_sound()` enables ONLY mathematically proved optimizations!
+    let cfg = V081Config::v081_sound();
+    assert_eq!(cfg.beta_free, BetaFreeMode::CoalescedO1);
+    assert!(cfg.orig_comm_fast);
+    assert!(cfg.cut64_fast);
+    assert!(cfg.rank_gramcut_fast);
+    assert!(!cfg.exp_l1a_key_ann, "unproved exp-l1a MUST stay opt-in!");
+
+    // 3. Unit tests for `RankWordDAG` conservative `max_ts + 1` & 47C off-by-one tightness!
+    let mut eng = RankGramCutEngine::new(16_384, 4_096, 16_384);
+    let cap_before = eng.capacity_sum();
+
+    // `alloc_beta_bridge`: coalesces pure positive X_1^{+k}, strictly enforces e = max(1, mx) + 1 >= 2 otherwise!
+    assert_eq!(eng.dag.alloc_beta_bridge(RW_ID), RW_X1);
+    let x1_2 = eng.dag.alloc_beta_bridge(RW_X1);
+    assert_eq!(eng.dag.max_idx(x1_2), 1);
+    assert_eq!(eng.dag.cat(x1_2, rw_inv(x1_2)), RW_ID);
+
+    // 47C exact off-by-one counterexample `w = [X_1^{-1}, X_2^{-1}]`:
+    // - Under naive off-by-one `e = 2`: `X_2 · X_1^{-1} · X_2^{-1}([0]) = [0]` (FALSE ANN!)
+    // - Under proved-sound `max_ts + 1` (`e = 3`): `X_3 · X_1^{-1} · X_2^{-1}([0]) = [3, 0, 0] < [0]` (EXACT COMM!)
+    let x2 = eng.dag.atom(2);
+    let w_cex = eng.dag.cat(RW_SHIFT1, -x2); // X_1^{-1} · X_2^{-1}
+    assert_eq!(eng.dag.max_idx(w_cex), 2);
+    let bad_off_by_one = eng.dag.cat(x2, w_cex);
+    assert_eq!(
+        concrete_eval_word(&[2, -1, -2], &[0]),
+        vec![0],
+        "47C off-by-one witness must alias [0] -> [0]"
+    );
+    let (bad_ord, _, _) = eng.decide_word_ord(bad_off_by_one, true);
+    assert_eq!(bad_ord, Some(CmpOrd::Equal));
+
+    let sound_bridge = eng.dag.alloc_beta_bridge(w_cex); // MUST allocate e = max(1, 2) + 1 = 3!
+    assert_eq!(eng.dag.max_idx(sound_bridge), 3);
+    let exp_sound_stack = concrete_eval_word(&[3, -1, -2], &[0]);
+    assert_eq!(cmp_concrete_stack(&exp_sound_stack, &[0]), CmpOrd::Less);
+    let (sound_ord, _, _) = eng.decide_word_ord(sound_bridge, true);
+    assert_eq!(sound_ord, Some(CmpOrd::Less));
+
+    // `alloc_ln_addr` strictly enforces e = max(1, mx) + 1 >= 2 even on RW_ID / RW_X1!
+    let ln0 = eng.dag.alloc_ln_addr(RW_ID);
+    assert_eq!(eng.dag.max_idx(ln0), 2);
+    let ln1 = eng.dag.alloc_ln_addr(RW_X1);
+    assert_eq!(eng.dag.max_idx(ln1), 2);
+    let ln2 = eng.dag.alloc_ln_addr(ln1);
+    assert_eq!(eng.dag.max_idx(ln2), 3);
+
+    // 4. Exhaustive parity check against exact concrete `ValidStack` model across 96 pseudo-random
+    //    compound words (exercising Exact Barrier Decomposition, Sentinel-At-Root, `cmp_ropes_aligned`,
+    //    `decide_word_ord`, `decide_pair_ord`, and `O(1)` epoch `reset()`!).
+    let mut rng: u64 = 0x5EED_48F0_0810_C101;
+    let mut next_u64 = || -> u64 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        rng
+    };
+
+    let mut words: Vec<(i32, Vec<i32>)> = Vec::with_capacity(96);
+    words.push((RW_ID, vec![]));
+    for e in 1..=6u32 {
+        let a = eng.dag.atom(e);
+        words.push((a, vec![e as i32]));
+        words.push((-a, vec![-(e as i32)]));
+    }
+    for k in [2i64, 3, 5, -2, -3, -5] {
+        let pk = eng.dag.pow1(k);
+        let lits = vec![if k > 0 { 1 } else { -1 }; k.unsigned_abs() as usize];
+        words.push((pk, lits));
+    }
+    while words.len() < 96 {
+        let i = (next_u64() as usize) % words.len();
+        let j = (next_u64() as usize) % words.len();
+        let (wi, li) = (words[i].0, words[i].1.clone());
+        let (wj, lj) = (words[j].0, words[j].1.clone());
+        if li.len() + lj.len() > 28 {
+            continue;
+        }
+        let w = eng.dag.cat(wi, wj);
+        let mut l = li;
+        l.extend_from_slice(&lj);
+        words.push((w, l));
+    }
+
+    let mut concrete_outs: Vec<Vec<u32>> = Vec::with_capacity(words.len());
+    let mut rope_outs: Vec<u32> = Vec::with_capacity(words.len());
+    for (idx, (w, lits)) in words.iter().enumerate() {
+        let c_out = concrete_eval_word(lits, &[0]);
+        let rid = eng.debug_eval_rope(*w).expect("debug_eval_rope must succeed");
+        let g_out = eng.expand_rope_concrete(rid);
+        assert_eq!(
+            g_out, c_out,
+            "GramRope expansion mismatch at word idx={} lits={:?}",
+            idx, lits
+        );
+        let exp_ord = cmp_concrete_stack(&c_out, &[0]);
+        let (got_ord, _, _) = eng.decide_word_ord(*w, true);
+        assert_eq!(
+            got_ord,
+            Some(exp_ord),
+            "decide_word_ord mismatch at word idx={} lits={:?}",
+            idx, lits
+        );
+        concrete_outs.push(c_out);
+        rope_outs.push(rid);
+    }
+
+    // Cross-check 250 random `(a_traj, w_ab, b_traj)` triples via `decide_pair_ord` & `cmp_ropes_aligned`!
+    for t in 0..250 {
+        let ia = (next_u64() as usize) % words.len();
+        let iw = (next_u64() as usize) % 24; // small/medium middle word
+        let ib = (next_u64() as usize) % words.len();
+        let (wa, la) = (&words[ia].0, &words[ia].1);
+        let (ww, lw) = (&words[iw].0, &words[iw].1);
+        let (wb, _lb) = (&words[ib].0, &words[ib].1);
+        let p_ja = concrete_eval_word(lw, &concrete_outs[ia]);
+        let exp_ord = cmp_concrete_stack(&p_ja, &concrete_outs[ib]);
+        let (got_ord, _, _, _) = eng.decide_pair_ord(*wa, *ww, *wb, true);
+        assert_eq!(
+            got_ord,
+            Some(exp_ord),
+            "decide_pair_ord mismatch on triple #{} (ia={}, iw={}, ib={}) la={:?} lw={:?}",
+            t, ia, iw, ib, la, lw
+        );
+        let cmp_ab = eng.cmp_ropes_aligned(rope_outs[ia], rope_outs[ib]);
+        assert_eq!(
+            cmp_ab,
+            Some(cmp_concrete_stack(&concrete_outs[ia], &concrete_outs[ib])),
+            "cmp_ropes_aligned mismatch on ({}, {})",
+            ia, ib
+        );
+    }
+
+    // Verify O(1) epoch reset preserves zero heap growth and clean reuse!
+    eng.reset();
+    assert_eq!(eng.capacity_sum(), cap_before, "RankGramCutEngine heap growth detected!");
+    let x3 = eng.dag.atom(3);
+    let (o3, _, _) = eng.decide_word_ord(x3, true);
+    assert_eq!(o3, Some(CmpOrd::Less));
+    assert_eq!(eng.capacity_sum(), cap_before);
+}
+
+#[test]
+fn test_v081_cut64_stackless_apply_two_and_loop_soundness() {
+    use core::cmp::Ordering as CmpOrd;
+
+    let store = L1SlabStore::new(SlabConfig::default());
+    let cap_before = store.capacity_signature();
+    let mut w = L1Worker::new(&store, 16_384);
+
+    let mut ropes: Vec<u32> = Vec::new();
+    {
+        let mut ctx = w.ctx();
+        let x0 = ROPE_X0;
+        let d0 = ROPE_DEL0_FWD;
+        let x1 = ctx.mk_bshift(1, 1, false);
+        let d1 = ctx.mk_bshift(1, 1, true);
+        let x2 = ctx.mk_bshift(2, 1, false);
+        let d2 = ctx.mk_bshift(2, 1, true);
+        let b02f = ctx.mk_bshift(0, 2, false);
+        let b02b = ctx.mk_bshift(0, 2, true);
+        let b12f = ctx.mk_bshift(1, 2, false);
+        let b12b = ctx.mk_bshift(1, 2, true);
+        let atoms = [ROPE_ID, x0, d0, x1, d1, x2, d2, b02f, b02b, b12f, b12b];
+        for &a in &atoms {
+            ropes.push(store.retain_rope(a));
+        }
+        let c1 = ctx.mk_cat(PassIdx::Share(x0), PassIdx::Share(d1), 0);
+        let c2 = ctx.mk_cat(PassIdx::Share(d0), PassIdx::Share(x1), 0);
+        let c3 = ctx.mk_cat(PassIdx::Share(x0), PassIdx::Share(x1), 0);
+        let c4 = ctx.mk_cat(PassIdx::Share(c3), PassIdx::Share(d0), 0); // x2 ∈ Stab_F(1)
+        let c5 = ctx.mk_cat(PassIdx::Share(c1), PassIdx::Share(c2), 0);
+        let c6 = ctx.mk_cat(PassIdx::Share(b02b), PassIdx::Share(x0), 0);
+        let c7 = ctx.mk_cat(PassIdx::Share(d0), PassIdx::Share(b02f), 0);
+        let c8 = ctx.mk_pow(PassIdx::Share(c1), 3);
+        let c9 = ctx.mk_pow(PassIdx::Share(c2), 2);
+        let c10 = ctx.mk_lift(PassIdx::Share(c5), 1);
+        let c11 = ctx.mk_rev(PassIdx::Share(c5));
+        let c12 = ctx.mk_cat(PassIdx::Share(c8), PassIdx::Share(c9), 0);
+        let c13 = ctx.mk_cat(PassIdx::Share(c6), PassIdx::Share(c7), 0);
+        let c14 = ctx.mk_cat(PassIdx::Share(c10), PassIdx::Share(d2), 0);
+        let c15 = ctx.mk_cat(PassIdx::Share(x2), PassIdx::Share(c11), 0);
+        for r in [c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15] {
+            ropes.push(r);
+        }
+        for &a in &atoms {
+            ctx.emit_era_rope(a);
+        }
+    }
+    w.drain_era();
+
+    // 1. Cross-check `eval_cut64_stackless` & `cut64_loop_decide` against exact `eval_point_sync`!
+    let mut exact_pts: Vec<(i32, u32)> = Vec::with_capacity(ropes.len());
+    let mut loop_decided = 0usize;
+    for &r in &ropes {
+        let mut b_stk = 64u32;
+        let c_stk = store.eval_cut64_stackless(r, false, Cut64::ONE, &mut b_stk);
+        let mut b_rec = 64u32;
+        let c_rec = store.eval_cut64_rec(r, false, Cut64::ONE, &mut b_rec);
+        assert_eq!(c_stk, c_rec, "eval_cut64_stackless vs rec mismatch on rope {}", r);
+
+        let (es, eb) = w.eval_point_sync(r, 0, BIT_EMPTY);
+        let exp_loop = w.ctx().bits().cmp_canon_point(es, eb, 0, BIT_EMPTY);
+        if let Some(got_loop) = store.cut64_loop_decide(r, 64) {
+            loop_decided += 1;
+            assert_eq!(got_loop, exp_loop, "cut64_loop_decide mismatch on rope {}", r);
+        }
+        exact_pts.push((es, eb));
+    }
+    assert!(loop_decided >= 20, "expected >= 20 cut64_loop_decide hits, got {}", loop_decided);
+
+    // 2. Cross-check `cut64_apply_two_decide(a, w_ab, b, 64)` across 1,000+ triples!
+    let mut two_eq = 0usize;
+    let mut two_ne = 0usize;
+    for ia in (0..ropes.len()).step_by(2) {
+        for iw in (0..ropes.len()).step_by(3) {
+            let (sa, ba) = exact_pts[ia];
+            let (s_ja, b_ja) = w.eval_point_sync(ropes[iw], sa, ba);
+            for ib in (0..ropes.len()).step_by(2) {
+                if let Some(got) = store.cut64_apply_two_decide(ropes[ia], ropes[iw], ropes[ib], 64) {
+                    let (sb, bb) = exact_pts[ib];
+                    let exp = w.ctx().bits().cmp_canon_point(s_ja, b_ja, sb, bb);
+                    assert_eq!(
+                        got, exp,
+                        "cut64_apply_two_decide mismatch on ({}, {}, {})",
+                        ia, iw, ib
+                    );
+                    if got == CmpOrd::Equal {
+                        two_eq += 1;
+                    } else {
+                        two_ne += 1;
+                    }
+                }
+            }
+            w.era.push_bit(b_ja);
+            w.drain_era();
+        }
+    }
+    assert!(two_eq >= 20 && two_ne >= 500, "cut64_apply_two hits too low: eq={} ne={}", two_eq, two_ne);
+
+    for (_, eb) in exact_pts {
+        w.era.push_bit(eb);
+    }
+    for r in ropes {
+        w.era.push_rope(r);
+    }
+    w.drain_era();
+    assert_eq!(cap_before, store.capacity_signature(), "Zero heap growth violated!");
+    assert_eq!(store.rope_live.load(Ordering::Relaxed), 0);
+    assert_eq!(store.bits.live.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn test_v081_audit_gramcut_vs_exact_bitslp_on_monsters_t_old_swap_and_nest_sz3() {
+    let audit_cfg = V081Config {
+        audit_rank_gramcut: true,
+        ..V081Config::v081_sound()
+    };
+
+    // 1. Halting adversarial & monster corpus audited query-by-query against exact 3-way BitSlp!
+    let mut halting_cases: Vec<(&str, TermArena, TermId, bool)> = Vec::new();
+    {
+        let mut a = TermArena::new();
+        let r = build_t44(&mut a);
+        halting_cases.push(("T44", a, r, true));
+    }
+    {
+        let mut a = TermArena::new();
+        let t44 = build_t44(&mut a);
+        let mut env = HashMap::new();
+        env.insert("T44".into(), t44);
+        let r = parse_named(&mut a, "(λf x. f x) (λu. u u) (T44 T44)", &env).unwrap();
+        halting_cases.push(("PairDup_T44", a, r, false));
+    }
+    for d in 1..=3usize {
+        let mut a = TermArena::new();
+        let r = build_nest_sz3(&mut a, d);
+        let name: &'static str = match d {
+            1 => "NestSZ3_dist01(1)",
+            2 => "NestSZ3_dist01(2)",
+            _ => "NestSZ3_dist01(3)",
+        };
+        halting_cases.push((name, a, r, d == 1));
+    }
+    let no_macros: HashMap<String, TermId> = HashMap::new();
+    for &(label, src) in &[
+        ("DRD_abelian_cex", "((λx. (x x)) (λf x. (f (f x)))) (λy. (y y))"),
+        ("M0_dir_cex", "(λf. ((λx. (f (f x))) (λy. (f (f y))))) (λz w. (z (z w)))"),
+        ("C2_C2_C2", "((λf x. (f (f x))) (λg y. (g (g y)))) (λh z. (h (h z)))"),
+    ] {
+        let mut a = TermArena::new();
+        let r = parse_named(&mut a, src, &no_macros).unwrap();
+        halting_cases.push((label, a, r, false));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_dist_k(&mut a, 3);
+        halting_cases.push(("Dist_3", a, r, false));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_unsafe_ls_btree(&mut a, 3);
+        halting_cases.push(("BTree_3", a, r, false));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_fc_4step(&mut a, 4);
+        halting_cases.push(("FC4_4step", a, r, false));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_dead_fan(&mut a, 4);
+        halting_cases.push(("DeadFan(4)", a, r, false));
+    }
+    for m_val in [1usize, 3, 5] {
+        let mut a = TermArena::new();
+        let r = make_double_conj_m(&mut a, m_val);
+        let name: &'static str = match m_val {
+            1 => "DoubleConj_m(1)",
+            3 => "DoubleConj_m(3)",
+            _ => "DoubleConj_m(5)",
+        };
+        halting_cases.push((name, a, r, false));
+    }
+    for k in [4usize, 8, 16] {
+        let mut a = TermArena::new();
+        let r = make_min_b68f0_lin(&mut a, k);
+        let name: &'static str = match k {
+            4 => "Min_B68F0_Lin(4)",
+            8 => "Min_B68F0_Lin(8)",
+            _ => "Min_B68F0_Lin(16)",
+        };
+        halting_cases.push((name, a, r, k == 4));
+    }
+    for m_val in [4usize, 6, 8] {
+        let mut a = TermArena::new();
+        let r = make_alt_b68_b0101_s1(&mut a, m_val);
+        let name: &'static str = match m_val {
+            4 => "AltB68B0101_S1(4)",
+            6 => "AltB68B0101_S1(6)",
+            _ => "AltB68B0101_S1(8)",
+        };
+        halting_cases.push((name, a, r, m_val == 4));
+    }
+    for d in 1..=3usize {
+        let mut a = TermArena::new();
+        let r = make_sq_alt_f0f1(&mut a, d);
+        let name: &'static str = match d {
+            1 => "SqAltF0F1(1)",
+            2 => "SqAltF0F1(2)",
+            _ => "SqAltF0F1(3)",
+        };
+        halting_cases.push((name, a, r, d == 2));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_comm4_sq(&mut a, 1);
+        halting_cases.push(("Comm4_Sq(1)", a, r, false));
+    }
+
+    let mut total_audited_gc_hits = 0u64;
+    let mut total_alllapp_dup_lapp = 0u64;
+
+    for (name, arena, root, test_alllapp) in &halting_cases {
+        let cfg = if matches!(*name, "DoubleConj_m(5)" | "AltB68B0101_S1(8)" | "SqAltF0F1(3)") {
+            SlabConfig::large()
+        } else {
+            SlabConfig::default()
+        };
+        let (ref_blc, _, _, _) = run_and_readback(arena, *root, cfg, ScheduleMode::Warp(32));
+
+        let mut m = IN4INHwMachine::new_v081(cfg, audit_cfg);
+        m.compile_term(arena, *root);
+        m.run(ScheduleMode::Warp(32), 5_000_000, 30.0);
+        assert!(m.stats().halted, "audit-gramcut {} did not halt", name);
+        assert_eq!(m.stats().beta_queries, 0);
+        assert_eq!(m.l1_stats().query_beta_steps, 0);
+        assert_eq!(m.stats().cert_violations, 0);
+        assert!(m.stats().zero_heap_alloc_during_run);
+        if *name != "DeadFan(4)" {
+            assert!(!m.rw_tainted(), "{} unexpectedly tainted RankWord sync!", name);
+        }
+        total_audited_gc_hits +=
+            m.l1_stats().gramcut_ann_hits + m.l1_stats().gramcut_comm_hits + m.l1_stats().rw_id_ann_hits;
+        let (ra, rr) = m.readback(1_000_000).expect("readback");
+        assert_eq!(ra.to_blc(rr), ref_blc, "v0.8.1 audit-gramcut NF mismatch on {}", name);
+        assert!(m.teardown_and_audit().leak_free, "{} leaked", name);
+
+        // Also audit DemandWalk (`reduce_converged_hw`) on non-trivial cases!
+        if matches!(*name, "T44" | "NestSZ3_dist01(2)" | "AltB68B0101_S1(4)" | "SqAltF0F1(2)") {
+            let mut ccfg = ConvergedHwConfig::v081_sound();
+            ccfg.slab = cfg;
+            ccfg.enable_layer0_fast_start = false;
+            ccfg.accel = in4in_gpu_slab_rs::fast_layer0::AccelConfig::disabled();
+            ccfg.v08 = audit_cfg;
+            let cres = reduce_converged_hw(arena, *root, ccfg, 5_000_000, 30.0, true)
+                .expect("DemandWalk audit failed");
+            assert!(cres.stats.halted && cres.audit.leak_free && cres.audit.zero_heap_alloc_during_run);
+            assert_eq!(cres.stats.beta_queries, 0);
+            let (cra, crr) = cres.readback.expect("readback");
+            assert_eq!(cra.to_blc(crr), ref_blc, "DemandWalk audit NF mismatch on {}", name);
+        }
+
+        // Explicit `AllLapp` (`dup_lapp > 0`) audit!
+        if *test_alllapp {
+            let mut ml = IN4INHwMachine::new_v081(SlabConfig::large(), audit_cfg);
+            ml.compile_term_with_placement(arena, *root, true);
+            ml.run(ScheduleMode::Warp(32), 600_000, 15.0);
+            assert!(ml.stats().halted, "AllLapp audit {} did not halt", name);
+            assert_eq!(ml.stats().beta_queries, 0);
+            assert_eq!(ml.stats().cert_violations, 0);
+            assert!(ml.stats().zero_heap_alloc_during_run);
+            assert!(!ml.rw_tainted(), "AllLapp {} tainted RankWord sync!", name);
+            total_alllapp_dup_lapp += ml.stats().dup_lapp;
+            let (ra, rr) = ml.readback(1_000_000).expect("AllLapp readback");
+            assert_eq!(ra.to_blc(rr), ref_blc, "AllLapp audit NF mismatch on {}", name);
+            assert!(ml.teardown_and_audit().leak_free);
+        }
+    }
+    assert!(
+        total_audited_gc_hits > 300,
+        "Expected > 300 audited GramCut/RW_ID hits, got {}",
+        total_audited_gc_hits
+    );
+    assert!(
+        total_alllapp_dup_lapp > 50_000,
+        "Expected > 50k AllLapp dup_lapp steps, got {}",
+        total_alllapp_dup_lapp
+    );
+
+    // 2. Sprint 47 adversarial K3 / LD breakers (`old_ld_739` & `t_old_swap`)
+    //    audited query-by-query against exact 3-way BitSlp!
+    for &(label, swap_args) in &[("old_ld_739", false), ("t_old_swap", true)] {
+        let mut a = TermArena::new();
+        let r = build_old_ld_variant(&mut a, swap_args);
+        let mut m = IN4INHwMachine::new_v081(SlabConfig::default(), audit_cfg);
+        m.compile_term(&a, r);
+        m.run(ScheduleMode::Warp(32), 2_000, 15.0);
+        assert!(
+            m.stats().halted || m.stats().u_commits == 2_000,
+            "{} should either halt or run 2,000 commits (got halted={} u={})",
+            label,
+            m.stats().halted,
+            m.stats().u_commits
+        );
+        assert_eq!(m.stats().beta_queries, 0);
+        assert_eq!(m.stats().cert_violations, 0);
+        assert!(m.stats().zero_heap_alloc_during_run);
+        assert!(!m.rw_tainted(), "{} tainted RankWord sync!", label);
+        assert!(
+            m.l1_stats().gramcut_ann_hits + m.l1_stats().gramcut_comm_hits > 0,
+            "{} expected GramCut hits during audit!",
+            label
+        );
+        if m.stats().halted {
+            let (ref_blc, _, _, _) =
+                run_and_readback(&a, r, SlabConfig::default(), ScheduleMode::Warp(32));
+            let (ra, rr) = m.readback(500_000).expect("readback");
+            assert_eq!(ra.to_blc(rr), ref_blc, "{} NF mismatch!", label);
+        }
+        let aud = m.teardown_and_audit();
+        assert!(aud.leak_free, "{} leaked: {:?}", label, aud);
+    }
+}
+
+#[test]
+fn test_v081_sound_flagship_speedups_alt_s1_16_double_conj_8_sqalt_comm4_and_multicore() {
+    let v081 = V081Config::v081_sound();
+
+    // 1. AltB68B0101_S1(16): >50% L1 reduction vs v0.8.0 (825,755 -> <420,000), pkZ == 0 (-100%), fb == 0!
+    {
+        let mut a = TermArena::new();
+        let r = make_alt_b68_b0101_s1(&mut a, 16);
+        let (ref_blc, _, _, _) =
+            run_and_readback(&a, r, SlabConfig::large(), ScheduleMode::Warp(32));
+
+        let mut m = IN4INHwMachine::new_v081(SlabConfig::large(), v081);
+        m.compile_term(&a, r);
+        m.run(ScheduleMode::Warp(32), 5_000_000, 30.0);
+        assert!(m.stats().halted);
+        assert_eq!(m.stats().beta_queries, 0);
+        assert_eq!(m.l1_stats().query_beta_steps, 0);
+        assert_eq!(
+            m.l1_stats().gramcut_fallbacks,
+            0,
+            "AltS1(16) fb!=0: bdg={} stk={} seg={} stOvf={} wb={} trA={} unk={} blk={} op={} gc={}",
+            m.l0.rank_gramcut.diag_budget_hits,
+            m.l0.rank_gramcut.diag_stk_ovf,
+            m.l0.rank_gramcut.diag_seg_ovf,
+            m.l0.rank_gramcut.diag_state_ovf,
+            m.l0.rank_gramcut.diag_workbuf_ovf,
+            m.l0.rank_gramcut.diag_trunc_ambig,
+            m.l0.rank_gramcut.diag_unknown_rw,
+            m.l0.rank_gramcut.block_rule_count(),
+            m.l1_stats().gramcut_ops,
+            m.l1_stats().gramcut_ann_hits,
+        );
+        assert!(m.l1_stats().gramcut_ann_hits >= 600);
+        assert!(
+            m.l1_stats().l1_steps < 420_000,
+            "v0.8.1 AltS1(16) expected < 420k L1 (v0.8.0 was 825,755), got {}",
+            m.l1_stats().l1_steps
+        );
+        assert_eq!(m.stats().cert_violations, 0);
+        assert!(m.stats().zero_heap_alloc_during_run);
+        assert_eq!(m.peak_zentries(), 0, "AltS1(16) must eliminate 100% of ZEntries during run!");
+        assert!(m.peak_bits() <= 16, "AltS1(16) expected peak_bits <= 16 during run, got {}", m.peak_bits());
+        let (ra, rr) = m.readback(500_000).expect("readback");
+        assert_eq!(ra.to_blc(rr), ref_blc);
+        let aud = m.teardown_and_audit();
+        assert!(aud.leak_free);
+    }
+
+    // 2. DoubleConj_m(8): pkZ == 0 (-100%), fb == 0, L1 < 160k (vs v0.8.0 181,492)!
+    {
+        let mut a = TermArena::new();
+        let r = make_double_conj_m(&mut a, 8);
+        let (ref_blc, _, _, _) =
+            run_and_readback(&a, r, SlabConfig::large(), ScheduleMode::Warp(32));
+
+        let mut m = IN4INHwMachine::new_v081(SlabConfig::large(), v081);
+        m.compile_term(&a, r);
+        m.run(ScheduleMode::Warp(32), 5_000_000, 30.0);
+        assert!(m.stats().halted);
+        assert_eq!(m.stats().beta_queries, 0);
+        assert_eq!(
+            m.l1_stats().gramcut_fallbacks,
+            0,
+            "AltS1(16) fb!=0: bdg={} stk={} seg={} stOvf={} wb={} trA={} unk={} blk={} op={} gc={}",
+            m.l0.rank_gramcut.diag_budget_hits,
+            m.l0.rank_gramcut.diag_stk_ovf,
+            m.l0.rank_gramcut.diag_seg_ovf,
+            m.l0.rank_gramcut.diag_state_ovf,
+            m.l0.rank_gramcut.diag_workbuf_ovf,
+            m.l0.rank_gramcut.diag_trunc_ambig,
+            m.l0.rank_gramcut.diag_unknown_rw,
+            m.l0.rank_gramcut.block_rule_count(),
+            m.l1_stats().gramcut_ops,
+            m.l1_stats().gramcut_ann_hits,
+        );
+        assert!(m.l1_stats().l1_steps < 160_000);
+        assert_eq!(m.stats().cert_violations, 0);
+        assert!(m.stats().zero_heap_alloc_during_run);
+        assert_eq!(m.peak_zentries(), 0);
+        assert!(m.peak_bits() <= 16);
+        let (ra, rr) = m.readback(500_000).expect("readback");
+        assert_eq!(ra.to_blc(rr), ref_blc);
+        let aud = m.teardown_and_audit();
+        assert!(aud.leak_free);
+    }
+
+    // 3. Min_B68F0_Lin(32): pkZ == 0 (-100%), fb == 0, L1 < 58k (vs v0.8.0 61,295)!
+    {
+        let mut a = TermArena::new();
+        let r = make_min_b68f0_lin(&mut a, 32);
+        let (ref_blc, _, _, _) =
+            run_and_readback(&a, r, SlabConfig::default(), ScheduleMode::Warp(32));
+
+        let mut m = IN4INHwMachine::new_v081(SlabConfig::default(), v081);
+        m.compile_term(&a, r);
+        m.run(ScheduleMode::Warp(32), 5_000_000, 15.0);
+        assert!(m.stats().halted);
+        assert_eq!(m.stats().beta_queries, 0);
+        assert_eq!(
+            m.l1_stats().gramcut_fallbacks,
+            0,
+            "AltS1(16) fb!=0: bdg={} stk={} seg={} stOvf={} wb={} trA={} unk={} blk={} op={} gc={}",
+            m.l0.rank_gramcut.diag_budget_hits,
+            m.l0.rank_gramcut.diag_stk_ovf,
+            m.l0.rank_gramcut.diag_seg_ovf,
+            m.l0.rank_gramcut.diag_state_ovf,
+            m.l0.rank_gramcut.diag_workbuf_ovf,
+            m.l0.rank_gramcut.diag_trunc_ambig,
+            m.l0.rank_gramcut.diag_unknown_rw,
+            m.l0.rank_gramcut.block_rule_count(),
+            m.l1_stats().gramcut_ops,
+            m.l1_stats().gramcut_ann_hits,
+        );
+        assert!(m.l1_stats().l1_steps < 58_000);
+        assert_eq!(m.stats().cert_violations, 0);
+        assert!(m.stats().zero_heap_alloc_during_run);
+        assert_eq!(m.peak_zentries(), 0);
+        assert!(m.peak_bits() <= 8);
+        let (ra, rr) = m.readback(500_000).expect("readback");
+        assert_eq!(ra.to_blc(rr), ref_blc);
+        let aud = m.teardown_and_audit();
+        assert!(aud.leak_free);
+    }
+
+    // 4. SqAltF0F1(4) & Comm4_Sq(2) — BOTH 1T Warp(32) AND 4T MultiCoreWarp!
+    //    >45% L1 reduction, pkZ == 0 (-100%), fb == 0, exact NF parity!
+    for &(name, is_sqalt, l1_cap) in &[
+        ("SqAltF0F1(4)", true, 400_000u64),
+        ("Comm4_Sq(2)", false, 510_000u64),
+    ] {
+        let mut a = TermArena::new();
+        let r = if is_sqalt {
+            make_sq_alt_f0f1(&mut a, 4)
+        } else {
+            make_comm4_sq(&mut a, 2)
+        };
+        let cfg = if is_sqalt { SlabConfig::large() } else { SlabConfig::default() };
+        let (ref_blc, _, _, _) = run_and_readback(&a, r, cfg, ScheduleMode::Warp(32));
+
+        for &smode in &[
+            ScheduleMode::Warp(32),
+            ScheduleMode::MultiCoreWarp {
+                threads: 4,
+                warp_width: 32,
+            },
+        ] {
+            let mut m = IN4INHwMachine::new_v081(cfg, v081);
+            m.compile_term(&a, r);
+            m.run(smode, 5_000_000, 30.0);
+            assert!(m.stats().halted, "{} {:?} did not halt", name, smode);
+            assert_eq!(m.stats().beta_queries, 0);
+            assert_eq!(
+            m.l1_stats().gramcut_fallbacks,
+            0,
+            "AltS1(16) fb!=0: bdg={} stk={} seg={} stOvf={} wb={} trA={} unk={} blk={} op={} gc={}",
+            m.l0.rank_gramcut.diag_budget_hits,
+            m.l0.rank_gramcut.diag_stk_ovf,
+            m.l0.rank_gramcut.diag_seg_ovf,
+            m.l0.rank_gramcut.diag_state_ovf,
+            m.l0.rank_gramcut.diag_workbuf_ovf,
+            m.l0.rank_gramcut.diag_trunc_ambig,
+            m.l0.rank_gramcut.diag_unknown_rw,
+            m.l0.rank_gramcut.block_rule_count(),
+            m.l1_stats().gramcut_ops,
+            m.l1_stats().gramcut_ann_hits,
+        );
+            assert!(
+                m.l1_stats().l1_steps < l1_cap,
+                "{} {:?} expected L1 < {}, got {}",
+                name, smode, l1_cap, m.l1_stats().l1_steps
+            );
+            assert_eq!(m.stats().cert_violations, 0);
+            assert!(m.stats().zero_heap_alloc_during_run);
+            assert_eq!(m.peak_zentries(), 0, "{} {:?} expected pkZ == 0 during run", name, smode);
+            assert!(m.peak_bits() <= 32, "{} {:?} expected pkB <= 32 during run, got {}", name, smode, m.peak_bits());
+            let (ra, rr) = m.readback(500_000).expect("readback");
+            assert_eq!(ra.to_blc(rr), ref_blc, "{} {:?} NF mismatch", name, smode);
+            let aud = m.teardown_and_audit();
+            assert!(aud.leak_free, "{} {:?} leaked", name, smode);
+        }
+    }
+
+    // 5. Omega(200k) under `v081_sound_sl2`: O(1) memory, BetaQuery == 0, 33,332 SL2 kills!
+    {
+        let mut a = TermArena::new();
+        let r = make_omega(&mut a);
+        let mut m = IN4INHwMachine::new_v081(SlabConfig::compact(), V081Config::v081_sound_sl2());
+        m.compile_term(&a, r);
+        m.run(ScheduleMode::Warp(32), 200_000, 15.0);
+        assert_eq!(m.stats().u_commits, 200_000);
+        assert_eq!(m.stats().beta_queries, 0);
+        assert_eq!(m.l1_stats().orig_comm_kills, 1);
+        assert_eq!(m.l1_stats().sl2_comm_kills, 33_332);
+        assert_eq!(m.stats().cert_violations, 0);
+        assert!(m.stats().zero_heap_alloc_during_run);
+        let aud = m.teardown_and_audit();
+        assert!(aud.leak_free && aud.peak_ropes <= 32 && aud.peak_bits <= 8 && aud.peak_zentries == 0);
+    }
 }

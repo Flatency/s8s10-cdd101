@@ -1794,129 +1794,242 @@ impl L1SlabStore {
         }
     }
 
-    /// `v0.8.0` (`L1B`) zero-allocation register-only Thompson-`F` `Cut64` evaluator.
-    /// Propagates an exact/sound 64-bit interval `c` through `rope^rev` within `budget` ops.
-    pub fn eval_cut64_rec(
+    /// `v0.8.1` (`47F` `L1B`) 100% stackless zero-allocation register-only Thompson-`F` `Cut64` evaluator.
+    /// Propagates an exact/sound 64-bit interval `c` through `rope^rev` within `budget` ops
+    /// using a fixed `[Cut64Task; 48]` register stack (ZERO recursion, ZERO heap allocations!).
+    pub fn eval_cut64_stackless(
         &self,
-        mut rope: u32,
-        mut rev: bool,
+        root_rope: u32,
+        root_rev: bool,
         mut c: Cut64,
         budget: &mut u32,
     ) -> Option<Cut64> {
-        loop {
-            if rope == ROPE_ID {
-                return Some(c);
-            }
-            if *budget == 0 {
-                return None;
-            }
-            *budget -= 1;
+        #[derive(Copy, Clone)]
+        enum Cut64Task {
+            Eval { rope: u32, rev: bool },
+            ShiftSlots { delta: i32 },
+            StraddleEnd { d: i32, save_lo_s: i32, save_lo_b: u64 },
+            PowRem { rope: u32, rev: bool, rem: u64 },
+        }
 
-            // Unwrap Rev
-            if self.kind(rope) == RopeKind::Rev {
-                rope = self.left(rope);
-                rev = !rev;
-                continue;
-            }
+        let mut stk = [Cut64Task::ShiftSlots { delta: 0 }; 48];
+        let mut sp = 0usize;
+        stk[sp] = Cut64Task::Eval {
+            rope: root_rope,
+            rev: root_rev,
+        };
+        sp += 1;
 
-            // O(1) cached `base_pt_idx` shortcut when querying canonical origin `1` in forward direction!
-            if !rev && c == Cut64::ONE && rope >= 3 {
-                let bp = self.ropes[rope as usize].base_pt_idx.load(Ordering::Acquire);
-                if bp >= 2 {
-                    let slot = &self.base_pts.slots[(bp - 2) as usize];
-                    let s_c = slot.s_out.load(Ordering::Relaxed);
-                    let b_c = slot.bit_idx.load(Ordering::Relaxed);
-                    return self.cut64_from_canon_pt(s_c, b_c);
+        while sp > 0 {
+            sp -= 1;
+            let (mut rope, mut rev) = match stk[sp] {
+                Cut64Task::ShiftSlots { delta } => {
+                    c = c.shift_slots(delta)?;
+                    continue;
                 }
-            }
-
-            // O(1) BBox region skips (identity below `lo`, pure shift above `ts`)!
-            let raw_lo = self.lo(rope);
-            if c.hi_s < raw_lo {
-                return Some(c);
-            }
-            if let Some(sh) = self.sh_exact(rope) {
-                let raw_ts = self.ts(rope);
-                if raw_ts < (INF_I32 / 2) {
-                    let (eff_ts, eff_sh) = if rev {
-                        (raw_ts.saturating_add(sh), -sh)
-                    } else {
-                        (raw_ts, sh)
+                Cut64Task::StraddleEnd {
+                    d,
+                    save_lo_s,
+                    save_lo_b,
+                } => {
+                    c = Cut64 {
+                        lo_s: save_lo_s,
+                        lo_b: save_lo_b,
+                        hi_s: c.hi_s.checked_add(d)?,
+                        hi_b: c.hi_b,
                     };
-                    if eff_ts >= 0 && eff_ts < (INF_I32 / 2) && c.lo_s >= eff_ts {
-                        return c.shift_slots(eff_sh);
+                    continue;
+                }
+                Cut64Task::PowRem { rope, rev, rem } => {
+                    if rem == 0 {
+                        continue;
+                    }
+                    if rem > 1 {
+                        if sp >= 46 {
+                            return None;
+                        }
+                        stk[sp] = Cut64Task::PowRem {
+                            rope,
+                            rev,
+                            rem: rem - 1,
+                        };
+                        sp += 1;
+                    }
+                    (rope, rev)
+                }
+                Cut64Task::Eval { rope, rev } => (rope, rev),
+            };
+
+            loop {
+                if rope == ROPE_ID {
+                    break;
+                }
+                if *budget == 0 {
+                    return None;
+                }
+                *budget -= 1;
+
+                let k = self.kind(rope);
+                if k == RopeKind::Id {
+                    break;
+                }
+                if k == RopeKind::Rev {
+                    rope = self.left(rope);
+                    rev = !rev;
+                    continue;
+                }
+
+                // O(1) cached `base_pt_idx` shortcut when querying canonical origin `1` forward!
+                if !rev && c == Cut64::ONE && rope >= 3 {
+                    let bp = self.ropes[rope as usize].base_pt_idx.load(Ordering::Acquire);
+                    if bp >= 2 {
+                        let slot = &self.base_pts.slots[(bp - 2) as usize];
+                        let s_c = slot.s_out.load(Ordering::Relaxed);
+                        let b_c = slot.bit_idx.load(Ordering::Relaxed);
+                        c = self.cut64_from_canon_pt(s_c, b_c)?;
+                        break;
                     }
                 }
-            }
 
-            match self.kind(rope) {
-                RopeKind::Id => return Some(c),
-                RopeKind::BShift => {
-                    let m = self.m_or_d(rope);
-                    let k = self.bshift_k(rope);
-                    let tb = self.towards_b(rope) ^ rev;
-                    return c.apply_bshift(m, k, tb);
+                // O(1) BBox region skips (identity below `lo`, pure shift above `ts`)!
+                let raw_lo = self.lo(rope);
+                if c.hi_s < raw_lo {
+                    break;
                 }
-                RopeKind::Lift => {
-                    let d = self.m_or_d(rope);
-                    if d <= 0 {
+                if let Some(sh) = self.sh_exact(rope) {
+                    let raw_ts = self.ts(rope);
+                    if raw_ts < (INF_I32 / 2) {
+                        let (eff_ts, eff_sh) = if rev {
+                            (raw_ts.saturating_add(sh), -sh)
+                        } else {
+                            (raw_ts, sh)
+                        };
+                        if eff_ts >= 0 && eff_ts < (INF_I32 / 2) && c.lo_s >= eff_ts {
+                            c = c.shift_slots(eff_sh)?;
+                            break;
+                        }
+                    }
+                }
+
+                match k {
+                    RopeKind::BShift => {
+                        let m = self.m_or_d(rope);
+                        let bk = self.bshift_k(rope);
+                        let tb = self.towards_b(rope) ^ rev;
+                        c = c.apply_bshift(m, bk, tb)?;
+                        break;
+                    }
+                    RopeKind::Lift => {
+                        let d = self.m_or_d(rope);
+                        if d <= 0 {
+                            rope = self.left(rope);
+                            continue;
+                        }
+                        if c.hi_s < d {
+                            break;
+                        }
+                        if sp >= 46 {
+                            return None;
+                        }
+                        if c.lo_s >= d {
+                            c = c.shift_slots(-d)?;
+                            stk[sp] = Cut64Task::ShiftSlots { delta: d };
+                            sp += 1;
+                            rope = self.left(rope);
+                            continue;
+                        }
+                        // Interval straddles `d`: lower part `<= d` is fixed; evaluate upper part `(d, hi]`.
+                        stk[sp] = Cut64Task::StraddleEnd {
+                            d,
+                            save_lo_s: c.lo_s,
+                            save_lo_b: c.lo_b,
+                        };
+                        sp += 1;
+                        c = Cut64 {
+                            lo_s: 0,
+                            lo_b: 0,
+                            hi_s: c.hi_s - d,
+                            hi_b: c.hi_b,
+                        };
                         rope = self.left(rope);
                         continue;
                     }
-                    if c.hi_s < d {
-                        return Some(c);
-                    }
-                    if c.lo_s >= d {
-                        let shifted = c.shift_slots(-d)?;
-                        let out = self.eval_cut64_rec(self.left(rope), rev, shifted, budget)?;
-                        return out.shift_slots(d);
-                    }
-                    // Interval straddles `d`: lower part `<= d` is fixed; evaluate upper part `(d, hi]`.
-                    let hi_only = Cut64 {
-                        lo_s: 0,
-                        lo_b: 0,
-                        hi_s: c.hi_s - d,
-                        hi_b: c.hi_b,
-                    };
-                    let out_hi = self.eval_cut64_rec(self.left(rope), rev, hi_only, budget)?;
-                    return Some(Cut64 {
-                        lo_s: c.lo_s,
-                        lo_b: c.lo_b,
-                        hi_s: out_hi.hi_s.checked_add(d)?,
-                        hi_b: out_hi.hi_b,
-                    });
-                }
-                RopeKind::Cat => {
-                    let (u1, r1, u2, r2) = if rev {
-                        (self.right(rope), true, self.left(rope), true)
-                    } else {
-                        (self.left(rope), false, self.right(rope), false)
-                    };
-                    c = self.eval_cut64_rec(u1, r1, c, budget)?;
-                    rope = u2;
-                    rev = r2;
-                }
-                RopeKind::Pow => {
-                    let exp = self.pow_exp(rope);
-                    let inner = self.left(rope);
-                    if exp == 0 {
-                        return Some(c);
-                    }
-                    if exp <= 8 {
-                        for _ in 0..exp {
-                            c = self.eval_cut64_rec(inner, rev, c, budget)?;
+                    RopeKind::Cat => {
+                        if sp >= 46 {
+                            return None;
                         }
-                        return Some(c);
+                        let (u1, r1, u2, r2) = if rev {
+                            (self.right(rope), true, self.left(rope), true)
+                        } else {
+                            (self.left(rope), false, self.right(rope), false)
+                        };
+                        stk[sp] = Cut64Task::Eval { rope: u2, rev: r2 };
+                        sp += 1;
+                        rope = u1;
+                        rev = r1;
+                        continue;
                     }
-                    // Large Pow inside active band: bail out cleanly to exact L1 evaluator.
-                    return None;
+                    RopeKind::Pow => {
+                        let exp = self.pow_exp(rope);
+                        let inner = self.left(rope);
+                        if exp == 0 {
+                            break;
+                        }
+                        if exp <= 8 {
+                            if exp > 1 {
+                                if sp >= 46 {
+                                    return None;
+                                }
+                                stk[sp] = Cut64Task::PowRem {
+                                    rope: inner,
+                                    rev,
+                                    rem: exp - 1,
+                                };
+                                sp += 1;
+                            }
+                            rope = inner;
+                            continue;
+                        }
+                        return None;
+                    }
+                    RopeKind::Id | RopeKind::Rev => unreachable!(),
                 }
-                RopeKind::Rev => unreachable!(),
             }
         }
+        Some(c)
     }
 
-    /// `v0.8.0` (`L1B`) zero-allocation 3-way `Cut64` comparison of `p_ja(1)` vs `p_b(1)`.
+    /// Backward-compatible alias forwarding directly to `eval_cut64_stackless`.
+    #[inline(always)]
+    pub fn eval_cut64_rec(
+        &self,
+        rope: u32,
+        rev: bool,
+        c: Cut64,
+        budget: &mut u32,
+    ) -> Option<Cut64> {
+        self.eval_cut64_stackless(rope, rev, c, budget)
+    }
+
+    /// `v0.8.1` (`47F` `L1B`) zero-allocation 3-way `Cut64` comparison of `(a_traj · w_ab)(1)` vs `b_traj(1)`
+    /// BEFORE allocating `p_ja = mk_cat(a_traj, w_ab)`!
+    #[inline]
+    pub fn cut64_apply_two_decide(
+        &self,
+        a_traj: u32,
+        w_ab: u32,
+        b_traj: u32,
+        budget_each: u32,
+    ) -> Option<core::cmp::Ordering> {
+        let mut b1 = budget_each;
+        let ca0 = self.eval_cut64_stackless(a_traj, false, Cut64::ONE, &mut b1)?;
+        let ca = self.eval_cut64_stackless(w_ab, false, ca0, &mut b1)?;
+        let mut b2 = budget_each;
+        let cb = self.eval_cut64_stackless(b_traj, false, Cut64::ONE, &mut b2)?;
+        ca.cmp_disjoint(&cb)
+    }
+
+    /// `v0.8.0`/`v0.8.1` (`L1B`) zero-allocation 3-way `Cut64` comparison of `p_ja(1)` vs `p_b(1)`.
     #[inline]
     pub fn cut64_pair_decide(
         &self,
@@ -1925,17 +2038,17 @@ impl L1SlabStore {
         budget_each: u32,
     ) -> Option<core::cmp::Ordering> {
         let mut b1 = budget_each;
-        let ca = self.eval_cut64_rec(p_ja, false, Cut64::ONE, &mut b1)?;
+        let ca = self.eval_cut64_stackless(p_ja, false, Cut64::ONE, &mut b1)?;
         let mut b2 = budget_each;
-        let cb = self.eval_cut64_rec(p_b, false, Cut64::ONE, &mut b2)?;
+        let cb = self.eval_cut64_stackless(p_b, false, Cut64::ONE, &mut b2)?;
         ca.cmp_disjoint(&cb)
     }
 
-    /// `v0.8.0` (`L1B`) zero-allocation 3-way `Cut64` comparison of `w_loop(1)` vs `1`.
+    /// `v0.8.0`/`v0.8.1` (`L1B`) zero-allocation 3-way `Cut64` comparison of `w_loop(1)` vs `1`.
     #[inline]
     pub fn cut64_loop_decide(&self, w_loop: u32, budget: u32) -> Option<core::cmp::Ordering> {
         let mut b = budget;
-        let cw = self.eval_cut64_rec(w_loop, false, Cut64::ONE, &mut b)?;
+        let cw = self.eval_cut64_stackless(w_loop, false, Cut64::ONE, &mut b)?;
         cw.cmp_one()
     }
 

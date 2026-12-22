@@ -357,3 +357,79 @@ pub fn make_alt_b68_b0101_s1(arena: &mut TermArena, m: usize) -> TermId {
     let src = format!("(λS. ({}) C2 C2) (C2 F0R)", chain);
     parse_named(arena, &src, &env).unwrap()
 }
+
+/// Track 47C `T44` closed-UTLC off-by-one rank-reuse discriminator.
+pub fn make_t44(arena: &mut TermArena) -> TermId {
+    let empty = HashMap::new();
+    let s = "(λf x. f x) (λu. u u) \
+             ((λf. (λc. (λb. (λa. f a) b) c) (f (λv. v))) \
+              (λx. (λg. g x) (λy. x ((λh. h y) (λz. y)))))";
+    parse_named(arena, s, &empty).unwrap()
+}
+
+/// Track 47C `PairDup_T44_T44`: paired duplication of `T44`.
+pub fn make_pairdup_t44(arena: &mut TermArena) -> TermId {
+    let mut env = HashMap::new();
+    let t44 = make_t44(arena);
+    env.insert("T44".into(), t44);
+    parse_named(arena, "(λf x. f x) (λu. u u) (T44 T44)", &env).unwrap()
+}
+
+/// Track 47C / 47E `old_ld`: classic non-terminating closed-UTLC commutator benchmark.
+/// `[[[0, [0, 0]]], [[[[[[[1, [1, 0]]]], [[[2, 0], [1, 0]]]], 1]]]]`
+pub fn make_old_ld(arena: &mut TermArena) -> TermId {
+    let empty = HashMap::new();
+    parse_named(
+        arena,
+        "(λx. x (x x)) (λa b. ((λf y. f (f y)) (λc. (a c) (b c))) a)",
+        &empty,
+    )
+    .unwrap()
+}
+
+/// Track 47E `t_old_swap`: 22-cell closed-UTLC reachable `K_3` odd-cycle / `r_reach >= 3` breaker!
+/// `B_sw = [[[[[[1, [1, 0]]]], [[[1, 0], [2, 0]]]], 1]]`, `t_sw = [[[0, [0, 0]]], [B_sw]]`.
+pub fn make_t_old_swap(arena: &mut TermArena) -> TermId {
+    let empty = HashMap::new();
+    parse_named(
+        arena,
+        "(λx. x (x x)) (λa b. ((λf y. f (f y)) (λc. (b c) (a c))) a)",
+        &empty,
+    )
+    .unwrap()
+}
+
+/// Track 47B `NestSZ3_dist01(d)`: nested eta-expanded `SZ3` chain with distinct eta depths `0..d`.
+pub fn make_nest_sz3_distinct(arena: &mut TermArena, d: usize) -> TermId {
+    fn eta_expand_str(base: &str, k: usize, prefix: &str) -> String {
+        let mut cur = base.to_string();
+        for i in 0..k {
+            cur = format!("(λ{p}{i}. {cur} {p}{i})", p = prefix, i = i, cur = cur);
+        }
+        cur
+    }
+    let empty = HashMap::new();
+    let mut cur: Option<TermId> = None;
+    for idx in 0..d.max(1) {
+        let ek = eta_expand_str("f", idx, &format!("s{}_", idx));
+        cur = Some(match cur {
+            None => {
+                let s = format!(
+                    "(λf x. f x) (λu. u u) ((λf. {} (f (λv. v))) (λx. (λg. g x) (λy. (λh. h y) (λz. y))))",
+                    ek
+                );
+                parse_named(arena, &s, &empty).unwrap()
+            }
+            Some(prev) => {
+                let mut env = HashMap::new();
+                env.insert("CUR".into(), prev);
+                let s = format!(
+                    "(λf x. f x) (λu. u u) ((λf. {} (f (λv. v))) (λx. (λg. g x) (λy. CUR ((λh. h y) (λz. y)))))",
+                    ek
+                );
+                parse_named(arena, &s, &env).unwrap()
+            }
+        });
+    }
+    cur.unwrap()
+}
