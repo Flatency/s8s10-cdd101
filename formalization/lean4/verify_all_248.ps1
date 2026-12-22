@@ -261,7 +261,12 @@ $modules = @(
     "HalfOverlapReachabilityAnalysis",
     "SLPGrammarCutAutomata",
     "ATGW1SortingAndBregmanBK",
-    "ReachablePromiseRankAndFrontProbe"
+    "ReachablePromiseRankAndFrontProbe",
+    "DAGExternalPopAndWRangeBound",
+    "OperationalSqFFAndQuotientDepth",
+    "LocalRankSoundnessAndGramCut",
+    "ClosedUTLCATGToW1Bridge",
+    "ReachableOddHoleAndActiveFront"
 )
 if ($includeBridge) {
     $modules += "RAMCostCertificate"
@@ -300,11 +305,11 @@ if ($includeLampingBridge) {
 $leanVer = (& $LeanExe --version 2>&1 | Out-String).Trim()
 Write-Host "Lean compiler: $leanVer"
 if ($includeLampingBridge) {
-    Write-Host "=== Compiling ALL 243/243 Lean 4 modules (214 standalone + 29 upstream bridges) ==="
+    Write-Host "=== Compiling ALL 248/248 Lean 4 modules (219 standalone + 29 upstream bridges) ==="
 } elseif ($includeBridge) {
-    Write-Host "=== Compiling 216/243 Lean 4 modules (214 standalone + 2 S8S10 bridges; pass -UpstreamLampingLib for 243/243) ==="
+    Write-Host "=== Compiling 221/248 Lean 4 modules (219 standalone + 2 S8S10 bridges; pass -UpstreamLampingLib for 248/248) ==="
 } else {
-    Write-Host "=== Compiling 214/214 standalone Lean 4 modules (pass -UpstreamS8S10Lib <path> for all 243/243) ==="
+    Write-Host "=== Compiling 219/219 standalone Lean 4 modules (pass -UpstreamS8S10Lib <path> for all 248/248) ==="
 }
 
 $totalLines = 0

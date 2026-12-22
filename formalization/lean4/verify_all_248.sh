@@ -242,6 +242,11 @@ MODULES=(
   SLPGrammarCutAutomata
   ATGW1SortingAndBregmanBK
   ReachablePromiseRankAndFrontProbe
+  DAGExternalPopAndWRangeBound
+  OperationalSqFFAndQuotientDepth
+  LocalRankSoundnessAndGramCut
+  ClosedUTLCATGToW1Bridge
+  ReachableOddHoleAndActiveFront
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)
