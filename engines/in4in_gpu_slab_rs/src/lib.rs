@@ -1,11 +1,14 @@
 #![forbid(unsafe_code)]
-//! Candidate 101 (`s8s10-cdd101`) Track 37H: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.7.0`)
+//! Track 46F: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.8.0`)
 //!
 //! Next-Generation Flagship Hardware-First Converged Flat-Slab Engine:
 //! - 100% Safe (`#![forbid(unsafe_code)]`), Zero-Dependency, Zero-Heap-Per-Node
 //! - Bit-for-bit preserved 10 GPU/ASIC POD struct widths (`FastL0Cell=32B`, `L0Slot=32B`,
 //!   `L0BkSlot=32B`, `L1RopeSlot=64B`, `L1BitSlot=64B`, `L1BitAuxSlot=64B`, `BigLimbSlot=64B`,
 //!   `ZEntrySlot=32B`, `BasePtSlot=8B`, `IOMsg=32B`)
+//! - `v0.8.0` Upgrade 1 (`Germs`): Beta-Free `[w]X` & O(1)-Coalescing Beta-Free (`100%` `BetaQuery` / `WaitBeta` elimination, `0` POD overhead)
+//! - `v0.8.0` Upgrade 2 (`FreeRack` `L1A`): Proved-sound `O(1)` Origin Separation (`a_orig != b_orig => COMM`) + `SL_2(F_65521)` Directed Group Keys packed in spare `L0BkSlot.w[6..8]` (`mat_a != mat_b => COMM`, plus toggleable experimental `L1A` key-equality `ANN` ablation mode)
+//! - `v0.8.0` Upgrade 3 (`L1B` `Cut64`): Zero-allocation 64-bit register exact + monotone interval Thompson-$F$ cut (`ANN`/`COMM`/direction without touching `BitSlab`/`ZEntry`)
 //! - `v0.7.0` Upgrade 1 (`36G`): Exact `BetaQuery` Half-Space Dualization `(U·V)(o) ≤ o ↔ U(o) ≤ V⁻¹(o)` + Trailing `lo ≥ 1` Stripping + Flat-Slab `CtlBetaThreshTable` & `CtlRevBasePtTable`
 //! - `v0.7.0` Upgrade 2 (`36E`): Prefix-Guarded Online Local-`id` Core Forwarding (`CtlLocalIdForwardTable`) with Path Compression & Exact `1^∞`-Aware Cylinder Guard Specialization
 //! - 32B Pure Layer-0 Speculative Fast-Start (`fast_layer0.rs`) with `ClosedBox` + `DynClone` + `EagerEra` + `DemandWalk`

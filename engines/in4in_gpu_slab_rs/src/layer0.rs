@@ -12,18 +12,18 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::bigint::{FlatLen, FxHashMap, FxHashSet};
+use crate::bigint::{mix64, FlatLen, FxHashMap, FxHashSet};
 use crate::bits::{LocalL1Stats, PassIdx, BIT_EMPTY};
 use crate::fast_layer0::{
     AccelConfig, Layer0Net, Placement, RootDemand, Schedule as FastSchedule,
 };
 use crate::layer1::{
-    L1SlabStore, L1Worker, LcpMode, LcpScratch, RopeCtx, DEFAULT_LCP_SCRATCH_CAP, ROPE_DEL0_FWD,
-    ROPE_ID, ROPE_X0,
+    Cut64, L1SlabStore, L1Worker, LcpMode, LcpScratch, RopeCtx, DEFAULT_LCP_SCRATCH_CAP,
+    ROPE_DEL0_FWD, ROPE_ID, ROPE_X0,
 };
 use crate::slab::{
-    FlatEraRing, FlatRingBuf, IOMsg, SlabConfig, IO_OP_ACK_TRUE, IO_OP_BETA_REQ, IO_OP_PAIR_REQ,
-    IO_OP_SHUTDOWN,
+    FlatEraRing, FlatRingBuf, IOMsg, SlabConfig, IO_OP_ACK_FALSE_GT, IO_OP_ACK_TRUE,
+    IO_OP_BETA_REQ, IO_OP_PAIR_REQ, IO_OP_SHUTDOWN,
 };
 use crate::term::{TermArena, TermId, TermNode};
 
@@ -196,6 +196,108 @@ const L0_FLAG_POS: u32 = 1 << 4;
 const L0_FLAG_LIVE: u32 = 1 << 5;
 const L0_FLAG_NON_ID_BK: u32 = 1 << 6;
 const L0_FLAG_DUP_SOLO: u32 = 1 << 7;
+/// Bit 8 of `L0Slot.tag_flags` (spare bit inside 32B POD!): set iff `Dup` has a valid `SL_2(F_65521)` key
+/// (implicitly `SL2_ID` when `bk_handle == 0`, or packed in `L0BkSlot.w[6..8]` when `bk_handle != 0`).
+const L0_FLAG_KEY_KNOWN: u32 = 1 << 8;
+
+// =============================================================================
+// v0.8.0 Zero-POD `SL_2(F_65521)` Directed Group Key Algebra (`FreeRack` L1A)
+// =============================================================================
+
+const SL2_P: u64 = 65521; // Largest prime < 2^16 -> fits 4 x u16 = 8B inside L0BkSlot.w[6..8]!
+const SL2_UNKNOWN: u64 = 0;
+
+#[inline(always)]
+const fn sl2_pack(a: u16, b: u16, c: u16, d: u16) -> u64 {
+    let w6 = ((a as u32) << 16) | (b as u32);
+    let w7 = ((c as u32) << 16) | (d as u32);
+    (w6 as u64) | ((w7 as u64) << 32)
+}
+
+const SL2_ID: u64 = sl2_pack(1, 0, 0, 1);
+
+#[inline(always)]
+const fn sl2_unpack(k: u64) -> (u64, u64, u64, u64) {
+    let w6 = k as u32;
+    let w7 = (k >> 32) as u32;
+    (
+        (w6 >> 16) as u64,
+        (w6 & 0xFFFF) as u64,
+        (w7 >> 16) as u64,
+        (w7 & 0xFFFF) as u64,
+    )
+}
+
+#[inline(always)]
+const fn sl2_mul(x: u64, y: u64) -> u64 {
+    let (a1, b1, c1, d1) = sl2_unpack(x);
+    let (a2, b2, c2, d2) = sl2_unpack(y);
+    let na = ((a1 * a2 + b1 * c2) % SL2_P) as u16;
+    let nb = ((a1 * b2 + b1 * d2) % SL2_P) as u16;
+    let nc = ((c1 * a2 + d1 * c2) % SL2_P) as u16;
+    let nd = ((c1 * b2 + d1 * d2) % SL2_P) as u16;
+    sl2_pack(na, nb, nc, nd)
+}
+
+#[inline(always)]
+const fn sl2_inv(x: u64) -> u64 {
+    let (a, b, c, d) = sl2_unpack(x);
+    let nb = if b == 0 { 0 } else { (SL2_P - b) as u16 };
+    let nc = if c == 0 { 0 } else { (SL2_P - c) as u16 };
+    sl2_pack(d as u16, nb, nc, a as u16)
+}
+
+#[inline(always)]
+fn sl2_gen(orig_id: u32, slot: u8) -> u64 {
+    let h1 = mix64(
+        (orig_id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (((slot as u64) + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9)),
+    );
+    let h2 = mix64(h1 ^ 0x94d0_49bb_1331_11eb);
+    let x1 = (1 + (h1 % (SL2_P - 1))) as u16;
+    let y1 = (1 + ((h1 >> 16) % (SL2_P - 1))) as u16;
+    let x2 = (1 + (h2 % (SL2_P - 1))) as u16;
+    let y2 = (1 + ((h2 >> 16) % (SL2_P - 1))) as u16;
+    let m1 = sl2_mul(sl2_pack(1, x1, 0, 1), sl2_pack(1, 0, y1, 1));
+    let m2 = sl2_mul(sl2_pack(1, x2, 0, 1), sl2_pack(1, 0, y2, 1));
+    sl2_mul(m1, m2)
+}
+
+#[inline(always)]
+fn sl2_conj_gen(orig_id: u32, g: u64, slot: u8) -> u64 {
+    let a = sl2_gen(orig_id, slot);
+    if g == SL2_ID {
+        a
+    } else {
+        sl2_mul(sl2_mul(g, a), sl2_inv(g))
+    }
+}
+
+/// Computes child `SL_2(F_65521)` directed group keys `(c0_k, c1_k, f0_k, f1_k)` after `COMM`:
+/// `ord > 0` => `a (DupPos)` is HIGH (`H`), `b (DupNeg)` is LOW (`L`);
+/// `ord < 0` => `b (DupNeg)` is HIGH (`H`), `a (DupPos)` is LOW (`L`);
+/// `ord == 0` => direction unknown -> children degrade cleanly to `SL2_UNKNOWN` (100% sound!).
+#[inline(always)]
+fn sl2_comm_children(
+    a_orig: u32,
+    a_key: u64,
+    b_orig: u32,
+    b_key: u64,
+    ord: i8,
+) -> (u64, u64, u64, u64) {
+    if a_key == SL2_UNKNOWN || b_key == SL2_UNKNOWN || ord == 0 || a_orig == 0 || b_orig == 0 {
+        return (SL2_UNKNOWN, SL2_UNKNOWN, SL2_UNKNOWN, SL2_UNKNOWN);
+    }
+    if ord > 0 {
+        let d0 = sl2_conj_gen(a_orig, a_key, 0);
+        let d1 = sl2_conj_gen(a_orig, a_key, 1);
+        (sl2_mul(d0, b_key), sl2_mul(d1, b_key), a_key, a_key)
+    } else {
+        let d0 = sl2_conj_gen(b_orig, b_key, 0);
+        let d1 = sl2_conj_gen(b_orig, b_key, 1);
+        (b_key, b_key, sl2_mul(d0, a_key), sl2_mul(d1, a_key))
+    }
+}
 
 /// Flat GPU/LC-IC Layer-0 Node Slot (`#[repr(C)]`, EXACTLY 32 bytes = 8 x u32!).
 #[repr(C)]
@@ -424,7 +526,7 @@ impl FlatL0EraRing {
 }
 
 struct FlatWaitRing {
-    buf: Vec<(u32, bool)>,
+    buf: Vec<(u32, i8)>,
     mask: usize,
     head: usize,
     tail: usize,
@@ -434,7 +536,7 @@ impl FlatWaitRing {
     fn new(cap_pow2: usize) -> Self {
         let cap = cap_pow2.max(256).next_power_of_two();
         Self {
-            buf: vec![(0, false); cap],
+            buf: vec![(0, 0); cap],
             mask: cap - 1,
             head: 0,
             tail: 0,
@@ -452,7 +554,7 @@ impl FlatWaitRing {
     }
 
     #[inline(always)]
-    fn push_back(&mut self, item: (u32, bool)) {
+    fn push_back(&mut self, item: (u32, i8)) {
         assert!(
             self.tail.wrapping_sub(self.head) <= self.mask,
             "FlatWaitRing exhausted"
@@ -462,7 +564,7 @@ impl FlatWaitRing {
     }
 
     #[inline(always)]
-    fn pop_front(&mut self) -> Option<(u32, bool)> {
+    fn pop_front(&mut self) -> Option<(u32, i8)> {
         if self.head == self.tail {
             return None;
         }
@@ -472,7 +574,7 @@ impl FlatWaitRing {
     }
 
     #[inline(always)]
-    fn pop_back(&mut self) -> Option<(u32, bool)> {
+    fn pop_back(&mut self) -> Option<(u32, i8)> {
         if self.head == self.tail {
             return None;
         }
@@ -537,6 +639,98 @@ pub enum SchedPolicy {
     BetaFirst,
 }
 
+/// `v0.8.0` Beta-Free (`Germs` Low-Region Unobservability) bridge selection policy.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum BetaFreeMode {
+    /// `v0.7.0` native BetaQuery (`w(1) <= 1 ? X·w : [w]·X`).
+    Off,
+    /// Strict Germs unconditional `[w]·X` for all `w_ab != ROPE_ID` (ZERO BetaQuery, ZERO WaitBeta!).
+    Unconditional,
+    /// Germs O(1)-coalescing Beta-Free: emits `X·w` iff O(1) metadata proves `w(1) <= 1`
+    /// (`ROPE_DEL0_FWD`, `lo > 0`, `ts==0 && sh==0`, `lead0==(0,_)`, `dyad==Some(true)`),
+    /// otherwise unconditionally emits `[w]·X` (ZERO BetaQuery, ZERO WaitBeta, 100% Germs Eq. 1!).
+    CoalescedO1,
+}
+
+/// `v0.8.0` algorithmic feature toggles (all 0-byte GPU/ASIC POD overhead!).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct V08Config {
+    pub beta_free: BetaFreeMode,
+    /// 100% proved-sound FreeRack origin separation (`a_orig != b_orig => COMM`).
+    pub orig_comm_fast: bool,
+    /// 100% proved-sound FreeRack `SL_2(F_65521)` directed group keys (`mat_a != mat_b => COMM`).
+    pub sl2_comm_fast: bool,
+    /// 100% proved-sound L1B 64-bit register exact + monotone interval cut (`Cut64`).
+    pub cut64_fast: bool,
+    /// Experimental L1A key-equality ANN oracle (`orig_a == orig_b && mat_a == mat_b => ANN`;
+    /// OFF in proved-sound `v0.8.0` default; toggleable for empirical ablation!).
+    pub exp_l1a_key_ann: bool,
+    /// Diagnostic audit: when `exp_l1a_key_ann` fires in `DemandWalk`, cross-check against exact L1!
+    pub audit_exp_l1a: bool,
+}
+
+impl V08Config {
+    pub const fn v07_baseline() -> Self {
+        Self {
+            beta_free: BetaFreeMode::Off,
+            orig_comm_fast: false,
+            sl2_comm_fast: false,
+            cut64_fast: false,
+            exp_l1a_key_ann: false,
+            audit_exp_l1a: false,
+        }
+    }
+
+    pub const fn v08_sound() -> Self {
+        Self {
+            beta_free: BetaFreeMode::CoalescedO1,
+            orig_comm_fast: true,
+            sl2_comm_fast: false,
+            cut64_fast: true,
+            exp_l1a_key_ann: false,
+            audit_exp_l1a: false,
+        }
+    }
+
+    pub const fn v08_sound_uncond() -> Self {
+        Self {
+            beta_free: BetaFreeMode::Unconditional,
+            orig_comm_fast: true,
+            sl2_comm_fast: false,
+            cut64_fast: true,
+            exp_l1a_key_ann: false,
+            audit_exp_l1a: false,
+        }
+    }
+
+    pub const fn v08_sound_sl2() -> Self {
+        Self {
+            beta_free: BetaFreeMode::CoalescedO1,
+            orig_comm_fast: true,
+            sl2_comm_fast: true,
+            cut64_fast: true,
+            exp_l1a_key_ann: false,
+            audit_exp_l1a: false,
+        }
+    }
+
+    pub const fn v08_exp_l1a_ann() -> Self {
+        Self {
+            beta_free: BetaFreeMode::CoalescedO1,
+            orig_comm_fast: true,
+            sl2_comm_fast: true,
+            cut64_fast: true,
+            exp_l1a_key_ann: true,
+            audit_exp_l1a: false,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn tracks_sl2(&self) -> bool {
+        self.sl2_comm_fast || self.exp_l1a_key_ann
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct HwStats {
     pub u_commits: u64,
@@ -545,9 +739,14 @@ pub struct HwStats {
     pub l0_wait_wakes: u64,
     pub beta_commits: u64,
     pub beta_inline_eal: u64,
+    pub beta_free_skips: u64,
+    pub beta_queries: u64,
     pub dup_ann: u64,
     pub dup_ann_inline_eal: u64,
     pub dup_comm: u64,
+    pub pair_cross_orig: u64,
+    pub pair_same_orig_ann: u64,
+    pub pair_same_orig_comm: u64,
     pub dup_app: u64,
     pub dup_lam: u64,
     pub dup_lapp: u64,
@@ -687,10 +886,14 @@ pub struct L0CoreState {
     pub use_demand_walk: bool,
     pub use_lifo: bool,
     pub sched_policy: SchedPolicy,
+    pub v08: V08Config,
     pub accel: AccelConfig,
     placement: Placement,
     boxable: Vec<u8>,
     ready_waits: FlatWaitRing,
+    wait_dup_keys: Vec<(u64, u64)>,
+    wait_key_free_head: u32,
+    wait_key_bump: u32,
     in_flight_queries: usize,
     io_epoch: u32,
     pub closed_loops: u64,
@@ -736,10 +939,14 @@ impl L0CoreState {
             use_demand_walk: false,
             use_lifo: false,
             sched_policy: SchedPolicy::Fifo,
+            v08: V08Config::v07_baseline(),
             accel: AccelConfig::disabled(),
             placement: Placement::AllApp,
             boxable: Vec::new(),
             ready_waits: FlatWaitRing::new(cfg.io_ring_cap),
+            wait_dup_keys: vec![(0, 0); cfg.io_ring_cap.clamp(256, 65_535)],
+            wait_key_free_head: u32::MAX,
+            wait_key_bump: 0,
             in_flight_queries: 0,
             io_epoch: 0,
             closed_loops: 0,
@@ -774,6 +981,8 @@ impl L0CoreState {
         self.use_lifo = false;
         self.sched_policy = SchedPolicy::Fifo;
         self.ready_waits.clear();
+        self.wait_key_free_head = u32::MAX;
+        self.wait_key_bump = 0;
         self.in_flight_queries = 0;
         self.closed_loops = 0;
         self.current_potential = 0;
@@ -801,6 +1010,38 @@ impl L0CoreState {
     }
 
     #[inline(always)]
+    fn alloc_wait_key(&mut self, a_key: u64, b_key: u64) -> u16 {
+        if a_key == SL2_UNKNOWN && b_key == SL2_UNKNOWN {
+            return 0;
+        }
+        let idx = if self.wait_key_free_head != u32::MAX {
+            let cur = self.wait_key_free_head;
+            self.wait_key_free_head = self.wait_dup_keys[cur as usize].0 as u32;
+            cur
+        } else if (self.wait_key_bump as usize) < self.wait_dup_keys.len() {
+            let cur = self.wait_key_bump;
+            self.wait_key_bump += 1;
+            cur
+        } else {
+            return 0;
+        };
+        self.wait_dup_keys[idx as usize] = (a_key, b_key);
+        (idx + 1) as u16
+    }
+
+    #[inline(always)]
+    fn free_wait_key(&mut self, slot1: u16) -> (u64, u64) {
+        if slot1 == 0 {
+            return (SL2_UNKNOWN, SL2_UNKNOWN);
+        }
+        let idx = (slot1 - 1) as usize;
+        let pair = self.wait_dup_keys[idx];
+        self.wait_dup_keys[idx] = (self.wait_key_free_head as u64, 0);
+        self.wait_key_free_head = idx as u32;
+        pair
+    }
+
+    #[inline(always)]
     fn alloc_l0_bk(&mut self, w: [u32; 8]) -> u32 {
         let idx = if self.l0_bk_free_head != 0 {
             let cur = self.l0_bk_free_head;
@@ -810,8 +1051,16 @@ impl L0CoreState {
             let fresh = self.l0_bk_bump;
             assert!(
                 (fresh as usize) < self.l0_bk.len(),
-                "L0BkSlot slab exhausted (cap={})",
-                self.l0_bk.len()
+                "L0BkSlot slab exhausted (cap={}, live_l0={}, live_bk={}, u={}, dann={}, dcomm={}, kAn={}, oK={}, s2K={})",
+                self.l0_bk.len(),
+                self.live_l0,
+                self.live_l0_bk,
+                self.stats.u_commits,
+                self.stats.dup_ann,
+                self.stats.dup_comm,
+                self.l1_stats.l1a_key_ann_hits,
+                self.l1_stats.orig_comm_kills,
+                self.l1_stats.sl2_comm_kills
             );
             self.l0_bk_bump += 1;
             fresh
@@ -935,7 +1184,28 @@ impl L0CoreState {
         lvl: Option<i32>,
         orig_id: Option<u32>,
     ) -> u32 {
-        self.alloc_core_full(shared, tag, p_acc, acc0, acc1, traj, lvl, orig_id, false)
+        let init_key = if tag.is_dup() && orig_id.is_none() {
+            SL2_ID
+        } else {
+            SL2_UNKNOWN
+        };
+        self.alloc_core_full_key(shared, tag, p_acc, acc0, acc1, traj, lvl, orig_id, false, init_key)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn alloc_core_key(
+        &mut self,
+        shared: &L1SharedHost,
+        tag: SlotTag,
+        p_acc: u32,
+        acc0: u32,
+        acc1: u32,
+        traj: u32,
+        lvl: Option<i32>,
+        orig_id: Option<u32>,
+        sl2_key: u64,
+    ) -> u32 {
+        self.alloc_core_full_key(shared, tag, p_acc, acc0, acc1, traj, lvl, orig_id, false, sl2_key)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -950,6 +1220,28 @@ impl L0CoreState {
         lvl: Option<i32>,
         orig_id: Option<u32>,
         solo: bool,
+    ) -> u32 {
+        let init_key = if tag.is_dup() && orig_id.is_none() {
+            SL2_ID
+        } else {
+            SL2_UNKNOWN
+        };
+        self.alloc_core_full_key(shared, tag, p_acc, acc0, acc1, traj, lvl, orig_id, solo, init_key)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn alloc_core_full_key(
+        &mut self,
+        shared: &L1SharedHost,
+        tag: SlotTag,
+        p_acc: u32,
+        acc0: u32,
+        acc1: u32,
+        traj: u32,
+        lvl: Option<i32>,
+        orig_id: Option<u32>,
+        solo: bool,
+        sl2_key: u64,
     ) -> u32 {
         debug_assert!(tag.is_core());
         let own_traj = if tag.is_dup() {
@@ -979,8 +1271,23 @@ impl L0CoreState {
         } else {
             0
         };
+        let mut eff_key = if tag.is_dup() && self.v08.tracks_sl2() {
+            sl2_key
+        } else {
+            SL2_UNKNOWN
+        };
         let has_acc = (p_acc | acc0 | acc1) != 0;
-        let bk_handle = if has_acc {
+        let mut need_bk_for_key = eff_key != SL2_UNKNOWN && eff_key != SL2_ID;
+        if need_bk_for_key && !has_acc {
+            // Preserve 75% L0BkSlot slab headroom for mandatory accumulator / Wait slots
+            // (e.g. tests[884] peaks at 1.22M mandatory L0BkSlots out of 2.10M):
+            // above 25% occupancy, gracefully degrade key-only slots to SL2_UNKNOWN (100% sound!).
+            if self.live_l0_bk.saturating_mul(4) >= self.l0_bk.len() {
+                eff_key = SL2_UNKNOWN;
+                need_bk_for_key = false;
+            }
+        }
+        let bk_handle = if has_acc || need_bk_for_key {
             let bp_val = if tag.is_dup() && own_traj >= 3 {
                 let v = shared.store.ropes[own_traj as usize]
                     .base_pt_idx
@@ -989,7 +1296,9 @@ impl L0CoreState {
             } else {
                 0
             };
-            self.alloc_l0_bk([p_acc, acc0, acc1, own_traj, oid, bp_val, 0, 0])
+            let w6 = eff_key as u32;
+            let w7 = (eff_key >> 32) as u32;
+            self.alloc_l0_bk([p_acc, acc0, acc1, own_traj, oid, bp_val, w6, w7])
         } else {
             0
         };
@@ -1002,6 +1311,9 @@ impl L0CoreState {
         }
         if tag == SlotTag::DupNeg && solo {
             tf |= L0_FLAG_DUP_SOLO;
+        }
+        if eff_key != SL2_UNKNOWN {
+            tf |= L0_FLAG_KEY_KNOWN;
         }
         self.alloc_l0_raw(L0Slot {
             tag_flags: tf,
@@ -1024,7 +1336,12 @@ impl L0CoreState {
         } else if new_p_acc == ROPE_ID {
             ROPE_ID
         } else {
-            let w = [new_p_acc, ROPE_ID, ROPE_ID, slot.aux, slot.aux2, 0, 0, 0];
+            let (w6, w7) = if (slot.tag_flags & L0_FLAG_KEY_KNOWN) != 0 {
+                (SL2_ID as u32, (SL2_ID >> 32) as u32)
+            } else {
+                (0, 0)
+            };
+            let w = [new_p_acc, ROPE_ID, ROPE_ID, slot.aux, slot.aux2, 0, w6, w7];
             let bkh = self.alloc_l0_bk(w);
             let sl = &mut self.l0_slots[nid as usize];
             sl.bk_handle = bkh;
@@ -1069,15 +1386,22 @@ impl L0CoreState {
     }
 
     #[inline(always)]
-    fn unpack_core_bp(
+    fn unpack_core_bp_key(
         &self,
         slot: &L0Slot,
         bk: Option<[u32; 8]>,
-    ) -> (SlotTag, u32, u32, u32, u32, u32, u32) {
+    ) -> (SlotTag, u32, u32, u32, u32, u32, u32, u64) {
+        let known = (slot.tag_flags & L0_FLAG_KEY_KNOWN) != 0;
         if let Some(w) = bk {
-            (slot.tag(), w[0], w[1], w[2], w[3], w[4], w[5])
+            let key = if known {
+                (w[6] as u64) | ((w[7] as u64) << 32)
+            } else {
+                SL2_UNKNOWN
+            };
+            (slot.tag(), w[0], w[1], w[2], w[3], w[4], w[5], key)
         } else {
-            (slot.tag(), ROPE_ID, ROPE_ID, ROPE_ID, slot.aux, slot.aux2, 0)
+            let key = if known { SL2_ID } else { SL2_UNKNOWN };
+            (slot.tag(), ROPE_ID, ROPE_ID, ROPE_ID, slot.aux, slot.aux2, 0, key)
         }
     }
 
@@ -1305,6 +1629,10 @@ impl L0CoreState {
             w[s as usize] = acc;
             w[3] = slot.aux;
             w[4] = slot.aux2;
+            if (slot.tag_flags & L0_FLAG_KEY_KNOWN) != 0 {
+                w[6] = SL2_ID as u32;
+                w[7] = (SL2_ID >> 32) as u32;
+            }
             let bkh = self.alloc_l0_bk(w);
             let sl = &mut self.l0_slots[nid as usize];
             sl.bk_handle = bkh;
@@ -1540,7 +1868,8 @@ impl L0CoreState {
         let orient = mgr.principal_pol();
         let fwd = mgr.aux;
         let bwd = mgr.aux2;
-        let (tag, p_acc, acc0, acc1, traj, orig_id) = self.unpack_core(&core, core_bk);
+        let (tag, p_acc, acc0, acc1, traj, orig_id, _, core_key) =
+            self.unpack_core_bp_key(&core, core_bk);
         if tag.is_era() {
             self.era.push_rope(fwd);
             self.era.push_rope(bwd);
@@ -1557,7 +1886,7 @@ impl L0CoreState {
             let rev_fwd = ctx.mk_rev(PassIdx::Move(fwd));
             ctx.mk_cat(PassIdx::Move(p_acc), PassIdx::Move(rev_fwd), 0)
         };
-        let nc = self.alloc_core_full(
+        let nc = self.alloc_core_full_key(
             shared,
             tag,
             new_p_acc,
@@ -1571,6 +1900,7 @@ impl L0CoreState {
                 None
             },
             core.is_solo(),
+            core_key,
         );
         if bwd == ROPE_ID {
             buf.patch(ext_m, ep_port(nc, 0));
@@ -1590,7 +1920,7 @@ impl L0CoreState {
             self.l1_stats.beta_o1_skips += 1;
             self.era.push_rope(w_ab);
             self.stats.io_inline_fast += 1;
-            self.ready_waits.push_back((wait_id, true));
+            self.ready_waits.push_back((wait_id, 0));
             return;
         }
         if w_ab == ROPE_X0 {
@@ -1598,7 +1928,7 @@ impl L0CoreState {
             self.l1_stats.query_beta_steps += 1;
             self.l1_stats.beta_o1_skips += 1;
             self.stats.io_inline_fast += 1;
-            self.ready_waits.push_back((wait_id, false));
+            self.ready_waits.push_back((wait_id, -1));
             return;
         }
         if shared.store.ts(w_ab) == 0 {
@@ -1608,7 +1938,7 @@ impl L0CoreState {
             let is_s0 = shared.store.sh(w_ab) == 0;
             self.era.push_rope(w_ab);
             self.stats.io_inline_fast += 1;
-            self.ready_waits.push_back((wait_id, is_s0));
+            self.ready_waits.push_back((wait_id, if is_s0 { 0 } else { -1 }));
             return;
         }
         if shared.store.lo(w_ab) == 0 {
@@ -1619,7 +1949,7 @@ impl L0CoreState {
                 self.l1_stats.beta_o1_skips += 1;
                 self.era.push_rope(w_ab);
                 self.stats.io_inline_fast += 1;
-                self.ready_waits.push_back((wait_id, true));
+                self.ready_waits.push_back((wait_id, 0));
                 return;
             }
         }
@@ -1631,7 +1961,7 @@ impl L0CoreState {
             self.l1_stats.beta_o1_skips += 1;
             self.era.push_rope(w_ab);
             self.stats.io_inline_fast += 1;
-            self.ready_waits.push_back((wait_id, ans));
+            self.ready_waits.push_back((wait_id, if ans { 0 } else { -1 }));
             return;
         }
         if w_ab >= 3 {
@@ -1647,7 +1977,7 @@ impl L0CoreState {
                 self.l1_stats.memo_base_hits += 1;
                 self.era.push_rope(w_ab);
                 self.stats.io_inline_fast += 1;
-                self.ready_waits.push_back((wait_id, s_c == 0));
+                self.ready_waits.push_back((wait_id, if s_c == 0 { 0 } else { -1 }));
                 return;
             }
             if shared.store.rope_live.load(Ordering::Relaxed) < 32_768 {
@@ -1662,7 +1992,7 @@ impl L0CoreState {
                     self.l1_stats.beta_o1_skips += 1;
                     self.era.push_rope(w_ab);
                     self.stats.io_inline_fast += 1;
-                    self.ready_waits.push_back((wait_id, ans));
+                    self.ready_waits.push_back((wait_id, if ans { 0 } else { -1 }));
                     return;
                 }
             }
@@ -1674,7 +2004,7 @@ impl L0CoreState {
                 self.l1_stats.memo_base_hits += 1;
                 self.era.push_rope(w_ab);
                 self.stats.io_inline_fast += 1;
-                self.ready_waits.push_back((wait_id, s_o1 == 0));
+                self.ready_waits.push_back((wait_id, if s_o1 == 0 { 0 } else { -1 }));
                 return;
             }
         }
@@ -1695,6 +2025,8 @@ impl L0CoreState {
         wait_id: u32,
         lane: u32,
     ) {
+        use core::cmp::Ordering as CmpOrd;
+        let need_ord = self.v08.tracks_sl2();
         if p_ja == p_b {
             self.l1_stats.l1_steps += 1;
             self.l1_stats.query_pair_steps += 1;
@@ -1702,7 +2034,7 @@ impl L0CoreState {
             self.era.push_rope(p_ja);
             self.era.push_rope(p_b);
             self.stats.io_inline_fast += 1;
-            self.ready_waits.push_back((wait_id, true));
+            self.ready_waits.push_back((wait_id, 0));
             return;
         }
         // O(1) cached base_pt fast-path: skip constructing `w_loop = p_ja · p_b^{-1}` when both base points are hot!
@@ -1720,45 +2052,63 @@ impl L0CoreState {
                 let sb = pb.s_out.load(Ordering::Relaxed);
                 let ba = pa.bit_idx.load(Ordering::Relaxed);
                 let bb = pb.bit_idx.load(Ordering::Relaxed);
-                let decided = if sa != sb {
-                    Some(false)
+                let decided: Option<i8> = if need_ord {
+                    shared
+                        .store
+                        .compare_base_pts_fast_ord(sa, ba, sb, bb)
+                        .map(|o| match o {
+                            CmpOrd::Less => -1,
+                            CmpOrd::Equal => 0,
+                            CmpOrd::Greater => 1,
+                        })
+                } else if sa != sb {
+                    Some(if sa < sb { -1 } else { 1 })
                 } else if ba == bb {
-                    Some(true)
+                    Some(0)
                 } else if shared.store.bits.length(ba) != shared.store.bits.length(bb)
                     || shared.store.bits.h1(ba) != shared.store.bits.h1(bb)
                     || shared.store.bits.h2(ba) != shared.store.bits.h2(bb)
                     || shared.store.bits.head64(ba) != shared.store.bits.head64(bb)
                 {
                     self.l1_stats.transport_hash_rejects += 1;
-                    Some(false)
+                    Some(-1)
                 } else {
                     None
                 };
-                if let Some(ans) = decided {
+                if let Some(ord) = decided {
                     self.l1_stats.l1_steps += 2;
                     self.l1_stats.query_pair_steps += 2;
                     self.l1_stats.memo_base_hits += 2;
                     self.era.push_rope(p_ja);
                     self.era.push_rope(p_b);
                     self.stats.io_inline_fast += 1;
-                    self.ready_waits.push_back((wait_id, ans));
+                    self.ready_waits.push_back((wait_id, ord));
                     return;
                 }
             }
         }
         // Track 35I O(1) exact DyadInt disjoint-image / exact-point Pair exit (100% sound for ALL of F!):
-        if let Some(ans) = shared.store.dyad_pair_decide(p_ja, p_b) {
+        if let Some(o) = shared.store.dyad_pair_decide_ord(p_ja, p_b) {
             self.l1_stats.l1_steps += 1;
             self.l1_stats.query_pair_steps += 1;
-            if ans {
-                self.l1_stats.stab_cancels += 1;
-            } else {
-                self.l1_stats.dyad_comm_exits += 1;
-            }
+            let ord = match o {
+                CmpOrd::Equal => {
+                    self.l1_stats.stab_cancels += 1;
+                    0
+                }
+                CmpOrd::Less => {
+                    self.l1_stats.dyad_comm_exits += 1;
+                    -1
+                }
+                CmpOrd::Greater => {
+                    self.l1_stats.dyad_comm_exits += 1;
+                    1
+                }
+            };
             self.era.push_rope(p_ja);
             self.era.push_rope(p_b);
             self.stats.io_inline_fast += 1;
-            self.ready_waits.push_back((wait_id, ans));
+            self.ready_waits.push_back((wait_id, ord));
             return;
         }
         let w_loop = {
@@ -1784,10 +2134,11 @@ impl L0CoreState {
             self.era.push_rope(p_ja);
             self.era.push_rope(p_b);
             self.stats.io_inline_fast += 1;
-            self.ready_waits.push_back((wait_id, true));
+            self.ready_waits.push_back((wait_id, 0));
             return;
         }
         if shared.store.ts(w_loop) == 0 && shared.store.sh(w_loop) != 0 {
+            let ord = if shared.store.sh(w_loop) > 0 { 1 } else { -1 };
             self.l1_stats.l1_steps += 1;
             self.l1_stats.query_pair_steps += 1;
             self.l1_stats.stab_cancels += 1;
@@ -1795,23 +2146,59 @@ impl L0CoreState {
             self.era.push_rope(p_ja);
             self.era.push_rope(p_b);
             self.stats.io_inline_fast += 1;
-            self.ready_waits.push_back((wait_id, false));
+            self.ready_waits.push_back((wait_id, ord));
             return;
         }
-        if let Some(ans) = shared.store.base_dyad_bounds(w_loop).eq_one_decision() {
+        if let Some(o) = shared.store.base_dyad_bounds(w_loop).cmp_one() {
             self.l1_stats.l1_steps += 1;
             self.l1_stats.query_pair_steps += 1;
-            if ans {
-                self.l1_stats.stab_cancels += 1;
-            } else {
-                self.l1_stats.dyad_comm_exits += 1;
-            }
+            let ord = match o {
+                CmpOrd::Equal => {
+                    self.l1_stats.stab_cancels += 1;
+                    0
+                }
+                CmpOrd::Less => {
+                    self.l1_stats.dyad_comm_exits += 1;
+                    -1
+                }
+                CmpOrd::Greater => {
+                    self.l1_stats.dyad_comm_exits += 1;
+                    1
+                }
+            };
             self.era.push_rope(w_loop);
             self.era.push_rope(p_ja);
             self.era.push_rope(p_b);
             self.stats.io_inline_fast += 1;
-            self.ready_waits.push_back((wait_id, ans));
+            self.ready_waits.push_back((wait_id, ord));
             return;
+        }
+        // v0.8.0 L1B `Cut64` on reduced `w_loop`: catches cancellation-shortened loops in pure registers!
+        if self.v08.cut64_fast {
+            if let Some(o) = shared.store.cut64_loop_decide(w_loop, 64) {
+                self.l1_stats.l1_steps += 1;
+                self.l1_stats.query_pair_steps += 1;
+                let ord = match o {
+                    CmpOrd::Equal => {
+                        self.l1_stats.cut64_ann_hits += 1;
+                        0
+                    }
+                    CmpOrd::Less => {
+                        self.l1_stats.cut64_comm_hits += 1;
+                        -1
+                    }
+                    CmpOrd::Greater => {
+                        self.l1_stats.cut64_comm_hits += 1;
+                        1
+                    }
+                };
+                self.era.push_rope(w_loop);
+                self.era.push_rope(p_ja);
+                self.era.push_rope(p_b);
+                self.stats.io_inline_fast += 1;
+                self.ready_waits.push_back((wait_id, ord));
+                return;
+            }
         }
         self.l1_stats.l1_steps += 1;
         self.l1_stats.query_pair_steps += 1;
@@ -1819,21 +2206,25 @@ impl L0CoreState {
 
         self.in_flight_queries += 1;
         self.io_epoch = self.io_epoch.wrapping_add(1);
-        let msg = IOMsg::pair_req(wait_id, p_ja, p_b, self.io_epoch, lane);
+        let mut msg = IOMsg::pair_req(wait_id, p_ja, p_b, self.io_epoch, lane);
+        msg.aux0 = u32::from(need_ord);
         while !shared.req_ring.try_push(msg) {
             std::hint::spin_loop();
         }
         self.stats.io_msgs_sent += 1;
     }
 
-    fn step_wait_wake(&mut self, shared: &L1SharedHost, wait_id: u32, ans: bool) {
+    fn step_wait_wake(&mut self, shared: &L1SharedHost, wait_id: u32, code: i8) {
         let phi_before = self.current_potential;
         let mut born = 0u64;
         let (w, bk, mut buf) = self.begin_contract_wait(wait_id);
+        let wk_slot = (w.tag_flags >> 16) as u16;
+        let (a_key, b_key) = self.free_wait_key(wk_slot);
         self.stats.l0_wait_wakes += 1;
         self.stats.u_commits += 1;
         let w_ab = w.aux2;
         let [aa0, aa1, ab0, ab1, traj_a, traj_b, orig_a, orig_b] = bk;
+        let ans = code == 0;
 
         match w.tag() {
             SlotTag::WaitBeta => {
@@ -1872,6 +2263,9 @@ impl L0CoreState {
             SlotTag::WaitPair => {
                 if ans {
                     self.stats.dup_ann += 1;
+                    if orig_a != 0 && orig_a == orig_b {
+                        self.stats.pair_same_orig_ann += 1;
+                    }
                     self.era.push_rope(traj_a);
                     self.era.push_rope(traj_b);
                     self.emit_wire_fused(
@@ -1898,6 +2292,24 @@ impl L0CoreState {
                     );
                 } else {
                     self.stats.dup_comm += 1;
+                    if orig_a != 0 && orig_b != 0 {
+                        if orig_a != orig_b {
+                            self.stats.pair_cross_orig += 1;
+                        } else {
+                            self.stats.pair_same_orig_comm += 1;
+                        }
+                    }
+                    if orig_a != 0 {
+                        self.mark_orig_dirty(orig_a);
+                    }
+                    if orig_b != 0 {
+                        self.mark_orig_dirty(orig_b);
+                    }
+                    let (c0_k, c1_k, f0_k, f1_k) = if self.v08.tracks_sl2() {
+                        sl2_comm_children(orig_a, a_key, orig_b, b_key, code)
+                    } else {
+                        (SL2_UNKNOWN, SL2_UNKNOWN, SL2_UNKNOWN, SL2_UNKNOWN)
+                    };
                     let opt_ja = if let Some((sa, ba, _)) = shared.store.get_base_pt_cached(traj_a, 0) {
                         self.ctx(shared).try_apply_o1(w_ab, false, sa, ba)
                     } else {
@@ -1929,10 +2341,10 @@ impl L0CoreState {
                     let w3 = w_ab;
                     let pjb0 = shared.store.retain_rope(p_jb);
                     let pja0 = shared.store.retain_rope(p_ja);
-                    let c0 = self.alloc_core(shared, SlotTag::DupNeg, 0, w0, w1, pjb0, None, Some(orig_b));
-                    let c1 = self.alloc_core(shared, SlotTag::DupNeg, 0, w2, w3, p_jb, None, Some(orig_b));
-                    let f0 = self.alloc_core(shared, SlotTag::DupPos, 0, 0, 0, pja0, None, Some(orig_a));
-                    let f1 = self.alloc_core(shared, SlotTag::DupPos, 0, 0, 0, p_ja, None, Some(orig_a));
+                    let c0 = self.alloc_core_key(shared, SlotTag::DupNeg, 0, w0, w1, pjb0, None, Some(orig_b), c0_k);
+                    let c1 = self.alloc_core_key(shared, SlotTag::DupNeg, 0, w2, w3, p_jb, None, Some(orig_b), c1_k);
+                    let f0 = self.alloc_core_key(shared, SlotTag::DupPos, 0, 0, 0, pja0, None, Some(orig_a), f0_k);
+                    let f1 = self.alloc_core_key(shared, SlotTag::DupPos, 0, 0, 0, p_ja, None, Some(orig_a), f1_k);
                     let ra0 = self.ctx(shared).mk_rev(PassIdx::Move(aa0));
                     let ra1 = self.ctx(shared).mk_rev(PassIdx::Move(aa1));
                     self.emit_wire_pure(&mut buf, ep_sock(0), POS, ep_port(c0, 0), ra0, &mut born);
@@ -2253,7 +2665,8 @@ impl L0CoreState {
                 } else {
                     None
                 };
-                let (_, p_acc, acc0, acc1, traj, oid) = self.unpack_core(&cu, bk);
+                let (_, p_acc, acc0, acc1, traj, oid, _, orig_key) =
+                    self.unpack_core_bp_key(&cu, bk);
                 let p_clone = if u == lam_id {
                     shared.store.retain_rope(w_ab)
                 } else {
@@ -2285,7 +2698,23 @@ impl L0CoreState {
                 } else {
                     None
                 };
-                self.alloc_core_full(shared, tag, p_clone, a0_c, a1_c, tr_c, None, noid, cu.is_solo())
+                let clone_key = if tag.is_dup() && orig_key == SL2_ID {
+                    SL2_ID
+                } else {
+                    SL2_UNKNOWN
+                };
+                self.alloc_core_full_key(
+                    shared,
+                    tag,
+                    p_clone,
+                    a0_c,
+                    a1_c,
+                    tr_c,
+                    None,
+                    noid,
+                    cu.is_solo(),
+                    clone_key,
+                )
             };
             comp_new[i] = nu;
         }
@@ -2437,13 +2866,15 @@ impl L0CoreState {
         worker.eval_query_beta(w_ab)
     }
 
-    fn eval_pair_inline(
+    fn eval_pair_inline_ord(
         &mut self,
         shared: &L1SharedHost,
         p_ja: u32,
         p_b: u32,
         worker: &mut L1Worker<'_>,
-    ) -> bool {
+    ) -> i8 {
+        use core::cmp::Ordering as CmpOrd;
+        let need_ord = self.v08.tracks_sl2();
         if p_ja == p_b {
             self.l1_stats.l1_steps += 1;
             self.l1_stats.query_pair_steps += 1;
@@ -2451,7 +2882,7 @@ impl L0CoreState {
             self.era.push_rope(p_ja);
             self.era.push_rope(p_b);
             self.stats.io_inline_fast += 1;
-            return true;
+            return 0;
         }
         // O(1) cached base_pt fast-path: skip constructing `w_loop = p_ja · p_b^{-1}` when both base points are hot!
         if p_ja >= 3 && p_b >= 3 {
@@ -2468,44 +2899,62 @@ impl L0CoreState {
                 let sb = pb.s_out.load(Ordering::Relaxed);
                 let ba = pa.bit_idx.load(Ordering::Relaxed);
                 let bb = pb.bit_idx.load(Ordering::Relaxed);
-                let decided = if sa != sb {
-                    Some(false)
+                let decided: Option<i8> = if need_ord {
+                    shared
+                        .store
+                        .compare_base_pts_fast_ord(sa, ba, sb, bb)
+                        .map(|o| match o {
+                            CmpOrd::Less => -1,
+                            CmpOrd::Equal => 0,
+                            CmpOrd::Greater => 1,
+                        })
+                } else if sa != sb {
+                    Some(if sa < sb { -1 } else { 1 })
                 } else if ba == bb {
-                    Some(true)
+                    Some(0)
                 } else if shared.store.bits.length(ba) != shared.store.bits.length(bb)
                     || shared.store.bits.h1(ba) != shared.store.bits.h1(bb)
                     || shared.store.bits.h2(ba) != shared.store.bits.h2(bb)
                     || shared.store.bits.head64(ba) != shared.store.bits.head64(bb)
                 {
                     self.l1_stats.transport_hash_rejects += 1;
-                    Some(false)
+                    Some(-1)
                 } else {
                     None
                 };
-                if let Some(ans) = decided {
+                if let Some(ord) = decided {
                     self.l1_stats.l1_steps += 2;
                     self.l1_stats.query_pair_steps += 2;
                     self.l1_stats.memo_base_hits += 2;
                     self.era.push_rope(p_ja);
                     self.era.push_rope(p_b);
                     self.stats.io_inline_fast += 1;
-                    return ans;
+                    return ord;
                 }
             }
         }
         // Track 35I O(1) exact DyadInt disjoint-image / exact-point Pair exit (100% sound for ALL of F!):
-        if let Some(ans) = shared.store.dyad_pair_decide(p_ja, p_b) {
+        if let Some(o) = shared.store.dyad_pair_decide_ord(p_ja, p_b) {
             self.l1_stats.l1_steps += 1;
             self.l1_stats.query_pair_steps += 1;
-            if ans {
-                self.l1_stats.stab_cancels += 1;
-            } else {
-                self.l1_stats.dyad_comm_exits += 1;
-            }
+            let ord = match o {
+                CmpOrd::Equal => {
+                    self.l1_stats.stab_cancels += 1;
+                    0
+                }
+                CmpOrd::Less => {
+                    self.l1_stats.dyad_comm_exits += 1;
+                    -1
+                }
+                CmpOrd::Greater => {
+                    self.l1_stats.dyad_comm_exits += 1;
+                    1
+                }
+            };
             self.era.push_rope(p_ja);
             self.era.push_rope(p_b);
             self.stats.io_inline_fast += 1;
-            return ans;
+            return ord;
         }
         let w_loop = {
             let cd = if shared.store.deep_lcp_active.load(Ordering::Relaxed)
@@ -2530,9 +2979,10 @@ impl L0CoreState {
             self.era.push_rope(p_ja);
             self.era.push_rope(p_b);
             self.stats.io_inline_fast += 1;
-            return true;
+            return 0;
         }
         if shared.store.ts(w_loop) == 0 && shared.store.sh(w_loop) != 0 {
+            let ord = if shared.store.sh(w_loop) > 0 { 1 } else { -1 };
             self.l1_stats.l1_steps += 1;
             self.l1_stats.query_pair_steps += 1;
             self.l1_stats.stab_cancels += 1;
@@ -2540,26 +2990,272 @@ impl L0CoreState {
             self.era.push_rope(p_ja);
             self.era.push_rope(p_b);
             self.stats.io_inline_fast += 1;
-            return false;
+            return ord;
         }
-        if let Some(ans) = shared.store.base_dyad_bounds(w_loop).eq_one_decision() {
+        if let Some(o) = shared.store.base_dyad_bounds(w_loop).cmp_one() {
             self.l1_stats.l1_steps += 1;
             self.l1_stats.query_pair_steps += 1;
-            if ans {
-                self.l1_stats.stab_cancels += 1;
-            } else {
-                self.l1_stats.dyad_comm_exits += 1;
-            }
+            let ord = match o {
+                CmpOrd::Equal => {
+                    self.l1_stats.stab_cancels += 1;
+                    0
+                }
+                CmpOrd::Less => {
+                    self.l1_stats.dyad_comm_exits += 1;
+                    -1
+                }
+                CmpOrd::Greater => {
+                    self.l1_stats.dyad_comm_exits += 1;
+                    1
+                }
+            };
             self.era.push_rope(w_loop);
             self.era.push_rope(p_ja);
             self.era.push_rope(p_b);
             self.stats.io_inline_fast += 1;
-            return ans;
+            return ord;
+        }
+        if self.v08.cut64_fast {
+            if let Some(o) = shared.store.cut64_loop_decide(w_loop, 64) {
+                self.l1_stats.l1_steps += 1;
+                self.l1_stats.query_pair_steps += 1;
+                let ord = match o {
+                    CmpOrd::Equal => {
+                        self.l1_stats.cut64_ann_hits += 1;
+                        0
+                    }
+                    CmpOrd::Less => {
+                        self.l1_stats.cut64_comm_hits += 1;
+                        -1
+                    }
+                    CmpOrd::Greater => {
+                        self.l1_stats.cut64_comm_hits += 1;
+                        1
+                    }
+                };
+                self.era.push_rope(w_loop);
+                self.era.push_rope(p_ja);
+                self.era.push_rope(p_b);
+                self.stats.io_inline_fast += 1;
+                return ord;
+            }
         }
         self.l1_stats.l1_steps += 1;
         self.l1_stats.query_pair_steps += 1;
         self.era.push_rope(w_loop);
-        worker.eval_query_pair_post_stab(p_ja, p_b)
+        if need_ord {
+            worker.eval_query_pair_post_stab_ord(p_ja, p_b)
+        } else if worker.eval_query_pair_post_stab(p_ja, p_b) {
+            0
+        } else {
+            -1
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn try_fast_comm_ord(
+        &mut self,
+        shared: &L1SharedHost,
+        a_traj: u32,
+        a_bp: u32,
+        b_traj: u32,
+        b_bp: u32,
+        w_ab: u32,
+    ) -> (i8, Option<(i32, u32)>) {
+        use core::cmp::Ordering as CmpOrd;
+        let opt_pt_b = shared.store.get_base_pt_cached(b_traj, b_bp);
+        let opt_ja = if let Some((sa, ba, _)) = shared.store.get_base_pt_cached(a_traj, a_bp) {
+            self.ctx(shared).try_apply_o1(w_ab, false, sa, ba)
+        } else {
+            None
+        };
+        if let (Some((s_ja, b_ja)), Some((sb, bb, _))) = (opt_ja, opt_pt_b) {
+            if let Some(o) = shared.store.compare_base_pts_fast_ord(s_ja, b_ja, sb, bb) {
+                let ord = match o {
+                    CmpOrd::Less => -1,
+                    CmpOrd::Greater => 1,
+                    CmpOrd::Equal => 0,
+                };
+                if ord != 0 {
+                    return (ord, opt_ja);
+                }
+            }
+        }
+        if self.v08.cut64_fast {
+            let mut b1 = 64u32;
+            if let Some(ca) = shared
+                .store
+                .eval_cut64_rec(a_traj, false, Cut64::ONE, &mut b1)
+                .and_then(|c| shared.store.eval_cut64_rec(w_ab, false, c, &mut b1))
+            {
+                let mut b2 = 64u32;
+                if let Some(cb) = shared.store.eval_cut64_rec(b_traj, false, Cut64::ONE, &mut b2) {
+                    match ca.cmp_disjoint(&cb) {
+                        Some(CmpOrd::Less) => {
+                            self.l1_stats.cut64_dir_hits += 1;
+                            return (-1, opt_ja);
+                        }
+                        Some(CmpOrd::Greater) => {
+                            self.l1_stats.cut64_dir_hits += 1;
+                            return (1, opt_ja);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let ba0 = shared.store.base_dyad_bounds(a_traj);
+        let ba = shared.store.eval_dyad_bound_rec(w_ab, false, ba0, 1);
+        let bb = shared.store.base_dyad_bounds(b_traj);
+        match ba.cmp_disjoint(&bb) {
+            Some(CmpOrd::Less) => (-1, opt_ja),
+            Some(CmpOrd::Greater) => (1, opt_ja),
+            _ => (0, opt_ja),
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn commit_dup_ann(
+        &mut self,
+        shared: &L1SharedHost,
+        buf: &mut ContractBuf,
+        aa0: u32,
+        aa1: u32,
+        ba0: u32,
+        ba1: u32,
+        a_traj: u32,
+        b_traj: u32,
+        a_orig: u32,
+        b_orig: u32,
+        w_ab: u32,
+        born: &mut u64,
+    ) {
+        self.stats.dup_ann += 1;
+        if a_orig != 0 && a_orig == b_orig {
+            self.stats.pair_same_orig_ann += 1;
+        }
+        self.era.push_rope(a_traj);
+        self.era.push_rope(b_traj);
+        self.emit_wire_fused(
+            shared,
+            buf,
+            ep_sock(0),
+            POS,
+            aa0,
+            PassIdx::Share(w_ab),
+            ep_sock(2),
+            ba0,
+            born,
+        );
+        self.emit_wire_fused(
+            shared,
+            buf,
+            ep_sock(1),
+            POS,
+            aa1,
+            PassIdx::Move(w_ab),
+            ep_sock(3),
+            ba1,
+            born,
+        );
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn commit_dup_comm(
+        &mut self,
+        shared: &L1SharedHost,
+        buf: &mut ContractBuf,
+        aa0: u32,
+        aa1: u32,
+        ba0: u32,
+        ba1: u32,
+        a_traj: u32,
+        b_traj: u32,
+        a_orig: u32,
+        b_orig: u32,
+        a_bp: u32,
+        b_bp: u32,
+        a_key: u64,
+        b_key: u64,
+        ord: i8,
+        pre_opt_ja: Option<(i32, u32)>,
+        count_bp_shortcuts: bool,
+        w_ab: u32,
+        born: &mut u64,
+    ) {
+        if a_orig != 0 {
+            self.mark_orig_dirty(a_orig);
+        }
+        if b_orig != 0 {
+            self.mark_orig_dirty(b_orig);
+        }
+        self.stats.dup_comm += 1;
+        if a_orig != 0 && b_orig != 0 {
+            if a_orig != b_orig {
+                self.stats.pair_cross_orig += 1;
+            } else {
+                self.stats.pair_same_orig_comm += 1;
+            }
+        }
+        let (c0_k, c1_k, f0_k, f1_k) = if self.v08.tracks_sl2() {
+            sl2_comm_children(a_orig, a_key, b_orig, b_key, ord)
+        } else {
+            (SL2_UNKNOWN, SL2_UNKNOWN, SL2_UNKNOWN, SL2_UNKNOWN)
+        };
+        let opt_ja = if pre_opt_ja.is_some() {
+            pre_opt_ja
+        } else if let Some((sa, ba, _)) = shared.store.get_base_pt_cached(a_traj, a_bp) {
+            self.ctx(shared).try_apply_o1(w_ab, false, sa, ba)
+        } else {
+            None
+        };
+        let opt_jb = if let Some((sb, bb, _)) = shared.store.get_base_pt_cached(b_traj, b_bp) {
+            self.ctx(shared).try_apply_o1(w_ab, true, sb, bb)
+        } else {
+            None
+        };
+        let (p_ja2, p_jb2) = {
+            let mut ctx = self.ctx(shared);
+            let p_ja2 = ctx.mk_cat(PassIdx::Move(a_traj), PassIdx::Share(w_ab), 0);
+            let rev_w = ctx.mk_rev(PassIdx::Share(w_ab));
+            let p_jb2 = ctx.mk_cat(PassIdx::Move(b_traj), PassIdx::Move(rev_w), 0);
+            (p_ja2, p_jb2)
+        };
+        if let Some((s_ja, b_ja)) = opt_ja {
+            if count_bp_shortcuts {
+                self.l1_stats.l0_bp_shortcut_hits += 1;
+            }
+            let _ = self.ctx(shared).try_install_base_pt(p_ja2, s_ja, b_ja);
+        }
+        if let Some((s_jb, b_jb)) = opt_jb {
+            if count_bp_shortcuts {
+                self.l1_stats.l0_bp_shortcut_hits += 1;
+            }
+            let _ = self.ctx(shared).try_install_base_pt(p_jb2, s_jb, b_jb);
+        }
+        let w0 = shared.store.retain_rope(w_ab);
+        let w1 = shared.store.retain_rope(w_ab);
+        let w2 = shared.store.retain_rope(w_ab);
+        let w3 = w_ab;
+        let pjb0 = shared.store.retain_rope(p_jb2);
+        let pja0 = shared.store.retain_rope(p_ja2);
+        let c0 = self.alloc_core_key(shared, SlotTag::DupNeg, 0, w0, w1, pjb0, None, Some(b_orig), c0_k);
+        let c1 = self.alloc_core_key(shared, SlotTag::DupNeg, 0, w2, w3, p_jb2, None, Some(b_orig), c1_k);
+        let f0 = self.alloc_core_key(shared, SlotTag::DupPos, 0, 0, 0, pja0, None, Some(a_orig), f0_k);
+        let f1 = self.alloc_core_key(shared, SlotTag::DupPos, 0, 0, 0, p_ja2, None, Some(a_orig), f1_k);
+        let ra0 = self.ctx(shared).mk_rev(PassIdx::Move(aa0));
+        let ra1 = self.ctx(shared).mk_rev(PassIdx::Move(aa1));
+        self.emit_wire_pure(buf, ep_sock(0), POS, ep_port(c0, 0), ra0, born);
+        self.emit_wire_pure(buf, ep_sock(1), POS, ep_port(c1, 0), ra1, born);
+        self.emit_wire_pure(buf, ep_port(f0, 0), POS, ep_sock(2), ba0, born);
+        self.emit_wire_pure(buf, ep_port(f1, 0), POS, ep_sock(3), ba1, born);
+        buf.patch(ep_port(c0, 1), ep_port(f0, 1));
+        buf.patch(ep_port(c0, 2), ep_port(f1, 1));
+        buf.patch(ep_port(c1, 1), ep_port(f0, 2));
+        buf.patch(ep_port(c1, 2), ep_port(f1, 2));
     }
 
     fn step_pair_inner(
@@ -2625,8 +3321,10 @@ impl L0CoreState {
             self.absorb_mgr_into_core(shared, &mut buf, b, ep_sock(ka as u8), a, abk, 0, ka, &mut born);
             self.end_contract(&buf);
         } else {
-            let (_, pa_acc, aa0, aa1, a_traj, a_orig, a_bp) = self.unpack_core_bp(&a, abk);
-            let (_, pb_acc, ba0, ba1, b_traj, b_orig, b_bp) = self.unpack_core_bp(&b, bbk);
+            let (_, pa_acc, aa0, aa1, a_traj, a_orig, a_bp, a_key) =
+                self.unpack_core_bp_key(&a, abk);
+            let (_, pb_acc, ba0, ba1, b_traj, b_orig, b_bp, b_key) =
+                self.unpack_core_bp_key(&b, bbk);
 
             if ta == SlotTag::EraPos || tb == SlotTag::EraNeg {
                 is_commit = true;
@@ -2786,7 +3484,7 @@ impl L0CoreState {
                         }
                         self.era.push_rope(aa1);
                         let rev_w = self.ctx(shared).mk_rev(PassIdx::Move(w_ab));
-                        let c0 = self.alloc_core_full(
+                        let c0 = self.alloc_core_full_key(
                             shared,
                             tb,
                             rev_w,
@@ -2796,6 +3494,7 @@ impl L0CoreState {
                             None,
                             if tb == SlotTag::DupNeg { Some(b_orig) } else { None },
                             tb == SlotTag::DupNeg && b_solo,
+                            if tb == SlotTag::DupNeg { b_key } else { SL2_UNKNOWN },
                         );
                         let ra0 = self.ctx(shared).mk_rev(PassIdx::Move(aa0));
                         self.emit_wire_pure(&mut buf, ep_sock(0), POS, ep_port(c0, 0), ra0, &mut born);
@@ -2841,7 +3540,7 @@ impl L0CoreState {
                         self.era.push_rope(ba1);
                         let c0 = self.alloc_core(shared, tb, 0, 0, 0, 0, None, None);
                         let c1 = self.alloc_core(shared, tb, 0, 0, 0, 0, None, None);
-                        let f0 = self.alloc_core(
+                        let f0 = self.alloc_core_key(
                             shared,
                             SlotTag::DupPos,
                             w_ab,
@@ -2850,6 +3549,7 @@ impl L0CoreState {
                             a_traj,
                             None,
                             Some(a_orig),
+                            a_key,
                         );
                         let ra0 = self.ctx(shared).mk_rev(PassIdx::Move(aa0));
                         let ra1 = self.ctx(shared).mk_rev(PassIdx::Move(aa1));
@@ -2892,9 +3592,61 @@ impl L0CoreState {
                                 &mut born,
                             );
                             self.end_contract(&buf);
+                        } else if self.v08.beta_free != BetaFreeMode::Off {
+                            // v0.8.0 Germs Low-Region Unobservability:
+                            // - `Unconditional`: ALWAYS emit `[w_ab] · X` inline in O(1)!
+                            // - `CoalescedO1`: emit `X · w_ab` when O(1) metadata proves `w_ab(1) <= 1`
+                            //   (preserving `X · X^k = X^{k+1}` coalescing!), else `[w_ab] · X`!
+                            // BOTH modes do ZERO `BetaQuery`, ZERO `WaitBeta`, ZERO `IO_OP_BETA_REQ`!
+                            is_commit = true;
+                            self.stats.beta_commits += 1;
+                            self.stats.beta_free_skips += 1;
+                            self.stats.l0_no_io_hits += 1;
+                            let use_xw = self.v08.beta_free == BetaFreeMode::CoalescedO1
+                                && (w_ab == ROPE_DEL0_FWD
+                                    || shared.store.lo(w_ab) > 0
+                                    || (shared.store.ts(w_ab) == 0 && shared.store.sh(w_ab) == 0)
+                                    || (shared.store.lo(w_ab) == 0
+                                        && matches!(
+                                            shared.store.lead0_pair_dir(w_ab, false),
+                                            Some((0, _))
+                                        ))
+                                    || shared.store.dyad_beta_decide(w_ab) == Some(true));
+                            let w_beta = if use_xw {
+                                self.ctx(shared)
+                                    .mk_cat(PassIdx::Share(ROPE_DEL0_FWD), PassIdx::Move(w_ab), 0)
+                            } else {
+                                let mut ctx = self.ctx(shared);
+                                let lifted = ctx.mk_lift(PassIdx::Move(w_ab), 1);
+                                ctx.mk_cat(PassIdx::Move(lifted), PassIdx::Share(ROPE_DEL0_FWD), 0)
+                            };
+                            self.emit_wire_fused(
+                                shared,
+                                &mut buf,
+                                ep_sock(0),
+                                NEG,
+                                aa0,
+                                PassIdx::Share(w_beta),
+                                ep_sock(2),
+                                ba0,
+                                &mut born,
+                            );
+                            self.emit_wire_fused(
+                                shared,
+                                &mut buf,
+                                ep_sock(1),
+                                POS,
+                                aa1,
+                                PassIdx::Move(w_beta),
+                                ep_sock(3),
+                                ba1,
+                                &mut born,
+                            );
+                            self.end_contract(&buf);
                         } else if let Some(worker) = sync_worker {
                             is_commit = true;
                             self.stats.beta_commits += 1;
+                            self.stats.beta_queries += 1;
                             let w_for_query = shared.store.retain_rope(w_ab);
                             let ans = self.eval_beta_inline(shared, w_for_query, worker);
                             let w_beta = if ans {
@@ -2930,6 +3682,7 @@ impl L0CoreState {
                             self.end_contract(&buf);
                         } else {
                             is_wait_spawn = true;
+                            self.stats.beta_queries += 1;
                             let w_for_query = shared.store.retain_rope(w_ab);
                             let bkh = self.alloc_l0_bk([aa0, aa1, ba0, ba1, 0, 0, 0, 0]);
                             let wid = self.alloc_l0_raw(L0Slot {
@@ -2956,337 +3709,330 @@ impl L0CoreState {
                         }
                     }
                     (SlotTag::DupPos, SlotTag::DupNeg) => {
+                        use core::cmp::Ordering as CmpOrd;
                         if w_ab == ROPE_ID && a_traj == b_traj {
                             is_commit = true;
-                            self.stats.dup_ann += 1;
                             self.stats.dup_ann_inline_eal += 1;
                             self.stats.l0_no_io_hits += 1;
                             if pure_eal_inputs {
                                 self.stats.l0_eal_fast_hits += 1;
                             }
-                            self.era.push_rope(a_traj);
-                            self.era.push_rope(b_traj);
-                            self.emit_wire_fused(
-                                shared,
-                                &mut buf,
-                                ep_sock(0),
-                                POS,
-                                aa0,
-                                PassIdx::Share(ROPE_ID),
-                                ep_sock(2),
-                                ba0,
-                                &mut born,
-                            );
-                            self.emit_wire_fused(
-                                shared,
-                                &mut buf,
-                                ep_sock(1),
-                                POS,
-                                aa1,
-                                PassIdx::Share(ROPE_ID),
-                                ep_sock(3),
-                                ba1,
-                                &mut born,
+                            self.commit_dup_ann(
+                                shared, &mut buf, aa0, aa1, ba0, ba1, a_traj, b_traj, a_orig, b_orig,
+                                ROPE_ID, &mut born,
                             );
                             self.end_contract(&buf);
-                        } else if a_orig != 0
-                            && b_orig != 0
-                            && a_orig != b_orig
-                            && shared.store.sh_inf_pair_nonzero(a_traj, w_ab, b_traj)
+                        } else if self.v08.exp_l1a_key_ann
+                            && a_orig != 0
+                            && a_orig == b_orig
+                            && a_key != SL2_UNKNOWN
+                            && a_key == b_key
                         {
-                            // v0.6.0 Upgrade 1 (Track 35H): O(1) Asymptotic-Shift Homology
-                            // `sh_∞(Q_rel) = sh(p_A) + sh(w_ab) - sh(p_B) != 0` with closed-UTLC
-                            // origin guard (`a_orig != b_orig`) certifies COMM in 0 bit ops!
+                            // Experimental L1A-2 (`FreeRack` key-equality ANN oracle; OFF in proved-sound default!):
+                            if self.v08.audit_exp_l1a {
+                                if let Some(worker) = sync_worker {
+                                    let p_ja = self.ctx(shared).mk_cat(
+                                        PassIdx::Share(a_traj),
+                                        PassIdx::Share(w_ab),
+                                        0,
+                                    );
+                                    let pb_q = shared.store.retain_rope(b_traj);
+                                    let exact_ord = self.eval_pair_inline_ord(shared, p_ja, pb_q, worker);
+                                    if exact_ord != 0 {
+                                        panic!(
+                                            "EXP-L1A FALSE ANN DETECTED! u={} orig={} key={:#018x} exact_ord={} dirty={}",
+                                            self.stats.u_commits,
+                                            a_orig,
+                                            a_key,
+                                            exact_ord,
+                                            self.is_orig_dirty(a_orig)
+                                        );
+                                    }
+                                }
+                            }
                             is_commit = true;
-                            self.l1_stats.sh_inf_comm_kills += 1;
+                            self.l1_stats.l1a_key_ann_hits += 1;
                             self.l1_stats.l1_steps += 1;
                             self.l1_stats.query_pair_steps += 1;
                             self.stats.io_inline_fast += 1;
                             self.stats.l0_no_io_hits += 1;
-                            self.mark_orig_dirty(a_orig);
-                            self.mark_orig_dirty(b_orig);
-                            self.stats.dup_comm += 1;
-                            let opt_ja = if let Some((sa, ba, _)) =
-                                shared.store.get_base_pt_cached(a_traj, a_bp)
-                            {
-                                self.ctx(shared).try_apply_o1(w_ab, false, sa, ba)
-                            } else {
-                                None
-                            };
-                            let opt_jb = if let Some((sb, bb, _)) =
-                                shared.store.get_base_pt_cached(b_traj, b_bp)
-                            {
-                                self.ctx(shared).try_apply_o1(w_ab, true, sb, bb)
-                            } else {
-                                None
-                            };
-                            let (p_ja2, p_jb2) = {
-                                let mut ctx = self.ctx(shared);
-                                let p_ja2 = ctx.mk_cat(PassIdx::Move(a_traj), PassIdx::Share(w_ab), 0);
-                                let rev_w = ctx.mk_rev(PassIdx::Share(w_ab));
-                                let p_jb2 = ctx.mk_cat(PassIdx::Move(b_traj), PassIdx::Move(rev_w), 0);
-                                (p_ja2, p_jb2)
-                            };
-                            if let Some((s_ja, b_ja)) = opt_ja {
-                                self.l1_stats.l0_bp_shortcut_hits += 1;
-                                let _ = self.ctx(shared).try_install_base_pt(p_ja2, s_ja, b_ja);
-                            }
-                            if let Some((s_jb, b_jb)) = opt_jb {
-                                self.l1_stats.l0_bp_shortcut_hits += 1;
-                                let _ = self.ctx(shared).try_install_base_pt(p_jb2, s_jb, b_jb);
-                            }
-                            let w0 = shared.store.retain_rope(w_ab);
-                            let w1 = shared.store.retain_rope(w_ab);
-                            let w2 = shared.store.retain_rope(w_ab);
-                            let w3 = w_ab;
-                            let pjb0 = shared.store.retain_rope(p_jb2);
-                            let pja0 = shared.store.retain_rope(p_ja2);
-                            let c0 = self.alloc_core(shared, SlotTag::DupNeg, 0, w0, w1, pjb0, None, Some(b_orig));
-                            let c1 = self.alloc_core(shared, SlotTag::DupNeg, 0, w2, w3, p_jb2, None, Some(b_orig));
-                            let f0 = self.alloc_core(shared, SlotTag::DupPos, 0, 0, 0, pja0, None, Some(a_orig));
-                            let f1 = self.alloc_core(shared, SlotTag::DupPos, 0, 0, 0, p_ja2, None, Some(a_orig));
-                            let ra0 = self.ctx(shared).mk_rev(PassIdx::Move(aa0));
-                            let ra1 = self.ctx(shared).mk_rev(PassIdx::Move(aa1));
-                            self.emit_wire_pure(&mut buf, ep_sock(0), POS, ep_port(c0, 0), ra0, &mut born);
-                            self.emit_wire_pure(&mut buf, ep_sock(1), POS, ep_port(c1, 0), ra1, &mut born);
-                            self.emit_wire_pure(&mut buf, ep_port(f0, 0), POS, ep_sock(2), ba0, &mut born);
-                            self.emit_wire_pure(&mut buf, ep_port(f1, 0), POS, ep_sock(3), ba1, &mut born);
-                            buf.patch(ep_port(c0, 1), ep_port(f0, 1));
-                            buf.patch(ep_port(c0, 2), ep_port(f1, 1));
-                            buf.patch(ep_port(c1, 1), ep_port(f0, 2));
-                            buf.patch(ep_port(c1, 2), ep_port(f1, 2));
+                            self.commit_dup_ann(
+                                shared, &mut buf, aa0, aa1, ba0, ba1, a_traj, b_traj, a_orig, b_orig,
+                                w_ab, &mut born,
+                            );
                             self.end_contract(&buf);
                         } else {
-                            // Breakthrough 1: O(1) L0BkSlot `base_pt_idx` shortcut resolves pair queries inline!
-                            let opt_pt_b = shared.store.get_base_pt_cached(b_traj, b_bp);
-                            let mut opt_ja_owned = if opt_pt_b.is_some() {
-                                if let Some((sa, ba, _)) = shared.store.get_base_pt_cached(a_traj, a_bp) {
-                                    self.ctx(shared).try_apply_o1(w_ab, false, sa, ba)
+                            // 1. Proved-sound O(1) COMM fast-kills:
+                            //    - v0.8.0 FreeRack origin separation (`a_orig != b_orig => COMM`, 100% proved sound!)
+                            //    - v0.8.0 FreeRack SL_2(F_65521) group-key separation (`a_key != b_key => COMM`, 100% proved sound!)
+                            //    - v0.6.0 sh_∞ homology (`sh_inf != 0`, active in v0.7.0 baseline mode!)
+                            let is_orig_kill =
+                                self.v08.orig_comm_fast && a_orig != 0 && b_orig != 0 && a_orig != b_orig;
+                            let is_sl2_kill = !is_orig_kill
+                                && self.v08.sl2_comm_fast
+                                && a_key != SL2_UNKNOWN
+                                && b_key != SL2_UNKNOWN
+                                && a_key != b_key;
+                            let is_sh_kill = !is_orig_kill
+                                && !is_sl2_kill
+                                && a_orig != 0
+                                && b_orig != 0
+                                && a_orig != b_orig
+                                && shared.store.sh_inf_pair_nonzero(a_traj, w_ab, b_traj);
+
+                            let mut fast_comm_committed = false;
+                            if is_orig_kill || is_sl2_kill || is_sh_kill {
+                                let (ord, pre_opt_ja) = if self.v08.tracks_sl2()
+                                    && a_key != SL2_UNKNOWN
+                                    && b_key != SL2_UNKNOWN
+                                {
+                                    self.try_fast_comm_ord(shared, a_traj, a_bp, b_traj, b_bp, w_ab)
+                                } else {
+                                    (0, None)
+                                };
+                                if ord != 0 || !self.v08.exp_l1a_key_ann {
+                                    is_commit = true;
+                                    fast_comm_committed = true;
+                                    if is_orig_kill {
+                                        self.l1_stats.orig_comm_kills += 1;
+                                    } else if is_sl2_kill {
+                                        self.l1_stats.sl2_comm_kills += 1;
+                                    } else {
+                                        self.l1_stats.sh_inf_comm_kills += 1;
+                                    }
+                                    self.l1_stats.l1_steps += 1;
+                                    self.l1_stats.query_pair_steps += 1;
+                                    self.stats.io_inline_fast += 1;
+                                    self.stats.l0_no_io_hits += 1;
+                                    self.commit_dup_comm(
+                                        shared, &mut buf, aa0, aa1, ba0, ba1, a_traj, b_traj, a_orig,
+                                        b_orig, a_bp, b_bp, a_key, b_key, ord, pre_opt_ja, true, w_ab,
+                                        &mut born,
+                                    );
+                                    self.end_contract(&buf);
+                                } else if let Some((_, b_ja)) = pre_opt_ja {
+                                    self.era.push_bit(b_ja);
+                                }
+                            }
+
+                            if !fast_comm_committed {
+                                // 2. Breakthrough 1: O(1) L0BkSlot `base_pt_idx` shortcut resolves pair queries inline!
+                                let opt_pt_b = shared.store.get_base_pt_cached(b_traj, b_bp);
+                                let mut opt_ja_owned = if opt_pt_b.is_some() {
+                                    if let Some((sa, ba, _)) =
+                                        shared.store.get_base_pt_cached(a_traj, a_bp)
+                                    {
+                                        self.ctx(shared).try_apply_o1(w_ab, false, sa, ba)
+                                    } else {
+                                        None
+                                    }
                                 } else {
                                     None
-                                }
-                            } else {
-                                None
-                            };
-                            let inline_bp_ans = if let (Some((s_ja, b_ja)), Some((sb, bb, _))) =
-                                (opt_ja_owned, opt_pt_b)
-                            {
-                                shared.store.compare_base_pts_fast(s_ja, b_ja, sb, bb)
-                            } else {
-                                None
-                            };
-                            if let Some(ans) = inline_bp_ans {
-                                is_commit = true;
-                                self.l1_stats.l0_bp_shortcut_hits += 1;
-                                self.l1_stats.l1_steps += 2;
-                                self.l1_stats.query_pair_steps += 2;
-                                self.l1_stats.memo_base_hits += 2;
-                                self.stats.io_inline_fast += 1;
-                                self.stats.l0_no_io_hits += 1;
-                                if ans {
-                                    if let Some((_, b_ja)) = opt_ja_owned.take() {
-                                        self.era.push_bit(b_ja);
-                                    }
-                                    self.stats.dup_ann += 1;
-                                    self.era.push_rope(a_traj);
-                                    self.era.push_rope(b_traj);
-                                    self.emit_wire_fused(
-                                        shared,
-                                        &mut buf,
-                                        ep_sock(0),
-                                        POS,
-                                        aa0,
-                                        PassIdx::Share(w_ab),
-                                        ep_sock(2),
-                                        ba0,
-                                        &mut born,
-                                    );
-                                    self.emit_wire_fused(
-                                        shared,
-                                        &mut buf,
-                                        ep_sock(1),
-                                        POS,
-                                        aa1,
-                                        PassIdx::Move(w_ab),
-                                        ep_sock(3),
-                                        ba1,
-                                        &mut born,
-                                    );
-                                } else {
-                                    if a_orig != 0 {
-                                        self.mark_orig_dirty(a_orig);
-                                    }
-                                    if b_orig != 0 {
-                                        self.mark_orig_dirty(b_orig);
-                                    }
-                                    self.stats.dup_comm += 1;
-                                    let opt_jb_owned = if let Some((sb, bb, _)) = opt_pt_b {
-                                        self.ctx(shared).try_apply_o1(w_ab, true, sb, bb)
+                                };
+                                let inline_bp_ord: Option<i8> =
+                                    if let (Some((s_ja, b_ja)), Some((sb, bb, _))) =
+                                        (opt_ja_owned, opt_pt_b)
+                                    {
+                                        if self.v08.tracks_sl2() {
+                                            shared
+                                                .store
+                                                .compare_base_pts_fast_ord(s_ja, b_ja, sb, bb)
+                                                .map(|o| match o {
+                                                    CmpOrd::Less => -1,
+                                                    CmpOrd::Equal => 0,
+                                                    CmpOrd::Greater => 1,
+                                                })
+                                        } else {
+                                            shared
+                                                .store
+                                                .compare_base_pts_fast(s_ja, b_ja, sb, bb)
+                                                .map(|eq| if eq { 0 } else { -1 })
+                                        }
                                     } else {
                                         None
                                     };
-                                    let (p_ja2, p_jb2) = {
-                                        let mut ctx = self.ctx(shared);
-                                        let p_ja2 = ctx.mk_cat(PassIdx::Move(a_traj), PassIdx::Share(w_ab), 0);
-                                        let rev_w = ctx.mk_rev(PassIdx::Share(w_ab));
-                                        let p_jb2 = ctx.mk_cat(PassIdx::Move(b_traj), PassIdx::Move(rev_w), 0);
-                                        (p_ja2, p_jb2)
-                                    };
-                                    if let Some((s_ja, b_ja)) = opt_ja_owned.take() {
-                                        let _ = self.ctx(shared).try_install_base_pt(p_ja2, s_ja, b_ja);
-                                    }
-                                    if let Some((s_jb, b_jb)) = opt_jb_owned {
-                                        let _ = self.ctx(shared).try_install_base_pt(p_jb2, s_jb, b_jb);
-                                    }
-                                    let w0 = shared.store.retain_rope(w_ab);
-                                    let w1 = shared.store.retain_rope(w_ab);
-                                    let w2 = shared.store.retain_rope(w_ab);
-                                    let w3 = w_ab;
-                                    let pjb0 = shared.store.retain_rope(p_jb2);
-                                    let pja0 = shared.store.retain_rope(p_ja2);
-                                    let c0 = self.alloc_core(shared, SlotTag::DupNeg, 0, w0, w1, pjb0, None, Some(b_orig));
-                                    let c1 = self.alloc_core(shared, SlotTag::DupNeg, 0, w2, w3, p_jb2, None, Some(b_orig));
-                                    let f0 = self.alloc_core(shared, SlotTag::DupPos, 0, 0, 0, pja0, None, Some(a_orig));
-                                    let f1 = self.alloc_core(shared, SlotTag::DupPos, 0, 0, 0, p_ja2, None, Some(a_orig));
-                                    let ra0 = self.ctx(shared).mk_rev(PassIdx::Move(aa0));
-                                    let ra1 = self.ctx(shared).mk_rev(PassIdx::Move(aa1));
-                                    self.emit_wire_pure(&mut buf, ep_sock(0), POS, ep_port(c0, 0), ra0, &mut born);
-                                    self.emit_wire_pure(&mut buf, ep_sock(1), POS, ep_port(c1, 0), ra1, &mut born);
-                                    self.emit_wire_pure(&mut buf, ep_port(f0, 0), POS, ep_sock(2), ba0, &mut born);
-                                    self.emit_wire_pure(&mut buf, ep_port(f1, 0), POS, ep_sock(3), ba1, &mut born);
-                                    buf.patch(ep_port(c0, 1), ep_port(f0, 1));
-                                    buf.patch(ep_port(c0, 2), ep_port(f1, 1));
-                                    buf.patch(ep_port(c1, 1), ep_port(f0, 2));
-                                    buf.patch(ep_port(c1, 2), ep_port(f1, 2));
-                                }
-                                self.end_contract(&buf);
-                            } else {
-                                if let Some((_, b_ja)) = opt_ja_owned.take() {
-                                    self.era.push_bit(b_ja);
-                                }
-                                if let Some(worker) = sync_worker {
+                                if let Some(ord) = inline_bp_ord {
                                     is_commit = true;
-                                    let ans = if a_orig == b_orig
-                                        && a_orig != 0
-                                        && !self.is_orig_dirty(a_orig)
-                                    {
-                                        self.l1_stats.l1_steps += 1;
-                                        self.l1_stats.query_pair_steps += 1;
-                                        self.l1_stats.stab_cancels += 1;
-                                        self.stats.io_inline_fast += 1;
-                                        true
-                                    } else {
-                                        let p_ja = self
-                                            .ctx(shared)
-                                            .mk_cat(PassIdx::Share(a_traj), PassIdx::Share(w_ab), 0);
-                                        let pb_for_q = shared.store.retain_rope(b_traj);
-                                        let eq = self.eval_pair_inline(shared, p_ja, pb_for_q, worker);
-                                        if !eq {
-                                            if a_orig != 0 {
-                                                self.mark_orig_dirty(a_orig);
-                                            }
-                                            if b_orig != 0 {
-                                                self.mark_orig_dirty(b_orig);
-                                            }
+                                    self.l1_stats.l0_bp_shortcut_hits += 1;
+                                    self.l1_stats.l1_steps += 2;
+                                    self.l1_stats.query_pair_steps += 2;
+                                    self.l1_stats.memo_base_hits += 2;
+                                    self.stats.io_inline_fast += 1;
+                                    self.stats.l0_no_io_hits += 1;
+                                    if ord == 0 {
+                                        if let Some((_, b_ja)) = opt_ja_owned.take() {
+                                            self.era.push_bit(b_ja);
                                         }
-                                        eq
-                                    };
-                                    if ans {
-                                        self.stats.dup_ann += 1;
-                                        self.era.push_rope(a_traj);
-                                        self.era.push_rope(b_traj);
-                                        self.emit_wire_fused(
+                                        self.commit_dup_ann(
+                                            shared, &mut buf, aa0, aa1, ba0, ba1, a_traj, b_traj,
+                                            a_orig, b_orig, w_ab, &mut born,
+                                        );
+                                    } else {
+                                        self.commit_dup_comm(
                                             shared,
                                             &mut buf,
-                                            ep_sock(0),
-                                            POS,
                                             aa0,
-                                            PassIdx::Share(w_ab),
-                                            ep_sock(2),
-                                            ba0,
-                                            &mut born,
-                                        );
-                                        self.emit_wire_fused(
-                                            shared,
-                                            &mut buf,
-                                            ep_sock(1),
-                                            POS,
                                             aa1,
-                                            PassIdx::Move(w_ab),
-                                            ep_sock(3),
+                                            ba0,
                                             ba1,
+                                            a_traj,
+                                            b_traj,
+                                            a_orig,
+                                            b_orig,
+                                            a_bp,
+                                            b_bp,
+                                            a_key,
+                                            b_key,
+                                            ord,
+                                            opt_ja_owned.take(),
+                                            false,
+                                            w_ab,
                                             &mut born,
                                         );
-                                    } else {
-                                        self.stats.dup_comm += 1;
-                                        let opt_jb = if let Some((sb, bb, _)) =
-                                            shared.store.get_base_pt_cached(b_traj, b_bp)
-                                        {
-                                            self.ctx(shared).try_apply_o1(w_ab, true, sb, bb)
-                                        } else {
-                                            None
-                                        };
-                                        let (p_ja2, p_jb2) = {
-                                            let mut ctx = self.ctx(shared);
-                                            let p_ja2 = ctx.mk_cat(PassIdx::Move(a_traj), PassIdx::Share(w_ab), 0);
-                                            let rev_w = ctx.mk_rev(PassIdx::Share(w_ab));
-                                            let p_jb2 = ctx.mk_cat(PassIdx::Move(b_traj), PassIdx::Move(rev_w), 0);
-                                            (p_ja2, p_jb2)
-                                        };
-                                        if let Some((s_jb, b_jb)) = opt_jb {
-                                            let _ = self.ctx(shared).try_install_base_pt(p_jb2, s_jb, b_jb);
-                                        }
-                                        let w0 = shared.store.retain_rope(w_ab);
-                                        let w1 = shared.store.retain_rope(w_ab);
-                                        let w2 = shared.store.retain_rope(w_ab);
-                                        let w3 = w_ab;
-                                        let pjb0 = shared.store.retain_rope(p_jb2);
-                                        let pja0 = shared.store.retain_rope(p_ja2);
-                                        let c0 = self.alloc_core(shared, SlotTag::DupNeg, 0, w0, w1, pjb0, None, Some(b_orig));
-                                        let c1 = self.alloc_core(shared, SlotTag::DupNeg, 0, w2, w3, p_jb2, None, Some(b_orig));
-                                        let f0 = self.alloc_core(shared, SlotTag::DupPos, 0, 0, 0, pja0, None, Some(a_orig));
-                                        let f1 = self.alloc_core(shared, SlotTag::DupPos, 0, 0, 0, p_ja2, None, Some(a_orig));
-                                        let ra0 = self.ctx(shared).mk_rev(PassIdx::Move(aa0));
-                                        let ra1 = self.ctx(shared).mk_rev(PassIdx::Move(aa1));
-                                        self.emit_wire_pure(&mut buf, ep_sock(0), POS, ep_port(c0, 0), ra0, &mut born);
-                                        self.emit_wire_pure(&mut buf, ep_sock(1), POS, ep_port(c1, 0), ra1, &mut born);
-                                        self.emit_wire_pure(&mut buf, ep_port(f0, 0), POS, ep_sock(2), ba0, &mut born);
-                                        self.emit_wire_pure(&mut buf, ep_port(f1, 0), POS, ep_sock(3), ba1, &mut born);
-                                        buf.patch(ep_port(c0, 1), ep_port(f0, 1));
-                                        buf.patch(ep_port(c0, 2), ep_port(f1, 1));
-                                        buf.patch(ep_port(c1, 1), ep_port(f0, 2));
-                                        buf.patch(ep_port(c1, 2), ep_port(f1, 2));
                                     }
                                     self.end_contract(&buf);
                                 } else {
-                                    is_wait_spawn = true;
-                                    let p_ja = self
-                                        .ctx(shared)
-                                        .mk_cat(PassIdx::Share(a_traj), PassIdx::Share(w_ab), 0);
-                                    let pb_for_q = shared.store.retain_rope(b_traj);
-                                    let bkh = self
-                                        .alloc_l0_bk([aa0, aa1, ba0, ba1, a_traj, b_traj, a_orig, b_orig]);
-                                    let wid = self.alloc_l0_raw(L0Slot {
-                                        tag_flags: (SlotTag::WaitPair as u32)
-                                            | L0_FLAG_LIVE
-                                            | L0_FLAG_NON_ID_BK,
-                                        ports: [EP_UNLINKED; 3],
-                                        bk_handle: bkh,
-                                        aux: EP_UNLINKED,
-                                        aux2: w_ab,
-                                        meta: 0,
-                                    });
-                                    self.live_waits += 1;
-                                    self.stats.l0_wait_spawns += 1;
-                                    if self.live_waits > self.stats.max_concurrent_waits {
-                                        self.stats.max_concurrent_waits = self.live_waits;
+                                    // 3. v0.8.0 L1B `Cut64` zero-allocation register exact/interval decision!
+                                    let cut64_ord: Option<i8> = if self.v08.cut64_fast {
+                                        let mut b1 = 64u32;
+                                        let ca = shared
+                                            .store
+                                            .eval_cut64_rec(a_traj, false, Cut64::ONE, &mut b1)
+                                            .and_then(|c| {
+                                                shared.store.eval_cut64_rec(w_ab, false, c, &mut b1)
+                                            });
+                                        let mut b2 = 64u32;
+                                        let cb = shared
+                                            .store
+                                            .eval_cut64_rec(b_traj, false, Cut64::ONE, &mut b2);
+                                        match (ca, cb) {
+                                            (Some(va), Some(vb)) => va.cmp_disjoint(&vb).map(|o| match o {
+                                                CmpOrd::Less => -1,
+                                                CmpOrd::Equal => 0,
+                                                CmpOrd::Greater => 1,
+                                            }),
+                                            _ => None,
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(ord) = cut64_ord {
+                                        is_commit = true;
+                                        self.l1_stats.l1_steps += 1;
+                                        self.l1_stats.query_pair_steps += 1;
+                                        self.stats.io_inline_fast += 1;
+                                        self.stats.l0_no_io_hits += 1;
+                                        if ord == 0 {
+                                            self.l1_stats.cut64_ann_hits += 1;
+                                            if let Some((_, b_ja)) = opt_ja_owned.take() {
+                                                self.era.push_bit(b_ja);
+                                            }
+                                            self.commit_dup_ann(
+                                                shared, &mut buf, aa0, aa1, ba0, ba1, a_traj, b_traj,
+                                                a_orig, b_orig, w_ab, &mut born,
+                                            );
+                                        } else {
+                                            self.l1_stats.cut64_comm_hits += 1;
+                                            self.commit_dup_comm(
+                                                shared,
+                                                &mut buf,
+                                                aa0,
+                                                aa1,
+                                                ba0,
+                                                ba1,
+                                                a_traj,
+                                                b_traj,
+                                                a_orig,
+                                                b_orig,
+                                                a_bp,
+                                                b_bp,
+                                                a_key,
+                                                b_key,
+                                                ord,
+                                                opt_ja_owned.take(),
+                                                false,
+                                                w_ab,
+                                                &mut born,
+                                            );
+                                        }
+                                        self.end_contract(&buf);
+                                    } else {
+                                        if let Some((_, b_ja)) = opt_ja_owned.take() {
+                                            self.era.push_bit(b_ja);
+                                        }
+                                        if let Some(worker) = sync_worker {
+                                            is_commit = true;
+                                            let ord = if a_orig == b_orig
+                                                && a_orig != 0
+                                                && !self.is_orig_dirty(a_orig)
+                                            {
+                                                self.l1_stats.l1_steps += 1;
+                                                self.l1_stats.query_pair_steps += 1;
+                                                self.l1_stats.stab_cancels += 1;
+                                                self.stats.io_inline_fast += 1;
+                                                0i8
+                                            } else {
+                                                let p_ja = self.ctx(shared).mk_cat(
+                                                    PassIdx::Share(a_traj),
+                                                    PassIdx::Share(w_ab),
+                                                    0,
+                                                );
+                                                let pb_for_q = shared.store.retain_rope(b_traj);
+                                                self.eval_pair_inline_ord(shared, p_ja, pb_for_q, worker)
+                                            };
+                                            if ord == 0 {
+                                                self.commit_dup_ann(
+                                                    shared, &mut buf, aa0, aa1, ba0, ba1, a_traj,
+                                                    b_traj, a_orig, b_orig, w_ab, &mut born,
+                                                );
+                                            } else {
+                                                self.commit_dup_comm(
+                                                    shared, &mut buf, aa0, aa1, ba0, ba1, a_traj,
+                                                    b_traj, a_orig, b_orig, a_bp, b_bp, a_key, b_key,
+                                                    ord, None, false, w_ab, &mut born,
+                                                );
+                                            }
+                                            self.end_contract(&buf);
+                                        } else {
+                                            is_wait_spawn = true;
+                                            let p_ja = self.ctx(shared).mk_cat(
+                                                PassIdx::Share(a_traj),
+                                                PassIdx::Share(w_ab),
+                                                0,
+                                            );
+                                            let pb_for_q = shared.store.retain_rope(b_traj);
+                                            let wk_slot = if self.v08.tracks_sl2() {
+                                                self.alloc_wait_key(a_key, b_key)
+                                            } else {
+                                                0
+                                            };
+                                            let bkh = self.alloc_l0_bk([
+                                                aa0, aa1, ba0, ba1, a_traj, b_traj, a_orig, b_orig,
+                                            ]);
+                                            let wid = self.alloc_l0_raw(L0Slot {
+                                                tag_flags: (SlotTag::WaitPair as u32)
+                                                    | L0_FLAG_LIVE
+                                                    | L0_FLAG_NON_ID_BK
+                                                    | ((wk_slot as u32) << 16),
+                                                ports: [EP_UNLINKED; 3],
+                                                bk_handle: bkh,
+                                                aux: EP_UNLINKED,
+                                                aux2: w_ab,
+                                                meta: 0,
+                                            });
+                                            self.live_waits += 1;
+                                            self.stats.l0_wait_spawns += 1;
+                                            if self.live_waits > self.stats.max_concurrent_waits {
+                                                self.stats.max_concurrent_waits = self.live_waits;
+                                            }
+                                            buf.patch(ep_sock(0), ep_port(wid, 1));
+                                            buf.patch(ep_sock(1), ep_port(wid, 2));
+                                            buf.patch(ep_sock(2), ep_port(wid, 3));
+                                            buf.patch(ep_sock(3), ep_port(wid, 4));
+                                            self.end_contract(&buf);
+                                            self.dispatch_io_pair(shared, p_ja, pb_for_q, wid, lane);
+                                        }
                                     }
-                                    buf.patch(ep_sock(0), ep_port(wid, 1));
-                                    buf.patch(ep_sock(1), ep_port(wid, 2));
-                                    buf.patch(ep_sock(2), ep_port(wid, 3));
-                                    buf.patch(ep_sock(3), ep_port(wid, 4));
-                                    self.end_contract(&buf);
-                                    self.dispatch_io_pair(shared, p_ja, pb_for_q, wid, lane);
                                 }
                             }
                         }
@@ -3319,8 +4065,8 @@ impl L0CoreState {
                         let pja0 = shared.store.retain_rope(p_ja);
                         let c0 = self.alloc_core(shared, SlotTag::App, rw0, 0, 0, 0, None, None);
                         let c1 = self.alloc_core(shared, SlotTag::App, rev_w, 0, 0, 0, None, None);
-                        let f0 = self.alloc_core(shared, SlotTag::DupNeg, 0, 0, 0, pja0, None, Some(a_orig));
-                        let f1 = self.alloc_core(shared, SlotTag::DupPos, 0, 0, 0, p_ja, None, Some(a_orig));
+                        let f0 = self.alloc_core_key(shared, SlotTag::DupNeg, 0, 0, 0, pja0, None, Some(a_orig), a_key);
+                        let f1 = self.alloc_core_key(shared, SlotTag::DupPos, 0, 0, 0, p_ja, None, Some(a_orig), a_key);
                         let ra0 = self.ctx(shared).mk_rev(PassIdx::Move(aa0));
                         let ra1 = self.ctx(shared).mk_rev(PassIdx::Move(aa1));
                         self.emit_wire_pure(&mut buf, ep_sock(0), POS, ep_port(c0, 0), ra0, &mut born);
@@ -3364,8 +4110,8 @@ impl L0CoreState {
                         let p0 = shared.store.retain_rope(p_jb_lifted);
                         let c0 = self.alloc_core(shared, SlotTag::Lam, w0, 0, 0, 0, None, None);
                         let c1 = self.alloc_core(shared, SlotTag::Lam, w_ab, 0, 0, 0, None, None);
-                        let f0 = self.alloc_core(shared, SlotTag::DupPos, 0, 0, 0, p0, None, Some(b_orig));
-                        let f1 = self.alloc_core(shared, SlotTag::DupNeg, 0, 0, 0, p_jb_lifted, None, Some(b_orig));
+                        let f0 = self.alloc_core_key(shared, SlotTag::DupPos, 0, 0, 0, p0, None, Some(b_orig), b_key);
+                        let f1 = self.alloc_core_key(shared, SlotTag::DupNeg, 0, 0, 0, p_jb_lifted, None, Some(b_orig), b_key);
                         self.emit_wire_pure(&mut buf, ep_port(c0, 0), POS, ep_sock(2), ba0, &mut born);
                         self.emit_wire_pure(&mut buf, ep_port(c1, 0), POS, ep_sock(3), ba1, &mut born);
                         let ra0 = self.ctx(shared).mk_rev(PassIdx::Move(aa0));
@@ -3405,8 +4151,8 @@ impl L0CoreState {
                         let p0 = shared.store.retain_rope(p_jb);
                         let c0 = self.alloc_core(shared, SlotTag::LApp, w0, 0, 0, 0, None, None);
                         let c1 = self.alloc_core(shared, SlotTag::LApp, w_ab, 0, 0, 0, None, None);
-                        let f0 = self.alloc_core_full(shared, SlotTag::DupNeg, 0, 0, 0, p0, None, Some(b_orig), b_solo);
-                        let f1 = self.alloc_core_full(shared, SlotTag::DupNeg, 0, 0, 0, p_jb, None, Some(b_orig), b_solo);
+                        let f0 = self.alloc_core_full_key(shared, SlotTag::DupNeg, 0, 0, 0, p0, None, Some(b_orig), b_solo, b_key);
+                        let f1 = self.alloc_core_full_key(shared, SlotTag::DupNeg, 0, 0, 0, p_jb, None, Some(b_orig), b_solo, b_key);
                         self.emit_wire_pure(&mut buf, ep_port(c0, 0), POS, ep_sock(2), ba0, &mut born);
                         self.emit_wire_pure(&mut buf, ep_port(c1, 0), POS, ep_sock(3), ba1, &mut born);
                         let ra0 = self.ctx(shared).mk_rev(PassIdx::Move(aa0));
@@ -3560,8 +4306,14 @@ impl L0CoreState {
     fn drain_acks(&mut self, shared: &L1SharedHost) {
         while let Some(msg) = shared.ack_ring.try_pop() {
             self.in_flight_queries -= 1;
-            let ans = msg.op_flags == IO_OP_ACK_TRUE;
-            self.ready_waits.push_back((msg.wait_slot, ans));
+            let code: i8 = if msg.op_flags == IO_OP_ACK_TRUE {
+                0
+            } else if msg.op_flags == IO_OP_ACK_FALSE_GT {
+                1
+            } else {
+                -1
+            };
+            self.ready_waits.push_back((msg.wait_slot, code));
         }
     }
 
@@ -3991,6 +4743,32 @@ impl IN4INHwMachine {
         self.shared.store.set_lcp_mode(mode);
     }
 
+    pub fn new_v08(cfg: SlabConfig, v08: V08Config) -> Self {
+        let mut m = Self::new(cfg);
+        m.set_v08_config(v08);
+        m
+    }
+
+    pub fn set_v08_config(&mut self, v08: V08Config) {
+        self.l0.v08 = v08;
+    }
+
+    pub fn v08_config(&self) -> V08Config {
+        self.l0.v08
+    }
+
+    pub fn set_beta_free(&mut self, enable: bool) {
+        self.l0.v08.beta_free = if enable {
+            BetaFreeMode::Unconditional
+        } else {
+            BetaFreeMode::Off
+        };
+    }
+
+    pub fn beta_free(&self) -> bool {
+        self.l0.v08.beta_free != BetaFreeMode::Off
+    }
+
     pub fn reset_clean(&mut self, clear_memo: bool) {
         self.l0.reset_if_empty();
         self.shared.store.reset_if_empty(clear_memo);
@@ -4004,7 +4782,7 @@ impl IN4INHwMachine {
         &self.l0.l1_stats
     }
 
-    fn capacity_snapshot(&self) -> ([usize; 19], [usize; 13]) {
+    fn capacity_snapshot(&self) -> ([usize; 19], [usize; 14]) {
         (
             self.shared.store.capacity_signature(),
             [
@@ -4019,6 +4797,7 @@ impl IN4INHwMachine {
                 self.l0.prio_rings[2].capacity(),
                 self.l0.prio_rings[3].capacity(),
                 self.l0.ready_waits.capacity(),
+                self.l0.wait_dup_keys.capacity(),
                 self.l0.l0_era_ring.capacity(),
                 self.l0.lcp_scratch.capacity_sum(),
             ],
@@ -4361,6 +5140,29 @@ impl IN4INHwMachine {
             && self.l0.live_waits == 0;
     }
 
+    #[inline]
+    fn eval_io_msg(worker: &mut L1Worker<'_>, msg: IOMsg) -> i8 {
+        match msg.op_flags {
+            IO_OP_PAIR_REQ => {
+                if msg.aux0 != 0 {
+                    worker.eval_query_pair_post_stab_ord(msg.arg0_rope, msg.arg1_rope)
+                } else if worker.eval_query_pair_post_stab(msg.arg0_rope, msg.arg1_rope) {
+                    0
+                } else {
+                    -1
+                }
+            }
+            IO_OP_BETA_REQ => {
+                if worker.eval_query_beta(msg.arg0_rope) {
+                    0
+                } else {
+                    -1
+                }
+            }
+            _ => -1,
+        }
+    }
+
     fn run_1t_loop(&mut self, warp_width: usize, max_commits: u64, max_wall_s: f64, t0: Instant) {
         let mut tick = 0u64;
         let mut worker = L1Worker::new(&self.shared.store, self.l0.era_cap);
@@ -4379,19 +5181,13 @@ impl IN4INHwMachine {
             tick += 1;
 
             if !self.l0.ready_waits.is_empty() {
-                let (wid, ans) = self.l0.ready_waits.pop_front().unwrap();
-                self.l0.step_wait_wake(&self.shared, wid, ans);
+                let (wid, code) = self.l0.ready_waits.pop_front().unwrap();
+                self.l0.step_wait_wake(&self.shared, wid, code);
             } else if self.l0.in_flight_queries >= 64 {
                 if let Some(msg) = self.shared.req_ring.try_pop() {
-                    let ans = match msg.op_flags {
-                        IO_OP_PAIR_REQ => {
-                            worker.eval_query_pair_post_stab(msg.arg0_rope, msg.arg1_rope)
-                        }
-                        IO_OP_BETA_REQ => worker.eval_query_beta(msg.arg0_rope),
-                        _ => false,
-                    };
+                    let code = Self::eval_io_msg(&mut worker, msg);
                     self.l0.in_flight_queries -= 1;
-                    self.l0.ready_waits.push_back((msg.wait_slot, ans));
+                    self.l0.ready_waits.push_back((msg.wait_slot, code));
                 }
             } else if self.l0.has_active_l0() {
                 if warp_width == 1 {
@@ -4404,15 +5200,9 @@ impl IN4INHwMachine {
                     self.l0.step_wavefront_l0(&self.shared, warp_width, max_commits);
                 }
             } else if let Some(msg) = self.shared.req_ring.try_pop() {
-                let ans = match msg.op_flags {
-                    IO_OP_PAIR_REQ => {
-                        worker.eval_query_pair_post_stab(msg.arg0_rope, msg.arg1_rope)
-                    }
-                    IO_OP_BETA_REQ => worker.eval_query_beta(msg.arg0_rope),
-                    _ => false,
-                };
+                let code = Self::eval_io_msg(&mut worker, msg);
                 self.l0.in_flight_queries -= 1;
-                self.l0.ready_waits.push_back((msg.wait_slot, ans));
+                self.l0.ready_waits.push_back((msg.wait_slot, code));
             }
 
             if !self.l0.era.is_empty() && (self.l0.era.len() >= 8 || !self.l0.has_active_l0()) {
@@ -4490,18 +5280,15 @@ impl IN4INHwMachine {
                             if msg.op_flags == IO_OP_SHUTDOWN {
                                 break;
                             }
-                            let ans = match msg.op_flags {
-                                IO_OP_PAIR_REQ => {
-                                    worker.eval_query_pair_post_stab(msg.arg0_rope, msg.arg1_rope)
-                                }
-                                IO_OP_BETA_REQ => worker.eval_query_beta(msg.arg0_rope),
-                                _ => continue,
-                            };
+                            if msg.op_flags != IO_OP_PAIR_REQ && msg.op_flags != IO_OP_BETA_REQ {
+                                continue;
+                            }
+                            let code = Self::eval_io_msg(&mut worker, msg);
                             if worker.timed_out || sd.load(Ordering::Acquire) {
                                 break;
                             }
                             executed += 1;
-                            let ack = IOMsg::ack(msg.wait_slot, ans, msg.epoch_seq, wid as u32);
+                            let ack = IOMsg::ack_ord(msg.wait_slot, code, msg.epoch_seq, wid as u32);
                             while !shared.ack_ring.try_push(ack) {
                                 if sd.load(Ordering::Acquire) {
                                     break;
@@ -4560,27 +5347,21 @@ impl IN4INHwMachine {
                 l0.drain_acks(shared);
 
                 if !l0.ready_waits.is_empty() {
-                    let (wid, ans) = if l0.use_lifo {
+                    let (wid, code) = if l0.use_lifo {
                         l0.ready_waits.pop_back().unwrap()
                     } else {
                         l0.ready_waits.pop_front().unwrap()
                     };
-                    l0.step_wait_wake(shared, wid, ans);
+                    l0.step_wait_wake(shared, wid, code);
                 } else if l0.in_flight_queries >= (shared.req_ring.capacity() / 2) {
                     if let Some(msg) = shared.req_ring.try_pop() {
-                        let ans = match msg.op_flags {
-                            IO_OP_PAIR_REQ => {
-                                l0_assist.eval_query_pair_post_stab(msg.arg0_rope, msg.arg1_rope)
-                            }
-                            IO_OP_BETA_REQ => l0_assist.eval_query_beta(msg.arg0_rope),
-                            _ => false,
-                        };
+                        let code = Self::eval_io_msg(&mut l0_assist, msg);
                         if l0_assist.timed_out {
                             timed_out_mt = true;
                             break;
                         }
                         l0.in_flight_queries -= 1;
-                        l0.ready_waits.push_back((msg.wait_slot, ans));
+                        l0.ready_waits.push_back((msg.wait_slot, code));
                     } else {
                         l0.drain_acks(shared);
                     }
@@ -4597,19 +5378,13 @@ impl IN4INHwMachine {
                 } else if l0.in_flight_queries > 0 {
                     // Work-steal from req_ring on Thread 0, or spin-poll ack_ring!
                     if let Some(msg) = shared.req_ring.try_pop() {
-                        let ans = match msg.op_flags {
-                            IO_OP_PAIR_REQ => {
-                                l0_assist.eval_query_pair_post_stab(msg.arg0_rope, msg.arg1_rope)
-                            }
-                            IO_OP_BETA_REQ => l0_assist.eval_query_beta(msg.arg0_rope),
-                            _ => false,
-                        };
+                        let code = Self::eval_io_msg(&mut l0_assist, msg);
                         if l0_assist.timed_out {
                             timed_out_mt = true;
                             break;
                         }
                         l0.in_flight_queries -= 1;
-                        l0.ready_waits.push_back((msg.wait_slot, ans));
+                        l0.ready_waits.push_back((msg.wait_slot, code));
                     } else {
                         let mut spins = 0u32;
                         while shared.ack_ring.is_empty() && shared.req_ring.is_empty() {
@@ -4648,15 +5423,9 @@ impl IN4INHwMachine {
                         break;
                     }
                     if let Some(msg) = shared.req_ring.try_pop() {
-                        let ans = match msg.op_flags {
-                            IO_OP_PAIR_REQ => {
-                                l0_assist.eval_query_pair_post_stab(msg.arg0_rope, msg.arg1_rope)
-                            }
-                            IO_OP_BETA_REQ => l0_assist.eval_query_beta(msg.arg0_rope),
-                            _ => false,
-                        };
+                        let code = Self::eval_io_msg(&mut l0_assist, msg);
                         l0.in_flight_queries -= 1;
-                        l0.ready_waits.push_back((msg.wait_slot, ans));
+                        l0.ready_waits.push_back((msg.wait_slot, code));
                     } else {
                         std::hint::spin_loop();
                     }
@@ -4706,6 +5475,10 @@ impl IN4INHwMachine {
                     self.l0.era.push_rope(slot.aux);
                     self.l0.era.push_rope(slot.aux2);
                 } else if slot.tag().is_wait() {
+                    let wk_slot = (slot.tag_flags >> 16) as u16;
+                    if wk_slot != 0 {
+                        let _ = self.l0.free_wait_key(wk_slot);
+                    }
                     self.l0.era.push_rope(slot.aux2);
                     if let Some(w) = bk {
                         for &r in &w[..6] {
@@ -4730,6 +5503,8 @@ impl IN4INHwMachine {
         }
         self.l0.l0_era_ring.clear();
         self.l0.ready_waits.clear();
+        self.l0.wait_key_free_head = u32::MAX;
+        self.l0.wait_key_bump = 0;
         self.l0.root_mate = EP_UNLINKED;
         self.l0.drain_era(&self.shared);
         self.shared.store.bits.trans.clear();
@@ -5465,6 +6240,7 @@ pub struct ConvergedHwConfig {
     pub root_demand: RootDemand,
     pub schedule: FastSchedule,
     pub lcp_mode: LcpMode,
+    pub v08: V08Config,
 }
 
 impl Default for ConvergedHwConfig {
@@ -5477,6 +6253,16 @@ impl Default for ConvergedHwConfig {
             root_demand: RootDemand::None,
             schedule: FastSchedule::DemandWalk,
             lcp_mode: LcpMode::Lazy,
+            v08: V08Config::v07_baseline(),
+        }
+    }
+}
+
+impl ConvergedHwConfig {
+    pub fn v08_sound() -> Self {
+        Self {
+            v08: V08Config::v08_sound(),
+            ..Self::default()
         }
     }
 }
@@ -5641,6 +6427,7 @@ pub fn reduce_converged_hw_reusable(
     // Stage 2: Promote seamlessly to Flat-Slab `IN4INHwMachine`!
     let m = reusable_machine.get_or_insert_with(|| IN4INHwMachine::new(cfg.slab));
     m.set_lcp_mode(cfg.lcp_mode);
+    m.set_v08_config(cfg.v08);
     let min_memo = cfg
         .slab
         .rope_memo_cap

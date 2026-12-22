@@ -237,6 +237,11 @@ MODULES=(
   ATGMultiCutAndCodeBK
   InterfaceSeparationAndFusion
   ConcreteProjectedS8S10Machine
+  TwoEndedTurnsAndAlphabetReuse
+  HalfOverlapReachabilityAnalysis
+  SLPGrammarCutAutomata
+  ATGW1SortingAndBregmanBK
+  ReachablePromiseRankAndFrontProbe
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)

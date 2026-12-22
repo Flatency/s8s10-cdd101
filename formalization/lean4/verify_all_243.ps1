@@ -256,7 +256,12 @@ $modules = @(
     "AffineRunCutAutomata",
     "ATGMultiCutAndCodeBK",
     "InterfaceSeparationAndFusion",
-    "ConcreteProjectedS8S10Machine"
+    "ConcreteProjectedS8S10Machine",
+    "TwoEndedTurnsAndAlphabetReuse",
+    "HalfOverlapReachabilityAnalysis",
+    "SLPGrammarCutAutomata",
+    "ATGW1SortingAndBregmanBK",
+    "ReachablePromiseRankAndFrontProbe"
 )
 if ($includeBridge) {
     $modules += "RAMCostCertificate"
@@ -295,11 +300,11 @@ if ($includeLampingBridge) {
 $leanVer = (& $LeanExe --version 2>&1 | Out-String).Trim()
 Write-Host "Lean compiler: $leanVer"
 if ($includeLampingBridge) {
-    Write-Host "=== Compiling ALL 238/238 Lean 4 modules (209 standalone + 29 upstream bridges) ==="
+    Write-Host "=== Compiling ALL 243/243 Lean 4 modules (214 standalone + 29 upstream bridges) ==="
 } elseif ($includeBridge) {
-    Write-Host "=== Compiling 211/238 Lean 4 modules (209 standalone + 2 S8S10 bridges; pass -UpstreamLampingLib for 238/238) ==="
+    Write-Host "=== Compiling 216/243 Lean 4 modules (214 standalone + 2 S8S10 bridges; pass -UpstreamLampingLib for 243/243) ==="
 } else {
-    Write-Host "=== Compiling 209/209 standalone Lean 4 modules (pass -UpstreamS8S10Lib <path> for all 238/238) ==="
+    Write-Host "=== Compiling 214/214 standalone Lean 4 modules (pass -UpstreamS8S10Lib <path> for all 243/243) ==="
 }
 
 $totalLines = 0

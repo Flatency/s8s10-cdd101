@@ -226,6 +226,27 @@ impl DyadBound {
             || (other.hi == self.lo && (other.hi_open || self.lo_open))
     }
 
+    /// Three-way exact/disjoint comparison for `v0.8.0` directed group keys (`Less`/`Equal`/`Greater`).
+    #[inline(always)]
+    pub fn cmp_disjoint(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        use core::cmp::Ordering;
+        if self.hi < other.lo || (self.hi == other.lo && (self.hi_open || other.lo_open)) {
+            Some(Ordering::Less)
+        } else if other.hi < self.lo || (other.hi == self.lo && (other.hi_open || self.lo_open)) {
+            Some(Ordering::Greater)
+        } else if let (Some(ea), Some(eb)) = (self.exact_point(), other.exact_point()) {
+            Some(ea.cmp(&eb))
+        } else {
+            None
+        }
+    }
+
+    /// Three-way comparison against canonical base point `1`.
+    #[inline(always)]
+    pub fn cmp_one(&self) -> Option<core::cmp::Ordering> {
+        self.cmp_disjoint(&Self::point(DyadEnd::Int(1)))
+    }
+
     /// Sound intersection of two enclosures of the same exact point.
     #[inline]
     pub fn intersect(self, other: Self) -> Self {
@@ -249,6 +270,199 @@ impl DyadBound {
                 hi_open,
             }
         }
+    }
+}
+
+// =============================================================================
+// v0.8.0 `Cut64` (`L1B`): Zero-Allocation 64-Bit Register Exact + Sound Interval Cut
+// =============================================================================
+
+/// Exact up-to-64-bit dyadic point + 100%-sound monotone interval enclosure in `(0, +∞)`:
+///   - Lower endpoint: `L = lo_s + lo_b * 2^{-64}` (`lo_b · 0^∞`), invariant `x >= L`.
+///   - Upper endpoint: `H = hi_s + (hi_b + 1) * 2^{-64}` (`hi_b · 1^∞`), invariant `x <= H`.
+///   - Exact point iff `L == H`, i.e., `(lo_s, lo_b) == hi_next(hi_s, hi_b)`!
+/// Zero heap allocations, zero `BitSlab`/`ZEntry`/`BasePtSlab` touches, 100% sound for ALL of `F`!
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct Cut64 {
+    pub lo_s: i32,
+    pub lo_b: u64,
+    pub hi_s: i32,
+    pub hi_b: u64,
+}
+
+impl Cut64 {
+    /// Exact canonical origin `o = 1 = (0, 1^∞)`: `L = (1, 0) = 1`, `H = (0, u64::MAX) = 1`.
+    pub const ONE: Self = Self {
+        lo_s: 1,
+        lo_b: 0,
+        hi_s: 0,
+        hi_b: u64::MAX,
+    };
+
+    #[inline(always)]
+    pub const fn hi_next(&self) -> (i32, u64) {
+        if self.hi_b == u64::MAX {
+            (self.hi_s.saturating_add(1), 0)
+        } else {
+            (self.hi_s, self.hi_b + 1)
+        }
+    }
+
+    #[inline(always)]
+    pub const fn is_exact(&self) -> bool {
+        let (ns, nb) = self.hi_next();
+        self.lo_s == ns && self.lo_b == nb
+    }
+
+    #[inline(always)]
+    pub const fn exact_int(n: i32) -> Self {
+        // Real value `n >= 1`: L = (n, 0), H = (n - 1, u64::MAX).
+        Self {
+            lo_s: n,
+            lo_b: 0,
+            hi_s: n - 1,
+            hi_b: u64::MAX,
+        }
+    }
+
+    #[inline(always)]
+    pub fn cmp_disjoint(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        use core::cmp::Ordering;
+        let la = (self.lo_s, self.lo_b);
+        let ha = self.hi_next();
+        let lb = (other.lo_s, other.lo_b);
+        let hb = other.hi_next();
+        if la == ha && lb == hb {
+            Some(la.cmp(&lb))
+        } else if la > hb {
+            Some(Ordering::Greater)
+        } else if lb > ha {
+            Some(Ordering::Less)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub fn cmp_one(&self) -> Option<core::cmp::Ordering> {
+        self.cmp_disjoint(&Self::ONE)
+    }
+
+    #[inline(always)]
+    fn apply_bshift_lo(s: i32, b: u64, m: i32, k: i32, tb: bool) -> Option<(i32, u64)> {
+        if s < m || k <= 0 {
+            return Some((s, b));
+        }
+        if !tb {
+            // x_m^{+k}
+            if s > m {
+                return Some((s.checked_add(k)?, b));
+            }
+            // s == m
+            if b == 0 {
+                return Some((m, 0));
+            }
+            let lz = b.leading_zeros() as i32; // 0..=63
+            if k <= lz {
+                Some((m, b << (k as u32)))
+            } else {
+                let ns = m.checked_add(k - lz)?;
+                let nb = if lz == 63 { 0 } else { b << ((lz + 1) as u32) };
+                Some((ns, nb))
+            }
+        } else {
+            // x_m^{-k}
+            if s > m.checked_add(k)? {
+                return Some((s - k, b));
+            }
+            if s == m {
+                let nb = if k >= 64 { 0 } else { b >> (k as u32) };
+                return Some((m, nb));
+            }
+            // m + 1 <= s <= m + k
+            let v = (1u64 << 63) | (b >> 1);
+            let r = (m + k - s) as u32;
+            let nb = if r >= 64 { 0 } else { v >> r };
+            Some((m, nb))
+        }
+    }
+
+    #[inline(always)]
+    fn apply_bshift_hi(s: i32, b: u64, m: i32, k: i32, tb: bool) -> Option<(i32, u64)> {
+        if s < m || k <= 0 {
+            return Some((s, b));
+        }
+        if !tb {
+            // x_m^{+k}
+            if s > m {
+                return Some((s.checked_add(k)?, b));
+            }
+            // s == m
+            if b == 0 {
+                return if k < 64 {
+                    Some((m, (1u64 << (k as u32)) - 1))
+                } else {
+                    Some((m.checked_add(k - 64)?, u64::MAX))
+                };
+            }
+            let lz = b.leading_zeros() as i32; // 0..=63
+            if k <= lz {
+                let sh = k as u32;
+                let nb = (b << sh) | ((1u64 << sh) - 1);
+                Some((m, nb))
+            } else {
+                let sh = lz as u32;
+                let v = if sh == 0 {
+                    b
+                } else {
+                    (b << sh) | ((1u64 << sh) - 1)
+                };
+                let ns = m.checked_add(k - lz)?;
+                let nb = (v << 1) | 1;
+                Some((ns, nb))
+            }
+        } else {
+            // x_m^{-k}
+            if s > m.checked_add(k)? {
+                return Some((s - k, b));
+            }
+            if s == m {
+                let nb = if k >= 64 { 0 } else { b >> (k as u32) };
+                return Some((m, nb));
+            }
+            // m + 1 <= s <= m + k
+            let v = (1u64 << 63) | (b >> 1);
+            let r = (m + k - s) as u32;
+            let nb = if r >= 64 { 0 } else { v >> r };
+            Some((m, nb))
+        }
+    }
+
+    #[inline(always)]
+    pub fn apply_bshift(self, m: i32, k: i32, tb: bool) -> Option<Self> {
+        let (lo_s, lo_b) = Self::apply_bshift_lo(self.lo_s, self.lo_b, m, k, tb)?;
+        let (hi_s, hi_b) = Self::apply_bshift_hi(self.hi_s, self.hi_b, m, k, tb)?;
+        Some(Self {
+            lo_s,
+            lo_b,
+            hi_s,
+            hi_b,
+        })
+    }
+
+    #[inline(always)]
+    pub fn shift_slots(self, delta: i32) -> Option<Self> {
+        let lo_s = self.lo_s.checked_add(delta)?;
+        let hi_s = self.hi_s.checked_add(delta)?;
+        if lo_s < 0 || hi_s < 0 {
+            return None;
+        }
+        Some(Self {
+            lo_s,
+            lo_b: self.lo_b,
+            hi_s,
+            hi_b: self.hi_b,
+        })
     }
 }
 
@@ -1530,15 +1744,199 @@ impl L1SlabStore {
     /// the same exact dyadic point, or `None` when intervals overlap. 100% sound for ALL of `F`!
     #[inline]
     pub fn dyad_pair_decide(&self, p_ja: u32, p_b: u32) -> Option<bool> {
+        self.dyad_pair_decide_ord(p_ja, p_b)
+            .map(|o| o == core::cmp::Ordering::Equal)
+    }
+
+    /// Three-way `DyadInt` `Pair` decision (`Less` / `Equal` / `Greater`) for `v0.8.0` directed group keys.
+    #[inline]
+    pub fn dyad_pair_decide_ord(&self, p_ja: u32, p_b: u32) -> Option<core::cmp::Ordering> {
         let ba = self.base_dyad_bounds(p_ja);
         let bb = self.base_dyad_bounds(p_b);
-        if ba.disjoint(&bb) {
-            return Some(false);
+        ba.cmp_disjoint(&bb)
+    }
+
+    /// Convert a cached canonical `(s, bit_idx)` into a sound `Cut64` in O(1) (ZERO allocations!).
+    #[inline]
+    pub fn cut64_from_canon_pt(&self, s: i32, b: u32) -> Option<Cut64> {
+        if s < 0 {
+            return None;
         }
-        if let (Some(ea), Some(eb)) = (ba.exact_point(), bb.exact_point()) {
-            return Some(ea == eb);
+        if b == BIT_EMPTY {
+            return Some(Cut64::exact_int(s.checked_add(1)?));
         }
-        None
+        let len = self.bits.length(b);
+        let h = self.bits.head64(b);
+        if len.fits_u64() && len.as_u64() <= 64 {
+            let l = len.as_u64() as u8;
+            let mask = mask_high_bits(l);
+            let hb = (h & mask) | !mask;
+            let (lo_s, lo_b) = if hb == u64::MAX {
+                (s.checked_add(1)?, 0)
+            } else {
+                (s, hb + 1)
+            };
+            Some(Cut64 {
+                lo_s,
+                lo_b,
+                hi_s: s,
+                hi_b: hb,
+            })
+        } else {
+            // Canonical stream starts with 64-bit prefix `h`, followed by >0 bits ending in `1^∞`:
+            // strictly in `(s + h/2^64, s + (h+1)/2^64]`, soundly enclosed by `[lo=(s,h), hi=(s,h)]`!
+            Some(Cut64 {
+                lo_s: s,
+                lo_b: h,
+                hi_s: s,
+                hi_b: h,
+            })
+        }
+    }
+
+    /// `v0.8.0` (`L1B`) zero-allocation register-only Thompson-`F` `Cut64` evaluator.
+    /// Propagates an exact/sound 64-bit interval `c` through `rope^rev` within `budget` ops.
+    pub fn eval_cut64_rec(
+        &self,
+        mut rope: u32,
+        mut rev: bool,
+        mut c: Cut64,
+        budget: &mut u32,
+    ) -> Option<Cut64> {
+        loop {
+            if rope == ROPE_ID {
+                return Some(c);
+            }
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+
+            // Unwrap Rev
+            if self.kind(rope) == RopeKind::Rev {
+                rope = self.left(rope);
+                rev = !rev;
+                continue;
+            }
+
+            // O(1) cached `base_pt_idx` shortcut when querying canonical origin `1` in forward direction!
+            if !rev && c == Cut64::ONE && rope >= 3 {
+                let bp = self.ropes[rope as usize].base_pt_idx.load(Ordering::Acquire);
+                if bp >= 2 {
+                    let slot = &self.base_pts.slots[(bp - 2) as usize];
+                    let s_c = slot.s_out.load(Ordering::Relaxed);
+                    let b_c = slot.bit_idx.load(Ordering::Relaxed);
+                    return self.cut64_from_canon_pt(s_c, b_c);
+                }
+            }
+
+            // O(1) BBox region skips (identity below `lo`, pure shift above `ts`)!
+            let raw_lo = self.lo(rope);
+            if c.hi_s < raw_lo {
+                return Some(c);
+            }
+            if let Some(sh) = self.sh_exact(rope) {
+                let raw_ts = self.ts(rope);
+                if raw_ts < (INF_I32 / 2) {
+                    let (eff_ts, eff_sh) = if rev {
+                        (raw_ts.saturating_add(sh), -sh)
+                    } else {
+                        (raw_ts, sh)
+                    };
+                    if eff_ts >= 0 && eff_ts < (INF_I32 / 2) && c.lo_s >= eff_ts {
+                        return c.shift_slots(eff_sh);
+                    }
+                }
+            }
+
+            match self.kind(rope) {
+                RopeKind::Id => return Some(c),
+                RopeKind::BShift => {
+                    let m = self.m_or_d(rope);
+                    let k = self.bshift_k(rope);
+                    let tb = self.towards_b(rope) ^ rev;
+                    return c.apply_bshift(m, k, tb);
+                }
+                RopeKind::Lift => {
+                    let d = self.m_or_d(rope);
+                    if d <= 0 {
+                        rope = self.left(rope);
+                        continue;
+                    }
+                    if c.hi_s < d {
+                        return Some(c);
+                    }
+                    if c.lo_s >= d {
+                        let shifted = c.shift_slots(-d)?;
+                        let out = self.eval_cut64_rec(self.left(rope), rev, shifted, budget)?;
+                        return out.shift_slots(d);
+                    }
+                    // Interval straddles `d`: lower part `<= d` is fixed; evaluate upper part `(d, hi]`.
+                    let hi_only = Cut64 {
+                        lo_s: 0,
+                        lo_b: 0,
+                        hi_s: c.hi_s - d,
+                        hi_b: c.hi_b,
+                    };
+                    let out_hi = self.eval_cut64_rec(self.left(rope), rev, hi_only, budget)?;
+                    return Some(Cut64 {
+                        lo_s: c.lo_s,
+                        lo_b: c.lo_b,
+                        hi_s: out_hi.hi_s.checked_add(d)?,
+                        hi_b: out_hi.hi_b,
+                    });
+                }
+                RopeKind::Cat => {
+                    let (u1, r1, u2, r2) = if rev {
+                        (self.right(rope), true, self.left(rope), true)
+                    } else {
+                        (self.left(rope), false, self.right(rope), false)
+                    };
+                    c = self.eval_cut64_rec(u1, r1, c, budget)?;
+                    rope = u2;
+                    rev = r2;
+                }
+                RopeKind::Pow => {
+                    let exp = self.pow_exp(rope);
+                    let inner = self.left(rope);
+                    if exp == 0 {
+                        return Some(c);
+                    }
+                    if exp <= 8 {
+                        for _ in 0..exp {
+                            c = self.eval_cut64_rec(inner, rev, c, budget)?;
+                        }
+                        return Some(c);
+                    }
+                    // Large Pow inside active band: bail out cleanly to exact L1 evaluator.
+                    return None;
+                }
+                RopeKind::Rev => unreachable!(),
+            }
+        }
+    }
+
+    /// `v0.8.0` (`L1B`) zero-allocation 3-way `Cut64` comparison of `p_ja(1)` vs `p_b(1)`.
+    #[inline]
+    pub fn cut64_pair_decide(
+        &self,
+        p_ja: u32,
+        p_b: u32,
+        budget_each: u32,
+    ) -> Option<core::cmp::Ordering> {
+        let mut b1 = budget_each;
+        let ca = self.eval_cut64_rec(p_ja, false, Cut64::ONE, &mut b1)?;
+        let mut b2 = budget_each;
+        let cb = self.eval_cut64_rec(p_b, false, Cut64::ONE, &mut b2)?;
+        ca.cmp_disjoint(&cb)
+    }
+
+    /// `v0.8.0` (`L1B`) zero-allocation 3-way `Cut64` comparison of `w_loop(1)` vs `1`.
+    #[inline]
+    pub fn cut64_loop_decide(&self, w_loop: u32, budget: u32) -> Option<core::cmp::Ordering> {
+        let mut b = budget;
+        let cw = self.eval_cut64_rec(w_loop, false, Cut64::ONE, &mut b)?;
+        cw.cmp_one()
     }
 
     /// Track 35L shift-invariant structural hash for canonical small rope cores (`<= 16` nodes).
@@ -1695,6 +2093,57 @@ impl L1SlabStore {
                 None
             }
         }
+    }
+
+    /// O(1) three-way exact comparison of two canonical (trailing-1-stripped) base points.
+    #[inline(always)]
+    pub fn compare_base_pts_fast_ord(
+        &self,
+        sa: i32,
+        ba: u32,
+        sb: i32,
+        bb: u32,
+    ) -> Option<core::cmp::Ordering> {
+        use core::cmp::Ordering;
+        if sa != sb {
+            return Some(sa.cmp(&sb));
+        }
+        if ba == bb {
+            return Some(Ordering::Equal);
+        }
+        if ba == BIT_EMPTY {
+            return Some(Ordering::Greater);
+        }
+        if bb == BIT_EMPTY {
+            return Some(Ordering::Less);
+        }
+        let lza = self.bits.lead_zeros(ba);
+        let lzb = self.bits.lead_zeros(bb);
+        if lza != lzb {
+            return Some(if lza > lzb {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            });
+        }
+        let la = self.bits.length(ba);
+        let lb = self.bits.length(bb);
+        let min_l = if la <= lb { la } else { lb };
+        let ha = self.bits.head64(ba);
+        let hb = self.bits.head64(bb);
+        if min_l.fits_u64() && min_l.as_u64() <= 64 {
+            let m = mask_high_bits(min_l.as_u64() as u8);
+            let ma = ha & m;
+            let mb = hb & m;
+            if ma != mb {
+                return Some(ma.cmp(&mb));
+            }
+            return Some(lb.cmp(&la));
+        }
+        if ha != hb {
+            return Some(ha.cmp(&hb));
+        }
+        None
     }
 }
 
@@ -5117,6 +5566,35 @@ impl<'a> L1Worker<'a> {
         self.era.push_bit(b_b);
         self.drain_era();
         eq
+    }
+
+    /// Three-way exact comparison of `p_ja(1)` vs `p_b(1)`:
+    /// returns `0` (`ANN`), `-1` (`COMM: p_ja < p_b`), or `+1` (`COMM: p_ja > p_b`).
+    pub fn eval_query_pair_post_stab_ord(&mut self, p_ja: u32, p_b: u32) -> i8 {
+        use core::cmp::Ordering;
+        let (s_a, b_a) = self.eval_base_mt(p_ja);
+        let (s_b, b_b) = self.eval_base_mt(p_b);
+        self.era.push_rope(p_ja);
+        self.era.push_rope(p_b);
+
+        self.stats.l1_steps += 2;
+        self.stats.query_pair_steps += 2;
+        let ord = if let Some(o) = self.store.compare_base_pts_fast_ord(s_a, b_a, s_b, b_b) {
+            if o != Ordering::Equal && s_a == s_b {
+                self.stats.transport_hash_rejects += 1;
+            }
+            o
+        } else {
+            self.ctx().bits().cmp_canon_point(s_a, b_a, s_b, b_b)
+        };
+        self.era.push_bit(b_a);
+        self.era.push_bit(b_b);
+        self.drain_era();
+        match ord {
+            Ordering::Less => -1,
+            Ordering::Equal => 0,
+            Ordering::Greater => 1,
+        }
     }
 
     /// Evaluates `(rope^rev)(0, ε)` (canonical base point `o = 1`), using `eval_base_mt` for

@@ -21,6 +21,8 @@ pub const IO_OP_BETA_REQ: u32 = 2;
 pub const IO_OP_ACK_TRUE: u32 = 3;
 pub const IO_OP_ACK_FALSE: u32 = 4;
 pub const IO_OP_SHUTDOWN: u32 = 5;
+/// Three-way pair ack: `COMM` with `p_ja(1) > p_b(1)` (whereas `IO_OP_ACK_FALSE` = `COMM` with `p_ja(1) < p_b(1)` or `BetaQuery` false).
+pub const IO_OP_ACK_FALSE_GT: u32 = 6;
 
 /// Explicit S8S-IO request/ack message packet (`#[repr(C)]`, EXACTLY 32 bytes = 8 x u32 POD).
 #[repr(C)]
@@ -69,6 +71,27 @@ impl IOMsg {
     pub const fn ack(wait_slot: u32, ans: bool, epoch_seq: u32, worker_id: u32) -> Self {
         Self {
             op_flags: if ans { IO_OP_ACK_TRUE } else { IO_OP_ACK_FALSE },
+            wait_slot,
+            arg0_rope: 0,
+            arg1_rope: 0,
+            epoch_seq,
+            src_lane: worker_id,
+            aux0: 0,
+            aux1: 0,
+        }
+    }
+
+    /// Three-way ordering ack for `IO_OP_PAIR_REQ`: `0` = `ANN`, `-1` = `COMM (a < b)`, `+1` = `COMM (a > b)`.
+    #[inline(always)]
+    pub const fn ack_ord(wait_slot: u32, ord: i8, epoch_seq: u32, worker_id: u32) -> Self {
+        Self {
+            op_flags: if ord == 0 {
+                IO_OP_ACK_TRUE
+            } else if ord > 0 {
+                IO_OP_ACK_FALSE_GT
+            } else {
+                IO_OP_ACK_FALSE
+            },
             wait_slot,
             arg0_rope: 0,
             arg1_rope: 0,

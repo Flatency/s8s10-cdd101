@@ -249,6 +249,12 @@ pub struct LocalL1Stats {
     pub beta_thresh_hits: u64,
     pub local_id_fwd_hits: u64,
     pub local_id_fwd_installs: u64,
+    pub cut64_ann_hits: u64,
+    pub cut64_comm_hits: u64,
+    pub cut64_dir_hits: u64,
+    pub orig_comm_kills: u64,
+    pub sl2_comm_kills: u64,
+    pub l1a_key_ann_hits: u64,
     pub max_bit_len: FlatLen,
     pub max_slot: i32,
     pub l1_slot_touches: u64,
@@ -330,6 +336,12 @@ impl LocalL1Stats {
         self.beta_thresh_hits += other.beta_thresh_hits;
         self.local_id_fwd_hits += other.local_id_fwd_hits;
         self.local_id_fwd_installs += other.local_id_fwd_installs;
+        self.cut64_ann_hits += other.cut64_ann_hits;
+        self.cut64_comm_hits += other.cut64_comm_hits;
+        self.cut64_dir_hits += other.cut64_dir_hits;
+        self.orig_comm_kills += other.orig_comm_kills;
+        self.sl2_comm_kills += other.sl2_comm_kills;
+        self.l1a_key_ann_hits += other.l1a_key_ann_hits;
         if other.max_bit_len > self.max_bit_len {
             self.max_bit_len = other.max_bit_len;
         }

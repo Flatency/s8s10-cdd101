@@ -1,4 +1,4 @@
-﻿//! Comprehensive Verification Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.7.0`).
+﻿//! Comprehensive Verification Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.8.0`).
 //!
 //! Verifies:
 //! 1. Hardware struct widths (`FastL0Cell == 32B`, `L0Slot == 32B`, `L0BkSlot == 32B`, `L1RopeSlot == 64B`, `L1BitSlot == 64B`, `L1BitAuxSlot == 64B`, `BigLimbSlot == 64B`, `ZEntrySlot == 32B`, `BasePtSlot == 8B`, `IOMsg == 32B`).
@@ -25,11 +25,11 @@ use in4in_gpu_slab_rs::bigint::FlatLen;
 use in4in_gpu_slab_rs::bits::{BitCtx, BitSlabStore, LocalL1Stats, PassIdx, BIT_EMPTY, BIT_ONE, BIT_ZERO};
 use in4in_gpu_slab_rs::layer0::{
     reduce_converged_hw, reduce_converged_hw_reusable, ConvergedHwConfig, IN4INHwMachine,
-    SchedPolicy, ScheduleMode,
+    SchedPolicy, ScheduleMode, V08Config,
 };
 use in4in_gpu_slab_rs::layer1::{
-    compose_lead0, pack_lead0, pow_lead0, unpack_lead0, DyadBound, DyadEnd, L1SlabStore, L1Worker,
-    LcpMode, LEAD0_NONE, ROPE_DEL0_FWD, ROPE_ID, ROPE_X0,
+    compose_lead0, pack_lead0, pow_lead0, unpack_lead0, Cut64, DyadBound, DyadEnd, L1SlabStore,
+    L1Worker, LcpMode, LEAD0_NONE, ROPE_DEL0_FWD, ROPE_ID, ROPE_X0,
 };
 use in4in_gpu_slab_rs::slab::{FlatEraRing, SlabConfig, ERA_TAG_BIT};
 use in4in_gpu_slab_rs::struct_size_audit;
@@ -2806,4 +2806,513 @@ fn test_v07_confluence_all_modes_and_hard_invariants() {
             name
         );
     }
+}
+
+// =============================================================================
+// v0.8.0 Verification Tests (Track 46F: Germs Beta-Free [w]X + FreeRack L1A + Cut64 L1B)
+// =============================================================================
+
+#[test]
+fn test_v08_cut64_exact_and_interval_soundness_vs_eval_point() {
+    use core::cmp::Ordering as CmpOrd;
+
+    // 1. All 10 GPU/ASIC POD struct widths bit-for-bit preserved!
+    let sz = struct_size_audit();
+    assert_eq!(sz.fast_l0_cell, 32);
+    assert_eq!(sz.l0_slot, 32);
+    assert_eq!(sz.l0_bk_slot, 32);
+    assert_eq!(sz.l1_rope_slot, 64);
+    assert_eq!(sz.l1_bit_slot, 64);
+    assert_eq!(sz.l1_bit_aux_slot, 64);
+    assert_eq!(sz.big_limb_slot, 64);
+    assert_eq!(sz.z_entry_slot, 32);
+    assert_eq!(sz.base_pt_slot, 8);
+    assert_eq!(sz.io_msg, 32);
+
+    let store = L1SlabStore::new(SlabConfig::default());
+    let cap_before = store.capacity_signature();
+    let mut w = L1Worker::new(&store, 8192);
+
+    // Build adversarial + boundary + random Thompson-F ropes (including >64-bit depth!)
+    let mut ropes: Vec<u32> = Vec::new();
+    {
+        let mut ctx = w.ctx();
+        ropes.push(ROPE_ID);
+        ropes.push(ROPE_X0);
+        ropes.push(ROPE_DEL0_FWD);
+        for m in 0..=3i32 {
+            for &k in &[1i32, 2, 3, 63, 64, 65, 80] {
+                for &tb in &[false, true] {
+                    ropes.push(ctx.mk_bshift(m, k, tb));
+                }
+            }
+        }
+        // Classic non-strippable cylinder trap `f_0^+ · f_1^+ · f_0^{-2}` and its reverse
+        let t1 = ctx.mk_bshift(0, 1, false);
+        let t2 = ctx.mk_bshift(1, 1, false);
+        let t3 = ctx.mk_bshift(0, 2, true);
+        let t12 = ctx.mk_cat(PassIdx::Move(t1), PassIdx::Move(t2), 0);
+        let trap = ctx.mk_cat(PassIdx::Move(t12), PassIdx::Move(t3), 0);
+        let trap_rev = ctx.mk_rev(PassIdx::Share(trap));
+        ropes.push(trap);
+        ropes.push(trap_rev);
+
+        // Deep >64-bit shift composition (`x_0^{-70} · x_0^{+5}` -> interval enclosure!)
+        let d70 = ctx.mk_bshift(0, 70, true);
+        let u5 = ctx.mk_bshift(0, 5, false);
+        let deep = ctx.mk_cat(PassIdx::Move(d70), PassIdx::Move(u5), 0);
+        ropes.push(deep);
+
+        // 40 pseudo-random ropes combining BShift, Lift, Rev, Cat, Pow<=6
+        let mut rng = 0xD1B5_4A32_D192_ED03u64;
+        let mut next = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for _ in 0..40 {
+            let mut cur = ROPE_ID;
+            for _ in 0..6 {
+                let kind = next() % 5;
+                let m = (next() % 4) as i32;
+                let k = 1 + (next() % 4) as i32;
+                let tb = (next() & 1) != 0;
+                match kind {
+                    0 | 1 => {
+                        let b = ctx.mk_bshift(m, k, tb);
+                        cur = ctx.mk_cat(PassIdx::Move(cur), PassIdx::Move(b), 0);
+                    }
+                    2 => cur = ctx.mk_lift(PassIdx::Move(cur), 1 + (m % 2)),
+                    3 => cur = ctx.mk_rev(PassIdx::Move(cur)),
+                    _ => cur = ctx.mk_pow(PassIdx::Move(cur), 2 + (next() % 4)),
+                }
+            }
+            ropes.push(cur);
+        }
+    }
+    w.drain_era();
+
+    // Helper: compare a Cut64 endpoint `(s, b)` against canonical point `(es, eb)`.
+    let mut exact_pts: Vec<(i32, u32)> = Vec::with_capacity(ropes.len());
+    let mut cuts: Vec<Option<Cut64>> = Vec::with_capacity(ropes.len());
+
+    // Evaluate Cut64 BEFORE caching `base_pt`, AND again AFTER `eval_point_sync` caches `base_pt`!
+    for &r in &ropes {
+        let mut b1 = 64u32;
+        let c_pre = store.eval_cut64_rec(r, false, Cut64::ONE, &mut b1);
+        let (es, eb) = w.eval_point_sync(r, 0, BIT_EMPTY);
+        let c_canon = store
+            .cut64_from_canon_pt(es, eb)
+            .expect("cut64_from_canon_pt must succeed on valid point");
+
+        if let Some(c) = c_pre {
+            // Verify `c` soundly encloses `c_canon` (`c.lo <= c_canon.lo` and `c.hi_next >= c_canon.hi_next`)!
+            assert!(
+                (c.lo_s, c.lo_b) <= (c_canon.lo_s, c_canon.lo_b),
+                "Cut64 lower bound violated on rope {}: cut={:?} canon={:?}",
+                r, c, c_canon
+            );
+            assert!(
+                c.hi_next() >= c_canon.hi_next(),
+                "Cut64 upper bound violated on rope {}: cut={:?} canon={:?}",
+                r, c, c_canon
+            );
+            if c.is_exact() {
+                assert!(
+                    c_canon.is_exact() && c == c_canon,
+                    "Cut64 claimed exact point mismatch on rope {}: cut={:?} canon={:?}",
+                    r, c, c_canon
+                );
+            }
+            // Verify `cmp_one` matches exact comparison against `(0, BIT_EMPTY)` (`1`)!
+            if let Some(o) = c.cmp_one() {
+                let exp = w.ctx().bits().cmp_canon_point(es, eb, 0, BIT_EMPTY);
+                assert_eq!(o, exp, "Cut64::cmp_one mismatch on rope {}", r);
+            }
+        }
+        exact_pts.push((es, eb));
+        cuts.push(c_pre);
+    }
+
+    // Cross-check ALL pairs `(i, j)` where `Cut64::cmp_disjoint` decides!
+    let mut decided_eq = 0usize;
+    let mut decided_ne = 0usize;
+    for i in 0..ropes.len() {
+        for j in 0..ropes.len() {
+            if let (Some(ca), Some(cb)) = (cuts[i], cuts[j]) {
+                if let Some(o) = ca.cmp_disjoint(&cb) {
+                    let (sa, ba) = exact_pts[i];
+                    let (sb, bb) = exact_pts[j];
+                    let exp = w.ctx().bits().cmp_canon_point(sa, ba, sb, bb);
+                    assert_eq!(
+                        o, exp,
+                        "Cut64::cmp_disjoint mismatch for pair ({}, {}): ca={:?} cb={:?}",
+                        i, j, ca, cb
+                    );
+                    if o == CmpOrd::Equal {
+                        decided_eq += 1;
+                    } else {
+                        decided_ne += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(decided_eq > 50 && decided_ne > 2000);
+
+    for (_, eb) in exact_pts {
+        w.era.push_bit(eb);
+    }
+    for r in ropes {
+        w.era.push_rope(r);
+    }
+    w.drain_era();
+    assert_eq!(cap_before, store.capacity_signature(), "Zero heap growth violated!");
+    assert_eq!(store.rope_live.load(Ordering::Relaxed), 0);
+    assert_eq!(store.bits.live.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn test_v08_beta_free_sound_and_sl2_confluence_all_modes_and_alllapp() {
+    let mut cases: Vec<(&str, TermArena, TermId)> = Vec::new();
+    {
+        let mut a = TermArena::new();
+        let r = make_dist_k(&mut a, 3);
+        cases.push(("Dist_3", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_unsafe_ls_btree(&mut a, 3);
+        cases.push(("BTree_3", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_sq_alt_f0f1(&mut a, 2);
+        cases.push(("SqAltF0F1(2)", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_comm4_sq(&mut a, 1);
+        cases.push(("Comm4_Sq(1)", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_fc_4step(&mut a, 4);
+        cases.push(("FC4_4step", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_dead_fan(&mut a, 4);
+        cases.push(("DeadFan(4)", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_double_conj_m(&mut a, 3);
+        cases.push(("DoubleConj_m(3)", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_min_b68f0_lin(&mut a, 4);
+        cases.push(("Min_B68F0_Lin(4)", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_alt_b68_b0101_s1(&mut a, 4);
+        cases.push(("AltB68B0101_S1(4)", a, r));
+    }
+
+    let v08_cfgs: [(&str, V08Config); 3] = [
+        ("v08_sound_uncond", V08Config::v08_sound_uncond()),
+        ("v08_sound", V08Config::v08_sound()),
+        ("v08_sound_sl2", V08Config::v08_sound_sl2()),
+    ];
+    let sched_modes: [(ScheduleMode, SchedPolicy); 4] = [
+        (ScheduleMode::Sequential, SchedPolicy::Fifo),
+        (ScheduleMode::Warp(32), SchedPolicy::Fifo),
+        (ScheduleMode::Warp(64), SchedPolicy::BetaFirst),
+        (
+            ScheduleMode::MultiCoreWarp {
+                threads: 4,
+                warp_width: 32,
+            },
+            SchedPolicy::Fifo,
+        ),
+    ];
+
+    let mut total_beta_free_skips = 0u64;
+    let mut total_alllapp_dup_lapp = 0u64;
+
+    for (name, arena, root) in &cases {
+        // Exact v0.7.0 baseline reference NF
+        let (ref_blc, _, za0, lf0) =
+            run_and_readback(arena, *root, SlabConfig::default(), ScheduleMode::Warp(32));
+        assert!(za0 && lf0);
+
+        for &(vname, vcfg) in &v08_cfgs {
+            for &(smode, spol) in &sched_modes {
+                let mut m = IN4INHwMachine::new_v08(SlabConfig::default(), vcfg);
+                m.set_lcp_mode(LcpMode::Lazy);
+                m.set_sched_policy(spol);
+                m.compile_term(arena, *root);
+                m.run(smode, 5_000_000, 30.0);
+                assert!(m.stats().halted, "{} {} {:?} did not halt", name, vname, smode);
+                assert_eq!(m.stats().cert_violations, 0);
+                assert!(m.stats().zero_heap_alloc_during_run);
+                assert_eq!(
+                    m.stats().beta_queries, 0,
+                    "{} {} {:?} must eliminate 100% of BetaQueries!",
+                    name, vname, smode
+                );
+                assert_eq!(
+                    m.l1_stats().query_beta_steps, 0,
+                    "{} {} {:?} must have 0 query_beta_steps!",
+                    name, vname, smode
+                );
+                total_beta_free_skips += m.stats().beta_free_skips;
+                let (rb_a, rb_r) = m.readback(1_000_000).expect("readback");
+                let blc = rb_a.to_blc(rb_r);
+                let aud = m.teardown_and_audit();
+                assert!(aud.leak_free, "{} {} leak: {:?}", name, vname, aud);
+                assert_eq!(blc, ref_blc, "NF mismatch on {} under {} {:?}", name, vname, smode);
+            }
+        }
+
+        // Converged DemandWalk under `v08_sound`
+        let mut ccfg = ConvergedHwConfig::v08_sound();
+        ccfg.slab = SlabConfig::default();
+        if matches!(
+            *name,
+            "DoubleConj_m(3)" | "AltB68B0101_S1(4)" | "SqAltF0F1(2)" | "Comm4_Sq(1)"
+        ) {
+            ccfg.enable_layer0_fast_start = false;
+            ccfg.accel = in4in_gpu_slab_rs::fast_layer0::AccelConfig::disabled();
+        }
+        let res = reduce_converged_hw(arena, *root, ccfg, 5_000_000, 30.0, true)
+            .expect("v08 converged reduce failed");
+        assert!(res.stats.halted);
+        assert_eq!(res.stats.beta_queries, 0);
+        assert_eq!(res.l1_stats.query_beta_steps, 0);
+        assert_eq!(res.stats.cert_violations, 0);
+        assert!(res.audit.zero_heap_alloc_during_run && res.audit.leak_free);
+        let (ra, rr) = res.readback.expect("readback");
+        assert_eq!(ra.to_blc(rr), ref_blc, "v08 DemandWalk mismatch on {}", name);
+
+        // Explicit `AllLapp` non-DemandWalk (`dup_lapp > 0`) audit on halting terms!
+        if matches!(*name, "SqAltF0F1(2)" | "Min_B68F0_Lin(4)" | "AltB68B0101_S1(4)") {
+            let mut ml = IN4INHwMachine::new_v08(SlabConfig::large(), V08Config::v08_sound_sl2());
+            ml.compile_term_with_placement(arena, *root, true);
+            ml.run(ScheduleMode::Warp(32), 600_000, 15.0);
+            assert!(ml.stats().halted, "AllLapp {} did not halt", name);
+            assert_eq!(ml.stats().beta_queries, 0);
+            assert_eq!(ml.l1_stats().query_beta_steps, 0);
+            assert_eq!(ml.stats().cert_violations, 0);
+            assert!(ml.stats().zero_heap_alloc_during_run);
+            total_alllapp_dup_lapp += ml.stats().dup_lapp;
+            let (ra, rr) = ml.readback(1_000_000).expect("AllLapp readback");
+            assert_eq!(ra.to_blc(rr), ref_blc, "AllLapp NF mismatch on {}", name);
+            assert!(ml.teardown_and_audit().leak_free);
+        }
+    }
+    assert!(total_beta_free_skips > 1000);
+    assert!(
+        total_alllapp_dup_lapp > 100_000,
+        "Expected substantial dup_lapp interactions, got {}",
+        total_alllapp_dup_lapp
+    );
+}
+
+#[test]
+fn test_v08_sound_fast_paths_titans_min_linear_alt_s1_and_omega_200k() {
+    // 1. Min_B68F0_Lin(24): v0.8.0 sound collapses O(k^2) (207k L1) -> O(k) (< 50k L1) with exact NF parity!
+    {
+        let mut a = TermArena::new();
+        let r = make_min_b68f0_lin(&mut a, 24);
+        let (ref_blc, _, _, _) =
+            run_and_readback(&a, r, SlabConfig::default(), ScheduleMode::Warp(32));
+
+        let mut m = IN4INHwMachine::new_v08(SlabConfig::default(), V08Config::v08_sound());
+        m.set_lcp_mode(LcpMode::Lazy);
+        m.compile_term(&a, r);
+        m.run(ScheduleMode::Warp(32), 5_000_000, 15.0);
+        assert!(m.stats().halted);
+        assert_eq!(m.stats().beta_queries, 0);
+        assert_eq!(m.l1_stats().query_beta_steps, 0);
+        assert_eq!(m.l1_stats().orig_comm_kills, 140);
+        assert!(
+            m.l1_stats().l1_steps < 50_000,
+            "v0.8.0 sound Min_B68F0_Lin(24) expected < 50k L1 steps (v0.7.0 was 207k), got {}",
+            m.l1_stats().l1_steps
+        );
+        assert_eq!(m.stats().cert_violations, 0);
+        assert!(m.stats().zero_heap_alloc_during_run);
+        let (ra, rr) = m.readback(500_000).expect("readback");
+        assert_eq!(ra.to_blc(rr), ref_blc);
+        assert!(m.teardown_and_audit().leak_free);
+    }
+
+    // 2. DoubleConj_m(8): CoalescedO1 prevents naive [w]X blowup, exact NF parity, 407 origin kills!
+    {
+        let mut a = TermArena::new();
+        let r = make_double_conj_m(&mut a, 8);
+        let (ref_blc, _, _, _) =
+            run_and_readback(&a, r, SlabConfig::large(), ScheduleMode::Warp(32));
+
+        let mut m = IN4INHwMachine::new_v08(SlabConfig::large(), V08Config::v08_sound());
+        m.set_lcp_mode(LcpMode::Lazy);
+        m.compile_term(&a, r);
+        m.run(ScheduleMode::Warp(32), 5_000_000, 15.0);
+        assert!(m.stats().halted);
+        assert_eq!(m.stats().beta_queries, 0);
+        assert_eq!(m.l1_stats().orig_comm_kills, 407);
+        assert!(
+            m.l1_stats().l1_steps <= 183_125,
+            "v0.8.0 sound DoubleConj_m(8) must beat v0.7.0 (183,125), got {}",
+            m.l1_stats().l1_steps
+        );
+        assert_eq!(m.stats().cert_violations, 0);
+        assert!(m.stats().zero_heap_alloc_during_run);
+        let (ra, rr) = m.readback(500_000).expect("readback");
+        assert_eq!(ra.to_blc(rr), ref_blc);
+        assert!(m.teardown_and_audit().leak_free);
+    }
+
+    // 3. AltB68B0101_S1(16): exact NF parity, 100% BetaQuery eliminated, Cut64 & origin kills firing!
+    {
+        let mut a = TermArena::new();
+        let r = make_alt_b68_b0101_s1(&mut a, 16);
+        let (ref_blc, _, _, _) =
+            run_and_readback(&a, r, SlabConfig::large(), ScheduleMode::Warp(32));
+
+        let mut m = IN4INHwMachine::new_v08(SlabConfig::large(), V08Config::v08_sound());
+        m.set_lcp_mode(LcpMode::Lazy);
+        m.compile_term(&a, r);
+        m.run(ScheduleMode::Warp(32), 5_000_000, 30.0);
+        assert!(m.stats().halted);
+        assert_eq!(m.stats().beta_queries, 0);
+        assert_eq!(m.l1_stats().query_beta_steps, 0);
+        assert_eq!(m.l1_stats().orig_comm_kills, 138);
+        assert!(m.l1_stats().cut64_ann_hits > 0);
+        assert!(
+            m.l1_stats().l1_steps < 860_000,
+            "v0.8.0 sound AltS1(16) expected < 860k L1 steps (v0.7.0 was 1.055M), got {}",
+            m.l1_stats().l1_steps
+        );
+        assert_eq!(m.stats().cert_violations, 0);
+        assert!(m.stats().zero_heap_alloc_during_run);
+        let (ra, rr) = m.readback(500_000).expect("readback");
+        assert_eq!(ra.to_blc(rr), ref_blc);
+        assert!(m.teardown_and_audit().leak_free);
+    }
+
+    // 4. Omega(200k) under `v08_sound_sl2`: 100% BetaQuery + 100% same-origin COMM killed by SL_2(F_65521) in O(1) RAM!
+    {
+        let mut a = TermArena::new();
+        let r = make_omega(&mut a);
+        let mut m = IN4INHwMachine::new_v08(SlabConfig::compact(), V08Config::v08_sound_sl2());
+        m.compile_term(&a, r);
+        m.run(ScheduleMode::Warp(32), 200_000, 15.0);
+        assert_eq!(m.stats().u_commits, 200_000);
+        assert_eq!(m.stats().beta_queries, 0);
+        assert_eq!(m.l1_stats().query_beta_steps, 0);
+        assert_eq!(m.l1_stats().orig_comm_kills, 1);
+        assert_eq!(m.l1_stats().sl2_comm_kills, 33_332);
+        assert_eq!(m.stats().cert_violations, 0);
+        assert!(m.stats().zero_heap_alloc_during_run);
+        let aud = m.teardown_and_audit();
+        assert!(aud.leak_free);
+        assert!(aud.peak_ropes <= 32 && aud.peak_bits <= 8 && aud.peak_zentries == 0);
+    }
+}
+
+#[test]
+fn test_v08_exp_l1a_key_ann_and_racktest_counterexamples_parity() {
+    // 1. Classic `RackTest` counterexamples that break abelian / directionless / non-LD keys:
+    //    - `(D R) D` where `D = \x. x x`, `R = \f.\x. f (f x)` (breaks abelian group keys!)
+    //    - `M0 = (\f. (\x. f (f x)) (\y. f (f y))) (\z.\w. z (z w))` (breaks unoriented keys!)
+    //    - `C2 C2 C2`, `(\f. f (f (\x. x))) (\g.\y. g (g y))`
+    let racktest_terms = [
+        ("DRD_abelian_cex", "((λx. (x x)) (λf x. (f (f x)))) (λy. (y y))"),
+        ("M0_dir_cex", "(λf. ((λx. (f (f x))) (λy. (f (f y))))) (λz w. (z (z w)))"),
+        ("C2_C2_C2", "((λf x. (f (f x))) (λg y. (g (g y)))) (λh z. (h (h z)))"),
+        ("SelfApp_Dup", "(λf. (f (f (λx. x)))) (λg y. (g (g y)))"),
+    ];
+    let no_macros: HashMap<String, TermId> = HashMap::new();
+    for &(label, src) in &racktest_terms {
+        let mut a = TermArena::new();
+        let r = parse_named(&mut a, src, &no_macros).expect("parse racktest term");
+        let (ref_blc, _, _, _) =
+            run_and_readback(&a, r, SlabConfig::default(), ScheduleMode::Warp(32));
+
+        let mut m = IN4INHwMachine::new_v08(SlabConfig::default(), V08Config::v08_exp_l1a_ann());
+        m.compile_term(&a, r);
+        m.run(ScheduleMode::Warp(32), 5_000_000, 15.0);
+        assert!(m.stats().halted, "exp-l1a {} did not halt", label);
+        assert_eq!(m.stats().beta_queries, 0);
+        assert_eq!(m.stats().cert_violations, 0);
+        assert!(m.stats().zero_heap_alloc_during_run);
+        let (ra, rr) = m.readback(1_000_000).expect("readback");
+        assert_eq!(ra.to_blc(rr), ref_blc, "exp-l1a NF mismatch on {}", label);
+        assert!(m.teardown_and_audit().leak_free);
+
+        // Also cross-check every `kAn` hit in DemandWalk with `audit_exp_l1a = true`!
+        let mut ccfg = ConvergedHwConfig::default();
+        ccfg.slab = SlabConfig::default();
+        ccfg.enable_layer0_fast_start = false;
+        ccfg.accel = in4in_gpu_slab_rs::fast_layer0::AccelConfig::disabled();
+        ccfg.v08 = V08Config {
+            audit_exp_l1a: true,
+            ..V08Config::v08_exp_l1a_ann()
+        };
+        let res = reduce_converged_hw(&a, r, ccfg, 5_000_000, 15.0, true).expect("audit-l1a");
+        assert!(res.stats.halted && res.audit.leak_free && res.audit.zero_heap_alloc_during_run);
+        let (ra2, rr2) = res.readback.expect("readback");
+        assert_eq!(ra2.to_blc(rr2), ref_blc);
+    }
+
+    // 2. Flagship titans & ladders under `exp-l1a`: exact NF parity + massive `kAn` hits + 0 leaks!
+    let mut flagship: Vec<(&str, TermArena, TermId)> = Vec::new();
+    {
+        let mut a = TermArena::new();
+        let r = make_alt_b68_b0101_s1(&mut a, 8);
+        flagship.push(("AltB68B0101_S1(8)", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_double_conj_m(&mut a, 4);
+        flagship.push(("DoubleConj_m(4)", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_min_b68f0_lin(&mut a, 16);
+        flagship.push(("Min_B68F0_Lin(16)", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_sq_alt_f0f1(&mut a, 3);
+        flagship.push(("SqAltF0F1(3)", a, r));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_comm4_sq(&mut a, 1);
+        flagship.push(("Comm4_Sq(1)", a, r));
+    }
+
+    let mut total_kan = 0u64;
+    for (name, a, r) in &flagship {
+        let (ref_blc, _, _, _) =
+            run_and_readback(a, *r, SlabConfig::default(), ScheduleMode::Warp(32));
+        let mut m = IN4INHwMachine::new_v08(SlabConfig::default(), V08Config::v08_exp_l1a_ann());
+        m.compile_term(a, *r);
+        m.run(ScheduleMode::Warp(32), 5_000_000, 15.0);
+        assert!(m.stats().halted, "exp-l1a {} did not halt", name);
+        assert_eq!(m.stats().beta_queries, 0);
+        assert_eq!(m.stats().cert_violations, 0);
+        assert!(m.stats().zero_heap_alloc_during_run);
+        total_kan += m.l1_stats().l1a_key_ann_hits;
+        let (ra, rr) = m.readback(1_000_000).expect("readback");
+        assert_eq!(ra.to_blc(rr), ref_blc, "exp-l1a NF mismatch on {}", name);
+        assert!(m.teardown_and_audit().leak_free);
+    }
+    assert!(total_kan > 1_000, "Expected > 1000 L1A key ANN hits, got {}", total_kan);
 }
