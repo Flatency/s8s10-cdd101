@@ -465,3 +465,104 @@ pub fn make_nest_l_k3_d4(arena: &mut TermArena) -> TermId {
     debug_assert!(arena.is_closed(root));
     root
 }
+
+/// Sprint 49A / 50C Gate-2 Killer: `D(AltS1(m)) = (λx. x x) AltS1(m)`.
+/// Defeats `OnlineGramCut_Q` (`CutChain g` timeout on `m >= 3`) and explicit-list `RangeTable`
+/// (`max_p_len` blowup up to `3.15M`), while compressed `RangeTable_DAG` keeps `W_ext_dag <= 9`, `H <= 27`!
+pub fn make_d_alt_s1(arena: &mut TermArena, m: usize) -> TermId {
+    let empty = HashMap::new();
+    let d_comb = parse_named(arena, "λx. x x", &empty).unwrap();
+    let alts1 = make_alt_b68_b0101_s1(arena, m);
+    let root = arena.app(d_comb, alts1);
+    debug_assert!(arena.is_closed(root));
+    root
+}
+
+/// Sprint 50C / 50E Parametric Closed-UTLC Tower `right_tower(B2_SOL, depth)`
+/// where `B2_SOL = λa b. (λx. (λy. x) x) (λc. b (a c))`.
+pub fn make_ut_tower_b2sol_depth(arena: &mut TermArena, depth: usize) -> TermId {
+    let empty = HashMap::new();
+    let b2_sol = parse_named(arena, "λa b. (λx. (λy. x) x) (λc. b (a c))", &empty).unwrap();
+    let mut cur = b2_sol;
+    for _ in 1..depth.max(1) {
+        let b2_i = parse_named(arena, "λa b. (λx. (λy. x) x) (λc. b (a c))", &empty).unwrap();
+        cur = arena.app(b2_i, cur);
+    }
+    debug_assert!(arena.is_closed(cur));
+    cur
+}
+
+/// Sprint 50C Halting `utTowerB2Sol(m) = right_tower(B2_SOL, 2*m + 2)` (`m >= 1`).
+pub fn make_ut_tower_b2sol(arena: &mut TermArena, m: usize) -> TermId {
+    make_ut_tower_b2sol_depth(arena, 2 * m.max(1) + 2)
+}
+
+/// Sprint 49B / 50C `SqPowFF(k)`: iterated squaring of `[F, F]` gadget `A1` (`k >= 1`).
+pub fn make_sqpow_ff(arena: &mut TermArena, k: usize) -> TermId {
+    let empty = HashMap::new();
+    let mut env = HashMap::new();
+    env.insert("I".into(), parse_named(arena, "λx. x", &empty).unwrap());
+    let mut body = format!("f{} I", k);
+    for i in (0..k).rev() {
+        body = format!("((λf{n}. {b}) (λz. f{i} (f{i} z)))", n = i + 1, b = body, i = i);
+    }
+    let src = format!(
+        "(λf0. {}) (λd. ((λu. (((λp q. p) (λv. d) I) I)) I))",
+        body
+    );
+    let root = parse_named(arena, &src, &env).unwrap();
+    debug_assert!(arena.is_closed(root));
+    root
+}
+
+/// Sprint 50D Minimal Size-19 Internal 4-Piece `[F, F]` Normal-Form Witness `utS509` (`w(1) = 3/2 > 1`).
+pub fn make_ut_s509(arena: &mut TermArena) -> TermId {
+    let empty = HashMap::new();
+    let root = parse_named(
+        arena,
+        "((λa b. a (a b)) (λa b. a ((λc. c c) (λc. b))))",
+        &empty,
+    )
+    .unwrap();
+    debug_assert!(arena.is_closed(root));
+    root
+}
+
+/// Sprint 50D Minimal Size-22 1-Node Root-Interface `[F, F]` Normal-Form Witness `utS284`.
+pub fn make_ut_s284(arena: &mut TermArena) -> TermId {
+    let empty = HashMap::new();
+    let root = parse_named(
+        arena,
+        "((((λa. a a) (λa. a (λb. a))) ((λa b. b a) (λx. x))) (λx. x))",
+        &empty,
+    )
+    .unwrap();
+    debug_assert!(arena.is_closed(root));
+    root
+}
+
+/// Sprint 50D Size-22 Reusable Commuting `[F, F]` Bump Combinator `utUA` (`λz. (((D S) (SWAP1 z)) I)`).
+pub fn make_ut_ua(arena: &mut TermArena) -> TermId {
+    let empty = HashMap::new();
+    let root = parse_named(
+        arena,
+        "λz. ((((λa. a a) (λa. a (λb. a))) ((λa b. b a) z)) (λx. x))",
+        &empty,
+    )
+    .unwrap();
+    debug_assert!(arena.is_closed(root));
+    root
+}
+
+/// Sprint 50E Zero-Church-Numeral 24-Cell Non-`B_3` `C_5` Witness `utD5R_Dkeep1`.
+pub fn make_ut_d5r_dkeep1(arena: &mut TermArena) -> TermId {
+    let empty = HashMap::new();
+    let root = parse_named(
+        arena,
+        "(λx. x (x (x (x x)))) (λa b d. (λf. (λx. f x) f) (λc. d (b (a c))))",
+        &empty,
+    )
+    .unwrap();
+    debug_assert!(arena.is_closed(root));
+    root
+}

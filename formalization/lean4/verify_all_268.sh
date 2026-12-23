@@ -262,6 +262,11 @@ MODULES=(
   CompressedRangeTableDAG
   Range2DAbsorptionAndNFWireAbBarrier
   ParametricUnboundedC5Separation
+  SlpZ0CrucibleAndOpNetSqDWext
+  SegSLPCompositionAndLS10UtUACrucible
+  UnconditionalHeightAVLRangeTableDAG
+  Interface1PSPACEVsInterface23HighRay
+  NonSharedC5InvolutionAndInducedJoin
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)

@@ -22,6 +22,7 @@
 use core::cmp::Ordering;
 
 use crate::bigint::mix64;
+use crate::rangetable_dag::{RangeTableDagEngine, DAG_RID_EMPTY, DAG_RID_ZERO};
 
 /// Signed `RankWordId` constants (`w == 0` is `id`, `w > 0` is forward node `w`,
 /// `w < 0 && w != i32::MIN` is inverse of node `-w`, `i32::MIN` is graceful unknown).
@@ -33,12 +34,13 @@ pub const RW_UNKNOWN: i32 = i32::MIN;
 const HASH_MAX_PROBE: usize = 16;
 const DEFAULT_EVAL_BUDGET: u64 = 65_536;
 const MAX_BUDGET_FAILS_BEFORE_SATURATE: u32 = 3;
+const MAX_SOFT_CLEARS: u32 = 2;
 
 /// Overflow sentinel for `48C` `O(1)` affine shift monoids (`top_aff` / `z_aff`).
-/// Valid deltas and min-prefixes lie strictly within `[-AFF_LIMIT, +AFF_LIMIT]` so
-/// `aff_comp` and `aff_inv` never overflow `i32`!
-const AFF_OVF: i32 = i32::MIN;
-const AFF_LIMIT: i64 = 1_000_000_000;
+/// Upgraded in `v0.8.3` to `i64` (`AFF_LIMIT = 10^{18}`) so `RC2^40` (`2^{40} = 1.1 × 10^{12}`)
+/// and deep ladders execute in `O(1)` without ever overflowing!
+pub(crate) const AFF_OVF_I64: i64 = i64::MIN;
+const AFF_LIMIT_I128: i128 = 1_000_000_000_000_000_000;
 
 #[inline(always)]
 pub const fn rw_inv(w: i32) -> i32 {
@@ -50,33 +52,45 @@ pub const fn rw_inv(w: i32) -> i32 {
 }
 
 #[inline(always)]
-const fn aff_comp(du: i32, pu: i32, dv: i32, pv: i32) -> (i32, i32) {
-    if pu == AFF_OVF || pv == AFF_OVF {
-        return (AFF_OVF, AFF_OVF);
+const fn aff_comp(du: i64, pu: i64, dv: i64, pv: i64) -> (i64, i64) {
+    if pu == AFF_OVF_I64 || pv == AFF_OVF_I64 {
+        return (AFF_OVF_I64, AFF_OVF_I64);
     }
-    let d = (du as i64) + (dv as i64);
-    let p2 = (du as i64) + (pv as i64);
-    let pu64 = pu as i64;
-    let p = if pu64 <= p2 { pu64 } else { p2 };
-    if d >= -AFF_LIMIT && d <= AFF_LIMIT && p >= -AFF_LIMIT && p <= AFF_LIMIT {
-        (d as i32, p as i32)
+    let d = (du as i128) + (dv as i128);
+    let p2 = (du as i128) + (pv as i128);
+    let pu128 = pu as i128;
+    let p = if pu128 <= p2 { pu128 } else { p2 };
+    if d >= -AFF_LIMIT_I128 && d <= AFF_LIMIT_I128 && p >= -AFF_LIMIT_I128 && p <= AFF_LIMIT_I128 {
+        (d as i64, p as i64)
     } else {
-        (AFF_OVF, AFF_OVF)
+        (AFF_OVF_I64, AFF_OVF_I64)
     }
 }
 
 #[inline(always)]
-const fn aff_inv(d: i32, p: i32) -> (i32, i32) {
-    if p == AFF_OVF {
-        return (AFF_OVF, AFF_OVF);
+const fn aff_inv(d: i64, p: i64) -> (i64, i64) {
+    if p == AFF_OVF_I64 {
+        return (AFF_OVF_I64, AFF_OVF_I64);
     }
-    let id = -(d as i64);
-    let ip = (p as i64) - (d as i64);
-    if id >= -AFF_LIMIT && id <= AFF_LIMIT && ip >= -AFF_LIMIT && ip <= AFF_LIMIT {
-        (id as i32, ip as i32)
+    let id = -(d as i128);
+    let ip = (p as i128) - (d as i128);
+    if id >= -AFF_LIMIT_I128
+        && id <= AFF_LIMIT_I128
+        && ip >= -AFF_LIMIT_I128
+        && ip <= AFF_LIMIT_I128
+    {
+        (id as i64, ip as i64)
     } else {
-        (AFF_OVF, AFF_OVF)
+        (AFF_OVF_I64, AFF_OVF_I64)
     }
+}
+
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum RwKind {
+    Id,
+    Atom(u32),
+    Pow1(u64),
+    Cat(i32, i32),
 }
 
 // =============================================================================
@@ -99,19 +113,19 @@ struct RwNode {
     uv_or_exp: u64, // ATOM: e as u64; POW1: exp; CAT: ((u as u32) as u64) | (((v as u32) as u64) << 32)
 }
 
-/// Parallel 16-byte `48C` invertible affine shift metadata (`top_aff` + `z_aff`),
-/// only touched on new DAG node allocation and when `top_sym == max_idx` or `top_sym == 0`!
+/// Parallel 32-byte `48C`/`51F` `i64` invertible affine shift metadata (`top_aff` + `z_aff`,
+/// exact up to `±10^{18}`!), only touched on new DAG node allocation and when `top_sym == max_idx` or `0`!
 #[derive(Copy, Clone, Debug, Default)]
 struct RwAff {
-    top_delta: i32,
-    top_min: i32,
-    z_delta: i32,
-    z_min: i32,
+    top_delta: i64,
+    top_min: i64,
+    z_delta: i64,
+    z_min: i64,
 }
 
 const _: () = {
     assert!(core::mem::size_of::<RwNode>() == 16);
-    assert!(core::mem::size_of::<RwAff>() == 16);
+    assert!(core::mem::size_of::<RwAff>() == 32);
 };
 
 impl RwNode {
@@ -163,7 +177,7 @@ impl RwNode {
 
 impl RwAff {
     #[inline(always)]
-    const fn top_aff_dir(self, neg: bool) -> (i32, i32) {
+    const fn top_aff_dir(self, neg: bool) -> (i64, i64) {
         if neg {
             aff_inv(self.top_delta, self.top_min)
         } else {
@@ -172,7 +186,7 @@ impl RwAff {
     }
 
     #[inline(always)]
-    const fn z_aff_dir(self, neg: bool) -> (i32, i32) {
+    const fn z_aff_dir(self, neg: bool) -> (i64, i64) {
         if neg {
             aff_inv(self.z_delta, self.z_min)
         } else {
@@ -184,10 +198,10 @@ impl RwAff {
 /// 8-byte epoch-stamped hash slot with 16-bit hash fingerprint:
 /// rejects 99.998% of probe collisions in L1 cache without touching the payload slab!
 #[derive(Copy, Clone, Debug, Default)]
-struct EpochSlot {
-    epoch: u16,
-    fp16: u16,
-    val: u32,
+pub(crate) struct EpochSlot {
+    pub(crate) epoch: u16,
+    pub(crate) fp16: u16,
+    pub(crate) val: u32,
 }
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -395,38 +409,64 @@ impl RankWordDAG {
         self.nodes[w.unsigned_abs() as usize].max_idx
     }
 
+    #[inline(always)]
+    pub(crate) fn node_kind(&self, w: i32) -> RwKind {
+        if w == RW_ID || w == RW_UNKNOWN {
+            return RwKind::Id;
+        }
+        let n = self.nodes[w.unsigned_abs() as usize];
+        match n.kind {
+            RW_KIND_ATOM => RwKind::Atom(n.atom_e()),
+            RW_KIND_POW1 => RwKind::Pow1(n.exp()),
+            RW_KIND_CAT => RwKind::Cat(n.u(), n.v()),
+            _ => RwKind::Id,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn top_aff_i64_raw(&self, w: i32) -> (i64, i64) {
+        if w == RW_UNKNOWN {
+            return (AFF_OVF_I64, AFF_OVF_I64);
+        }
+        if w == RW_ID {
+            return (0, 0);
+        }
+        self.affs[w.unsigned_abs() as usize].top_aff_dir(w < 0)
+    }
+
+    #[inline(always)]
+    pub(crate) fn z_aff_i64_raw(&self, w: i32) -> (i64, i64) {
+        if w == RW_UNKNOWN {
+            return (AFF_OVF_I64, AFF_OVF_I64);
+        }
+        if w == RW_ID {
+            return (0, 0);
+        }
+        self.affs[w.unsigned_abs() as usize].z_aff_dir(w < 0)
+    }
+
     /// Exact `48C` `top_aff(w) = (delta_m, min_pref_m)` for `m = max_idx(w)` (`None` if unknown/overflow).
     #[inline(always)]
     pub fn top_aff(&self, w: i32) -> Option<(i32, i32)> {
-        if w == RW_UNKNOWN {
+        let (d, p) = self.top_aff_i64_raw(w);
+        if p == AFF_OVF_I64 {
             return None;
         }
-        if w == RW_ID {
-            return Some((0, 0));
-        }
-        let (d, p) = self.affs[w.unsigned_abs() as usize].top_aff_dir(w < 0);
-        if p == AFF_OVF {
-            None
-        } else {
-            Some((d, p))
-        }
+        let d32 = i32::try_from(d).ok()?;
+        let p32 = i32::try_from(p).ok()?;
+        Some((d32, p32))
     }
 
     /// Exact `48C` `z_aff(w) = (delta_0, min_pref_0)` for leading zero runs (`None` if unknown/overflow).
     #[inline(always)]
     pub fn z_aff(&self, w: i32) -> Option<(i32, i32)> {
-        if w == RW_UNKNOWN {
+        let (d, p) = self.z_aff_i64_raw(w);
+        if p == AFF_OVF_I64 {
             return None;
         }
-        if w == RW_ID {
-            return Some((0, 0));
-        }
-        let (d, p) = self.affs[w.unsigned_abs() as usize].z_aff_dir(w < 0);
-        if p == AFF_OVF {
-            None
-        } else {
-            Some((d, p))
-        }
+        let d32 = i32::try_from(d).ok()?;
+        let p32 = i32::try_from(p).ok()?;
+        Some((d32, p32))
     }
 
     #[inline(always)]
@@ -482,8 +522,8 @@ impl RankWordDAG {
                 return RW_UNKNOWN;
             }
         };
-        let aff = if ak <= (AFF_LIMIT as u64) {
-            let ai = ak as i32;
+        let aff = if (ak as i128) <= AFF_LIMIT_I128 {
+            let ai = ak as i64;
             RwAff {
                 top_delta: ai,
                 top_min: 0,
@@ -492,10 +532,10 @@ impl RankWordDAG {
             }
         } else {
             RwAff {
-                top_delta: AFF_OVF,
-                top_min: AFF_OVF,
-                z_delta: AFF_OVF,
-                z_min: AFF_OVF,
+                top_delta: AFF_OVF_I64,
+                top_min: AFF_OVF_I64,
+                z_delta: AFF_OVF_I64,
+                z_min: AFF_OVF_I64,
             }
         };
         let wl = ak.min(u16::MAX as u64) as u16;
@@ -957,15 +997,19 @@ enum K1EvalFrame {
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-enum CutErr {
+pub enum CutErr {
     Overflow,
     Budget,
     NeedMore,
+    PoolFull,
 }
 
 pub struct RankGramCutEngine {
     pub dag: RankWordDAG,
     pub gramcut_q_enabled: bool,
+    pub rangetable_dag_enabled: bool,
+    /// `v0.8.3` (`50C` + `51F`) Proved-Sound Compressed `RangeTable_DAG` Engine!
+    pub rt_dag: RangeTableDagEngine,
     // 0-segment cons-trie: seg_nodes[0] = (0, 1, u32::MAX, 1) sentinel [0]
     seg_nodes: Vec<SegNode>,
     seg_len: usize,
@@ -998,6 +1042,7 @@ pub struct RankGramCutEngine {
     memo_epoch: u32,   // O(1) epoch for memo tables
     saturated: bool,   // Graceful circuit-breaker on mega-titans
     budget_fails: u32,
+    soft_clears: u32,
     total_ops: u64,
     max_total_ops: u64,
     // Diagnostic telemetry counters (zero POD overhead)
@@ -1037,6 +1082,8 @@ impl RankGramCutEngine {
         let mut eng = Self {
             dag: RankWordDAG::new(rw_cap),
             gramcut_q_enabled: true,
+            rangetable_dag_enabled: false,
+            rt_dag: RangeTableDagEngine::new_empty(),
             seg_nodes: vec![SegNode::default(); rcap],
             seg_len: 0,
             seg_intern: vec![EpochSlot::default(); seg_hcap],
@@ -1061,6 +1108,7 @@ impl RankGramCutEngine {
             memo_epoch: 1,
             saturated: false,
             budget_fails: 0,
+            soft_clears: 0,
             total_ops: 0,
             max_total_ops: 1_500_000,
             diag_budget_hits: 0,
@@ -1082,10 +1130,66 @@ impl RankGramCutEngine {
         eng
     }
 
+    /// Flagship `v0.8.3` constructor: allocates ONLY `RankWordDAG` + `RangeTableDagEngine`
+    /// (ZERO legacy `v0.8.2` `seg_nodes`/`ropes`/`gram_memo` RAM waste!).
+    pub fn new_rangetable_dag(rw_cap: usize, rope_cap: usize, rec_cap: usize) -> Self {
+        let k1_cap = 16_384;
+        let wcap = 4_096;
+        Self {
+            dag: RankWordDAG::new(rw_cap),
+            gramcut_q_enabled: true,
+            rangetable_dag_enabled: true,
+            rt_dag: RangeTableDagEngine::new(rw_cap, rope_cap, rec_cap),
+            seg_nodes: Vec::new(),
+            seg_len: 0,
+            seg_intern: Vec::new(),
+            seg_mask: 0,
+            single_n1_lut: [0u32; SINGLE_N1_LUT_LEN],
+            ropes: Vec::new(),
+            rope_len: 0,
+            rope_intern: Vec::new(),
+            rope_mask: 0,
+            gram_memo: Vec::new(),
+            gram_memo_mask: 0,
+            k1_memo: vec![K1MemoSlot::default(); k1_cap],
+            k1_memo_mask: k1_cap - 1,
+            word_ord_cache: vec![WordOrdSlot::default(); wcap],
+            word_ord_mask: wcap - 1,
+            eq_memo: Vec::new(),
+            eq_memo_mask: 0,
+            eval_stk: Vec::new(),
+            k1_stk: Vec::with_capacity(4096),
+            spine_buf: [0u32; MAX_ROPE_DEPTH],
+            intern_epoch: 1,
+            memo_epoch: 1,
+            saturated: false,
+            budget_fails: 0,
+            soft_clears: 0,
+            total_ops: 0,
+            max_total_ops: 1_500_000,
+            diag_budget_hits: 0,
+            diag_stk_ovf: 0,
+            diag_seg_ovf: 0,
+            diag_state_ovf: 0,
+            diag_workbuf_ovf: 0,
+            diag_trunc_ambig: 0,
+            diag_unknown_rw: 0,
+            diag_memo_hits: 0,
+            diag_memo_misses: 0,
+            diag_aff_top_hits: 0,
+            diag_aff_z_hits: 0,
+            diag_qcut_exact_hits: 0,
+            diag_qcut_g_hits: 0,
+            diag_rope_hits: 0,
+        }
+    }
+
     pub fn new_empty() -> Self {
         Self {
             dag: RankWordDAG::new_empty(),
             gramcut_q_enabled: true,
+            rangetable_dag_enabled: false,
+            rt_dag: RangeTableDagEngine::new_empty(),
             seg_nodes: Vec::new(),
             seg_len: 0,
             seg_intern: Vec::new(),
@@ -1110,6 +1214,7 @@ impl RankGramCutEngine {
             memo_epoch: 1,
             saturated: false,
             budget_fails: 0,
+            soft_clears: 0,
             total_ops: 0,
             max_total_ops: 1_500_000,
             diag_budget_hits: 0,
@@ -1127,6 +1232,26 @@ impl RankGramCutEngine {
             diag_qcut_g_hits: 0,
             diag_rope_hits: 0,
         }
+    }
+
+    #[inline(always)]
+    pub fn has_rangetable_dag(&self) -> bool {
+        self.rt_dag.is_allocated()
+    }
+
+    #[inline(always)]
+    pub fn has_legacy_gramrope(&self) -> bool {
+        !self.ropes.is_empty()
+    }
+
+    #[inline(always)]
+    pub fn aff_top_hits(&self) -> u64 {
+        self.diag_aff_top_hits + self.rt_dag.diag_aff_top_hits
+    }
+
+    #[inline(always)]
+    pub fn aff_z_hits(&self) -> u64 {
+        self.diag_aff_z_hits + self.rt_dag.diag_aff_z_hits
     }
 
     #[inline(always)]
@@ -1151,6 +1276,7 @@ impl RankGramCutEngine {
 
     pub fn capacity_sum(&self) -> usize {
         self.dag.capacity_sum()
+            + self.rt_dag.capacity_sum()
             + self.seg_nodes.capacity()
             + self.seg_intern.capacity()
             + self.ropes.capacity()
@@ -1165,12 +1291,20 @@ impl RankGramCutEngine {
 
     #[inline(always)]
     pub fn seg_rule_count(&self) -> usize {
-        self.seg_len
+        if self.rangetable_dag_enabled {
+            self.rt_dag.rec_count()
+        } else {
+            self.seg_len
+        }
     }
 
     #[inline(always)]
     pub fn block_rule_count(&self) -> usize {
-        self.rope_len
+        if self.rangetable_dag_enabled {
+            self.rt_dag.rope_count()
+        } else {
+            self.rope_len
+        }
     }
 
     fn init_rope_base(&mut self) {
@@ -1216,16 +1350,19 @@ impl RankGramCutEngine {
 
     /// Strictly `O(1)` reset via generation epoch bump!
     pub fn reset(&mut self) {
-        if self.seg_nodes.is_empty() {
+        if !self.dag.is_allocated() {
             return;
         }
         self.dag.reset();
-        if self.intern_epoch == u16::MAX {
-            self.seg_intern.fill(EpochSlot::default());
-            self.rope_intern.fill(EpochSlot::default());
-            self.intern_epoch = 1;
-        } else {
-            self.intern_epoch += 1;
+        self.rt_dag.reset();
+        if !self.seg_nodes.is_empty() {
+            if self.intern_epoch == u16::MAX {
+                self.seg_intern.fill(EpochSlot::default());
+                self.rope_intern.fill(EpochSlot::default());
+                self.intern_epoch = 1;
+            } else {
+                self.intern_epoch += 1;
+            }
         }
         if self.memo_epoch == u32::MAX {
             self.gram_memo.fill(GramMemoSlot::default());
@@ -1240,6 +1377,7 @@ impl RankGramCutEngine {
         self.k1_stk.clear();
         self.saturated = false;
         self.budget_fails = 0;
+        self.soft_clears = 0;
         self.total_ops = 0;
         self.diag_budget_hits = 0;
         self.diag_stk_ovf = 0;
@@ -1757,7 +1895,7 @@ impl RankGramCutEngine {
     /// Applies exact `48C` `top_aff` shift `c -> c + dm` (`c + dm >= 1`) to the leftmost leaf
     /// of `rid` in `O(1)` for bare leaves and `O(depth)` left-spine walk for `CAT` ropes!
     #[inline]
-    fn apply_top_aff_rope(&mut self, rid: u32, mx: u32, dm: i32) -> Result<u32, CutErr> {
+    fn apply_top_aff_rope(&mut self, rid: u32, mx: u32, dm: i64) -> Result<u32, CutErr> {
         if dm == 0 {
             return Ok(rid);
         }
@@ -1766,11 +1904,11 @@ impl RankGramCutEngine {
         let rn0 = self.ropes[cur as usize];
         if rn0.tag() == ROPE_TAG_N1 {
             debug_assert_eq!(rn0.top_sym, mx);
-            let nc = (rn0.cnt() as i64)
-                .checked_add(dm as i64)
-                .filter(|&v| v >= 1)
-                .ok_or(CutErr::Overflow)? as u64;
-            let nl = self.mk_n1(mx, nc, rn0.a)?;
+            let nc128 = (rn0.cnt() as i128) + (dm as i128);
+            if nc128 < 1 || nc128 > (u64::MAX as i128) {
+                return Err(CutErr::Overflow);
+            }
+            let nl = self.mk_n1(mx, nc128 as u64, rn0.a)?;
             return Ok(if had_sent { with_sent(nl) } else { nl });
         }
         let mut rlen = 0usize;
@@ -1787,21 +1925,21 @@ impl RankGramCutEngine {
                 }
                 ROPE_TAG_N1 => {
                     debug_assert_eq!(rn.top_sym, mx);
-                    let nc = (rn.cnt() as i64)
-                        .checked_add(dm as i64)
-                        .filter(|&v| v >= 1)
-                        .ok_or(CutErr::Overflow)? as u64;
-                    let nl = self.mk_n1(mx, nc, rn.a)?;
+                    let nc128 = (rn.cnt() as i128) + (dm as i128);
+                    if nc128 < 1 || nc128 > (u64::MAX as i128) {
+                        return Err(CutErr::Overflow);
+                    }
+                    let nl = self.mk_n1(mx, nc128 as u64, rn.a)?;
                     return self.rebuild_left_spine_buf(nl, rlen, had_sent);
                 }
                 ROPE_TAG_N => {
                     let sn = self.seg_nodes[rn.a as usize];
                     debug_assert_eq!(sn.sym, mx);
-                    let nc = (sn.cnt as i64)
-                        .checked_add(dm as i64)
-                        .filter(|&v| v >= 1)
-                        .ok_or(CutErr::Overflow)? as u64;
-                    let nl1 = self.mk_n1(mx, nc, sn.nxt)?;
+                    let nc128 = (sn.cnt as i128) + (dm as i128);
+                    if nc128 < 1 || nc128 > (u64::MAX as i128) {
+                        return Err(CutErr::Overflow);
+                    }
+                    let nl1 = self.mk_n1(mx, nc128 as u64, sn.nxt)?;
                     let mut rest = self.mk_n(rn.a, rn.cnt() - 1)?;
                     while rlen > 0 {
                         rlen -= 1;
@@ -1819,7 +1957,7 @@ impl RankGramCutEngine {
     /// Applies exact `48C` `z_aff` shift `n0 -> n0 + d0` (`n0 + d0 >= 1`) to the leftmost `Z` leaf
     /// of `rid` in `O(1)` (`1` integer add via `Z_LUT_MAX`) for bare `Z` leaves and `O(depth)` for `CAT` ropes!
     #[inline]
-    fn apply_z_aff_rope(&mut self, rid: u32, d0: i32) -> Result<u32, CutErr> {
+    fn apply_z_aff_rope(&mut self, rid: u32, d0: i64) -> Result<u32, CutErr> {
         if d0 == 0 {
             return Ok(rid);
         }
@@ -1827,11 +1965,11 @@ impl RankGramCutEngine {
         let mut cur = pure_rid(rid);
         let rn0 = self.ropes[cur as usize];
         if rn0.tag() == ROPE_TAG_Z {
-            let nc = (rn0.cnt() as i64)
-                .checked_add(d0 as i64)
-                .filter(|&v| v >= 1)
-                .ok_or(CutErr::Overflow)? as u64;
-            let nl = self.mk_z(nc)?;
+            let nc128 = (rn0.cnt() as i128) + (d0 as i128);
+            if nc128 < 1 || nc128 > (u64::MAX as i128) {
+                return Err(CutErr::Overflow);
+            }
+            let nl = self.mk_z(nc128 as u64)?;
             return Ok(if had_sent { with_sent(nl) } else { nl });
         }
         let mut rlen = 0usize;
@@ -1847,11 +1985,11 @@ impl RankGramCutEngine {
                     cur = rn.a;
                 }
                 ROPE_TAG_Z => {
-                    let nc = (rn.cnt() as i64)
-                        .checked_add(d0 as i64)
-                        .filter(|&v| v >= 1)
-                        .ok_or(CutErr::Overflow)? as u64;
-                    let nl = self.mk_z(nc)?;
+                    let nc128 = (rn.cnt() as i128) + (d0 as i128);
+                    if nc128 < 1 || nc128 > (u64::MAX as i128) {
+                        return Err(CutErr::Overflow);
+                    }
+                    let nl = self.mk_z(nc128 as u64)?;
                     return self.rebuild_left_spine_buf(nl, rlen, had_sent);
                 }
                 _ => return Err(CutErr::Overflow),
@@ -2141,12 +2279,12 @@ impl RankGramCutEngine {
 
     #[inline(always)]
     pub fn seed_from_zero(&mut self, w: i32, out_rid: u32, _exact: bool) {
-        if !self.saturated
-            && w != RW_ID
-            && w != RW_UNKNOWN
-            && out_rid != RID_EMPTY
-            && !self.gram_memo.is_empty()
-        {
+        if self.saturated || w == RW_ID || w == RW_UNKNOWN || out_rid == RID_EMPTY {
+            return;
+        }
+        if self.rangetable_dag_enabled {
+            self.rt_dag.zero_memo_put(w, out_rid);
+        } else if !self.gram_memo.is_empty() {
             self.memo_put(w, RID_ONE, out_rid);
         }
     }
@@ -2778,12 +2916,12 @@ impl RankGramCutEngine {
             return Ok((in_rid, 0));
         }
         // Fast O(1) entry check: zero-delta affine shifts + bare Z-LUT shifts BEFORE memo!
-        let mut entry_aff_top: Option<i32> = None;
-        let mut entry_aff_z: Option<i32> = None;
+        let mut entry_aff_top: Option<i64> = None;
+        let mut entry_aff_z: Option<i64> = None;
         if self.gramcut_q_enabled {
             if rn0.top_sym == mx0 && mx0 >= 1 {
                 let (dm, pm) = self.dag.affs[aid0].top_aff_dir(wid < 0);
-                if pm != AFF_OVF && (rn0.top_cnt_lb() as i64) + (pm as i64) >= 1 {
+                if pm != AFF_OVF_I64 && (rn0.top_cnt_lb() as i128) + (pm as i128) >= 1 {
                     if dm == 0 {
                         self.diag_aff_top_hits += 1;
                         return Ok((in_rid, 0));
@@ -2792,14 +2930,14 @@ impl RankGramCutEngine {
                 }
             } else if rn0.top_sym == 0 {
                 let (d0, p0) = self.dag.affs[aid0].z_aff_dir(wid < 0);
-                if p0 != AFF_OVF && (rn0.top_cnt_lb() as i64) + (p0 as i64) >= 1 {
+                if p0 != AFF_OVF_I64 && (rn0.top_cnt_lb() as i128) + (p0 as i128) >= 1 {
                     if d0 == 0 {
                         self.diag_aff_z_hits += 1;
                         return Ok((in_rid, 0));
                     }
                     if rn0.tag() == ROPE_TAG_Z {
-                        let nc = (rn0.cnt() as i64) + (d0 as i64);
-                        if nc >= 1 && (nc as u64) <= Z_LUT_MAX {
+                        let nc = (rn0.cnt() as i128) + (d0 as i128);
+                        if nc >= 1 && nc <= (Z_LUT_MAX as i128) {
                             self.diag_aff_z_hits += 1;
                             return Ok((nc as u32, 0));
                         }
@@ -2867,12 +3005,12 @@ impl RankGramCutEngine {
                         }
                         // 2. Exact `48C` O(1) `top_aff` / `z_aff` shift check!
                         let mut aff_hit = false;
-                        let mut aff_nz_top: Option<i32> = None;
-                        let mut aff_nz_z: Option<i32> = None;
+                        let mut aff_nz_top: Option<i64> = None;
+                        let mut aff_nz_z: Option<i64> = None;
                         if self.gramcut_q_enabled {
                             if rn.top_sym == mx && mx >= 1 {
                                 let (dm, pm) = self.dag.affs[aid].top_aff_dir(w < 0);
-                                if pm != AFF_OVF && (rn.top_cnt_lb() as i64) + (pm as i64) >= 1 {
+                                if pm != AFF_OVF_I64 && (rn.top_cnt_lb() as i128) + (pm as i128) >= 1 {
                                     if dm == 0 {
                                         self.diag_aff_top_hits += 1;
                                         res_rid = rid;
@@ -2883,14 +3021,14 @@ impl RankGramCutEngine {
                                 }
                             } else if rn.top_sym == 0 {
                                 let (d0, p0) = self.dag.affs[aid].z_aff_dir(w < 0);
-                                if p0 != AFF_OVF && (rn.top_cnt_lb() as i64) + (p0 as i64) >= 1 {
+                                if p0 != AFF_OVF_I64 && (rn.top_cnt_lb() as i128) + (p0 as i128) >= 1 {
                                     if d0 == 0 {
                                         self.diag_aff_z_hits += 1;
                                         res_rid = rid;
                                         aff_hit = true;
                                     } else if rn.tag() == ROPE_TAG_Z {
-                                        let nc = (rn.cnt() as i64) + (d0 as i64);
-                                        if nc >= 1 && (nc as u64) <= Z_LUT_MAX {
+                                        let nc = (rn.cnt() as i128) + (d0 as i128);
+                                        if nc >= 1 && nc <= (Z_LUT_MAX as i128) {
                                             self.diag_aff_z_hits += 1;
                                             res_rid = if is_sent(rid) {
                                                 with_sent(nc as u32)
@@ -3394,6 +3532,10 @@ impl RankGramCutEngine {
             return (None, 0, 0);
         }
 
+        if self.rangetable_dag_enabled {
+            return self.decide_word_ord_rt(z, verify_both_sides);
+        }
+
         let mut total_ops = 0u64;
         match self.eval_rope_at(z, RID_ONE, DEFAULT_EVAL_BUDGET) {
             Ok((rid, ops)) => {
@@ -3418,7 +3560,7 @@ impl RankGramCutEngine {
                     self.saturated = true;
                 }
             }
-            Err(CutErr::Overflow | CutErr::NeedMore) => {}
+            Err(CutErr::Overflow | CutErr::NeedMore | CutErr::PoolFull) => {}
         }
 
         let k1_f = self.eval_k1(z, 512).ok();
@@ -3446,7 +3588,260 @@ impl RankGramCutEngine {
         (None, total_ops, 0)
     }
 
-    /// Flagship `v0.8.2` Proved-Sound `GramCut_Q` Pair Decider!
+    /// Flagship `v0.8.3` `RangeTable_DAG` single-word decider with `O(1)` pool soft-clear retry.
+    fn decide_word_ord_rt(
+        &mut self,
+        z: i32,
+        verify_both_sides: bool,
+    ) -> (Option<Ordering>, u64, u8) {
+        let mut total_ops = 0u64;
+        for _attempt in 0..2 {
+            match self.rt_dag.eval_at(&self.dag, z, DAG_RID_ZERO, DEFAULT_EVAL_BUDGET) {
+                Ok((rid, ops)) => {
+                    total_ops += ops;
+                    let ord = self.rt_dag.stack_cmp_one(rid);
+                    if verify_both_sides {
+                        if let Ok((rid_b, ops_b)) =
+                            self.rt_dag.eval_at(&self.dag, -z, DAG_RID_ZERO, DEFAULT_EVAL_BUDGET)
+                        {
+                            total_ops += ops_b;
+                            let ord_b = self.rt_dag.stack_cmp_one(rid_b);
+                            assert_eq!(
+                                ord,
+                                ord_b.reverse(),
+                                "RangeTable_DAG inverse symmetry violation!"
+                            );
+                        }
+                    }
+                    self.word_ord_put(z, ord);
+                    self.diag_rope_hits += 1;
+                    let h = self.rt_dag.rope_height(rid);
+                    return (Some(ord), total_ops, h.max(1));
+                }
+                Err(CutErr::PoolFull) => {
+                    if self.soft_clears < MAX_SOFT_CLEARS {
+                        self.rt_dag.soft_clear_pools();
+                        self.soft_clears += 1;
+                        continue;
+                    }
+                    self.saturated = true;
+                    break;
+                }
+                Err(CutErr::Budget) => {
+                    total_ops += DEFAULT_EVAL_BUDGET;
+                    self.budget_fails += 1;
+                    if self.budget_fails >= MAX_BUDGET_FAILS_BEFORE_SATURATE {
+                        self.saturated = true;
+                    }
+                    break;
+                }
+                Err(CutErr::Overflow | CutErr::NeedMore) => break,
+            }
+        }
+        let k1_f = self.eval_k1(z, 512).ok();
+        let k1_b = self.eval_k1(-z, 512).ok();
+        if let Some((cf, hf, opf)) = k1_f {
+            total_ops += opf;
+            if cf >= 2 || (cf == 1 && hf < u32::MAX) {
+                self.word_ord_put(z, Ordering::Greater);
+                return (Some(Ordering::Greater), total_ops, 1);
+            }
+        }
+        if let Some((cb, hb, opb)) = k1_b {
+            total_ops += opb;
+            if cb >= 2 || (cb == 1 && hb < u32::MAX) {
+                self.word_ord_put(z, Ordering::Less);
+                return (Some(Ordering::Less), total_ops, 1);
+            }
+        }
+        if let (Some((cf, _, _)), Some((cb, _, _))) = (k1_f, k1_b) {
+            if cf >= 1 && cb >= 1 {
+                self.word_ord_put(z, Ordering::Equal);
+                return (Some(Ordering::Equal), total_ops, 1);
+            }
+        }
+        (None, total_ops, 0)
+    }
+
+    /// Flagship `v0.8.3` `RangeTable_DAG` Pair Decider (`50C` + `51F`) with `O(1)` pool soft-clear!
+    fn decide_pair_ord_rt(
+        &mut self,
+        a_traj: i32,
+        w_ab: i32,
+        b_traj: i32,
+        verify_both_sides: bool,
+    ) -> (Option<Ordering>, u64, u8, Option<(u32, bool)>) {
+        let mut total_ops = 0u64;
+        let mut p_ja_hint: Option<(u32, bool)> = None;
+
+        for _attempt in 0..2 {
+            let mut pool_full = false;
+            let ja_res = match self
+                .rt_dag
+                .eval_at(&self.dag, a_traj, DAG_RID_ZERO, DEFAULT_EVAL_BUDGET)
+            {
+                Ok((rid_a, op1)) => {
+                    total_ops += op1;
+                    if w_ab == RW_ID {
+                        Some(rid_a)
+                    } else {
+                        match self
+                            .rt_dag
+                            .eval_at(&self.dag, w_ab, rid_a, DEFAULT_EVAL_BUDGET)
+                        {
+                            Ok((rid_ja, op2)) => {
+                                total_ops += op2;
+                                Some(rid_ja)
+                            }
+                            Err(CutErr::PoolFull) => {
+                                pool_full = true;
+                                None
+                            }
+                            Err(CutErr::Budget) => {
+                                total_ops += DEFAULT_EVAL_BUDGET;
+                                self.budget_fails += 1;
+                                if self.budget_fails >= MAX_BUDGET_FAILS_BEFORE_SATURATE {
+                                    self.saturated = true;
+                                }
+                                None
+                            }
+                            Err(_) => None,
+                        }
+                    }
+                }
+                Err(CutErr::PoolFull) => {
+                    pool_full = true;
+                    None
+                }
+                Err(CutErr::Budget) => {
+                    total_ops += DEFAULT_EVAL_BUDGET;
+                    self.budget_fails += 1;
+                    if self.budget_fails >= MAX_BUDGET_FAILS_BEFORE_SATURATE {
+                        self.saturated = true;
+                    }
+                    None
+                }
+                Err(_) => None,
+            };
+
+            if pool_full {
+                if self.soft_clears < MAX_SOFT_CLEARS {
+                    self.rt_dag.soft_clear_pools();
+                    self.soft_clears += 1;
+                    p_ja_hint = None;
+                    continue;
+                }
+                self.saturated = true;
+                break;
+            }
+
+            if let Some(rid_ja) = ja_res {
+                if rid_ja != DAG_RID_EMPTY {
+                    p_ja_hint = Some((rid_ja, true));
+                }
+            }
+
+            let b_res = if self.saturated {
+                None
+            } else {
+                match self
+                    .rt_dag
+                    .eval_at(&self.dag, b_traj, DAG_RID_ZERO, DEFAULT_EVAL_BUDGET)
+                {
+                    Ok((rid_b, op3)) => {
+                        total_ops += op3;
+                        Some(rid_b)
+                    }
+                    Err(CutErr::PoolFull) => {
+                        pool_full = true;
+                        None
+                    }
+                    Err(CutErr::Budget) => {
+                        total_ops += DEFAULT_EVAL_BUDGET;
+                        self.budget_fails += 1;
+                        if self.budget_fails >= MAX_BUDGET_FAILS_BEFORE_SATURATE {
+                            self.saturated = true;
+                        }
+                        None
+                    }
+                    Err(_) => None,
+                }
+            };
+
+            if pool_full {
+                if self.soft_clears < MAX_SOFT_CLEARS {
+                    self.rt_dag.soft_clear_pools();
+                    self.soft_clears += 1;
+                    p_ja_hint = None;
+                    continue;
+                }
+                self.saturated = true;
+                break;
+            }
+
+            if let (Some(rid_ja), Some(rid_b)) = (ja_res, b_res) {
+                self.total_ops += total_ops;
+                if self.max_total_ops > 0 && self.total_ops >= self.max_total_ops {
+                    self.saturated = true;
+                }
+                let peak_h = self
+                    .rt_dag
+                    .rope_height(rid_ja)
+                    .max(self.rt_dag.rope_height(rid_b));
+                if let Ok(ord) = self.rt_dag.cmp_stacks(rid_ja, rid_b) {
+                    if verify_both_sides {
+                        let rev = self.rt_dag.cmp_stacks(rid_b, rid_ja).ok();
+                        assert_eq!(
+                            rev,
+                            Some(ord.reverse()),
+                            "RangeTable_DAG cmp_stacks antisymmetry violation!"
+                        );
+                    }
+                    self.diag_rope_hits += 1;
+                    return (Some(ord), total_ops, peak_h.max(1), p_ja_hint);
+                }
+            } else {
+                self.total_ops += total_ops;
+                if self.max_total_ops > 0 && self.total_ops >= self.max_total_ops {
+                    self.saturated = true;
+                }
+            }
+            break;
+        }
+
+        // Fast L1B k=1 blind cut fallback (512-op budget)
+        self.diag_trunc_ambig += 1;
+        if self.saturated {
+            return (None, total_ops, 0, p_ja_hint);
+        }
+        let t1 = self.dag.cat(a_traj, w_ab);
+        if let Some((rid_ja, _)) = p_ja_hint {
+            self.seed_from_zero(t1, rid_ja, true);
+        }
+        let z = self.dag.cat(t1, -b_traj);
+        let k1_f = self.eval_k1(z, 512).ok();
+        let k1_b = self.eval_k1(-z, 512).ok();
+        if let Some((cf, hf, opf)) = k1_f {
+            total_ops += opf;
+            if cf >= 2 || (cf == 1 && hf < u32::MAX) {
+                return (Some(Ordering::Greater), total_ops, 1, p_ja_hint);
+            }
+        }
+        if let Some((cb, hb, opb)) = k1_b {
+            total_ops += opb;
+            if cb >= 2 || (cb == 1 && hb < u32::MAX) {
+                return (Some(Ordering::Less), total_ops, 1, p_ja_hint);
+            }
+        }
+        if let (Some((cf, _, _)), Some((cb, _, _))) = (k1_f, k1_b) {
+            if cf >= 1 && cb >= 1 {
+                return (Some(Ordering::Equal), total_ops, 1, p_ja_hint);
+            }
+        }
+        (None, total_ops, 0, p_ja_hint)
+    }
+
+    /// Flagship `v0.8.2` / `v0.8.3` Proved-Sound Pair Decider!
     pub fn decide_pair_ord(
         &mut self,
         a_traj: i32,
@@ -3464,6 +3859,9 @@ impl RankGramCutEngine {
         }
         if self.saturated {
             return (None, 0, 0, None);
+        }
+        if self.rangetable_dag_enabled {
+            return self.decide_pair_ord_rt(a_traj, w_ab, b_traj, verify_both_sides);
         }
 
         let mut total_ops = 0u64;
@@ -3633,9 +4031,14 @@ impl RankGramCutEngine {
         self.eval_rope_at(wid, RID_ONE, 100_000).ok().map(|(rid, _)| rid)
     }
 
-    /// Evaluates `wid` starting from an arbitrary concrete `ValidStack` (encoded into a `GramRope`)
-    /// so unit tests can directly verify `48C` `theorem_top_affine_shift_exact` & `theorem_zero_run_affine_shift_exact`!
+    /// Evaluates `wid` starting from an arbitrary concrete `ValidStack` (encoded into a `GramRope`
+    /// or `RangeTable_DAG` `DagRope`) so unit tests can directly verify `48C`/`50C` exactness!
     pub fn debug_eval_rope_from_stack(&mut self, wid: i32, stack: &[u32]) -> Option<Vec<u32>> {
+        if self.rangetable_dag_enabled {
+            let rid = self.rt_dag.encode_concrete_stack(stack).ok()?;
+            let (out_rid, _) = self.rt_dag.eval_at(&self.dag, wid, rid, 100_000).ok()?;
+            return Some(self.rt_dag.expand_concrete(out_rid));
+        }
         // Encode concrete ValidStack into canonical `GramRope` leaves (`Z` and `N1`)
         let mut rid = RID_EMPTY;
         let mut i = 0usize;

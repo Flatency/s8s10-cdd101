@@ -267,6 +267,12 @@ pub struct LocalL1Stats {
     pub gramcut_qcut_exact_hits: u64,
     pub gramcut_qcut_g_hits: u64,
     pub gramcut_rope_hits: u64,
+    pub rt_dag_hits: u64,
+    pub rt_dag_misses: u64,
+    pub rt_dag_inserts: u64,
+    pub rt_dag_max_w: u32,
+    pub rt_dag_max_h: u32,
+    pub rt_dag_soft_clears: u64,
     pub beta_xw_coalesced: u64,
     pub wait_pair_avoided: u64,
     pub max_bit_len: FlatLen,
@@ -370,6 +376,16 @@ impl LocalL1Stats {
         self.gramcut_qcut_exact_hits += other.gramcut_qcut_exact_hits;
         self.gramcut_qcut_g_hits += other.gramcut_qcut_g_hits;
         self.gramcut_rope_hits += other.gramcut_rope_hits;
+        self.rt_dag_hits += other.rt_dag_hits;
+        self.rt_dag_misses += other.rt_dag_misses;
+        self.rt_dag_inserts += other.rt_dag_inserts;
+        if other.rt_dag_max_w > self.rt_dag_max_w {
+            self.rt_dag_max_w = other.rt_dag_max_w;
+        }
+        if other.rt_dag_max_h > self.rt_dag_max_h {
+            self.rt_dag_max_h = other.rt_dag_max_h;
+        }
+        self.rt_dag_soft_clears += other.rt_dag_soft_clears;
         self.beta_xw_coalesced += other.beta_xw_coalesced;
         self.wait_pair_avoided += other.wait_pair_avoided;
         if other.max_bit_len > self.max_bit_len {

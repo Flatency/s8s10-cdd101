@@ -1,11 +1,16 @@
 #![forbid(unsafe_code)]
-//! Track 49F: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.8.2`)
+//! Track 51F: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.8.3`)
 //!
 //! Next-Generation Flagship Hardware-First Converged Flat-Slab Engine:
 //! - 100% Safe (`#![forbid(unsafe_code)]`), Zero-Dependency, Zero-Heap-Per-Node
 //! - Bit-for-bit preserved 10 GPU/ASIC POD struct widths (`FastL0Cell=32B`, `L0Slot=32B`,
 //!   `L0BkSlot=32B`, `L1RopeSlot=64B`, `L1BitSlot=64B`, `L1BitAuxSlot=64B`, `BigLimbSlot=64B`,
 //!   `ZEntrySlot=32B`, `BasePtSlot=8B`, `IOMsg=32B`) — `0` extra bytes!
+//! - `v0.8.3` Upgrades (`50C` + `51F`): Proved-sound Compressed `RangeTable_DAG`
+//!   (`(p_rope_id, [lo, hi], q_rope_id)` over 64B cache-line persistent AVL RLE-normal `DagRope`
+//!   with exact 118-bit lengths, 61-bit Mersenne rolling hash fast-reject, deterministic
+//!   zero-collision `slice_eq`, `i64` `top_aff`/`z_aff` shifts up to `±10^{18}`, and `O(1)` epoch
+//!   soft-clear eliminating rope-cap saturation cliffs)!
 //! - `v0.8.2` Upgrades (`48C` + `49F`): Proved-sound `GramCut_Q` `O(1)` invertible affine shifts
 //!   (`top_aff` on `top_sym == max_idx(w)` and `z_aff` on leading `0`-runs), run-length-factored
 //!   inline `CutState` (`g <= 8`, `S1`/`SR`) + Exact Barrier Decomposition, and zero-POD L0 flag-gated
@@ -23,6 +28,7 @@ pub mod bits;
 pub mod fast_layer0;
 pub mod layer0;
 pub mod layer1;
+pub mod rangetable_dag;
 pub mod rank_gramcut;
 pub mod slab;
 pub mod term;

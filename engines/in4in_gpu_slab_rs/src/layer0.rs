@@ -673,10 +673,14 @@ pub struct V08Config {
     /// 100% Lean-4-proved (`48C` `CanonicalQuotientGramCut.lean`) `GramCut_Q` Tier-1 inline `CutState`
     /// (`g <= 8`, run-length-factored `S1`/`SR`) + `O(1)` invertible affine shifts (`top_aff` + `z_aff`).
     pub gramcut_q_fast: bool,
+    /// 100% Lean-4-proved (`50C` `CompressedRangeTableDAG.lean`) Compressed `RangeTable_DAG`
+    /// `(p_rope_id, [lo, hi], q_rope_id)` over 64B persistent AVL RLE-normal `DagRope` (118-bit lengths)
+    /// + `i64` `top_aff`/`z_aff` shifts + `O(1)` pool soft-clear!
+    pub rangetable_dag_fast: bool,
     /// Diagnostic audit: cross-check EVERY `RankWord` / `GramCut` verdict against exact `BitSlp`!
     pub audit_rank_gramcut: bool,
     /// Experimental L1A key-equality ANN oracle (`orig_a == orig_b && mat_a == mat_b => ANN`;
-    /// OFF in proved-sound `v0.8.0`/`v0.8.1`/`v0.8.2` defaults; toggleable for empirical ablation!).
+    /// OFF in proved-sound `v0.8.0`/`v0.8.1`/`v0.8.2`/`v0.8.3` defaults; toggleable for empirical ablation!).
     pub exp_l1a_key_ann: bool,
     /// Diagnostic audit: when `exp_l1a_key_ann` fires in `DemandWalk`, cross-check against exact L1!
     pub audit_exp_l1a: bool,
@@ -684,8 +688,10 @@ pub struct V08Config {
 
 /// Alias for `v0.8.1` configuration preset clarity.
 pub type V081Config = V08Config;
-/// Alias for `v0.8.2` flagship configuration preset clarity.
+/// Alias for `v0.8.2` configuration preset clarity.
 pub type V082Config = V08Config;
+/// Alias for `v0.8.3` flagship configuration preset clarity.
+pub type V083Config = V08Config;
 
 impl V08Config {
     pub const fn v07_baseline() -> Self {
@@ -696,13 +702,14 @@ impl V08Config {
             cut64_fast: false,
             rank_gramcut_fast: false,
             gramcut_q_fast: false,
+            rangetable_dag_fast: false,
             audit_rank_gramcut: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
         }
     }
 
-    /// Exact `v0.8.0` proved-sound preset (ablation control vs `v081_sound()` / `v082_sound()`).
+    /// Exact `v0.8.0` proved-sound preset (ablation control vs `v081_sound()` / `v082_sound()` / `v083_sound()`).
     pub const fn v08_sound() -> Self {
         Self {
             beta_free: BetaFreeMode::CoalescedO1,
@@ -711,6 +718,7 @@ impl V08Config {
             cut64_fast: true,
             rank_gramcut_fast: false,
             gramcut_q_fast: false,
+            rangetable_dag_fast: false,
             audit_rank_gramcut: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
@@ -726,6 +734,7 @@ impl V08Config {
             cut64_fast: true,
             rank_gramcut_fast: true,
             gramcut_q_fast: false,
+            rangetable_dag_fast: false,
             audit_rank_gramcut: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
@@ -741,15 +750,14 @@ impl V08Config {
             cut64_fast: true,
             rank_gramcut_fast: true,
             gramcut_q_fast: false,
+            rangetable_dag_fast: false,
             audit_rank_gramcut: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
         }
     }
 
-    /// Flagship `v0.8.2` 100% proved-sound preset (`46F` + `47C` + `47F` + `48C` + `49F`):
-    /// `CoalescedO1` + `orig_comm_fast` + stackless `Cut64` + `GramCut_Q` (`top_aff`/`z_aff` `O(1)`
-    /// invertible affine shifts + run-length-factored inline `CutState` `g <= 8` + exact `GramRope`).
+    /// Exact `v0.8.2` proved-sound preset (`46F` + `47C` + `47F` + `48C` + `49F`, `GramCut_Q` — ablation control).
     pub const fn v082_sound() -> Self {
         Self {
             beta_free: BetaFreeMode::CoalescedO1,
@@ -758,13 +766,14 @@ impl V08Config {
             cut64_fast: true,
             rank_gramcut_fast: true,
             gramcut_q_fast: true,
+            rangetable_dag_fast: false,
             audit_rank_gramcut: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
         }
     }
 
-    /// Proved-sound `v0.8.2` + `SL_2(F_65521)` same-origin COMM kills (for `Omega(200k)` workloads).
+    /// Proved-sound `v0.8.2` + `SL_2(F_65521)` same-origin COMM kills.
     pub const fn v082_sound_sl2() -> Self {
         Self {
             beta_free: BetaFreeMode::CoalescedO1,
@@ -773,6 +782,42 @@ impl V08Config {
             cut64_fast: true,
             rank_gramcut_fast: true,
             gramcut_q_fast: true,
+            rangetable_dag_fast: false,
+            audit_rank_gramcut: false,
+            exp_l1a_key_ann: false,
+            audit_exp_l1a: false,
+        }
+    }
+
+    /// Flagship `v0.8.3` 100% proved-sound preset (`46F` + `47C` + `47F` + `48C` + `49F` + `50C` + `51F`):
+    /// `CoalescedO1` + `orig_comm_fast` + stackless `Cut64` + Compressed `RangeTable_DAG`
+    /// (`(p, [lo, hi], q)` over persistent AVL RLE-normal `DagRope` + `i64` `top_aff`/`z_aff` shifts
+    /// + `O(1)` pool soft-clear; ZERO unproved heuristics!).
+    pub const fn v083_sound() -> Self {
+        Self {
+            beta_free: BetaFreeMode::CoalescedO1,
+            orig_comm_fast: true,
+            sl2_comm_fast: false,
+            cut64_fast: true,
+            rank_gramcut_fast: true,
+            gramcut_q_fast: true,
+            rangetable_dag_fast: true,
+            audit_rank_gramcut: false,
+            exp_l1a_key_ann: false,
+            audit_exp_l1a: false,
+        }
+    }
+
+    /// Proved-sound `v0.8.3` + `SL_2(F_65521)` same-origin COMM kills (for `Omega(200k)` workloads).
+    pub const fn v083_sound_sl2() -> Self {
+        Self {
+            beta_free: BetaFreeMode::CoalescedO1,
+            orig_comm_fast: true,
+            sl2_comm_fast: true,
+            cut64_fast: true,
+            rank_gramcut_fast: true,
+            gramcut_q_fast: true,
+            rangetable_dag_fast: true,
             audit_rank_gramcut: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
@@ -787,6 +832,7 @@ impl V08Config {
             cut64_fast: true,
             rank_gramcut_fast: false,
             gramcut_q_fast: false,
+            rangetable_dag_fast: false,
             audit_rank_gramcut: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
@@ -801,6 +847,7 @@ impl V08Config {
             cut64_fast: true,
             rank_gramcut_fast: false,
             gramcut_q_fast: false,
+            rangetable_dag_fast: false,
             audit_rank_gramcut: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
@@ -815,6 +862,7 @@ impl V08Config {
             cut64_fast: true,
             rank_gramcut_fast: false,
             gramcut_q_fast: false,
+            rangetable_dag_fast: false,
             audit_rank_gramcut: false,
             exp_l1a_key_ann: true,
             audit_exp_l1a: false,
@@ -1136,19 +1184,39 @@ impl L0CoreState {
         if self.wait_pair_rw.len() != self.wait_dup_keys.len() {
             self.wait_pair_rw = vec![[RW_ID; 2]; self.wait_dup_keys.len()];
         }
-        if !self.rank_gramcut.is_allocated() {
-            let rw_cap = self.l0_bk.len().clamp(16_384, 524_288);
-            let rule_cap = (rw_cap / 16).clamp(4_096, 16_384);
-            let memo_cap = if self.l0_bk.len() >= 262_144 {
-                262_144
-            } else if self.l0_bk.len() >= 32_768 {
-                131_072
+        let need_rt = self.v08.rangetable_dag_fast;
+        let alloc_ok = self.rank_gramcut.is_allocated()
+            && if need_rt {
+                self.rank_gramcut.has_rangetable_dag()
             } else {
-                16_384
+                self.rank_gramcut.has_legacy_gramrope()
             };
-            self.rank_gramcut = RankGramCutEngine::new(rw_cap, rule_cap, memo_cap);
+        if !alloc_ok {
+            let rw_cap = self.l0_bk.len().clamp(16_384, 524_288);
+            if need_rt {
+                let (rope_cap, rec_cap) = if self.l0_bk.len() >= 262_144 {
+                    (1_048_576, 262_144)
+                } else if self.l0_bk.len() >= 32_768 {
+                    (262_144, 131_072)
+                } else {
+                    (32_768, 16_384)
+                };
+                self.rank_gramcut =
+                    RankGramCutEngine::new_rangetable_dag(rw_cap, rope_cap, rec_cap);
+            } else {
+                let rule_cap = (rw_cap / 16).clamp(4_096, 16_384);
+                let memo_cap = if self.l0_bk.len() >= 262_144 {
+                    262_144
+                } else if self.l0_bk.len() >= 32_768 {
+                    131_072
+                } else {
+                    16_384
+                };
+                self.rank_gramcut = RankGramCutEngine::new(rw_cap, rule_cap, memo_cap);
+            }
         }
         self.rank_gramcut.set_gramcut_q_enabled(self.v08.gramcut_q_fast);
+        self.rank_gramcut.rangetable_dag_enabled = need_rt;
         self.sync_rw_active();
     }
 
@@ -5481,6 +5549,10 @@ impl IN4INHwMachine {
         Self::new_v08(cfg, v082)
     }
 
+    pub fn new_v083(cfg: SlabConfig, v083: V083Config) -> Self {
+        Self::new_v08(cfg, v083)
+    }
+
     pub fn set_v08_config(&mut self, v08: V08Config) {
         self.l0.v08 = v08;
         self.l0.ensure_rank_gramcut_allocated();
@@ -5492,6 +5564,10 @@ impl IN4INHwMachine {
 
     pub fn set_v082_config(&mut self, v082: V082Config) {
         self.set_v08_config(v082);
+    }
+
+    pub fn set_v083_config(&mut self, v083: V083Config) {
+        self.set_v08_config(v083);
     }
 
     pub fn v08_config(&self) -> V08Config {
@@ -5917,7 +5993,8 @@ impl IN4INHwMachine {
                 } else {
                     // Cap serial L0 GramCut ops in multi-core mode so 4T parallel BitSlp workers
                     // are never starved on mega-titans (`SqAltF0F1(6)`, `Comm4_Sq(3..4)`), while
-                    // `SqAltF0F1(1..4)` & `Comm4_Sq(1..2)` still complete 100% (`fb=0, pkZ=0`)!
+                    // `SqAltF0F1(1..5)` (`146K` ops in `v0.8.3`) & `Comm4_Sq(1..2)` (`46K` ops)
+                    // still complete 100% (`fb=0, pkZ=0`)!
                     self.l0.rank_gramcut.set_max_total_ops(350_000);
                     self.run_mt_scoped(threads, ww, max_commits, max_wall_s, t0);
                 }
@@ -5925,11 +6002,7 @@ impl IN4INHwMachine {
         }
 
         self.l0.drain_era(&self.shared);
-        self.l0.l1_stats.gramcut_aff_top_hits = self.l0.rank_gramcut.diag_aff_top_hits;
-        self.l0.l1_stats.gramcut_aff_z_hits = self.l0.rank_gramcut.diag_aff_z_hits;
-        self.l0.l1_stats.gramcut_qcut_exact_hits = self.l0.rank_gramcut.diag_qcut_exact_hits;
-        self.l0.l1_stats.gramcut_qcut_g_hits = self.l0.rank_gramcut.diag_qcut_g_hits;
-        self.l0.l1_stats.gramcut_rope_hits = self.l0.rank_gramcut.diag_rope_hits;
+        self.sync_rank_gramcut_stats();
         let cap_after = self.capacity_snapshot();
         self.l0.stats.zero_heap_alloc_during_run = cap_before == cap_after;
         self.l0.stats.wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -7011,11 +7084,7 @@ impl IN4INHwMachine {
 
         canon.release_all(self);
         self.l0.drain_era(&self.shared);
-        self.l0.l1_stats.gramcut_aff_top_hits = self.l0.rank_gramcut.diag_aff_top_hits;
-        self.l0.l1_stats.gramcut_aff_z_hits = self.l0.rank_gramcut.diag_aff_z_hits;
-        self.l0.l1_stats.gramcut_qcut_exact_hits = self.l0.rank_gramcut.diag_qcut_exact_hits;
-        self.l0.l1_stats.gramcut_qcut_g_hits = self.l0.rank_gramcut.diag_qcut_g_hits;
-        self.l0.l1_stats.gramcut_rope_hits = self.l0.rank_gramcut.diag_rope_hits;
+        self.sync_rank_gramcut_stats();
         let cap_after = self.capacity_snapshot();
         self.l0.stats.zero_heap_alloc_during_run = cap_before == cap_after;
         self.l0.stats.wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -7025,6 +7094,21 @@ impl IN4INHwMachine {
         } else {
             out_res
         }
+    }
+
+    #[inline]
+    fn sync_rank_gramcut_stats(&mut self) {
+        self.l0.l1_stats.gramcut_aff_top_hits = self.l0.rank_gramcut.aff_top_hits();
+        self.l0.l1_stats.gramcut_aff_z_hits = self.l0.rank_gramcut.aff_z_hits();
+        self.l0.l1_stats.gramcut_qcut_exact_hits = self.l0.rank_gramcut.diag_qcut_exact_hits;
+        self.l0.l1_stats.gramcut_qcut_g_hits = self.l0.rank_gramcut.diag_qcut_g_hits;
+        self.l0.l1_stats.gramcut_rope_hits = self.l0.rank_gramcut.diag_rope_hits;
+        self.l0.l1_stats.rt_dag_hits = self.l0.rank_gramcut.rt_dag.diag_rt_hits;
+        self.l0.l1_stats.rt_dag_misses = self.l0.rank_gramcut.rt_dag.diag_rt_misses;
+        self.l0.l1_stats.rt_dag_inserts = self.l0.rank_gramcut.rt_dag.diag_rt_inserts;
+        self.l0.l1_stats.rt_dag_max_w = self.l0.rank_gramcut.rt_dag.diag_rt_max_w;
+        self.l0.l1_stats.rt_dag_max_h = self.l0.rank_gramcut.rt_dag.diag_rt_max_h;
+        self.l0.l1_stats.rt_dag_soft_clears = self.l0.rank_gramcut.rt_dag.diag_soft_clears;
     }
 }
 
@@ -7079,6 +7163,13 @@ impl ConvergedHwConfig {
     pub fn v082_sound() -> Self {
         Self {
             v08: V082Config::v082_sound(),
+            ..Self::default()
+        }
+    }
+
+    pub fn v083_sound() -> Self {
+        Self {
+            v08: V083Config::v083_sound(),
             ..Self::default()
         }
     }

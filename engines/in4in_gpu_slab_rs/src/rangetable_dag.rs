@@ -1,0 +1,2741 @@
+//! Track 51F (`in4in_gpu_slab_rs v0.8.3`):
+//! Proved-Sound Compressed `RangeTable_DAG` Engine (`(p_rope_id, [lo, hi], q_rope_id)`)
+//! over Persistent AVL-Balanced RLE-Normal Hash-Consed `DagRope` (118-bit exact lengths!)
+//! + `48C` `O(1)` Invertible Affine Shifts (`top_aff` / `z_aff`) + 61-bit Mersenne Rolling
+//! Hash Fast-Reject + 100% Deterministic Zero-Collision `slice_eq` + `O(1)` Epoch Soft-Clear!
+//!
+//! Mathematical Soundness Grounding:
+//! - Track 50C (`CompressedRangeTableDAG.lean`, Lean 4.24.0, 160 theorems, 0 external imports):
+//!   `evalRope_cat_of_valid`, `flattenRope_ropeDropPrefix`, `ropeCharAt_eq_flatten`,
+//!   `ropeCanonicalCmp_eq_cmpStack`, `theorem_compTopAffRec_exact`, `theorem_compZAffRec_exact`,
+//!   `theorem_compRope_range_compose_exact`, `theorem_compressed_rangetable_zero_maxp_blowup`,
+//!   `theorem_disjoint_compRangeTable_wrange_eq_wext`, `theorem_rangetable_dag_near_linear_of_const_wext`.
+//! - Track 48C (`CanonicalQuotientGramCut.lean`, Lean 4.24.0):
+//!   `theorem_top_affine_shift_exact`, `theorem_zero_run_affine_shift_exact`.
+//! - Track 47C (`LocalRankSoundnessAndGramCut.lean`, Lean 4.24.0):
+//!   `theorem_maxTs_beta_high_ray_exact`, `theorem_maxTs_ln_high_ray_exact`,
+//!   `onlineRankReuse_preserves_all_PN_trichotomies`.
+//!
+//! Hardware & Engineering Invariants:
+//! - `#![forbid(unsafe_code)]`, `0` external dependencies, `0` heap allocation during `run()`,
+//! - `O(1)` epoch reset between suite cases and `O(1)` rope/range pool soft-clear on saturation,
+//! - `0` bytes added to ANY of the 10 GPU/ASIC POD structs!
+
+use core::cmp::Ordering;
+
+use crate::bigint::{add_mod_p1, mul_mod_p1, POW_B1, SMALL_POW_B1, ZERO_H1, ZERO_POW2_H1};
+use crate::rank_gramcut::{
+    CutErr, EpochSlot, RankWordDAG, RwKind, AFF_OVF_I64, RW_ID, RW_UNKNOWN,
+};
+
+pub const DAG_SYM_INF: u32 = u32::MAX;
+pub const DAG_RID_EMPTY: u32 = 0;
+pub const DAG_RID_ZERO: u32 = 1; // RUN(0, 1) = [0]
+
+const DAG_ROPE_EMPTY: u8 = 0;
+const DAG_ROPE_RUN: u8 = 1;
+const DAG_ROPE_CAT: u8 = 2;
+
+const DAG_Z_LUT_MAX: u64 = 128;
+const DAG_ROPE_BASE_LEN: usize = (DAG_Z_LUT_MAX as usize) + 1;
+const DAG_SYM_LUT_LEN: usize = 128;
+
+const DAG_HASH_MAX_PROBE: usize = 16;
+const DAG_MAX_ROPE_HEIGHT: u8 = 220;
+const DAG_LEN_HI_MASK: u64 = (1u64 << 54) - 1;
+const DAG_MAX_LEN: u128 = ((DAG_LEN_HI_MASK as u128) << 64) | (u64::MAX as u128);
+const DAG_MAX_CHAIN_LEN: usize = 64;
+
+#[inline(always)]
+fn run_geom_and_pow_p1(cnt: u64) -> (u64, u64) {
+    if cnt <= 64 {
+        let i = cnt as usize;
+        return (ZERO_H1[i], SMALL_POW_B1[i]);
+    }
+    let mut g = 0u64;
+    let mut p = 1u64;
+    let mut w = cnt;
+    while w != 0 {
+        let bi = w.trailing_zeros() as usize;
+        let pb = POW_B1[bi];
+        let zb = ZERO_POW2_H1[bi];
+        g = add_mod_p1(mul_mod_p1(g, pb), zb);
+        p = mul_mod_p1(p, pb);
+        w &= w - 1;
+    }
+    (g, p)
+}
+
+/// 64-byte (exact 1 CPU cache line!) persistent AVL-balanced RLE-normal `DagRope` node.
+/// Stores exact 118-bit unfolded length (up to `3.32 × 10^{35}`, easily covering `SqAltF0F1(5)`
+/// `6.28 × 10^{19}` and `RC2^40` `1.1 × 10^{12}`!), exact 61-bit Mersenne rolling hash `(h1, p1)`,
+/// and `O(1)` boundary metadata `(first_sym, first_cnt, last_sym, last_cnt)`.
+#[derive(Copy, Clone, Debug, Default)]
+struct DagRopeNode {
+    len_lo: u64,
+    len_hi_kh: u64, // bits 0..54: len_hi; bits 54..62: height (u8); bits 62..64: kind (u8)
+    h1: u64,
+    p1: u64,
+    first_cnt: u64,
+    last_cnt: u64,
+    a: u32,         // RUN: sym; CAT: left_rid
+    b: u32,         // RUN: 0;   CAT: right_rid
+    first_sym: u32, // INF if EMPTY
+    last_sym: u32,  // INF if EMPTY
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<DagRopeNode>() == 64);
+};
+
+impl DagRopeNode {
+    #[inline(always)]
+    const fn pack_len_hi_kh(len: u128, height: u8, kind: u8) -> (u64, u64) {
+        let lo = len as u64;
+        let hi = ((len >> 64) as u64) & DAG_LEN_HI_MASK;
+        let hi_kh = hi | ((height as u64) << 54) | (((kind as u64) & 3) << 62);
+        (lo, hi_kh)
+    }
+
+    #[inline(always)]
+    const fn len(self) -> u128 {
+        (((self.len_hi_kh & DAG_LEN_HI_MASK) as u128) << 64) | (self.len_lo as u128)
+    }
+
+    #[inline(always)]
+    const fn height(self) -> u8 {
+        ((self.len_hi_kh >> 54) & 0xFF) as u8
+    }
+
+    #[inline(always)]
+    const fn kind(self) -> u8 {
+        (self.len_hi_kh >> 62) as u8
+    }
+}
+
+/// 8-byte epoch-stamped direct head pointer per signed `RankWordId`.
+#[derive(Copy, Clone, Debug, Default)]
+struct RtHead {
+    epoch: u32,
+    head: u32,
+}
+
+/// 24-byte compressed `RangeTable_DAG` record `(p, [lo, hi], q)` with inline `p_first` 1-cycle reject!
+#[derive(Copy, Clone, Debug, Default)]
+struct RtRecSlot {
+    p: u32,
+    q: u32,
+    lo: u32,
+    hi: u32,
+    next: u32,
+    p_first: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<RtHead>() == 8);
+    assert!(core::mem::size_of::<RtRecSlot>() == 24);
+};
+
+#[derive(Copy, Clone, Debug, Default)]
+pub struct RtRecVal {
+    pub p: u32,
+    pub q: u32,
+    pub lo: u32,
+    pub hi: u32,
+}
+
+impl RtRecVal {
+    #[inline(always)]
+    const fn id_all() -> Self {
+        Self {
+            p: DAG_RID_EMPTY,
+            q: DAG_RID_EMPTY,
+            lo: 0,
+            hi: DAG_SYM_INF,
+        }
+    }
+}
+
+/// 64-byte exact proved-equal slice memo entry (supports full 118-bit offsets & lengths!).
+#[derive(Copy, Clone, Debug, Default)]
+struct DagEqMemoSlot {
+    epoch: u32,
+    u: u32,
+    v: u32,
+    _pad: u32,
+    ou: u128,
+    ov: u128,
+    len: u128,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<DagEqMemoSlot>() == 64);
+};
+
+/// 16-byte direct cache for `eval(w, [0]) -> out_rid` (4-way cache-aligned!).
+#[derive(Copy, Clone, Debug, Default)]
+struct ZeroEvalSlot {
+    epoch: u32,
+    w: i32,
+    out_rid: u32,
+    _pad: u32,
+}
+
+#[derive(Copy, Clone, Debug)]
+enum RtEvalFrame {
+    Eval { w: i32, x: u32 },
+    EvalZero { w: i32 },
+    Second { v: i32 },
+    SecondFromZero { v: i32 },
+    Merge { w: i32, r1: RtRecVal },
+    StoreZero { w: i32 },
+}
+
+#[derive(Copy, Clone, Debug)]
+enum EqFrame {
+    Check {
+        u: u32,
+        ou: u128,
+        v: u32,
+        ov: u128,
+        len: u128,
+    },
+    MarkEq {
+        u: u32,
+        ou: u128,
+        v: u32,
+        ov: u128,
+        len: u128,
+    },
+}
+
+pub struct RangeTableDagEngine {
+    // Persistent AVL RLE-normal `DagRope` pool + exact union-find canonical representatives
+    ropes: Vec<DagRopeNode>,
+    canon_parent: Vec<u32>,
+    rope_len: usize,
+    rope_intern: Vec<EpochSlot>,
+    rope_mask: usize,
+    // L1-resident direct LUTs (zero hash probes for common small ropes!)
+    run1_lut: [u32; DAG_SYM_LUT_LEN],
+    pair_0e_lut: [u32; DAG_SYM_LUT_LEN],
+    pair_e0_lut: [u32; DAG_SYM_LUT_LEN],
+    // Direct `wid -> RangeRec` linked-list index (0 hashing, independent O(1) epoch flush!)
+    rt_heads: Vec<RtHead>,
+    rt_recs: Vec<RtRecSlot>,
+    rt_rec_len: usize,
+    // Direct `eval(w, [0]) -> out_rid` 4-way cache
+    zero_eval_memo: Vec<ZeroEvalSlot>,
+    zero_eval_mask: usize,
+    // Exact deterministic proved-equal slice memo
+    eq_memo: Vec<DagEqMemoSlot>,
+    eq_memo_mask: usize,
+    // Preallocated stackless evaluation + equality + left-spine scratch buffers
+    eval_stk: Vec<RtEvalFrame>,
+    eq_stk: Vec<EqFrame>,
+    spine_buf: [u32; 256],
+    shift_spine: [u32; 256],
+    // O(1) epoch counters
+    intern_epoch: u16,
+    rt_epoch: u32,       // governs `zero_eval_memo` & `eq_memo` (bumped on reset/rope soft-clear)
+    rt_table_epoch: u32, // governs `rt_heads` ONLY (flushed independently when `rt_recs` fills!)
+    // Telemetry
+    pub diag_rt_hits: u64,
+    pub diag_rt_misses: u64,
+    pub diag_rt_inserts: u64,
+    pub diag_rt_max_w: u32,
+    pub diag_rt_max_h: u32,
+    pub diag_aff_top_hits: u64,
+    pub diag_aff_z_hits: u64,
+    pub diag_invisible_skips: u64,
+    pub diag_zero_memo_hits: u64,
+    pub diag_soft_clears: u64,
+    pub diag_table_flushes: u64,
+    pub diag_budget_hits: u64,
+    pub diag_pool_ovf: u64,
+    pub diag_stk_ovf: u64,
+}
+
+impl RangeTableDagEngine {
+    pub fn new(rw_cap: usize, rope_cap: usize, rec_cap: usize) -> Self {
+        let rcap = rope_cap.max(4096);
+        let rhcap = (rcap * 2).next_power_of_two();
+        let heads_cap = rw_cap.max(1024) * 2;
+        let recs_cap = rec_cap.max(4096);
+        let zm_cap = (recs_cap / 2).clamp(4096, 131_072).next_power_of_two();
+        let eq_cap = if rcap >= 524_288 { 65_536 } else { 8_192 };
+
+        let mut eng = Self {
+            ropes: vec![DagRopeNode::default(); rcap],
+            canon_parent: vec![0u32; rcap],
+            rope_len: 0,
+            rope_intern: vec![EpochSlot::default(); rhcap],
+            rope_mask: rhcap - 1,
+            run1_lut: [0u32; DAG_SYM_LUT_LEN],
+            pair_0e_lut: [0u32; DAG_SYM_LUT_LEN],
+            pair_e0_lut: [0u32; DAG_SYM_LUT_LEN],
+            rt_heads: vec![RtHead::default(); heads_cap],
+            rt_recs: vec![RtRecSlot::default(); recs_cap],
+            rt_rec_len: 0,
+            zero_eval_memo: vec![ZeroEvalSlot::default(); zm_cap],
+            zero_eval_mask: zm_cap - 1,
+            eq_memo: vec![DagEqMemoSlot::default(); eq_cap],
+            eq_memo_mask: eq_cap - 1,
+            eval_stk: Vec::with_capacity(16_384),
+            eq_stk: Vec::with_capacity(4096),
+            spine_buf: [0u32; 256],
+            shift_spine: [0u32; 256],
+            intern_epoch: 1,
+            rt_epoch: 1,
+            rt_table_epoch: 1,
+            diag_rt_hits: 0,
+            diag_rt_misses: 0,
+            diag_rt_inserts: 0,
+            diag_rt_max_w: 0,
+            diag_rt_max_h: 0,
+            diag_aff_top_hits: 0,
+            diag_aff_z_hits: 0,
+            diag_invisible_skips: 0,
+            diag_zero_memo_hits: 0,
+            diag_soft_clears: 0,
+            diag_table_flushes: 0,
+            diag_budget_hits: 0,
+            diag_pool_ovf: 0,
+            diag_stk_ovf: 0,
+        };
+        eng.init_base_ropes();
+        eng
+    }
+
+    pub fn new_empty() -> Self {
+        Self {
+            ropes: Vec::new(),
+            canon_parent: Vec::new(),
+            rope_len: 0,
+            rope_intern: Vec::new(),
+            rope_mask: 0,
+            run1_lut: [0u32; DAG_SYM_LUT_LEN],
+            pair_0e_lut: [0u32; DAG_SYM_LUT_LEN],
+            pair_e0_lut: [0u32; DAG_SYM_LUT_LEN],
+            rt_heads: Vec::new(),
+            rt_recs: Vec::new(),
+            rt_rec_len: 0,
+            zero_eval_memo: Vec::new(),
+            zero_eval_mask: 0,
+            eq_memo: Vec::new(),
+            eq_memo_mask: 0,
+            eval_stk: Vec::new(),
+            eq_stk: Vec::new(),
+            spine_buf: [0u32; 256],
+            shift_spine: [0u32; 256],
+            intern_epoch: 1,
+            rt_epoch: 1,
+            rt_table_epoch: 1,
+            diag_rt_hits: 0,
+            diag_rt_misses: 0,
+            diag_rt_inserts: 0,
+            diag_rt_max_w: 0,
+            diag_rt_max_h: 0,
+            diag_aff_top_hits: 0,
+            diag_aff_z_hits: 0,
+            diag_invisible_skips: 0,
+            diag_zero_memo_hits: 0,
+            diag_soft_clears: 0,
+            diag_table_flushes: 0,
+            diag_budget_hits: 0,
+            diag_pool_ovf: 0,
+            diag_stk_ovf: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_allocated(&self) -> bool {
+        !self.ropes.is_empty()
+    }
+
+    #[inline(always)]
+    pub fn rope_count(&self) -> usize {
+        self.rope_len
+    }
+
+    #[inline(always)]
+    pub fn rec_count(&self) -> usize {
+        self.rt_rec_len
+    }
+
+    #[inline(always)]
+    pub fn rt_epoch(&self) -> u32 {
+        self.rt_epoch
+    }
+
+    pub fn capacity_sum(&self) -> usize {
+        self.ropes.capacity()
+            + self.canon_parent.capacity()
+            + self.rope_intern.capacity()
+            + self.rt_heads.capacity()
+            + self.rt_recs.capacity()
+            + self.zero_eval_memo.capacity()
+            + self.eq_memo.capacity()
+            + self.eval_stk.capacity()
+            + self.eq_stk.capacity()
+    }
+
+    fn init_base_ropes(&mut self) {
+        if self.ropes.len() < DAG_ROPE_BASE_LEN {
+            return;
+        }
+        let (elo, ehi) = DagRopeNode::pack_len_hi_kh(0, 0, DAG_ROPE_EMPTY);
+        self.ropes[DAG_RID_EMPTY as usize] = DagRopeNode {
+            len_lo: elo,
+            len_hi_kh: ehi,
+            h1: 0,
+            p1: 1,
+            first_cnt: 0,
+            last_cnt: 0,
+            a: 0,
+            b: 0,
+            first_sym: DAG_SYM_INF,
+            last_sym: DAG_SYM_INF,
+        };
+        self.canon_parent[DAG_RID_EMPTY as usize] = DAG_RID_EMPTY;
+        for c in 1..=DAG_Z_LUT_MAX {
+            let (g, p1) = run_geom_and_pow_p1(c);
+            let (lo, hi) = DagRopeNode::pack_len_hi_kh(c as u128, 1, DAG_ROPE_RUN);
+            self.ropes[c as usize] = DagRopeNode {
+                len_lo: lo,
+                len_hi_kh: hi,
+                h1: g, // (0 + 1) * g == g
+                p1,
+                first_cnt: c,
+                last_cnt: c,
+                a: 0,
+                b: 0,
+                first_sym: 0,
+                last_sym: 0,
+            };
+            self.canon_parent[c as usize] = c as u32;
+        }
+        self.rope_len = DAG_ROPE_BASE_LEN;
+        self.rt_rec_len = 0;
+        self.run1_lut = [0u32; DAG_SYM_LUT_LEN];
+        self.run1_lut[0] = DAG_RID_ZERO;
+        self.pair_0e_lut = [0u32; DAG_SYM_LUT_LEN];
+        self.pair_e0_lut = [0u32; DAG_SYM_LUT_LEN];
+    }
+
+    /// `O(1)` independent flush of ONLY `rt_heads`/`rt_recs` (keeps ALL `DagRope`s, `canon_parent`,
+    /// `eq_memo`, and `zero_eval_memo` 100% intact and NEVER aborts `eval_at`!).
+    #[inline]
+    fn flush_rt_table_only(&mut self) {
+        if self.rt_table_epoch == u32::MAX {
+            self.rt_heads.fill(RtHead::default());
+            self.rt_table_epoch = 1;
+        } else {
+            self.rt_table_epoch += 1;
+        }
+        self.rt_rec_len = 0;
+        self.diag_table_flushes += 1;
+    }
+
+    /// `O(1)` soft-clear of ONLY ephemeral `DagRope` + `RangeTable` pools (keeps `RankWordDAG` intact!).
+    /// ZERO heap allocations! Used when `rope_cap` saturates mid-run (e.g. `SqAltF0F1(5)`).
+    pub fn soft_clear_pools(&mut self) {
+        if self.ropes.is_empty() {
+            return;
+        }
+        if self.intern_epoch == u16::MAX {
+            self.rope_intern.fill(EpochSlot::default());
+            self.intern_epoch = 1;
+        } else {
+            self.intern_epoch += 1;
+        }
+        if self.rt_epoch == u32::MAX {
+            self.zero_eval_memo.fill(ZeroEvalSlot::default());
+            self.eq_memo.fill(DagEqMemoSlot::default());
+            self.rt_epoch = 1;
+        } else {
+            self.rt_epoch += 1;
+        }
+        if self.rt_table_epoch == u32::MAX {
+            self.rt_heads.fill(RtHead::default());
+            self.rt_table_epoch = 1;
+        } else {
+            self.rt_table_epoch += 1;
+        }
+        self.eval_stk.clear();
+        self.eq_stk.clear();
+        self.init_base_ropes();
+        self.diag_soft_clears += 1;
+    }
+
+    /// Full `O(1)` epoch reset between terms/runs!
+    pub fn reset(&mut self) {
+        if self.ropes.is_empty() {
+            return;
+        }
+        if self.intern_epoch == u16::MAX {
+            self.rope_intern.fill(EpochSlot::default());
+            self.intern_epoch = 1;
+        } else {
+            self.intern_epoch += 1;
+        }
+        if self.rt_epoch == u32::MAX {
+            self.zero_eval_memo.fill(ZeroEvalSlot::default());
+            self.eq_memo.fill(DagEqMemoSlot::default());
+            self.rt_epoch = 1;
+        } else {
+            self.rt_epoch += 1;
+        }
+        if self.rt_table_epoch == u32::MAX {
+            self.rt_heads.fill(RtHead::default());
+            self.rt_table_epoch = 1;
+        } else {
+            self.rt_table_epoch += 1;
+        }
+        self.eval_stk.clear();
+        self.eq_stk.clear();
+        self.diag_rt_hits = 0;
+        self.diag_rt_misses = 0;
+        self.diag_rt_inserts = 0;
+        self.diag_rt_max_w = 0;
+        self.diag_rt_max_h = 0;
+        self.diag_aff_top_hits = 0;
+        self.diag_aff_z_hits = 0;
+        self.diag_invisible_skips = 0;
+        self.diag_zero_memo_hits = 0;
+        self.diag_soft_clears = 0;
+        self.diag_table_flushes = 0;
+        self.diag_budget_hits = 0;
+        self.diag_pool_ovf = 0;
+        self.diag_stk_ovf = 0;
+        self.init_base_ropes();
+    }
+
+    #[inline(always)]
+    fn find_canon(&mut self, mut u: u32) -> u32 {
+        let mut p = self.canon_parent[u as usize];
+        while p != u {
+            let gp = self.canon_parent[p as usize];
+            self.canon_parent[u as usize] = gp;
+            u = p;
+            p = gp;
+        }
+        u
+    }
+
+    #[inline(always)]
+    fn union_canon(&mut self, u: u32, v: u32) {
+        let ru = self.find_canon(u);
+        let rv = self.find_canon(v);
+        if ru == rv {
+            return;
+        }
+        // Prefer strictly shallower valid AVL tree as canonical representative (tie-break smaller ID)
+        let hu = self.ropes[ru as usize].height();
+        let hv = self.ropes[rv as usize].height();
+        if hu < hv || (hu == hv && ru < rv) {
+            self.canon_parent[rv as usize] = ru;
+        } else {
+            self.canon_parent[ru as usize] = rv;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. Persistent AVL-Balanced RLE-Normal `DagRope` Primitives
+    // -------------------------------------------------------------------------
+
+    #[inline(always)]
+    fn hash_run(sym: u32, cnt: u64) -> u64 {
+        let mut x = ((DAG_ROPE_RUN as u64) << 56)
+            ^ ((sym as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            ^ cnt.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 31;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 29)
+    }
+
+    #[inline(always)]
+    fn hash_cat(l: u32, r: u32) -> u64 {
+        let mut x = ((DAG_ROPE_CAT as u64) << 56)
+            ^ ((l as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            ^ ((r as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+        x ^= x >> 31;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 29)
+    }
+
+    #[inline(always)]
+    pub fn mk_run(&mut self, sym: u32, cnt: u64) -> Result<u32, CutErr> {
+        if cnt == 0 {
+            return Ok(DAG_RID_EMPTY);
+        }
+        if sym == 0 && cnt <= DAG_Z_LUT_MAX {
+            return Ok(cnt as u32);
+        }
+        if cnt == 1 && (sym as usize) < DAG_SYM_LUT_LEN {
+            let c = self.run1_lut[sym as usize];
+            if c != 0 {
+                return Ok(c);
+            }
+            let id = self.mk_run_slow(sym, 1)?;
+            self.run1_lut[sym as usize] = id;
+            return Ok(id);
+        }
+        self.mk_run_slow(sym, cnt)
+    }
+
+    fn mk_run_slow(&mut self, sym: u32, cnt: u64) -> Result<u32, CutErr> {
+        let h = Self::hash_run(sym, cnt);
+        let ep = self.intern_epoch;
+        let fp = (h >> 48) as u16;
+        let start = (h as usize) & self.rope_mask;
+        let mut free_bi = usize::MAX;
+        for step in 0..DAG_HASH_MAX_PROBE {
+            let bi = (start + step) & self.rope_mask;
+            let sl = self.rope_intern[bi];
+            if sl.epoch != ep {
+                free_bi = bi;
+                break;
+            }
+            if sl.fp16 != fp {
+                continue;
+            }
+            let rn = self.ropes[sl.val as usize];
+            if rn.kind() == DAG_ROPE_RUN && rn.a == sym && rn.first_cnt == cnt {
+                return Ok(sl.val);
+            }
+        }
+        if self.rope_len >= self.ropes.len() {
+            self.diag_pool_ovf += 1;
+            return Err(CutErr::PoolFull);
+        }
+        let (g, p1) = run_geom_and_pow_p1(cnt);
+        let h1 = mul_mod_p1((sym as u64) + 1, g);
+        let (lo, hi) = DagRopeNode::pack_len_hi_kh(cnt as u128, 1, DAG_ROPE_RUN);
+        let id = self.rope_len as u32;
+        self.ropes[self.rope_len] = DagRopeNode {
+            len_lo: lo,
+            len_hi_kh: hi,
+            h1,
+            p1,
+            first_cnt: cnt,
+            last_cnt: cnt,
+            a: sym,
+            b: 0,
+            first_sym: sym,
+            last_sym: sym,
+        };
+        self.canon_parent[self.rope_len] = id;
+        self.rope_len += 1;
+        if free_bi != usize::MAX {
+            self.rope_intern[free_bi] = EpochSlot {
+                epoch: ep,
+                fp16: fp,
+                val: id,
+            };
+        }
+        if 1 > self.diag_rt_max_h {
+            self.diag_rt_max_h = 1;
+        }
+        Ok(id)
+    }
+
+    #[inline(always)]
+    fn mk_cat_raw(&mut self, l: u32, r: u32) -> Result<u32, CutErr> {
+        let h = Self::hash_cat(l, r);
+        let ep = self.intern_epoch;
+        let fp = (h >> 48) as u16;
+        let start = (h as usize) & self.rope_mask;
+        let mut free_bi = usize::MAX;
+        for step in 0..DAG_HASH_MAX_PROBE {
+            let bi = (start + step) & self.rope_mask;
+            let sl = self.rope_intern[bi];
+            if sl.epoch != ep {
+                free_bi = bi;
+                break;
+            }
+            if sl.fp16 != fp {
+                continue;
+            }
+            let rn = self.ropes[sl.val as usize];
+            if rn.kind() == DAG_ROPE_CAT && rn.a == l && rn.b == r {
+                return Ok(sl.val);
+            }
+        }
+        if self.rope_len >= self.ropes.len() {
+            self.diag_pool_ovf += 1;
+            return Err(CutErr::PoolFull);
+        }
+        let nl = self.ropes[l as usize];
+        let nr = self.ropes[r as usize];
+        debug_assert!(nl.last_sym != nr.first_sym);
+        let ln = nl.len().checked_add(nr.len()).ok_or(CutErr::Overflow)?;
+        if ln > DAG_MAX_LEN {
+            return Err(CutErr::Overflow);
+        }
+        let hl = nl.height();
+        let hr = nr.height();
+        let ht = (if hl >= hr { hl } else { hr }).saturating_add(1);
+        if ht >= DAG_MAX_ROPE_HEIGHT {
+            return Err(CutErr::Overflow);
+        }
+        let pr1 = nr.p1;
+        let hv1 = add_mod_p1(mul_mod_p1(nl.h1, pr1), nr.h1);
+        let pw1 = mul_mod_p1(nl.p1, pr1);
+        let (lo, hi) = DagRopeNode::pack_len_hi_kh(ln, ht, DAG_ROPE_CAT);
+        let id = self.rope_len as u32;
+        self.ropes[self.rope_len] = DagRopeNode {
+            len_lo: lo,
+            len_hi_kh: hi,
+            h1: hv1,
+            p1: pw1,
+            first_cnt: nl.first_cnt,
+            last_cnt: nr.last_cnt,
+            a: l,
+            b: r,
+            first_sym: nl.first_sym,
+            last_sym: nr.last_sym,
+        };
+        self.canon_parent[self.rope_len] = id;
+        self.rope_len += 1;
+        if free_bi != usize::MAX {
+            self.rope_intern[free_bi] = EpochSlot {
+                epoch: ep,
+                fp16: fp,
+                val: id,
+            };
+        }
+        if (ht as u32) > self.diag_rt_max_h {
+            self.diag_rt_max_h = ht as u32;
+        }
+        Ok(id)
+    }
+
+    #[inline(always)]
+    fn atom_ids(&mut self, e: u32) -> Result<(u32, u32, u32), CutErr> {
+        let re = self.mk_run(e, 1)?;
+        if (e as usize) < DAG_SYM_LUT_LEN {
+            let mut r0e = self.pair_0e_lut[e as usize];
+            if r0e == 0 {
+                r0e = self.mk_cat_raw(DAG_RID_ZERO, re)?;
+                self.pair_0e_lut[e as usize] = r0e;
+            }
+            let mut re0 = self.pair_e0_lut[e as usize];
+            if re0 == 0 {
+                re0 = self.mk_cat_raw(re, DAG_RID_ZERO)?;
+                self.pair_e0_lut[e as usize] = re0;
+            }
+            return Ok((re, r0e, re0));
+        }
+        let r0e = self.mk_cat_raw(DAG_RID_ZERO, re)?;
+        let re0 = self.mk_cat_raw(re, DAG_RID_ZERO)?;
+        Ok((re, r0e, re0))
+    }
+
+    fn balance(&mut self, l: u32, r: u32) -> Result<u32, CutErr> {
+        let nl = self.ropes[l as usize];
+        let nr = self.ropes[r as usize];
+        let hl = nl.height();
+        let hr = nr.height();
+        if hl > hr + 1 {
+            let ll = nl.a;
+            let lr = nl.b;
+            if self.ropes[ll as usize].height() >= self.ropes[lr as usize].height() {
+                let nr2 = self.mk_cat_raw(lr, r)?;
+                return self.mk_cat_raw(ll, nr2);
+            }
+            let nlr = self.ropes[lr as usize];
+            let c1 = self.mk_cat_raw(ll, nlr.a)?;
+            let c2 = self.mk_cat_raw(nlr.b, r)?;
+            return self.mk_cat_raw(c1, c2);
+        }
+        if hr > hl + 1 {
+            let rl = nr.a;
+            let rr = nr.b;
+            if self.ropes[rr as usize].height() >= self.ropes[rl as usize].height() {
+                let nl2 = self.mk_cat_raw(l, rl)?;
+                return self.mk_cat_raw(nl2, rr);
+            }
+            let nrl = self.ropes[rl as usize];
+            let c1 = self.mk_cat_raw(l, nrl.a)?;
+            let c2 = self.mk_cat_raw(nrl.b, rr)?;
+            return self.mk_cat_raw(c1, c2);
+        }
+        self.mk_cat_raw(l, r)
+    }
+
+    fn join_disjoint(&mut self, u: u32, v: u32) -> Result<u32, CutErr> {
+        if u == DAG_RID_EMPTY {
+            return Ok(v);
+        }
+        if v == DAG_RID_EMPTY {
+            return Ok(u);
+        }
+        let nu = self.ropes[u as usize];
+        let nv = self.ropes[v as usize];
+        let hu = nu.height();
+        let hv = nv.height();
+        if hu > hv + 1 {
+            let nr = self.join_disjoint(nu.b, v)?;
+            return self.balance(nu.a, nr);
+        }
+        if hv > hu + 1 {
+            let nl = self.join_disjoint(u, nv.a)?;
+            return self.balance(nl, nv.b);
+        }
+        self.mk_cat_raw(u, v)
+    }
+
+    fn drop_left_run(&mut self, u: u32) -> Result<u32, CutErr> {
+        if u == DAG_RID_EMPTY {
+            return Ok(DAG_RID_EMPTY);
+        }
+        let nu = self.ropes[u as usize];
+        if nu.kind() == DAG_ROPE_RUN {
+            return Ok(DAG_RID_EMPTY);
+        }
+        let nl = self.drop_left_run(nu.a)?;
+        if nl == DAG_RID_EMPTY {
+            Ok(nu.b)
+        } else {
+            self.balance(nl, nu.b)
+        }
+    }
+
+    fn drop_right_run(&mut self, u: u32) -> Result<u32, CutErr> {
+        if u == DAG_RID_EMPTY {
+            return Ok(DAG_RID_EMPTY);
+        }
+        let nu = self.ropes[u as usize];
+        if nu.kind() == DAG_ROPE_RUN {
+            return Ok(DAG_RID_EMPTY);
+        }
+        let nr = self.drop_right_run(nu.b)?;
+        if nr == DAG_RID_EMPTY {
+            Ok(nu.a)
+        } else {
+            self.balance(nu.a, nr)
+        }
+    }
+
+    pub fn concat(&mut self, u: u32, v: u32) -> Result<u32, CutErr> {
+        if u == DAG_RID_EMPTY {
+            return Ok(v);
+        }
+        if v == DAG_RID_EMPTY {
+            return Ok(u);
+        }
+        let u = self.find_canon(u);
+        let v = self.find_canon(v);
+        let nu = self.ropes[u as usize];
+        let nv = self.ropes[v as usize];
+        if nu.last_sym == nv.first_sym {
+            let sym = nu.last_sym;
+            let cnt = nu.last_cnt.checked_add(nv.first_cnt).ok_or(CutErr::Overflow)?;
+            if nu.kind() == DAG_ROPE_RUN && nv.kind() == DAG_ROPE_RUN {
+                return self.mk_run(sym, cnt);
+            }
+            if nu.kind() == DAG_ROPE_RUN {
+                if nu.first_cnt <= (i64::MAX as u64) {
+                    return self.shift_first_cnt(v, nu.first_cnt as i64);
+                }
+            } else if nv.kind() == DAG_ROPE_RUN && nv.first_cnt <= (i64::MAX as u64) {
+                return self.shift_last_cnt(u, nv.first_cnt as i64);
+            }
+            let mid = self.mk_run(sym, cnt)?;
+            let u_rem = self.drop_right_run(u)?;
+            let v_rem = self.drop_left_run(v)?;
+            let lm = self.join_disjoint(u_rem, mid)?;
+            return self.join_disjoint(lm, v_rem);
+        }
+        self.join_disjoint(u, v)
+    }
+
+    #[inline]
+    pub fn shift_first_cnt(&mut self, u: u32, delta: i64) -> Result<u32, CutErr> {
+        if delta == 0 || u == DAG_RID_EMPTY {
+            return Ok(u);
+        }
+        let nu0 = self.ropes[u as usize];
+        if nu0.kind() == DAG_ROPE_RUN {
+            let nc = (nu0.first_cnt as i128) + (delta as i128);
+            if nc < 1 || nc > (u64::MAX as i128) {
+                return Err(CutErr::Overflow);
+            }
+            return self.mk_run(nu0.a, nc as u64);
+        }
+        let mut cur = u;
+        let mut slen = 0usize;
+        loop {
+            let rn = self.ropes[cur as usize];
+            if rn.kind() == DAG_ROPE_CAT {
+                if slen >= self.shift_spine.len() {
+                    return Err(CutErr::Overflow);
+                }
+                self.shift_spine[slen] = rn.b;
+                slen += 1;
+                cur = rn.a;
+            } else {
+                let nc = (rn.first_cnt as i128) + (delta as i128);
+                if nc < 1 || nc > (u64::MAX as i128) {
+                    return Err(CutErr::Overflow);
+                }
+                let mut acc = self.mk_run(rn.a, nc as u64)?;
+                while slen > 0 {
+                    slen -= 1;
+                    let r = self.shift_spine[slen];
+                    acc = self.mk_cat_raw(acc, r)?;
+                }
+                return Ok(acc);
+            }
+        }
+    }
+
+    #[inline]
+    fn shift_last_cnt(&mut self, u: u32, delta: i64) -> Result<u32, CutErr> {
+        if delta == 0 || u == DAG_RID_EMPTY {
+            return Ok(u);
+        }
+        let nu0 = self.ropes[u as usize];
+        if nu0.kind() == DAG_ROPE_RUN {
+            let nc = (nu0.last_cnt as i128) + (delta as i128);
+            if nc < 1 || nc > (u64::MAX as i128) {
+                return Err(CutErr::Overflow);
+            }
+            return self.mk_run(nu0.a, nc as u64);
+        }
+        let mut cur = u;
+        let mut slen = 0usize;
+        loop {
+            let rn = self.ropes[cur as usize];
+            if rn.kind() == DAG_ROPE_CAT {
+                if slen >= self.shift_spine.len() {
+                    return Err(CutErr::Overflow);
+                }
+                self.shift_spine[slen] = rn.a;
+                slen += 1;
+                cur = rn.b;
+            } else {
+                let nc = (rn.last_cnt as i128) + (delta as i128);
+                if nc < 1 || nc > (u64::MAX as i128) {
+                    return Err(CutErr::Overflow);
+                }
+                let mut acc = self.mk_run(rn.a, nc as u64)?;
+                while slen > 0 {
+                    slen -= 1;
+                    let l = self.shift_spine[slen];
+                    acc = self.mk_cat_raw(l, acc)?;
+                }
+                return Ok(acc);
+            }
+        }
+    }
+
+    pub fn drop_prefix(&mut self, u: u32, k: u128) -> Result<u32, CutErr> {
+        if k == 0 {
+            return Ok(u);
+        }
+        let nu = self.ropes[u as usize];
+        let ln = nu.len();
+        if k == ln {
+            return Ok(DAG_RID_EMPTY);
+        }
+        if nu.kind() == DAG_ROPE_RUN {
+            let rem = ln - k;
+            if rem > (u64::MAX as u128) {
+                return Err(CutErr::Overflow);
+            }
+            return self.mk_run(nu.a, rem as u64);
+        }
+        let fc = nu.first_cnt as u128;
+        if k < fc && k <= (i64::MAX as u128) {
+            return self.shift_first_cnt(u, -(k as i64));
+        }
+        if k == fc {
+            return self.drop_left_run(u);
+        }
+        let l = nu.a;
+        let r = nu.b;
+        let ll = self.ropes[l as usize].len();
+        if k == ll {
+            return Ok(r);
+        }
+        if k < ll {
+            let dl = self.drop_prefix(l, k)?;
+            return self.join_disjoint(dl, r);
+        }
+        self.drop_prefix(r, k - ll)
+    }
+
+    /// Strictly `O(H)` height-matched spine splice: computes exact
+    /// `concat(head, cur_rem ++ spine_buf[slen-1] ++ ... ++ spine_buf[0])`
+    /// by accumulating lower right-siblings until `height(xs) >= height(head)`,
+    /// splicing `head` ONCE at matched height, then folding upper siblings ONCE!
+    #[inline]
+    fn splice_head_and_spine(
+        &mut self,
+        head: u32,
+        cur_rem: u32,
+        slen: usize,
+    ) -> Result<u32, CutErr> {
+        if head == DAG_RID_EMPTY {
+            let mut xs = cur_rem;
+            for i in (0..slen).rev() {
+                xs = self.join_disjoint(xs, self.spine_buf[i])?;
+            }
+            return Ok(xs);
+        }
+        let h_head = self.ropes[head as usize].height();
+        let (mut xs, mut next_i) = if cur_rem != DAG_RID_EMPTY {
+            (cur_rem, slen)
+        } else if slen > 0 {
+            (self.spine_buf[slen - 1], slen - 1)
+        } else {
+            return Ok(head);
+        };
+        // Step 1: fold lower spine siblings while `height(xs) < height(head)` (O(1) per level!)
+        while next_i > 0 && self.ropes[xs as usize].height() < h_head {
+            next_i -= 1;
+            xs = self.join_disjoint(xs, self.spine_buf[next_i])?;
+        }
+        // Step 2: splice `head` ONCE at matched height!
+        let mut out = self.concat(head, xs)?;
+        // Step 3: fold remaining upper spine siblings (100% RLE-disjoint, O(1) per level!)
+        while next_i > 0 {
+            next_i -= 1;
+            out = self.join_disjoint(out, self.spine_buf[next_i])?;
+        }
+        Ok(out)
+    }
+
+    /// Single-pass `O(H)` height-matched prefix replacement: exact `concat(head, drop_prefix(body, k))`!
+    #[inline]
+    fn replace_prefix(&mut self, body: u32, k: u128, head: u32) -> Result<u32, CutErr> {
+        if k == 0 {
+            return self.concat(head, body);
+        }
+        if head == DAG_RID_EMPTY {
+            return self.drop_prefix(body, k);
+        }
+        let body = self.find_canon(body);
+        let head = self.find_canon(head);
+        let nb = self.ropes[body as usize];
+        let blen = nb.len();
+        if k == blen {
+            return Ok(head);
+        }
+        // Super fast path: shifting first run in place (0 rebalancing, 1 spine pass!)
+        let nh = self.ropes[head as usize];
+        if k < (nb.first_cnt as u128) && nh.kind() == DAG_ROPE_RUN && nh.a == nb.first_sym {
+            let delta = (nh.first_cnt as i128) - (k as i128);
+            if delta >= (i64::MIN as i128) && delta <= (i64::MAX as i128) {
+                return self.shift_first_cnt(body, delta as i64);
+            }
+        }
+        let mut cur = body;
+        let mut slen = 0usize;
+        let mut cur_len = blen;
+        while cur_len > k {
+            let rn_c = self.ropes[cur as usize];
+            if rn_c.kind() != DAG_ROPE_CAT {
+                break;
+            }
+            let l = rn_c.a;
+            let ll = self.ropes[l as usize].len();
+            if ll < k {
+                break;
+            }
+            if slen >= self.spine_buf.len() {
+                return Err(CutErr::Overflow);
+            }
+            self.spine_buf[slen] = rn_c.b;
+            slen += 1;
+            cur = l;
+            cur_len = ll;
+        }
+        let cur_rem = if cur_len == k {
+            DAG_RID_EMPTY
+        } else {
+            self.drop_prefix(cur, k)?
+        };
+        self.splice_head_and_spine(head, cur_rem, slen)
+    }
+
+    #[inline(always)]
+    pub fn char_at(&self, u: u32, idx: u128) -> u32 {
+        if u == DAG_RID_EMPTY {
+            return DAG_SYM_INF;
+        }
+        let mut cur = u;
+        let mut rem = idx;
+        let n0 = self.ropes[cur as usize];
+        if rem >= n0.len() {
+            return DAG_SYM_INF;
+        }
+        loop {
+            let rn = self.ropes[cur as usize];
+            if rn.kind() != DAG_ROPE_CAT {
+                return rn.a;
+            }
+            let l = rn.a;
+            let ll = self.ropes[l as usize].len();
+            if rem < ll {
+                cur = l;
+            } else {
+                rem -= ll;
+                cur = rn.b;
+            }
+        }
+    }
+
+    fn prefix_hash(&self, u: u32, k: u128) -> u64 {
+        if k == 0 {
+            return 0;
+        }
+        let mut acc1 = 0u64;
+        let mut cur = u;
+        let mut rem = k;
+        while rem > 0 {
+            let rn = self.ropes[cur as usize];
+            if rem == rn.len() {
+                acc1 = add_mod_p1(mul_mod_p1(acc1, rn.p1), rn.h1);
+                break;
+            }
+            if rn.kind() == DAG_ROPE_RUN {
+                let (g, p1) = run_geom_and_pow_p1(rem as u64);
+                let rh1 = mul_mod_p1((rn.a as u64) + 1, g);
+                acc1 = add_mod_p1(mul_mod_p1(acc1, p1), rh1);
+                break;
+            }
+            let l = rn.a;
+            let nl = self.ropes[l as usize];
+            let ll = nl.len();
+            if rem <= ll {
+                cur = l;
+            } else {
+                acc1 = add_mod_p1(mul_mod_p1(acc1, nl.p1), nl.h1);
+                rem -= ll;
+                cur = rn.b;
+            }
+        }
+        acc1
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Deterministic Zero-Collision `slice_eq` & Structural `cmp_stacks`
+    // -------------------------------------------------------------------------
+
+    #[inline(always)]
+    fn eq_key(u: u32, ou: u128, v: u32, ov: u128) -> (u32, u128, u32, u128) {
+        if (u, ou) <= (v, ov) {
+            (u, ou, v, ov)
+        } else {
+            (v, ov, u, ou)
+        }
+    }
+
+    #[inline(always)]
+    fn eq_bucket(&self, u: u32, ou: u128, v: u32, ov: u128, len: u128) -> usize {
+        let mut h = (u as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (v as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+            ^ (ou as u64).rotate_left(13)
+            ^ ((ou >> 64) as u64).rotate_left(7)
+            ^ (ov as u64).rotate_left(29)
+            ^ ((ov >> 64) as u64).rotate_left(19)
+            ^ (len as u64).wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^= h >> 31;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        (((h ^ (h >> 29)) as usize) & !3usize) & self.eq_memo_mask
+    }
+
+    #[inline(always)]
+    fn eq_memo_has(&self, u: u32, ou: u128, v: u32, ov: u128, len: u128) -> bool {
+        if self.eq_memo.is_empty() {
+            return false;
+        }
+        let (x, ox, y, oy) = Self::eq_key(u, ou, v, ov);
+        let base = self.eq_bucket(x, ox, y, oy, len);
+        let ep = self.rt_epoch;
+        for way in 0..4 {
+            let sl = self.eq_memo[base + way];
+            if sl.epoch == ep && sl.u == x && sl.v == y && sl.ou == ox && sl.ov == oy && sl.len == len
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline(always)]
+    fn eq_memo_put(&mut self, u: u32, ou: u128, v: u32, ov: u128, len: u128) {
+        if self.eq_memo.is_empty() || (u == v && ou == ov) {
+            return;
+        }
+        let (x, ox, y, oy) = Self::eq_key(u, ou, v, ov);
+        let base = self.eq_bucket(x, ox, y, oy, len);
+        let ep = self.rt_epoch;
+        for way in 0..4 {
+            let sl = self.eq_memo[base + way];
+            if sl.epoch != ep
+                || (sl.u == x && sl.v == y && sl.ou == ox && sl.ov == oy && sl.len == len)
+            {
+                self.eq_memo[base + way] = DagEqMemoSlot {
+                    epoch: ep,
+                    u: x,
+                    v: y,
+                    _pad: 0,
+                    ou: ox,
+                    ov: oy,
+                    len,
+                };
+                return;
+            }
+        }
+        let vic = ((x ^ y.rotate_left(5) ^ (ox as u32)) & 3) as usize;
+        self.eq_memo[base + vic] = DagEqMemoSlot {
+            epoch: ep,
+            u: x,
+            v: y,
+            _pad: 0,
+            ou: ox,
+            ov: oy,
+            len,
+        };
+    }
+
+    /// 100% deterministic zero-collision exact slice equality `u0[ou0..ou0+l0] == v0[ov0..ov0+l0]`.
+    pub fn slice_eq(
+        &mut self,
+        u0: u32,
+        ou0: u128,
+        v0: u32,
+        ov0: u128,
+        l0: u128,
+    ) -> Result<bool, CutErr> {
+        if l0 == 0 || (u0 == v0 && ou0 == ov0) {
+            return Ok(true);
+        }
+        self.eq_stk.clear();
+        if self.eq_stk.capacity() < 16 {
+            return Err(CutErr::Overflow);
+        }
+        self.eq_stk.push(EqFrame::Check {
+            u: u0,
+            ou: ou0,
+            v: v0,
+            ov: ov0,
+            len: l0,
+        });
+        let mut steps = 0u32;
+        while let Some(fr) = self.eq_stk.pop() {
+            match fr {
+                EqFrame::MarkEq { u, ou, v, ov, len } => {
+                    if ou == 0
+                        && ov == 0
+                        && len == self.ropes[u as usize].len()
+                        && len == self.ropes[v as usize].len()
+                    {
+                        self.union_canon(u, v);
+                    } else {
+                        self.eq_memo_put(u, ou, v, ov, len);
+                    }
+                }
+                EqFrame::Check {
+                    mut u,
+                    mut ou,
+                    mut v,
+                    mut ov,
+                    len,
+                } => {
+                    if len == 0 {
+                        continue;
+                    }
+                    loop {
+                        let nu = self.ropes[u as usize];
+                        if nu.kind() != DAG_ROPE_CAT {
+                            break;
+                        }
+                        let lul = self.ropes[nu.a as usize].len();
+                        if ou + len <= lul {
+                            u = nu.a;
+                        } else if ou >= lul {
+                            ou -= lul;
+                            u = nu.b;
+                        } else {
+                            break;
+                        }
+                    }
+                    loop {
+                        let nv = self.ropes[v as usize];
+                        if nv.kind() != DAG_ROPE_CAT {
+                            break;
+                        }
+                        let lvl = self.ropes[nv.a as usize].len();
+                        if ov + len <= lvl {
+                            v = nv.a;
+                        } else if ov >= lvl {
+                            ov -= lvl;
+                            v = nv.b;
+                        } else {
+                            break;
+                        }
+                    }
+                    if u == v && ou == ov {
+                        continue;
+                    }
+                    let mut nu = self.ropes[u as usize];
+                    let mut nv = self.ropes[v as usize];
+                    let full_u = ou == 0 && len == nu.len();
+                    let full_v = ov == 0 && len == nv.len();
+                    if full_u {
+                        let cu = self.find_canon(u);
+                        if cu != u {
+                            u = cu;
+                            nu = self.ropes[u as usize];
+                        }
+                    }
+                    if full_v {
+                        let cv = self.find_canon(v);
+                        if cv != v {
+                            v = cv;
+                            nv = self.ropes[v as usize];
+                        }
+                    }
+                    if u == v && ou == ov {
+                        continue;
+                    }
+                    let ku = nu.kind();
+                    let kv = nv.kind();
+                    if ku == DAG_ROPE_RUN && kv == DAG_ROPE_RUN {
+                        if nu.a != nv.a {
+                            self.eq_stk.clear();
+                            return Ok(false);
+                        }
+                        continue;
+                    }
+                    // Strict RLE-normal invariant: a straddling CAT slice always has >= 2 distinct symbols,
+                    // while a RUN has only 1 symbol -> guaranteed unequal!
+                    if ku == DAG_ROPE_RUN || kv == DAG_ROPE_RUN {
+                        self.eq_stk.clear();
+                        return Ok(false);
+                    }
+                    if full_u && full_v && nu.h1 != nv.h1 {
+                        self.eq_stk.clear();
+                        return Ok(false);
+                    }
+                    if self.eq_memo_has(u, ou, v, ov, len) {
+                        continue;
+                    }
+                    steps += 1;
+                    if steps > 131_072 {
+                        self.eq_stk.clear();
+                        return Err(CutErr::Budget);
+                    }
+                    if self.eq_stk.len() + 3 > self.eq_stk.capacity() {
+                        self.diag_stk_ovf += 1;
+                        self.eq_stk.clear();
+                        return Err(CutErr::Overflow);
+                    }
+                    let ul = nu.a;
+                    let ur = nu.b;
+                    let vl = nv.a;
+                    let vr = nv.b;
+                    let lu = self.ropes[ul as usize].len() - ou;
+                    let lv = self.ropes[vl as usize].len() - ov;
+                    self.eq_stk.push(EqFrame::MarkEq { u, ou, v, ov, len });
+                    if lu == lv {
+                        self.eq_stk.push(EqFrame::Check {
+                            u: ur,
+                            ou: 0,
+                            v: vr,
+                            ov: 0,
+                            len: len - lu,
+                        });
+                        self.eq_stk.push(EqFrame::Check {
+                            u: ul,
+                            ou,
+                            v: vl,
+                            ov,
+                            len: lu,
+                        });
+                    } else if lu < lv {
+                        self.eq_stk.push(EqFrame::Check {
+                            u: ur,
+                            ou: 0,
+                            v,
+                            ov: ov + lu,
+                            len: len - lu,
+                        });
+                        self.eq_stk.push(EqFrame::Check {
+                            u: ul,
+                            ou,
+                            v: vl,
+                            ov,
+                            len: lu,
+                        });
+                    } else {
+                        self.eq_stk.push(EqFrame::Check {
+                            u,
+                            ou: ou + lv,
+                            v: vr,
+                            ov: 0,
+                            len: len - lv,
+                        });
+                        self.eq_stk.push(EqFrame::Check {
+                            u: ul,
+                            ou,
+                            v: vl,
+                            ov,
+                            len: lv,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    #[inline(always)]
+    pub fn rope_eq(&mut self, u: u32, v: u32) -> Result<bool, CutErr> {
+        let cu = self.find_canon(u);
+        let cv = self.find_canon(v);
+        if cu == cv {
+            return Ok(true);
+        }
+        let nu = self.ropes[cu as usize];
+        let nv = self.ropes[cv as usize];
+        if nu.len() != nv.len()
+            || nu.h1 != nv.h1
+            || nu.first_sym != nv.first_sym
+            || nu.first_cnt != nv.first_cnt
+        {
+            return Ok(false);
+        }
+        self.slice_eq(cu, 0, cv, 0, nu.len())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cmp_slices_rec(
+        &mut self,
+        mut u: u32,
+        mut ou: u128,
+        mut v: u32,
+        mut ov: u128,
+        len: u128,
+        depth: usize,
+        steps: &mut u32,
+    ) -> Result<Ordering, CutErr> {
+        if len == 0 || (u == v && ou == ov) {
+            return Ok(Ordering::Equal);
+        }
+        loop {
+            let nu = self.ropes[u as usize];
+            if nu.kind() != DAG_ROPE_CAT {
+                break;
+            }
+            let lul = self.ropes[nu.a as usize].len();
+            if ou + len <= lul {
+                u = nu.a;
+            } else if ou >= lul {
+                ou -= lul;
+                u = nu.b;
+            } else {
+                break;
+            }
+        }
+        loop {
+            let nv = self.ropes[v as usize];
+            if nv.kind() != DAG_ROPE_CAT {
+                break;
+            }
+            let lvl = self.ropes[nv.a as usize].len();
+            if ov + len <= lvl {
+                v = nv.a;
+            } else if ov >= lvl {
+                ov -= lvl;
+                v = nv.b;
+            } else {
+                break;
+            }
+        }
+        if u == v && ou == ov {
+            return Ok(Ordering::Equal);
+        }
+        let nu = self.ropes[u as usize];
+        let nv = self.ropes[v as usize];
+        if ou == 0 && ov == 0 && nu.first_sym != nv.first_sym {
+            return Ok(nv.first_sym.cmp(&nu.first_sym));
+        }
+        let ku = nu.kind();
+        let kv = nv.kind();
+        if ku == DAG_ROPE_RUN && kv == DAG_ROPE_RUN {
+            return Ok(nv.a.cmp(&nu.a));
+        }
+        let has_cat = ku == DAG_ROPE_CAT || kv == DAG_ROPE_CAT;
+        if has_cat && self.eq_memo_has(u, ou, v, ov, len) {
+            return Ok(Ordering::Equal);
+        }
+        *steps += 1;
+        if *steps > 131_072 || depth > 512 {
+            return Err(CutErr::Budget);
+        }
+        if ku == DAG_ROPE_CAT && kv == DAG_ROPE_CAT {
+            let ul = nu.a;
+            let vl = nv.a;
+            let lu = self.ropes[ul as usize].len() - ou;
+            let lv = self.ropes[vl as usize].len() - ov;
+            let ord = if lu == lv {
+                let o1 = self.cmp_slices_rec(ul, ou, vl, ov, lu, depth + 1, steps)?;
+                if o1 != Ordering::Equal {
+                    o1
+                } else {
+                    self.cmp_slices_rec(nu.b, 0, nv.b, 0, len - lu, depth + 1, steps)?
+                }
+            } else if lu < lv {
+                let o1 = self.cmp_slices_rec(ul, ou, vl, ov, lu, depth + 1, steps)?;
+                if o1 != Ordering::Equal {
+                    o1
+                } else {
+                    self.cmp_slices_rec(nu.b, 0, v, ov + lu, len - lu, depth + 1, steps)?
+                }
+            } else {
+                let o1 = self.cmp_slices_rec(ul, ou, vl, ov, lv, depth + 1, steps)?;
+                if o1 != Ordering::Equal {
+                    o1
+                } else {
+                    self.cmp_slices_rec(u, ou + lv, nv.b, 0, len - lv, depth + 1, steps)?
+                }
+            };
+            if ord == Ordering::Equal {
+                if ou == 0 && ov == 0 && len == nu.len() && len == nv.len() {
+                    self.union_canon(u, v);
+                } else {
+                    self.eq_memo_put(u, ou, v, ov, len);
+                }
+            }
+            return Ok(ord);
+        }
+        if ku == DAG_ROPE_CAT {
+            let ul = nu.a;
+            let lu = self.ropes[ul as usize].len() - ou;
+            let o1 = self.cmp_slices_rec(ul, ou, v, ov, lu, depth + 1, steps)?;
+            if o1 != Ordering::Equal {
+                return Ok(o1);
+            }
+            return self.cmp_slices_rec(nu.b, 0, v, ov + lu, len - lu, depth + 1, steps);
+        }
+        let vl = nv.a;
+        let lv = self.ropes[vl as usize].len() - ov;
+        let o1 = self.cmp_slices_rec(u, ou, vl, ov, lv, depth + 1, steps)?;
+        if o1 != Ordering::Equal {
+            return Ok(o1);
+        }
+        self.cmp_slices_rec(u, ou + lv, nv.b, 0, len - lv, depth + 1, steps)
+    }
+
+    /// Exact `ValidStack` comparator (`[1, 0] < [0] < [0, 0]`), 100% deterministic!
+    pub fn cmp_stacks(&mut self, u: u32, v: u32) -> Result<Ordering, CutErr> {
+        let u = self.find_canon(u);
+        let v = self.find_canon(v);
+        if u == v {
+            return Ok(Ordering::Equal);
+        }
+        let nu = self.ropes[u as usize];
+        let nv = self.ropes[v as usize];
+        if u == DAG_RID_EMPTY {
+            return Ok(Ordering::Less);
+        }
+        if v == DAG_RID_EMPTY {
+            return Ok(Ordering::Greater);
+        }
+        if nu.first_sym != nv.first_sym {
+            return Ok(nv.first_sym.cmp(&nu.first_sym));
+        }
+        let lu = nu.len();
+        let lv = nv.len();
+        if lu == lv && nu.h1 == nv.h1 && nu.first_cnt == nv.first_cnt {
+            if self.slice_eq(u, 0, v, 0, lu)? {
+                return Ok(Ordering::Equal);
+            }
+        }
+        if nu.first_cnt != nv.first_cnt {
+            let l = (nu.first_cnt.min(nv.first_cnt)) as u128;
+            let su = self.char_at(u, l);
+            let sv = self.char_at(v, l);
+            if su == DAG_SYM_INF {
+                return Ok(Ordering::Less);
+            }
+            if sv == DAG_SYM_INF {
+                return Ok(Ordering::Greater);
+            }
+            return Ok(sv.cmp(&su));
+        }
+        let min_l = lu.min(lv);
+        let mut steps = 0u32;
+        let o = self.cmp_slices_rec(u, 0, v, 0, min_l, 0, &mut steps)?;
+        if o != Ordering::Equal {
+            Ok(o)
+        } else {
+            Ok(lu.cmp(&lv))
+        }
+    }
+
+    #[inline(always)]
+    pub fn stack_cmp_one(&self, rid: u32) -> Ordering {
+        if rid == DAG_RID_ZERO {
+            return Ordering::Equal;
+        }
+        let rn = self.ropes[rid as usize];
+        if rn.first_sym > 0 {
+            Ordering::Less
+        } else if rn.len() == 1 {
+            Ordering::Equal
+        } else {
+            Ordering::Greater
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Direct `ZeroEval` Cache & Direct-Indexed `RangeTable` (`rt_heads`/`rt_recs`)
+    // -------------------------------------------------------------------------
+
+    #[inline(always)]
+    fn wid_slot(wid: i32) -> usize {
+        ((wid.unsigned_abs() as usize) << 1) | usize::from(wid < 0)
+    }
+
+    #[inline(always)]
+    fn zero_memo_bucket(&self, w: i32) -> usize {
+        let mut x = ((w as u32) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        x ^= x >> 31;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        (((x ^ (x >> 29)) as usize) & !3usize) & self.zero_eval_mask
+    }
+
+    #[inline(always)]
+    pub fn zero_memo_get(&self, w: i32) -> Option<u32> {
+        if self.zero_eval_memo.is_empty() {
+            return None;
+        }
+        let base = self.zero_memo_bucket(w);
+        let ep = self.rt_epoch;
+        for way in 0..4 {
+            let sl = self.zero_eval_memo[base + way];
+            if sl.epoch == ep && sl.w == w {
+                return Some(sl.out_rid);
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
+    pub fn zero_memo_put(&mut self, w: i32, out_rid: u32) {
+        if self.zero_eval_memo.is_empty() || w == RW_ID || w == RW_UNKNOWN || out_rid == DAG_RID_EMPTY
+        {
+            return;
+        }
+        let base = self.zero_memo_bucket(w);
+        let ep = self.rt_epoch;
+        for way in 0..4 {
+            let sl = self.zero_eval_memo[base + way];
+            if sl.epoch != ep || sl.w == w {
+                self.zero_eval_memo[base + way] = ZeroEvalSlot {
+                    epoch: ep,
+                    w,
+                    out_rid,
+                    _pad: 0,
+                };
+                return;
+            }
+        }
+        let vic = ((w as u32) & 3) as usize;
+        self.zero_eval_memo[base + vic] = ZeroEvalSlot {
+            epoch: ep,
+            w,
+            out_rid,
+            _pad: 0,
+        };
+    }
+
+    /// Ultra-fast `RangeTable_DAG` lookup on direct `rt_heads[wid_slot]` chain!
+    #[inline]
+    fn rt_lookup(&mut self, wid: i32, x: u32) -> Result<Option<(u32, RtRecVal)>, CutErr> {
+        let slot = Self::wid_slot(wid);
+        if slot >= self.rt_heads.len() {
+            return Ok(None);
+        }
+        let hd = self.rt_heads[slot];
+        if hd.epoch != self.rt_table_epoch {
+            return Ok(None);
+        }
+        let x = self.find_canon(x);
+        let rn_x = self.ropes[x as usize];
+        let xf = rn_x.first_sym;
+        let xlen = rn_x.len();
+        let xfc = rn_x.first_cnt;
+
+        let mut idx = hd.head;
+        while idx != u32::MAX {
+            let rec = self.rt_recs[idx as usize];
+            if rec.p == DAG_RID_EMPTY {
+                if xf >= rec.lo && xf <= rec.hi {
+                    let out = if rec.q == DAG_RID_EMPTY {
+                        x
+                    } else {
+                        self.concat(rec.q, x)?
+                    };
+                    return Ok(Some((
+                        out,
+                        RtRecVal {
+                            p: rec.p,
+                            q: rec.q,
+                            lo: rec.lo,
+                            hi: rec.hi,
+                        },
+                    )));
+                }
+            } else if rec.p_first == xf {
+                let rp = self.ropes[rec.p as usize];
+                let plen = rp.len();
+                if xlen >= plen {
+                    if rp.kind() == DAG_ROPE_RUN {
+                        // O(1) RUN prefix check: 0 hashes, 0 slice_eq!
+                        if xfc >= rp.first_cnt {
+                            if xlen == plen {
+                                if rec.hi == DAG_SYM_INF {
+                                    return Ok(Some((
+                                        rec.q,
+                                        RtRecVal {
+                                            p: rec.p,
+                                            q: rec.q,
+                                            lo: rec.lo,
+                                            hi: rec.hi,
+                                        },
+                                    )));
+                                }
+                            } else if xfc > rp.first_cnt {
+                                // Next symbol at index `plen` is `xf` in O(1)!
+                                if xf >= rec.lo && xf <= rec.hi {
+                                    let out = self.replace_prefix(x, plen, rec.q)?;
+                                    return Ok(Some((
+                                        out,
+                                        RtRecVal {
+                                            p: rec.p,
+                                            q: rec.q,
+                                            lo: rec.lo,
+                                            hi: rec.hi,
+                                        },
+                                    )));
+                                }
+                            } else {
+                                // xfc == rp.first_cnt < xlen
+                                if rn_x.kind() == DAG_ROPE_CAT && rn_x.a == rec.p {
+                                    let xs = rn_x.b;
+                                    let nxt = self.ropes[xs as usize].first_sym;
+                                    if nxt >= rec.lo && nxt <= rec.hi {
+                                        let out = if rec.q == DAG_RID_EMPTY {
+                                            xs
+                                        } else {
+                                            self.concat(rec.q, xs)?
+                                        };
+                                        return Ok(Some((
+                                            out,
+                                            RtRecVal {
+                                                p: rec.p,
+                                                q: rec.q,
+                                                lo: rec.lo,
+                                                hi: rec.hi,
+                                            },
+                                        )));
+                                    }
+                                } else {
+                                    let nxt = if rec.lo == 0 && rec.hi == DAG_SYM_INF {
+                                        0
+                                    } else {
+                                        self.char_at(x, plen)
+                                    };
+                                    if nxt >= rec.lo && nxt <= rec.hi {
+                                        let out = self.replace_prefix(x, plen, rec.q)?;
+                                        return Ok(Some((
+                                            out,
+                                            RtRecVal {
+                                                p: rec.p,
+                                                q: rec.q,
+                                                lo: rec.lo,
+                                                hi: rec.hi,
+                                            },
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                    } else if xfc == rp.first_cnt {
+                        // CAT prefix: RLE-normal proves `x.first_cnt == p.first_cnt` is NECESSARY!
+                        if xlen == plen {
+                            if rec.hi == DAG_SYM_INF {
+                                let cp = self.find_canon(rec.p);
+                                if x == cp
+                                    || (rn_x.h1 == rp.h1 && self.slice_eq(x, 0, cp, 0, plen)?)
+                                {
+                                    return Ok(Some((
+                                        rec.q,
+                                        RtRecVal {
+                                            p: rec.p,
+                                            q: rec.q,
+                                            lo: rec.lo,
+                                            hi: rec.hi,
+                                        },
+                                    )));
+                                }
+                            }
+                        } else {
+                            // Descend left spine of `x` to exact subtree boundary `len(cur) >= plen`!
+                            // Invariant: `x == cur ++ spine_buf[slen-1] ++ ... ++ spine_buf[0]`.
+                            let mut cur = x;
+                            let mut slen = 0usize;
+                            let mut cur_len = xlen;
+                            while cur_len > plen {
+                                let rn_c = self.ropes[cur as usize];
+                                if rn_c.kind() != DAG_ROPE_CAT {
+                                    break;
+                                }
+                                let l = rn_c.a;
+                                let ll = self.ropes[l as usize].len();
+                                if ll < plen {
+                                    break;
+                                }
+                                if slen >= self.spine_buf.len() {
+                                    return Err(CutErr::Overflow);
+                                }
+                                self.spine_buf[slen] = rn_c.b;
+                                slen += 1;
+                                cur = l;
+                                cur_len = ll;
+                            }
+                            if cur_len == plen {
+                                // Exact subtree boundary on left spine (`slen >= 1`)!
+                                let nxt = self.ropes[self.spine_buf[slen - 1] as usize].first_sym;
+                                if nxt >= rec.lo && nxt <= rec.hi {
+                                    let c_cur = self.find_canon(cur);
+                                    let c_p = self.find_canon(rec.p);
+                                    let eq = c_cur == c_p
+                                        || (self.ropes[c_cur as usize].h1 == rp.h1
+                                            && self.slice_eq(c_cur, 0, c_p, 0, plen)?);
+                                    if eq {
+                                        let out = self.splice_head_and_spine(
+                                            rec.q,
+                                            DAG_RID_EMPTY,
+                                            slen,
+                                        )?;
+                                        return Ok(Some((
+                                            out,
+                                            RtRecVal {
+                                                p: rec.p,
+                                                q: rec.q,
+                                                lo: rec.lo,
+                                                hi: rec.hi,
+                                            },
+                                        )));
+                                    }
+                                }
+                            } else {
+                                // `cur` is the smallest left-spine subtree strictly larger than `plen`!
+                                let nxt_ok = if rec.lo == 0 && rec.hi == DAG_SYM_INF {
+                                    true
+                                } else {
+                                    let nxt = self.char_at(cur, plen);
+                                    nxt >= rec.lo && nxt <= rec.hi
+                                };
+                                if nxt_ok && self.prefix_hash(cur, plen) == rp.h1 {
+                                    let c_p = self.find_canon(rec.p);
+                                    if self.slice_eq(cur, 0, c_p, 0, plen)? {
+                                        let cur_rem = self.drop_prefix(cur, plen)?;
+                                        let out =
+                                            self.splice_head_and_spine(rec.q, cur_rem, slen)?;
+                                        return Ok(Some((
+                                            out,
+                                            RtRecVal {
+                                                p: rec.p,
+                                                q: rec.q,
+                                                lo: rec.lo,
+                                                hi: rec.hi,
+                                            },
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            idx = rec.next;
+        }
+        Ok(None)
+    }
+
+    /// Inserts `rec` into `wid`'s chain with exact zero-collision dedup + sound interval coalescing!
+    fn rt_insert(&mut self, wid: i32, mut rec: RtRecVal) -> Result<(), CutErr> {
+        let slot = Self::wid_slot(wid);
+        if slot >= self.rt_heads.len() {
+            return Ok(());
+        }
+        rec.p = self.find_canon(rec.p);
+        rec.q = self.find_canon(rec.q);
+        let p_first = if rec.p == DAG_RID_EMPTY {
+            DAG_SYM_INF
+        } else {
+            self.ropes[rec.p as usize].first_sym
+        };
+        let hd = self.rt_heads[slot];
+        let mut old_head = if hd.epoch == self.rt_table_epoch {
+            hd.head
+        } else {
+            u32::MAX
+        };
+
+        let mut chain_len = 0usize;
+        let mut cur = old_head;
+        while cur != u32::MAX {
+            let ex = self.rt_recs[cur as usize];
+            chain_len += 1;
+            if ex.p_first == p_first {
+                // Cheap register-only interval touch check BEFORE loading `ropes[ex.p]`!
+                let touch = (rec.lo as u64) <= (ex.hi as u64) + 1
+                    && (ex.lo as u64) <= (rec.hi as u64) + 1;
+                if touch && (ex.p == rec.p || self.rope_eq(ex.p, rec.p)?) {
+                    if ex.lo <= rec.lo && rec.hi <= ex.hi {
+                        return Ok(()); // Already subsumed!
+                    }
+                    // Coalesce overlapping/adjacent intervals when outputs are identical!
+                    if ex.q == rec.q || self.rope_eq(ex.q, rec.q)? {
+                        self.rt_recs[cur as usize].lo = ex.lo.min(rec.lo);
+                        self.rt_recs[cur as usize].hi = ex.hi.max(rec.hi);
+                        return Ok(());
+                    }
+                }
+            }
+            cur = ex.next;
+        }
+        if chain_len >= DAG_MAX_CHAIN_LEN {
+            return Ok(()); // Bounded per-node width safety cap (100% sound cache skip!)
+        }
+        if self.rt_rec_len >= self.rt_recs.len() {
+            // Independent O(1) RangeTable flush (keeps ALL DagRopes intact, zero PoolFull!)
+            self.flush_rt_table_only();
+            old_head = u32::MAX;
+            chain_len = 0;
+        }
+        let new_idx = self.rt_rec_len as u32;
+        self.rt_recs[self.rt_rec_len] = RtRecSlot {
+            p: rec.p,
+            q: rec.q,
+            lo: rec.lo,
+            hi: rec.hi,
+            next: old_head,
+            p_first,
+        };
+        self.rt_rec_len += 1;
+        self.rt_heads[slot] = RtHead {
+            epoch: self.rt_table_epoch,
+            head: new_idx,
+        };
+        self.diag_rt_inserts += 1;
+        let new_w = (chain_len + 1) as u32;
+        if new_w > self.diag_rt_max_w {
+            self.diag_rt_max_w = new_w;
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Exact Compressed Atomic Step, `pow1` Step, & `RangeRec` Composition
+    // -------------------------------------------------------------------------
+
+    fn atomic_step(&mut self, e: u32, inv: bool, x: u32) -> Result<(u32, RtRecVal), CutErr> {
+        let rnx = self.ropes[x as usize];
+        let s0 = rnx.first_sym;
+        if s0 > e {
+            return Ok((
+                x,
+                RtRecVal {
+                    p: DAG_RID_EMPTY,
+                    q: DAG_RID_EMPTY,
+                    lo: e + 1,
+                    hi: DAG_SYM_INF,
+                },
+            ));
+        }
+        if !inv {
+            if s0 > 0 {
+                let re = self.mk_run(e, 1)?;
+                let out = self.concat(re, x)?;
+                return Ok((
+                    out,
+                    RtRecVal {
+                        p: DAG_RID_EMPTY,
+                        q: re,
+                        lo: 1,
+                        hi: e,
+                    },
+                ));
+            }
+            // s0 == 0
+            if rnx.first_cnt > 1 {
+                // s1 == 0 < e -> O(1)-pass shift_first_cnt(-1)!
+                let tail1 = self.shift_first_cnt(x, -1)?;
+                return Ok((
+                    tail1,
+                    RtRecVal {
+                        p: DAG_RID_ZERO,
+                        q: DAG_RID_EMPTY,
+                        lo: 0,
+                        hi: e - 1,
+                    },
+                ));
+            }
+            if rnx.len() == 1 {
+                // x == [0] -> s1 == INF > e!
+                let (_, _, re0) = self.atom_ids(e)?;
+                return Ok((
+                    re0,
+                    RtRecVal {
+                        p: DAG_RID_ZERO,
+                        q: re0,
+                        lo: e + 1,
+                        hi: DAG_SYM_INF,
+                    },
+                ));
+            }
+            let s1 = self.char_at(x, 1);
+            if s1 < e {
+                let tail1 = self.drop_left_run(x)?;
+                return Ok((
+                    tail1,
+                    RtRecVal {
+                        p: DAG_RID_ZERO,
+                        q: DAG_RID_EMPTY,
+                        lo: 0,
+                        hi: e - 1,
+                    },
+                ));
+            }
+            let (_, r0e, re0) = self.atom_ids(e)?;
+            if s1 == e {
+                let out = self.replace_prefix(x, 2, re0)?;
+                return Ok((
+                    out,
+                    RtRecVal {
+                        p: r0e,
+                        q: re0,
+                        lo: 0,
+                        hi: DAG_SYM_INF,
+                    },
+                ));
+            }
+            let out = self.replace_prefix(x, 1, re0)?;
+            Ok((
+                out,
+                RtRecVal {
+                    p: DAG_RID_ZERO,
+                    q: re0,
+                    lo: e + 1,
+                    hi: DAG_SYM_INF,
+                },
+            ))
+        } else {
+            if s0 < e {
+                let out = self.concat(DAG_RID_ZERO, x)?;
+                return Ok((
+                    out,
+                    RtRecVal {
+                        p: DAG_RID_EMPTY,
+                        q: DAG_RID_ZERO,
+                        lo: 0,
+                        hi: e - 1,
+                    },
+                ));
+            }
+            // s0 == e
+            if rnx.first_cnt > 1 {
+                // s1 == e > 0 -> 1-pass shift_first_cnt(-1)!
+                let re = self.mk_run(e, 1)?;
+                let tail1 = self.shift_first_cnt(x, -1)?;
+                return Ok((
+                    tail1,
+                    RtRecVal {
+                        p: re,
+                        q: DAG_RID_EMPTY,
+                        lo: 1,
+                        hi: e,
+                    },
+                ));
+            }
+            if rnx.len() == 1 {
+                let re = self.mk_run(e, 1)?;
+                return Ok((
+                    DAG_RID_EMPTY,
+                    RtRecVal {
+                        p: re,
+                        q: DAG_RID_EMPTY,
+                        lo: 1,
+                        hi: e,
+                    },
+                ));
+            }
+            let s1 = self.char_at(x, 1);
+            if s1 > 0 {
+                let re = self.mk_run(e, 1)?;
+                let tail1 = self.drop_left_run(x)?;
+                return Ok((
+                    tail1,
+                    RtRecVal {
+                        p: re,
+                        q: DAG_RID_EMPTY,
+                        lo: 1,
+                        hi: e,
+                    },
+                ));
+            }
+            let (_, r0e, re0) = self.atom_ids(e)?;
+            let s2 = self.char_at(x, 2);
+            if s2 > e {
+                let tail1 = self.drop_left_run(x)?;
+                return Ok((
+                    tail1,
+                    RtRecVal {
+                        p: re0,
+                        q: DAG_RID_ZERO,
+                        lo: e + 1,
+                        hi: DAG_SYM_INF,
+                    },
+                ));
+            }
+            let out = self.replace_prefix(x, 2, r0e)?;
+            Ok((
+                out,
+                RtRecVal {
+                    p: re0,
+                    q: r0e,
+                    lo: 0,
+                    hi: e,
+                },
+            ))
+        }
+    }
+
+    fn pow1_step(&mut self, k: i64, x: u32) -> Result<(u32, RtRecVal), CutErr> {
+        let rnx = self.ropes[x as usize];
+        let s0 = rnx.first_sym;
+        if s0 > 1 {
+            return Ok((
+                x,
+                RtRecVal {
+                    p: DAG_RID_EMPTY,
+                    q: DAG_RID_EMPTY,
+                    lo: 2,
+                    hi: DAG_SYM_INF,
+                },
+            ));
+        }
+        let c0 = rnx.first_cnt;
+        if k > 0 {
+            let m = k as u64;
+            if s0 == 1 {
+                let q = self.mk_run(1, m)?;
+                let out = self.shift_first_cnt(x, k)?;
+                return Ok((
+                    out,
+                    RtRecVal {
+                        p: DAG_RID_EMPTY,
+                        q,
+                        lo: 1,
+                        hi: 1,
+                    },
+                ));
+            }
+            if c0 > m {
+                let mp1 = m.checked_add(1).ok_or(CutErr::Overflow)?;
+                let p = self.mk_run(0, mp1)?;
+                let out = self.shift_first_cnt(x, -k)?;
+                return Ok((
+                    out,
+                    RtRecVal {
+                        p,
+                        q: DAG_RID_ZERO,
+                        lo: 0,
+                        hi: DAG_SYM_INF,
+                    },
+                ));
+            }
+            let r = m - (c0 - 1);
+            let s1 = self.char_at(x, c0 as u128);
+            let r1r = self.mk_run(1, r)?;
+            let q = self.concat(r1r, DAG_RID_ZERO)?;
+            if s1 > 1 {
+                let p = self.mk_run(0, c0)?;
+                let out = self.replace_prefix(x, c0 as u128, q)?;
+                return Ok((
+                    out,
+                    RtRecVal {
+                        p,
+                        q,
+                        lo: 2,
+                        hi: DAG_SYM_INF,
+                    },
+                ));
+            }
+            let r0c = self.mk_run(0, c0)?;
+            let r11 = self.mk_run(1, 1)?;
+            let p = self.concat(r0c, r11)?;
+            let out = self.replace_prefix(x, (c0 as u128) + 1, q)?;
+            Ok((
+                out,
+                RtRecVal {
+                    p,
+                    q,
+                    lo: 0,
+                    hi: DAG_SYM_INF,
+                },
+            ))
+        } else {
+            let m = k.unsigned_abs();
+            if s0 == 0 {
+                let q = self.mk_run(0, m)?;
+                let out = self.shift_first_cnt(x, m as i64)?;
+                return Ok((
+                    out,
+                    RtRecVal {
+                        p: DAG_RID_EMPTY,
+                        q,
+                        lo: 0,
+                        hi: 0,
+                    },
+                ));
+            }
+            if c0 > m {
+                let mp1 = m.checked_add(1).ok_or(CutErr::Overflow)?;
+                let p = self.mk_run(1, mp1)?;
+                let q = self.mk_run(1, 1)?;
+                let out = self.shift_first_cnt(x, -(m as i64))?;
+                return Ok((
+                    out,
+                    RtRecVal {
+                        p,
+                        q,
+                        lo: 0,
+                        hi: DAG_SYM_INF,
+                    },
+                ));
+            }
+            let r = m - (c0 - 1);
+            let s2 = self.char_at(x, (c0 as u128) + 1);
+            let r1c = self.mk_run(1, c0)?;
+            let p = self.concat(r1c, DAG_RID_ZERO)?;
+            if s2 > 1 {
+                let q = self.mk_run(0, r)?;
+                let out = self.replace_prefix(x, (c0 as u128) + 1, q)?;
+                return Ok((
+                    out,
+                    RtRecVal {
+                        p,
+                        q,
+                        lo: 2,
+                        hi: DAG_SYM_INF,
+                    },
+                ));
+            }
+            let r0r = self.mk_run(0, r)?;
+            let r11 = self.mk_run(1, 1)?;
+            let q = self.concat(r0r, r11)?;
+            let out = self.replace_prefix(x, (c0 as u128) + 1, q)?;
+            Ok((
+                out,
+                RtRecVal {
+                    p,
+                    q,
+                    lo: 0,
+                    hi: 1,
+                },
+            ))
+        }
+    }
+
+    #[inline]
+    fn compose_rec(&mut self, r1: RtRecVal, r2: RtRecVal) -> Result<RtRecVal, CutErr> {
+        let lq1 = self.ropes[r1.q as usize].len();
+        let lp2 = self.ropes[r2.p as usize].len();
+        if lq1 == lp2 {
+            let lo = r1.lo.max(r2.lo);
+            let hi = r1.hi.min(r2.hi);
+            debug_assert!(lo <= hi);
+            return Ok(RtRecVal {
+                p: r1.p,
+                q: r2.q,
+                lo,
+                hi,
+            });
+        }
+        if lq1 > lp2 {
+            let q = self.replace_prefix(r1.q, lp2, r2.q)?;
+            return Ok(RtRecVal {
+                p: r1.p,
+                q,
+                lo: r1.lo,
+                hi: r1.hi,
+            });
+        }
+        let p = self.replace_prefix(r2.p, lq1, r1.p)?;
+        Ok(RtRecVal {
+            p,
+            q: r2.q,
+            lo: r2.lo,
+            hi: r2.hi,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Stackless Compressed `RangeTable_DAG` Evaluator (`eval_at`)
+    // -------------------------------------------------------------------------
+
+    pub fn eval_at(
+        &mut self,
+        dag: &RankWordDAG,
+        wid: i32,
+        in_rid: u32,
+        work_budget: u64,
+    ) -> Result<(u32, u64), CutErr> {
+        if wid == RW_ID {
+            return Ok((in_rid, 0));
+        }
+        if wid == RW_UNKNOWN || !self.is_allocated() {
+            return Err(CutErr::Overflow);
+        }
+        // Direct leaf execution at entry (zero eval_stk / RangeTable overhead!)
+        match dag.node_kind(wid) {
+            RwKind::Id => return Ok((in_rid, 0)),
+            RwKind::Atom(e) => {
+                let (out, _) = self.atomic_step(e, wid < 0, in_rid)?;
+                return Ok((out, 1));
+            }
+            RwKind::Pow1(exp) => {
+                let k_signed = i64::try_from(exp).map_err(|_| CutErr::Overflow)?;
+                let k = if wid < 0 { -k_signed } else { k_signed };
+                let (out, _) = self.pow1_step(k, in_rid)?;
+                return Ok((out, 1));
+            }
+            RwKind::Cat(_, _) => {}
+        }
+        if in_rid == DAG_RID_ZERO {
+            if let Some(hit) = self.zero_memo_get(wid) {
+                self.diag_zero_memo_hits += 1;
+                return Ok((hit, 1));
+            }
+        }
+        // Fast entry checks (0 stack overhead!)
+        let rnx0 = self.ropes[in_rid as usize];
+        let mx0 = dag.max_idx(wid);
+        let s0 = rnx0.first_sym;
+        if s0 > mx0 {
+            self.diag_invisible_skips += 1;
+            return Ok((in_rid, 0));
+        }
+        if s0 == mx0 && mx0 >= 1 {
+            let (dm, pm) = dag.top_aff_i64_raw(wid);
+            if pm != AFF_OVF_I64 && (rnx0.first_cnt as i128) + (pm as i128) >= 1 {
+                self.diag_aff_top_hits += 1;
+                let out = self.shift_first_cnt(in_rid, dm)?;
+                if in_rid == DAG_RID_ZERO {
+                    self.zero_memo_put(wid, out);
+                }
+                return Ok((out, 1));
+            }
+        } else if s0 == 0 {
+            let (d0, p0) = dag.z_aff_i64_raw(wid);
+            if p0 != AFF_OVF_I64 && (rnx0.first_cnt as i128) + (p0 as i128) >= 1 {
+                self.diag_aff_z_hits += 1;
+                let out = self.shift_first_cnt(in_rid, d0)?;
+                if in_rid == DAG_RID_ZERO {
+                    self.zero_memo_put(wid, out);
+                }
+                return Ok((out, 1));
+            }
+        }
+        if let Some((out, _)) = self.rt_lookup(wid, in_rid)? {
+            self.diag_rt_hits += 1;
+            if in_rid == DAG_RID_ZERO {
+                self.zero_memo_put(wid, out);
+            }
+            return Ok((out, 1));
+        }
+
+        self.eval_stk.clear();
+        if self.eval_stk.capacity() < 32 {
+            return Err(CutErr::Overflow);
+        }
+        if in_rid == DAG_RID_ZERO {
+            self.eval_stk.push(RtEvalFrame::EvalZero { w: wid });
+        } else {
+            self.eval_stk.push(RtEvalFrame::Eval { w: wid, x: in_rid });
+        }
+        let mut res_st = in_rid;
+        let mut res_rec = RtRecVal::id_all();
+        let mut ops = 0u64;
+
+        while let Some(fr) = self.eval_stk.pop() {
+            match fr {
+                RtEvalFrame::EvalZero { w } => {
+                    if w == RW_ID {
+                        res_st = DAG_RID_ZERO;
+                        continue;
+                    }
+                    if let Some(hit) = self.zero_memo_get(w) {
+                        self.diag_zero_memo_hits += 1;
+                        res_st = hit;
+                        continue;
+                    }
+                    let inv = w < 0;
+                    let (u_dir, v_dir) = match dag.node_kind(w) {
+                        RwKind::Id => {
+                            res_st = DAG_RID_ZERO;
+                            continue;
+                        }
+                        RwKind::Atom(e) => {
+                            ops += 1;
+                            if ops > work_budget {
+                                self.diag_budget_hits += 1;
+                                self.eval_stk.clear();
+                                return Err(CutErr::Budget);
+                            }
+                            let (out, _) = self.atomic_step(e, inv, DAG_RID_ZERO)?;
+                            res_st = out;
+                            continue;
+                        }
+                        RwKind::Pow1(exp) => {
+                            ops += 1;
+                            if ops > work_budget {
+                                self.diag_budget_hits += 1;
+                                self.eval_stk.clear();
+                                return Err(CutErr::Budget);
+                            }
+                            let k_signed = i64::try_from(exp).map_err(|_| CutErr::Overflow)?;
+                            let k = if inv { -k_signed } else { k_signed };
+                            let (out, _) = self.pow1_step(k, DAG_RID_ZERO)?;
+                            res_st = out;
+                            continue;
+                        }
+                        RwKind::Cat(u, v) => {
+                            if inv {
+                                (-v, -u)
+                            } else {
+                                (u, v)
+                            }
+                        }
+                    };
+                    let (d0, p0) = dag.z_aff_i64_raw(w);
+                    if p0 != AFF_OVF_I64 && 1i128 + (p0 as i128) >= 1 {
+                        self.diag_aff_z_hits += 1;
+                        let nc = 1i128 + (d0 as i128);
+                        if nc < 1 || nc > (u64::MAX as i128) {
+                            return Err(CutErr::Overflow);
+                        }
+                        res_st = self.mk_run(0, nc as u64)?;
+                        self.zero_memo_put(w, res_st);
+                        continue;
+                    }
+                    if let Some((out, _)) = self.rt_lookup(w, DAG_RID_ZERO)? {
+                        self.diag_rt_hits += 1;
+                        self.zero_memo_put(w, out);
+                        res_st = out;
+                        continue;
+                    }
+                    self.diag_rt_misses += 1;
+                    ops += 1;
+                    if ops > work_budget {
+                        self.diag_budget_hits += 1;
+                        self.eval_stk.clear();
+                        return Err(CutErr::Budget);
+                    }
+                    if self.eval_stk.len() + 3 > self.eval_stk.capacity() {
+                        self.diag_stk_ovf += 1;
+                        self.eval_stk.clear();
+                        return Err(CutErr::Overflow);
+                    }
+                    self.eval_stk.push(RtEvalFrame::StoreZero { w });
+                    self.eval_stk.push(RtEvalFrame::SecondFromZero { v: v_dir });
+                    self.eval_stk.push(RtEvalFrame::EvalZero { w: u_dir });
+                }
+                RtEvalFrame::SecondFromZero { v } => {
+                    if res_st == DAG_RID_ZERO {
+                        self.eval_stk.push(RtEvalFrame::EvalZero { w: v });
+                    } else {
+                        self.eval_stk.push(RtEvalFrame::Eval { w: v, x: res_st });
+                    }
+                }
+                RtEvalFrame::StoreZero { w } => {
+                    self.zero_memo_put(w, res_st);
+                }
+                RtEvalFrame::Eval { w, x } => {
+                    if w == RW_ID {
+                        res_st = x;
+                        res_rec = RtRecVal::id_all();
+                        continue;
+                    }
+                    let inv = w < 0;
+                    let (u_dir, v_dir) = match dag.node_kind(w) {
+                        RwKind::Id => {
+                            res_st = x;
+                            res_rec = RtRecVal::id_all();
+                            continue;
+                        }
+                        RwKind::Atom(e) => {
+                            ops += 1;
+                            if ops > work_budget {
+                                self.diag_budget_hits += 1;
+                                self.eval_stk.clear();
+                                return Err(CutErr::Budget);
+                            }
+                            let (out, rec) = self.atomic_step(e, inv, x)?;
+                            res_st = out;
+                            res_rec = rec;
+                            continue;
+                        }
+                        RwKind::Pow1(exp) => {
+                            ops += 1;
+                            if ops > work_budget {
+                                self.diag_budget_hits += 1;
+                                self.eval_stk.clear();
+                                return Err(CutErr::Budget);
+                            }
+                            let k_signed = i64::try_from(exp).map_err(|_| CutErr::Overflow)?;
+                            let k = if inv { -k_signed } else { k_signed };
+                            let (out, rec) = self.pow1_step(k, x)?;
+                            res_st = out;
+                            res_rec = rec;
+                            continue;
+                        }
+                        RwKind::Cat(u, v) => {
+                            if inv {
+                                (-v, -u)
+                            } else {
+                                (u, v)
+                            }
+                        }
+                    };
+                    let rnx = self.ropes[x as usize];
+                    let mx = dag.max_idx(w);
+                    let sx = rnx.first_sym;
+                    if sx > mx {
+                        self.diag_invisible_skips += 1;
+                        res_st = x;
+                        res_rec = RtRecVal {
+                            p: DAG_RID_EMPTY,
+                            q: DAG_RID_EMPTY,
+                            lo: mx + 1,
+                            hi: DAG_SYM_INF,
+                        };
+                        continue;
+                    }
+                    if sx == mx && mx >= 1 {
+                        let (dm, pm) = dag.top_aff_i64_raw(w);
+                        if pm != AFF_OVF_I64 && (rnx.first_cnt as i128) + (pm as i128) >= 1 {
+                            self.diag_aff_top_hits += 1;
+                            res_st = self.shift_first_cnt(x, dm)?;
+                            res_rec = if pm == 0 && dm >= 0 {
+                                let q = if dm > 0 {
+                                    self.mk_run(mx, dm as u64)?
+                                } else {
+                                    DAG_RID_EMPTY
+                                };
+                                RtRecVal {
+                                    p: DAG_RID_EMPTY,
+                                    q,
+                                    lo: mx,
+                                    hi: mx,
+                                }
+                            } else {
+                                let k = (1i128 - (pm as i128)) as u64;
+                                let kd = ((k as i128) + (dm as i128)) as u64;
+                                let p = self.mk_run(mx, k)?;
+                                let q = self.mk_run(mx, kd)?;
+                                RtRecVal {
+                                    p,
+                                    q,
+                                    lo: 0,
+                                    hi: DAG_SYM_INF,
+                                }
+                            };
+                            continue;
+                        }
+                    } else if sx == 0 {
+                        let (d0, p0) = dag.z_aff_i64_raw(w);
+                        if p0 != AFF_OVF_I64 && (rnx.first_cnt as i128) + (p0 as i128) >= 1 {
+                            self.diag_aff_z_hits += 1;
+                            res_st = self.shift_first_cnt(x, d0)?;
+                            res_rec = if p0 == 0 && d0 >= 0 {
+                                let q = if d0 > 0 {
+                                    self.mk_run(0, d0 as u64)?
+                                } else {
+                                    DAG_RID_EMPTY
+                                };
+                                RtRecVal {
+                                    p: DAG_RID_EMPTY,
+                                    q,
+                                    lo: 0,
+                                    hi: 0,
+                                }
+                            } else {
+                                let k0 = (1i128 - (p0 as i128)) as u64;
+                                let k0d = ((k0 as i128) + (d0 as i128)) as u64;
+                                let p = self.mk_run(0, k0)?;
+                                let q = self.mk_run(0, k0d)?;
+                                RtRecVal {
+                                    p,
+                                    q,
+                                    lo: 0,
+                                    hi: DAG_SYM_INF,
+                                }
+                            };
+                            continue;
+                        }
+                    }
+
+                    if let Some((out, rec)) = self.rt_lookup(w, x)? {
+                        self.diag_rt_hits += 1;
+                        res_st = out;
+                        res_rec = rec;
+                        continue;
+                    }
+
+                    self.diag_rt_misses += 1;
+                    ops += 1;
+                    if ops > work_budget {
+                        self.diag_budget_hits += 1;
+                        self.eval_stk.clear();
+                        return Err(CutErr::Budget);
+                    }
+                    if self.eval_stk.len() + 3 > self.eval_stk.capacity() {
+                        self.diag_stk_ovf += 1;
+                        self.eval_stk.clear();
+                        return Err(CutErr::Overflow);
+                    }
+                    self.eval_stk.push(RtEvalFrame::Merge {
+                        w,
+                        r1: RtRecVal::id_all(),
+                    });
+                    self.eval_stk.push(RtEvalFrame::Second { v: v_dir });
+                    self.eval_stk.push(RtEvalFrame::Eval { w: u_dir, x });
+                }
+                RtEvalFrame::Second { v } => {
+                    if let Some(RtEvalFrame::Merge { r1, .. }) = self.eval_stk.last_mut() {
+                        *r1 = res_rec;
+                    }
+                    self.eval_stk.push(RtEvalFrame::Eval { w: v, x: res_st });
+                }
+                RtEvalFrame::Merge { w, r1 } => {
+                    res_rec = self.compose_rec(r1, res_rec)?;
+                    self.rt_insert(w, res_rec)?;
+                }
+            }
+        }
+
+        if in_rid == DAG_RID_ZERO {
+            self.zero_memo_put(wid, res_st);
+        }
+        Ok((res_st, ops))
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Concrete Stack Encode/Expand Helpers for Exact Unit Verification
+    // -------------------------------------------------------------------------
+
+    pub fn encode_concrete_stack(&mut self, stack: &[u32]) -> Result<u32, CutErr> {
+        let mut rid = DAG_RID_EMPTY;
+        let mut i = 0usize;
+        while i < stack.len() {
+            let s = stack[i];
+            let mut c = 0u64;
+            while i < stack.len() && stack[i] == s {
+                c += 1;
+                i += 1;
+            }
+            let r = self.mk_run(s, c)?;
+            rid = self.concat(rid, r)?;
+        }
+        Ok(rid)
+    }
+
+    pub fn expand_concrete(&self, rid: u32) -> Vec<u32> {
+        fn rec(eng: &RangeTableDagEngine, u: u32, out: &mut Vec<u32>) {
+            if u == DAG_RID_EMPTY {
+                return;
+            }
+            let rn = eng.ropes[u as usize];
+            if rn.kind() == DAG_ROPE_RUN {
+                for _ in 0..rn.first_cnt {
+                    out.push(rn.a);
+                }
+            } else if rn.kind() == DAG_ROPE_CAT {
+                rec(eng, rn.a, out);
+                rec(eng, rn.b, out);
+            }
+        }
+        let mut out = Vec::new();
+        rec(self, rid, &mut out);
+        out
+    }
+
+    #[inline(always)]
+    pub fn rope_len_u128(&self, rid: u32) -> u128 {
+        self.ropes[rid as usize].len()
+    }
+
+    #[inline(always)]
+    pub fn rope_height(&self, rid: u32) -> u8 {
+        self.ropes[rid as usize].height()
+    }
+
+    /// Verifies strict AVL balance & RLE-normal invariants over the entire reachable DAG (O(|DAG|))!
+    pub fn check_invariants(&self, rid: u32) -> bool {
+        let mut visited = std::collections::HashSet::new();
+        let mut stack = vec![rid];
+        while let Some(u) = stack.pop() {
+            if u == DAG_RID_EMPTY || !visited.insert(u) {
+                continue;
+            }
+            let rn = self.ropes[u as usize];
+            match rn.kind() {
+                DAG_ROPE_RUN => {
+                    if !(rn.height() == 1
+                        && rn.first_cnt >= 1
+                        && rn.first_cnt == rn.last_cnt
+                        && rn.len() == (rn.first_cnt as u128)
+                        && rn.first_sym == rn.a
+                        && rn.last_sym == rn.a)
+                    {
+                        return false;
+                    }
+                }
+                DAG_ROPE_CAT => {
+                    let nl = self.ropes[rn.a as usize];
+                    let nr = self.ropes[rn.b as usize];
+                    let hl = nl.height() as i16;
+                    let hr = nr.height() as i16;
+                    if !((hl - hr).abs() <= 1
+                        && nl.last_sym != nr.first_sym
+                        && rn.len() == nl.len() + nr.len()
+                        && rn.first_sym == nl.first_sym
+                        && rn.first_cnt == nl.first_cnt
+                        && rn.last_sym == nr.last_sym
+                        && rn.last_cnt == nr.last_cnt)
+                    {
+                        return false;
+                    }
+                    stack.push(rn.a);
+                    stack.push(rn.b);
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
