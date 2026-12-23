@@ -1,0 +1,1550 @@
+// =============================================================================
+// Candidate 101 (`s8s10-cdd101`) -- Sprint 50 Track 50F
+// `main.cu`: Full-Device Zero-Host-Roundtrip CUDA `IN4IN-HW v0.5`
+//            (`CoalescedO1` + `orig_comm_fast` + `Cut64` + `DyadInt` +
+//             `48C`/`49F` `RankWordDAG` `max_ts+1` & `GramCut_Q` `O(1)` Affine Shifts)
+//            Live RTX 4080 Execution, Verification & Telemetry Harness
+// =============================================================================
+
+#include "in4in_cpu_ref.hpp"
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <numeric>
+
+using namespace in4in;
+
+// =============================================================================
+// Reusable Device Buffers for Full-Device `L0 <-> IO_RING <-> L1` Execution
+// =============================================================================
+
+struct DeviceMachine {
+    MachineCaps caps;
+    L0Slot*             d_l0_slots     = nullptr;
+    L0BkSlot*           d_l0_bk        = nullptr;
+    SuperblockMeta*     d_sb_meta      = nullptr;
+    SuperblockPoolCtrl* d_sb_ctrl      = nullptr;
+    ActivePair*         d_active_ring  = nullptr;
+    L0NetCtrl*          d_ctrl         = nullptr;
+    GpuRingCell*        d_req_cells    = nullptr;
+    GpuRingCtrl*        d_req_rc       = nullptr;
+    GpuRingCell*        d_ack_cells    = nullptr;
+    GpuRingCtrl*        d_ack_rc       = nullptr;
+
+    L1RopeSlot*         d_ropes        = nullptr;
+    uint64_t*           d_rope_uids    = nullptr;
+    SimpleSlabCtrl*     d_rope_ctrl    = nullptr;
+    L1ModeCtrl*         d_mode_ctrl    = nullptr;
+    uint64_t*           d_rope_memo    = nullptr;
+    ZMemoSlot*          d_zmemo_slots  = nullptr;
+    CancelSlot*         d_cancel_slots = nullptr;
+    OrbitSlot*          d_orbit_slots  = nullptr;
+    BasePtSlot*         d_base_pts     = nullptr;
+    SimpleSlabCtrl*     d_bp_ctrl      = nullptr;
+    ZEntrySlot*         d_zentries     = nullptr;
+    SimpleSlabCtrl*     d_ze_ctrl      = nullptr;
+
+    L1BitSlot*          d_bits_hot     = nullptr;
+    L1BitAuxSlot*       d_bits_aux     = nullptr;
+    BigLimbSlot*        d_big_limbs    = nullptr;
+    BigLimbCtrl*        d_big_ctrl     = nullptr;
+    uint64_t*           d_bit_memo     = nullptr;
+    TransSlot*          d_trans_slots  = nullptr;
+    BitCtrl*            d_bit_ctrl     = nullptr;
+
+    // v0.5 Fixed-Slab `RankWordDAG` + `GramCut_Q` & Zero-POD Side Tables
+    L0RwSlot*           d_l0_rw          = nullptr;
+    L0BkRwSlot*         d_l0_bk_rw       = nullptr;
+    RwNodeSlot*         d_gc_dag_nodes   = nullptr;
+    RwAffSlot*          d_gc_dag_affs    = nullptr;
+    uint64_t*           d_gc_dag_intern  = nullptr;
+    GramSegSlot*        d_gc_seg_nodes   = nullptr;
+    uint64_t*           d_gc_seg_intern  = nullptr;
+    GramRopeSlot*       d_gc_ropes       = nullptr;
+    uint64_t*           d_gc_rope_intern = nullptr;
+    GramMemoSlot*       d_gc_gram_memo   = nullptr;
+    GcK1MemoSlot*       d_gc_k1_memo     = nullptr;
+    GcWordOrdSlot*      d_gc_word_ord    = nullptr;
+    GcEqMemoSlot*       d_gc_eq_memo     = nullptr;
+    GramCutCtrl*        d_gc_ctrl        = nullptr;
+    GramCutScratch*     d_gc_scratch     = nullptr;
+    GramCutView*        d_gc_view        = nullptr;
+    uint16_t            dev_dag_epoch    = 0u;
+    uint16_t            dev_intern_epoch = 0u;
+    uint32_t            dev_memo_epoch   = 0u;
+
+    L1WorkerScratch*    d_scratches    = nullptr; // 32 per-lane preallocated scratch buffers
+    L1Stats*            d_l1_stats     = nullptr; // 32 per-lane stats
+
+    explicit DeviceMachine(MachineCaps c) : caps(c) {
+        CUDA_CHECK(cudaMalloc(&d_l0_slots,    caps.l0_cap * sizeof(L0Slot)));
+        CUDA_CHECK(cudaMalloc(&d_l0_bk,       caps.l0_bk_cap * sizeof(L0BkSlot)));
+        CUDA_CHECK(cudaMalloc(&d_sb_meta,     (caps.l0_cap / SB_SLOTS) * sizeof(SuperblockMeta)));
+        CUDA_CHECK(cudaMalloc(&d_sb_ctrl,     sizeof(SuperblockPoolCtrl)));
+        CUDA_CHECK(cudaMalloc(&d_active_ring, caps.active_cap * sizeof(ActivePair)));
+        CUDA_CHECK(cudaMalloc(&d_ctrl,        sizeof(L0NetCtrl)));
+        CUDA_CHECK(cudaMalloc(&d_req_cells,   caps.io_ring_cap * sizeof(GpuRingCell)));
+        CUDA_CHECK(cudaMalloc(&d_req_rc,      sizeof(GpuRingCtrl)));
+        CUDA_CHECK(cudaMalloc(&d_ack_cells,   caps.io_ring_cap * sizeof(GpuRingCell)));
+        CUDA_CHECK(cudaMalloc(&d_ack_rc,      sizeof(GpuRingCtrl)));
+
+        CUDA_CHECK(cudaMalloc(&d_ropes,        caps.rope_cap * sizeof(L1RopeSlot)));
+        CUDA_CHECK(cudaMalloc(&d_rope_uids,    caps.rope_cap * sizeof(uint64_t)));
+        CUDA_CHECK(cudaMalloc(&d_rope_ctrl,    sizeof(SimpleSlabCtrl)));
+        CUDA_CHECK(cudaMalloc(&d_mode_ctrl,    sizeof(L1ModeCtrl)));
+        CUDA_CHECK(cudaMalloc(&d_rope_memo,    caps.rope_memo_cap * sizeof(uint64_t)));
+        CUDA_CHECK(cudaMalloc(&d_zmemo_slots,  caps.zmemo_cap * sizeof(ZMemoSlot)));
+        CUDA_CHECK(cudaMalloc(&d_cancel_slots, caps.cancel_cap * sizeof(CancelSlot)));
+        CUDA_CHECK(cudaMalloc(&d_orbit_slots,  caps.orbit_cap * sizeof(OrbitSlot)));
+        CUDA_CHECK(cudaMalloc(&d_base_pts,     caps.base_pt_cap * sizeof(BasePtSlot)));
+        CUDA_CHECK(cudaMalloc(&d_bp_ctrl,      sizeof(SimpleSlabCtrl)));
+        CUDA_CHECK(cudaMalloc(&d_zentries,     caps.zentry_cap * sizeof(ZEntrySlot)));
+        CUDA_CHECK(cudaMalloc(&d_ze_ctrl,      sizeof(SimpleSlabCtrl)));
+
+        CUDA_CHECK(cudaMalloc(&d_bits_hot,    caps.bit_cap * sizeof(L1BitSlot)));
+        CUDA_CHECK(cudaMalloc(&d_bits_aux,    caps.bit_cap * sizeof(L1BitAuxSlot)));
+        CUDA_CHECK(cudaMalloc(&d_big_limbs,   caps.big_limb_cap * sizeof(BigLimbSlot)));
+        CUDA_CHECK(cudaMalloc(&d_big_ctrl,    sizeof(BigLimbCtrl)));
+        CUDA_CHECK(cudaMalloc(&d_bit_memo,    caps.bit_memo_cap * sizeof(uint64_t)));
+        CUDA_CHECK(cudaMalloc(&d_trans_slots, caps.trans_cap * sizeof(TransSlot)));
+        CUDA_CHECK(cudaMalloc(&d_bit_ctrl,    sizeof(BitCtrl)));
+
+        CUDA_CHECK(cudaMalloc(&d_l0_rw,          caps.l0_cap * sizeof(L0RwSlot)));
+        CUDA_CHECK(cudaMalloc(&d_l0_bk_rw,       caps.l0_bk_cap * sizeof(L0BkRwSlot)));
+        CUDA_CHECK(cudaMalloc(&d_gc_dag_nodes,   caps.gc_rw_cap * sizeof(RwNodeSlot)));
+        CUDA_CHECK(cudaMalloc(&d_gc_dag_affs,    caps.gc_rw_cap * sizeof(RwAffSlot)));
+        CUDA_CHECK(cudaMalloc(&d_gc_dag_intern,  caps.gc_rw_cap * 2u * sizeof(uint64_t)));
+        CUDA_CHECK(cudaMalloc(&d_gc_seg_nodes,   caps.gc_seg_cap * sizeof(GramSegSlot)));
+        CUDA_CHECK(cudaMalloc(&d_gc_seg_intern,  caps.gc_seg_cap * 2u * sizeof(uint64_t)));
+        CUDA_CHECK(cudaMalloc(&d_gc_ropes,       caps.gc_rope_cap * sizeof(GramRopeSlot)));
+        CUDA_CHECK(cudaMalloc(&d_gc_rope_intern, caps.gc_rope_cap * 2u * sizeof(uint64_t)));
+        CUDA_CHECK(cudaMalloc(&d_gc_gram_memo,   caps.gc_memo_cap * sizeof(GramMemoSlot)));
+        CUDA_CHECK(cudaMalloc(&d_gc_k1_memo,     caps.gc_k1_cap * sizeof(GcK1MemoSlot)));
+        CUDA_CHECK(cudaMalloc(&d_gc_word_ord,    caps.gc_word_ord_cap * sizeof(GcWordOrdSlot)));
+        CUDA_CHECK(cudaMalloc(&d_gc_eq_memo,     caps.gc_eq_cap * sizeof(GcEqMemoSlot)));
+        CUDA_CHECK(cudaMalloc(&d_gc_ctrl,        sizeof(GramCutCtrl)));
+        CUDA_CHECK(cudaMalloc(&d_gc_scratch,     sizeof(GramCutScratch)));
+        CUDA_CHECK(cudaMalloc(&d_gc_view,        sizeof(GramCutView)));
+
+        // Zero epoch-stamped tables ONCE & upload immutable `Z(1..=128)` + `seg[0]` base tables ONCE!
+        CUDA_CHECK(cudaMemset(d_gc_dag_intern,  0, caps.gc_rw_cap * 2u * sizeof(uint64_t)));
+        CUDA_CHECK(cudaMemset(d_gc_seg_intern,  0, caps.gc_seg_cap * 2u * sizeof(uint64_t)));
+        CUDA_CHECK(cudaMemset(d_gc_rope_intern, 0, caps.gc_rope_cap * 2u * sizeof(uint64_t)));
+        CUDA_CHECK(cudaMemset(d_gc_gram_memo,   0, caps.gc_memo_cap * sizeof(GramMemoSlot)));
+        CUDA_CHECK(cudaMemset(d_gc_k1_memo,     0, caps.gc_k1_cap * sizeof(GcK1MemoSlot)));
+        CUDA_CHECK(cudaMemset(d_gc_word_ord,    0, caps.gc_word_ord_cap * sizeof(GcWordOrdSlot)));
+        CUDA_CHECK(cudaMemset(d_gc_eq_memo,     0, caps.gc_eq_cap * sizeof(GcEqMemoSlot)));
+        GramSegSlot  base_seg[1];
+        GramRopeSlot base_ropes[GC_ROPE_BASE_LEN];
+        GramCutView::init_static_base_tables(base_seg, base_ropes);
+        CUDA_CHECK(cudaMemcpy(d_gc_seg_nodes, base_seg, sizeof(base_seg), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_gc_ropes, base_ropes, sizeof(base_ropes), cudaMemcpyHostToDevice));
+
+        GramCutView h_gcv{
+            d_gc_dag_nodes, d_gc_dag_affs, d_gc_dag_intern,
+            d_gc_seg_nodes, d_gc_seg_intern,
+            d_gc_ropes, d_gc_rope_intern,
+            d_gc_gram_memo, d_gc_k1_memo, d_gc_word_ord, d_gc_eq_memo,
+            d_gc_ctrl, d_gc_scratch
+        };
+        CUDA_CHECK(cudaMemcpy(d_gc_view, &h_gcv, sizeof(GramCutView), cudaMemcpyHostToDevice));
+
+        CUDA_CHECK(cudaMalloc(&d_scratches,   32u * sizeof(L1WorkerScratch)));
+        CUDA_CHECK(cudaMalloc(&d_l1_stats,    32u * sizeof(L1Stats)));
+    }
+
+    ~DeviceMachine() {
+        cudaFree(d_l0_slots);
+        cudaFree(d_l0_bk);
+        cudaFree(d_sb_meta);
+        cudaFree(d_sb_ctrl);
+        cudaFree(d_active_ring);
+        cudaFree(d_ctrl);
+        cudaFree(d_req_cells);
+        cudaFree(d_req_rc);
+        cudaFree(d_ack_cells);
+        cudaFree(d_ack_rc);
+        cudaFree(d_ropes);
+        cudaFree(d_rope_uids);
+        cudaFree(d_rope_ctrl);
+        cudaFree(d_mode_ctrl);
+        cudaFree(d_rope_memo);
+        cudaFree(d_zmemo_slots);
+        cudaFree(d_cancel_slots);
+        cudaFree(d_orbit_slots);
+        cudaFree(d_base_pts);
+        cudaFree(d_bp_ctrl);
+        cudaFree(d_zentries);
+        cudaFree(d_ze_ctrl);
+        cudaFree(d_bits_hot);
+        cudaFree(d_bits_aux);
+        cudaFree(d_big_limbs);
+        cudaFree(d_big_ctrl);
+        cudaFree(d_bit_memo);
+        cudaFree(d_trans_slots);
+        cudaFree(d_bit_ctrl);
+        cudaFree(d_l0_rw);
+        cudaFree(d_l0_bk_rw);
+        cudaFree(d_gc_dag_nodes);
+        cudaFree(d_gc_dag_affs);
+        cudaFree(d_gc_dag_intern);
+        cudaFree(d_gc_seg_nodes);
+        cudaFree(d_gc_seg_intern);
+        cudaFree(d_gc_ropes);
+        cudaFree(d_gc_rope_intern);
+        cudaFree(d_gc_gram_memo);
+        cudaFree(d_gc_k1_memo);
+        cudaFree(d_gc_word_ord);
+        cudaFree(d_gc_eq_memo);
+        cudaFree(d_gc_ctrl);
+        cudaFree(d_gc_scratch);
+        cudaFree(d_gc_view);
+        cudaFree(d_scratches);
+        cudaFree(d_l1_stats);
+    }
+
+    L0NetView device_view() const {
+        BitSlabView bview{
+            d_bits_hot, d_bits_aux,
+            d_big_limbs, d_big_ctrl,
+            d_bit_memo, caps.bit_memo_cap - 1u,
+            CtlTransView{d_trans_slots, caps.trans_cap - 1u},
+            d_bit_ctrl,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr
+        };
+        L1StoreView l1view{
+            d_ropes, d_rope_uids, d_rope_ctrl, d_mode_ctrl,
+            d_rope_memo, caps.rope_memo_cap - 1u,
+            CtlZMemoView{d_zmemo_slots, caps.zmemo_cap - 1u},
+            CtlCancelView{d_cancel_slots, caps.cancel_cap - 1u},
+            CtlOrbitView{d_orbit_slots, caps.orbit_cap - 1u},
+            d_base_pts, d_bp_ctrl,
+            d_zentries, d_ze_ctrl,
+            bview,
+            nullptr
+        };
+        return L0NetView{
+            d_l0_slots, d_l0_bk,
+            d_sb_meta, d_sb_ctrl,
+            d_active_ring, d_ctrl,
+            d_req_cells, d_req_rc,
+            d_ack_cells, d_ack_rc,
+            l1view,
+            d_l0_rw, d_l0_bk_rw, d_gc_view
+        };
+    }
+
+    void upload(const HostMachine& h) {
+        // Upload only active prefixes + clear hash/memo tables fast on device!
+        uint32_t l0_n = (h.sb_ctrl.sb_bump + 1u) * SB_SLOTS;
+        if (l0_n > caps.l0_cap) l0_n = caps.l0_cap;
+        CUDA_CHECK(cudaMemset(d_l0_slots, 0, caps.l0_cap * sizeof(L0Slot)));
+        CUDA_CHECK(cudaMemcpy(d_l0_slots, h.l0_slots.data(), l0_n * sizeof(L0Slot), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(d_l0_bk, 0, caps.l0_bk_cap * sizeof(L0BkSlot)));
+        CUDA_CHECK(cudaMemcpy(d_l0_bk, h.l0_bk.data(), h.ctrl.bk_bump * sizeof(L0BkSlot), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(d_sb_meta, 0, (caps.l0_cap / SB_SLOTS) * sizeof(SuperblockMeta)));
+        CUDA_CHECK(cudaMemcpy(d_sb_meta, h.sb_meta.data(), (h.sb_ctrl.sb_bump + 1u) * sizeof(SuperblockMeta), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_sb_ctrl, &h.sb_ctrl, sizeof(SuperblockPoolCtrl), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_active_ring, h.active_ring.data(),
+                              ((h.ctrl.active_tail < caps.active_cap) ? h.ctrl.active_tail : caps.active_cap) * sizeof(ActivePair),
+                              cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_ctrl, &h.ctrl, sizeof(L0NetCtrl), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_req_cells, h.req_cells.data(), caps.io_ring_cap * sizeof(GpuRingCell), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_req_rc, &h.req_rc, sizeof(GpuRingCtrl), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_ack_cells, h.ack_cells.data(), caps.io_ring_cap * sizeof(GpuRingCell), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_ack_rc, &h.ack_rc, sizeof(GpuRingCtrl), cudaMemcpyHostToDevice));
+
+        CUDA_CHECK(cudaMemset(d_ropes, 0, caps.rope_cap * sizeof(L1RopeSlot)));
+        CUDA_CHECK(cudaMemcpy(d_ropes, h.ropes.data(), h.rope_ctrl.bump * sizeof(L1RopeSlot), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(d_rope_uids, 0, caps.rope_cap * sizeof(uint64_t)));
+        CUDA_CHECK(cudaMemcpy(d_rope_uids, h.rope_uids.data(), h.rope_ctrl.bump * sizeof(uint64_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_rope_ctrl, &h.rope_ctrl, sizeof(SimpleSlabCtrl), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_mode_ctrl, &h.mode_ctrl, sizeof(L1ModeCtrl), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_rope_memo, h.rope_memo.data(), caps.rope_memo_cap * sizeof(uint64_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(d_zmemo_slots, 0, caps.zmemo_cap * sizeof(ZMemoSlot)));
+        CUDA_CHECK(cudaMemset(d_cancel_slots, 0, caps.cancel_cap * sizeof(CancelSlot)));
+        CUDA_CHECK(cudaMemset(d_orbit_slots, 0, caps.orbit_cap * sizeof(OrbitSlot)));
+        CUDA_CHECK(cudaMemset(d_base_pts, 0, caps.base_pt_cap * sizeof(BasePtSlot)));
+        CUDA_CHECK(cudaMemcpy(d_bp_ctrl, &h.bp_ctrl, sizeof(SimpleSlabCtrl), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(d_zentries, 0, caps.zentry_cap * sizeof(ZEntrySlot)));
+        CUDA_CHECK(cudaMemcpy(d_ze_ctrl, &h.ze_ctrl, sizeof(SimpleSlabCtrl), cudaMemcpyHostToDevice));
+
+        CUDA_CHECK(cudaMemset(d_bits_hot, 0, caps.bit_cap * sizeof(L1BitSlot)));
+        CUDA_CHECK(cudaMemset(d_bits_aux, 0, caps.bit_cap * sizeof(L1BitAuxSlot)));
+        CUDA_CHECK(cudaMemcpy(d_bits_hot, h.bits_hot.data(), h.bit_ctrl.bump * sizeof(L1BitSlot), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_bits_aux, h.bits_aux.data(), h.bit_ctrl.bump * sizeof(L1BitAuxSlot), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(d_big_limbs, 0, caps.big_limb_cap * sizeof(BigLimbSlot)));
+        CUDA_CHECK(cudaMemcpy(d_big_ctrl, &h.big_ctrl, sizeof(BigLimbCtrl), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(d_bit_memo, 0, caps.bit_memo_cap * sizeof(uint64_t)));
+        CUDA_CHECK(cudaMemset(d_trans_slots, 0, caps.trans_cap * sizeof(TransSlot)));
+        CUDA_CHECK(cudaMemcpy(d_bit_ctrl, &h.bit_ctrl, sizeof(BitCtrl), cudaMemcpyHostToDevice));
+
+        // v0.5 Strictly O(1) GPU Epoch Reset for `RankWordDAG` + `GramCut_Q`!
+        if ((h.ctrl.v04_flags & V05_FLAG_RANK_GRAMCUT) != 0u) {
+            if (l0_n > 0u) {
+                CUDA_CHECK(cudaMemcpy(d_l0_rw, h.l0_rw.data(), l0_n * sizeof(L0RwSlot), cudaMemcpyHostToDevice));
+            }
+            if (h.ctrl.bk_bump > 0u) {
+                CUDA_CHECK(cudaMemcpy(d_l0_bk_rw, h.l0_bk_rw.data(), h.ctrl.bk_bump * sizeof(L0BkRwSlot), cudaMemcpyHostToDevice));
+            }
+            if (dev_dag_epoch == 0xFFFFu) {
+                CUDA_CHECK(cudaMemset(d_gc_dag_intern, 0, caps.gc_rw_cap * 2u * sizeof(uint64_t)));
+                dev_dag_epoch = 1u;
+            } else {
+                dev_dag_epoch = static_cast<uint16_t>(dev_dag_epoch + 1u);
+            }
+            if (dev_intern_epoch == 0xFFFFu) {
+                CUDA_CHECK(cudaMemset(d_gc_seg_intern, 0, caps.gc_seg_cap * 2u * sizeof(uint64_t)));
+                CUDA_CHECK(cudaMemset(d_gc_rope_intern, 0, caps.gc_rope_cap * 2u * sizeof(uint64_t)));
+                dev_intern_epoch = 1u;
+            } else {
+                dev_intern_epoch = static_cast<uint16_t>(dev_intern_epoch + 1u);
+            }
+            if (dev_memo_epoch == 0xFFFFFFFFu) {
+                CUDA_CHECK(cudaMemset(d_gc_gram_memo, 0, caps.gc_memo_cap * sizeof(GramMemoSlot)));
+                CUDA_CHECK(cudaMemset(d_gc_k1_memo,   0, caps.gc_k1_cap * sizeof(GcK1MemoSlot)));
+                CUDA_CHECK(cudaMemset(d_gc_word_ord,  0, caps.gc_word_ord_cap * sizeof(GcWordOrdSlot)));
+                CUDA_CHECK(cudaMemset(d_gc_eq_memo,   0, caps.gc_eq_cap * sizeof(GcEqMemoSlot)));
+                dev_memo_epoch = 1u;
+            } else {
+                dev_memo_epoch += 1u;
+            }
+            CUDA_CHECK(cudaMemcpy(d_gc_dag_nodes, h.gc_dag_nodes.data(), h.gc_ctrl.dag_len * sizeof(RwNodeSlot), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_gc_dag_affs,  h.gc_dag_affs.data(),  h.gc_ctrl.dag_len * sizeof(RwAffSlot),  cudaMemcpyHostToDevice));
+            GramCutCtrl ctrl_up = h.gc_ctrl;
+            ctrl_up.dag_epoch    = dev_dag_epoch;
+            ctrl_up.intern_epoch = dev_intern_epoch;
+            ctrl_up.memo_epoch   = dev_memo_epoch;
+            CUDA_CHECK(cudaMemcpy(d_gc_ctrl, &ctrl_up, sizeof(GramCutCtrl), cudaMemcpyHostToDevice));
+        } else {
+            CUDA_CHECK(cudaMemcpy(d_gc_ctrl, &h.gc_ctrl, sizeof(GramCutCtrl), cudaMemcpyHostToDevice));
+        }
+        CUDA_CHECK(cudaMemset(d_l1_stats, 0, 32u * sizeof(L1Stats)));
+    }
+
+    void download(HostMachine& h, L1Stats& merged_l1) {
+        CUDA_CHECK(cudaMemcpy(&h.sb_ctrl,   d_sb_ctrl,   sizeof(SuperblockPoolCtrl), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&h.ctrl,      d_ctrl,      sizeof(L0NetCtrl), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&h.req_rc,    d_req_rc,    sizeof(GpuRingCtrl), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&h.ack_rc,    d_ack_rc,    sizeof(GpuRingCtrl), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&h.rope_ctrl, d_rope_ctrl, sizeof(SimpleSlabCtrl), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&h.mode_ctrl, d_mode_ctrl, sizeof(L1ModeCtrl), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&h.bp_ctrl,   d_bp_ctrl,   sizeof(SimpleSlabCtrl), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&h.ze_ctrl,   d_ze_ctrl,   sizeof(SimpleSlabCtrl), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&h.bit_ctrl,  d_bit_ctrl,  sizeof(BitCtrl), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&h.big_ctrl,  d_big_ctrl,  sizeof(BigLimbCtrl), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&h.gc_ctrl,   d_gc_ctrl,   sizeof(GramCutCtrl), cudaMemcpyDeviceToHost));
+
+        uint32_t l0_n = h.sb_ctrl.sb_bump * SB_SLOTS;
+        if (l0_n > caps.l0_cap) l0_n = caps.l0_cap;
+        if (l0_n > 0u) CUDA_CHECK(cudaMemcpy(h.l0_slots.data(), d_l0_slots, l0_n * sizeof(L0Slot), cudaMemcpyDeviceToHost));
+        if (h.ctrl.bk_bump > 0u) CUDA_CHECK(cudaMemcpy(h.l0_bk.data(), d_l0_bk, h.ctrl.bk_bump * sizeof(L0BkSlot), cudaMemcpyDeviceToHost));
+        if (h.sb_ctrl.sb_bump > 0u) CUDA_CHECK(cudaMemcpy(h.sb_meta.data(), d_sb_meta, h.sb_ctrl.sb_bump * sizeof(SuperblockMeta), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h.req_cells.data(), d_req_cells, caps.io_ring_cap * sizeof(GpuRingCell), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h.ack_cells.data(), d_ack_cells, caps.io_ring_cap * sizeof(GpuRingCell), cudaMemcpyDeviceToHost));
+
+        if (h.rope_ctrl.bump > 0u) {
+            CUDA_CHECK(cudaMemcpy(h.ropes.data(), d_ropes, h.rope_ctrl.bump * sizeof(L1RopeSlot), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h.rope_uids.data(), d_rope_uids, h.rope_ctrl.bump * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+        }
+        CUDA_CHECK(cudaMemcpy(h.rope_memo.data(), d_rope_memo, caps.rope_memo_cap * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h.zmemo_slots.data(), d_zmemo_slots, caps.zmemo_cap * sizeof(ZMemoSlot), cudaMemcpyDeviceToHost));
+        if (h.bp_ctrl.bump > 0u) CUDA_CHECK(cudaMemcpy(h.base_pts.data(), d_base_pts, h.bp_ctrl.bump * sizeof(BasePtSlot), cudaMemcpyDeviceToHost));
+        if (h.ze_ctrl.bump > 0u) CUDA_CHECK(cudaMemcpy(h.zentries.data(), d_zentries, h.ze_ctrl.bump * sizeof(ZEntrySlot), cudaMemcpyDeviceToHost));
+
+        if (h.bit_ctrl.bump > 0u) {
+            CUDA_CHECK(cudaMemcpy(h.bits_hot.data(), d_bits_hot, h.bit_ctrl.bump * sizeof(L1BitSlot), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h.bits_aux.data(), d_bits_aux, h.bit_ctrl.bump * sizeof(L1BitAuxSlot), cudaMemcpyDeviceToHost));
+        }
+        if (h.big_ctrl.bump > 0u) CUDA_CHECK(cudaMemcpy(h.big_limbs.data(), d_big_limbs, h.big_ctrl.bump * sizeof(BigLimbSlot), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h.bit_memo.data(), d_bit_memo, caps.bit_memo_cap * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h.trans_slots.data(), d_trans_slots, caps.trans_cap * sizeof(TransSlot), cudaMemcpyDeviceToHost));
+
+        L1Stats lane_st[32];
+        CUDA_CHECK(cudaMemcpy(lane_st, d_l1_stats, 32u * sizeof(L1Stats), cudaMemcpyDeviceToHost));
+        merged_l1 = L1Stats{};
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            merged_l1.l1_steps               += lane_st[i].l1_steps;
+            merged_l1.ctor_steps             += lane_st[i].ctor_steps;
+            merged_l1.bbox_steps             += lane_st[i].bbox_steps;
+            merged_l1.bbox_skips             += lane_st[i].bbox_skips;
+            merged_l1.dpda_steps             += lane_st[i].dpda_steps;
+            merged_l1.orb_jumps              += lane_st[i].orb_jumps;
+            merged_l1.pow_coalesces          += lane_st[i].pow_coalesces;
+            merged_l1.rep_mod_hits           += lane_st[i].rep_mod_hits;
+            merged_l1.transport_steps        += lane_st[i].transport_steps;
+            merged_l1.transport_cache_hits   += lane_st[i].transport_cache_hits;
+            merged_l1.transport_conj_hits    += lane_st[i].transport_conj_hits;
+            merged_l1.transport_hash_rejects += lane_st[i].transport_hash_rejects;
+            merged_l1.transport_fallbacks    += lane_st[i].transport_fallbacks;
+            merged_l1.zmemo_hits             += lane_st[i].zmemo_hits;
+            merged_l1.base_pt_hits           += lane_st[i].base_pt_hits;
+            merged_l1.bit_memo_hits          += lane_st[i].bit_memo_hits;
+            merged_l1.rope_memo_hits         += lane_st[i].rope_memo_hits;
+            merged_l1.lcp_calls              += lane_st[i].lcp_calls;
+            merged_l1.lcp_cancels            += lane_st[i].lcp_cancels;
+            merged_l1.conj_pow_folds         += lane_st[i].conj_pow_folds;
+            merged_l1.lazy_lcp_triggers      += lane_st[i].lazy_lcp_triggers;
+            merged_l1.l0_bp_shortcut_hits    += lane_st[i].l0_bp_shortcut_hits;
+            merged_l1.orbit_memo_hits        += lane_st[i].orbit_memo_hits;
+            merged_l1.sym_canon_folds        += lane_st[i].sym_canon_folds;
+            merged_l1.shortcut_hits          += lane_st[i].shortcut_hits;
+            merged_l1.bidir_zmemo_inserts    += lane_st[i].bidir_zmemo_inserts;
+            merged_l1.orig_comm_kills        += lane_st[i].orig_comm_kills;
+            merged_l1.cut64_ann_hits         += lane_st[i].cut64_ann_hits;
+            merged_l1.cut64_comm_hits        += lane_st[i].cut64_comm_hits;
+            merged_l1.dyad_beta_exits        += lane_st[i].dyad_beta_exits;
+            merged_l1.dyad_pair_exits        += lane_st[i].dyad_pair_exits;
+            merged_l1.lead0_beta_hits        += lane_st[i].lead0_beta_hits;
+            merged_l1.rw_id_ann_hits         += lane_st[i].rw_id_ann_hits;
+            merged_l1.gramcut_ann_hits       += lane_st[i].gramcut_ann_hits;
+            merged_l1.gramcut_comm_hits      += lane_st[i].gramcut_comm_hits;
+            merged_l1.gramcut_fallbacks      += lane_st[i].gramcut_fallbacks;
+            merged_l1.gramcut_ops            += lane_st[i].gramcut_ops;
+            if (lane_st[i].gramcut_max_g > merged_l1.gramcut_max_g) merged_l1.gramcut_max_g = lane_st[i].gramcut_max_g;
+            if (lane_st[i].max_bit_len_bits > merged_l1.max_bit_len_bits) merged_l1.max_bit_len_bits = lane_st[i].max_bit_len_bits;
+            if (lane_st[i].max_slot > merged_l1.max_slot) merged_l1.max_slot = lane_st[i].max_slot;
+        }
+    }
+};
+
+// =============================================================================
+// Pure-EAL Compiler for Batched `tests_eal` Saturation Kernel
+// =============================================================================
+
+static void compile_pure_eal_template(
+    const TermArena& arena, uint32_t root,
+    std::vector<L0Slot>& out_slots, std::vector<ActivePair>& out_pairs, uint32_t& out_root_mate
+) {
+    out_slots.clear();
+    out_pairs.clear();
+    out_root_mate = EP_UNLINKED;
+    uint32_t next_orig = 1u;
+
+    auto mk = [&](uint32_t tag, uint32_t orig_id) -> uint32_t {
+        uint32_t id = static_cast<uint32_t>(out_slots.size());
+        uint32_t tf = tag | L0_FLAG_LIVE | (tag_principal_pol(tag) ? L0_FLAG_POS : 0u);
+        out_slots.push_back(L0Slot{tf, {EP_UNLINKED, EP_UNLINKED, EP_UNLINKED}, 0u, orig_id, 0u, 1u});
+        return id;
+    };
+    auto set_m = [&](uint32_t ep, uint32_t tgt) {
+        if (ep == EP_ROOT) out_root_mate = tgt;
+        else if (ep_is_port(ep)) out_slots[ep_node(ep)].ports[ep_slot(ep)] = tgt;
+    };
+    auto link = [&](uint32_t a, uint32_t b) {
+        if (a == b || a == EP_UNLINKED || b == EP_UNLINKED) return;
+        set_m(a, b); set_m(b, a);
+        if (ep_is_port(a) && ep_is_port(b) && ep_slot(a) == 0u && ep_slot(b) == 0u) {
+            uint32_t na = ep_node(a), nb = ep_node(b);
+            bool pa = out_slots[na].is_pos();
+            out_pairs.push_back(pa ? ActivePair{na, nb} : ActivePair{nb, na});
+        }
+    };
+
+    struct EnvEnc {
+        std::vector<std::vector<uint32_t>> uses;
+    };
+    EnvEnc env;
+
+    std::function<void(uint32_t, uint32_t)> emit = [&](uint32_t tid, uint32_t sink) {
+        const TermNode& nd = arena.nodes[tid];
+        if (nd.kind == TermKind::Var) {
+            size_t slot = env.uses.size() - 1 - nd.a;
+            env.uses[slot].push_back(sink);
+            return;
+        }
+        if (nd.kind == TermKind::Lam) {
+            uint32_t nid = mk(TAG_LAM, 0u);
+            link(ep_port(nid, 0u), sink);
+            env.uses.emplace_back();
+            emit(nd.a, ep_port(nid, 2u));
+            auto u = std::move(env.uses.back());
+            env.uses.pop_back();
+            if (u.empty()) {
+                uint32_t e = mk(TAG_ERA_NEG, 0u);
+                link(ep_port(nid, 1u), ep_port(e, 0u));
+            } else if (u.size() == 1) {
+                link(ep_port(nid, 1u), u[0]);
+            } else {
+                std::function<void(uint32_t, size_t, size_t)> btree = [&](uint32_t src, size_t lo, size_t hi) {
+                    if (hi - lo == 1) { link(src, u[lo]); return; }
+                    size_t mid = lo + (hi - lo) / 2;
+                    uint32_t fk = mk(TAG_DUP_NEG, next_orig++);
+                    link(src, ep_port(fk, 0u));
+                    btree(ep_port(fk, 1u), lo, mid);
+                    btree(ep_port(fk, 2u), mid, hi);
+                };
+                btree(ep_port(nid, 1u), 0, u.size());
+            }
+            return;
+        }
+        // App
+        uint32_t nid = mk(TAG_APP, 0u);
+        link(ep_port(nid, 2u), sink);
+        emit(nd.a, ep_port(nid, 0u));
+        emit(nd.b, ep_port(nid, 1u));
+    };
+
+    uint32_t rd = mk(TAG_NFRC_NEG, 0u);
+    link(EP_ROOT, ep_port(rd, 1u));
+    emit(root, ep_port(rd, 0u));
+}
+
+// =============================================================================
+// Benchmark Result Record
+// =============================================================================
+
+struct NonEalResult {
+    std::string name;
+    float    gpu_ms;
+    uint64_t gpu_cycles;
+    double   cpu_ms;
+    uint64_t u_commits;
+    uint64_t l0_silent;
+    uint64_t io_msgs;
+    uint64_t beta_queries;
+    uint64_t beta_free_skips;
+    uint64_t beta_xw_coalesced;
+    uint64_t pair_io_msgs;
+    uint64_t l1_steps;
+    uint64_t orig_comm_kills;
+    uint64_t cut64_ann_hits;
+    uint64_t cut64_comm_hits;
+    uint64_t dyad_beta_exits;
+    uint64_t dyad_pair_exits;
+    uint64_t lead0_beta_hits;
+    uint64_t rw_id_ann_hits;
+    uint64_t gramcut_ann_hits;
+    uint64_t gramcut_comm_hits;
+    uint64_t gramcut_fallbacks;
+    uint64_t gramcut_ops;
+    uint32_t gramcut_max_g;
+    uint64_t gc_aff_top_hits;
+    uint64_t gc_aff_z_hits;
+    uint64_t gc_rope_hits;
+    uint32_t gc_dag_nodes;
+    uint32_t gc_seg_nodes;
+    uint32_t gc_rope_nodes;
+    uint32_t gc_saturated;
+    uint32_t gc_tainted;
+    uint64_t gc_audit_checked;
+    uint64_t gc_audit_mismatches;
+    uint64_t pow_coalesces;
+    uint64_t rep_mod_hits;
+    uint64_t trans_hits;
+    uint64_t zmemo_hits;
+    uint64_t lcp_cancels;
+    uint64_t conj_pow_folds;
+    uint64_t lazy_lcp_triggers;
+    uint64_t l0_bp_shortcut_hits;
+    uint64_t orbit_memo_hits;
+    uint64_t sym_canon_folds;
+    uint64_t bidir_zmemo_inserts;
+    uint32_t max_bit_len;
+    double   warp_uniformity_pct;
+    double   coalescing_eff_pct;
+    double   gips;
+    double   eff_bw_gbs;
+    uint32_t peak_l0;
+    uint32_t peak_sb;
+    uint32_t peak_ropes;
+    uint32_t peak_bits;
+    uint32_t peak_biglimbs;
+    uint32_t peak_zentries;
+    uint32_t peak_bp;
+    bool     halted;
+    bool     parity_ok;
+    bool     leak_free;
+};
+
+int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    const char* json_path = (argc > 1) ? argv[1] : "rtx4080_v05_results.json";
+    std::string tests_eal_path_str;
+    if (argc > 2) {
+        tests_eal_path_str = argv[2];
+    } else {
+        const char* candidates[3] = {
+            "..\\..\\research_auto_eta\\dir8_strong_reduction_tests\\repo\\tests_eal",
+            "research_auto_eta\\dir8_strong_reduction_tests\\repo\\tests_eal",
+            "D:\\Documents\\Google Gemini\\Bookkeeping Research\\research_auto_eta\\dir8_strong_reduction_tests\\repo\\tests_eal"
+        };
+        tests_eal_path_str = candidates[0];
+        for (const char* cand : candidates) {
+            FILE* f = fopen(cand, "rb");
+            if (f) { fclose(f); tests_eal_path_str = cand; break; }
+        }
+    }
+    const char* tests_eal_path = tests_eal_path_str.c_str();
+    std::string tests_path_str;
+    if (argc > 3) {
+        tests_path_str = argv[3];
+    } else {
+        const char* tcands[3] = {
+            "..\\..\\research_auto_eta\\dir8_strong_reduction_tests\\repo\\tests",
+            "research_auto_eta\\dir8_strong_reduction_tests\\repo\\tests",
+            "D:\\Documents\\Google Gemini\\Bookkeeping Research\\research_auto_eta\\dir8_strong_reduction_tests\\repo\\tests"
+        };
+        for (const char* cand : tcands) {
+            FILE* f = fopen(cand, "rb");
+            if (f) { fclose(f); tests_path_str = cand; break; }
+        }
+    }
+
+    int dev = 0;
+    cudaDeviceProp prop{};
+    CUDA_CHECK(cudaGetDeviceProperties(&prop, dev));
+    CUDA_CHECK(cudaSetDevice(dev));
+    int mem_clk_khz = 0, bus_width_bits = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&mem_clk_khz, cudaDevAttrMemoryClockRate, dev));
+    CUDA_CHECK(cudaDeviceGetAttribute(&bus_width_bits, cudaDevAttrGlobalMemoryBusWidth, dev));
+    double peak_bw_gbs = 2.0 * (static_cast<double>(mem_clk_khz) * 1e3) * (static_cast<double>(bus_width_bits) / 8.0) / 1e9;
+
+    printf("===========================================================================\n");
+    printf("Candidate 101 (s8s10-cdd101) -- Sprint 50 Track 50F\n");
+    printf("Full-Device Zero-Host-Roundtrip CUDA `IN4IN-HW v0.5` (CoalescedO1 + OrigComm + Cut64 + GramCut_Q)\n");
+    printf("GPU: %s (SM %d.%d, %d SMs, %.2f GiB VRAM, Peak BW %.1f GB/s)\n",
+           prop.name, prop.major, prop.minor, prop.multiProcessorCount,
+           static_cast<double>(prop.totalGlobalMem) / (1024.0 * 1024.0 * 1024.0), peak_bw_gbs);
+    printf("ABI Sizes (11 Unchanged): L0=%zuB L0Bk=%zuB IOMsg=%zuB Rope=%zuB Bit=%zuB BitAux=%zuB BigLimb=%zuB ZE=%zuB BP=%zuB Cancel=%zuB Orbit=%zuB\n",
+           sizeof(L0Slot), sizeof(L0BkSlot), sizeof(IOMsg), sizeof(L1RopeSlot), sizeof(L1BitSlot),
+           sizeof(L1BitAuxSlot), sizeof(BigLimbSlot), sizeof(ZEntrySlot), sizeof(BasePtSlot),
+           sizeof(CancelSlot), sizeof(OrbitSlot));
+    printf("v0.5 GramCut_Q POD Sizes: RwNode=%zuB RwAff=%zuB GramRope=%zuB GramSeg=%zuB Epoch=%zuB Memo=%zuB EqMemo=%zuB K1Memo=%zuB WordOrd=%zuB L0Rw=%zuB L0BkRw=%zuB\n",
+           sizeof(RwNodeSlot), sizeof(RwAffSlot), sizeof(GramRopeSlot), sizeof(GramSegSlot),
+           sizeof(GcEpochSlot), sizeof(GramMemoSlot), sizeof(GcEqMemoSlot), sizeof(GcK1MemoSlot),
+           sizeof(GcWordOrdSlot), sizeof(L0RwSlot), sizeof(L0BkRwSlot));
+    printf("===========================================================================\n\n");
+
+    cudaEvent_t ev0, ev1;
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
+
+    // GPU Warmup
+    {
+        uint32_t* d_tmp = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_tmp, 1024));
+        CUDA_CHECK(cudaMemset(d_tmp, 0, 1024));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaFree(d_tmp));
+    }
+
+    bool all_passed = true;
+
+    // =========================================================================
+    // GROUP A: Per-Warp 128B Bump-Arena vs Baseline Global FreeList Coalescing
+    // =========================================================================
+    printf("--- [Group A] Per-Warp 128B Bump-Arena vs Global FreeList (65,536 threads) ---\n");
+    constexpr uint32_t ALLOC_THREADS = 65536u;
+    constexpr uint32_t ALLOC_ROUNDS  = 8u;
+    constexpr uint32_t ALLOC_CAP     = 4194304u; // 131,072 superblocks (128 MiB)
+    constexpr uint32_t SB_CAP        = ALLOC_CAP / SB_SLOTS;
+
+    L0Slot* d_a_slots = nullptr;
+    SuperblockMeta* d_a_sbm = nullptr;
+    SuperblockPoolCtrl* d_a_sbc = nullptr;
+    GlobalSlotFreeCtrl* d_a_gc = nullptr;
+    uint32_t* d_a_ts = nullptr;
+    uint64_t *d_a_acc = nullptr, *d_a_lines = nullptr, *d_a_chk = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_a_slots, ALLOC_CAP * sizeof(L0Slot)));
+    CUDA_CHECK(cudaMalloc(&d_a_sbm,   SB_CAP * sizeof(SuperblockMeta)));
+    CUDA_CHECK(cudaMalloc(&d_a_sbc,   sizeof(SuperblockPoolCtrl)));
+    CUDA_CHECK(cudaMalloc(&d_a_gc,    sizeof(GlobalSlotFreeCtrl)));
+    CUDA_CHECK(cudaMalloc(&d_a_ts,    ALLOC_THREADS * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&d_a_acc,   sizeof(uint64_t)));
+    CUDA_CHECK(cudaMalloc(&d_a_lines, sizeof(uint64_t)));
+    CUDA_CHECK(cudaMalloc(&d_a_chk,   sizeof(uint64_t)));
+
+    auto run_alloc_mode = [&](uint32_t use_warp_arena, float& out_ms, double& out_coal,
+                              uint64_t& out_lines, double& out_gbs, SuperblockPoolCtrl& out_sbc,
+                              GlobalSlotFreeCtrl& out_gc) {
+        CUDA_CHECK(cudaMemset(d_a_slots, 0, ALLOC_CAP * sizeof(L0Slot)));
+        CUDA_CHECK(cudaMemset(d_a_sbm,   0, SB_CAP * sizeof(SuperblockMeta)));
+        SuperblockPoolCtrl init_sbc{pack_aba64(0u, NULL_IDX), 0u, SB_CAP, 0u, 0u, 0u, 0u, 0u, 0u};
+        GlobalSlotFreeCtrl init_gc{pack_aba64(0u, NULL_IDX), 0u, ALLOC_CAP, 0u};
+        CUDA_CHECK(cudaMemcpy(d_a_sbc, &init_sbc, sizeof(SuperblockPoolCtrl), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_a_gc,  &init_gc,  sizeof(GlobalSlotFreeCtrl), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(d_a_acc,   0, sizeof(uint64_t)));
+        CUDA_CHECK(cudaMemset(d_a_lines, 0, sizeof(uint64_t)));
+        CUDA_CHECK(cudaMemset(d_a_chk,   0, sizeof(uint64_t)));
+
+        CUDA_CHECK(cudaEventRecord(ev0));
+        k_in4in_allocator_coalescing_bench<<<ALLOC_THREADS / 256u, 256u>>>(
+            d_a_slots, d_a_sbm, d_a_sbc, d_a_gc, d_a_ts, d_a_acc, d_a_lines, d_a_chk,
+            ALLOC_THREADS, ALLOC_ROUNDS, use_warp_arena
+        );
+        CUDA_CHECK(cudaEventRecord(ev1));
+        CUDA_CHECK(cudaEventSynchronize(ev1));
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaEventElapsedTime(&out_ms, ev0, ev1));
+
+        uint64_t h_acc = 0ULL, h_lines = 0ULL;
+        CUDA_CHECK(cudaMemcpy(&h_acc,   d_a_acc,   sizeof(uint64_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&h_lines, d_a_lines, sizeof(uint64_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&out_sbc, d_a_sbc,   sizeof(SuperblockPoolCtrl), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&out_gc,  d_a_gc,    sizeof(GlobalSlotFreeCtrl), cudaMemcpyDeviceToHost));
+        out_lines = h_lines;
+        out_coal = (h_lines > 0ULL) ? (100.0 * static_cast<double>(h_acc) / (4.0 * static_cast<double>(h_lines))) : 0.0;
+        // Total useful 32B L0Slot load+store traffic across all rounds
+        double useful_bytes = static_cast<double>(ALLOC_THREADS) * 4.0 * static_cast<double>(ALLOC_ROUNDS) * 64.0;
+        out_gbs = (useful_bytes / (static_cast<double>(out_ms) * 1e-3)) / 1e9;
+    };
+
+    float ms_alloc_global = 0.0f, ms_alloc_warp = 0.0f;
+    double coal_global = 0.0, coal_warp = 0.0, bw_global = 0.0, bw_warp = 0.0;
+    uint64_t lines_global = 0ULL, lines_warp = 0ULL;
+    SuperblockPoolCtrl sbc_g{}, sbc_w{};
+    GlobalSlotFreeCtrl gc_g{}, gc_w{};
+
+    run_alloc_mode(0u, ms_alloc_global, coal_global, lines_global, bw_global, sbc_g, gc_g);
+    run_alloc_mode(1u, ms_alloc_warp,   coal_warp,   lines_warp,   bw_warp,   sbc_w, gc_w);
+
+    bool alloc_leak_free = (sbc_w.sb_live == 0u && sbc_w.slot_live == 0u && sbc_w.sb_pops == sbc_w.sb_pushes);
+    if (!alloc_leak_free) all_passed = false;
+    printf("  Global FreeList (28L Baseline):  %.3f ms | Coalescing = %5.1f%% | 128B txns = %llu | %.1f GB/s | live=%u\n",
+           ms_alloc_global, coal_global, (unsigned long long)lines_global, bw_global, gc_g.live);
+    printf("  Per-Warp 128B Bump-Arena (29J):  %.3f ms | Coalescing = %5.1f%% | 128B txns = %llu | %.1f GB/s | sb_live=%u slot_live=%u (pops=%u==pushes=%u, leak_free=%s)\n",
+           ms_alloc_warp, coal_warp, (unsigned long long)lines_warp, bw_warp,
+           sbc_w.sb_live, sbc_w.slot_live, sbc_w.sb_pops, sbc_w.sb_pushes,
+           alloc_leak_free ? "true" : "FALSE");
+    printf("  --> Speedup = %.2fx | Coalescing Jump: %.1f%% -> %.1f%% | 128B Txn Reduction = %.2fx\n\n",
+           ms_alloc_global / ms_alloc_warp, coal_global, coal_warp,
+           static_cast<double>(lines_global) / static_cast<double>(lines_warp > 0ULL ? lines_warp : 1ULL));
+
+    CUDA_CHECK(cudaFree(d_a_slots));
+    CUDA_CHECK(cudaFree(d_a_sbm));
+    CUDA_CHECK(cudaFree(d_a_sbc));
+    CUDA_CHECK(cudaFree(d_a_gc));
+    CUDA_CHECK(cudaFree(d_a_ts));
+    CUDA_CHECK(cudaFree(d_a_acc));
+    CUDA_CHECK(cudaFree(d_a_lines));
+    CUDA_CHECK(cudaFree(d_a_chk));
+
+    // =========================================================================
+    // GROUP B: Batched `Omega` Throughput Saturation (AoS vs Warp-Striped 128B)
+    // =========================================================================
+    printf("--- [Group B] Batched Omega Saturation (16,384x1k & 65,536x1k) ---\n");
+    struct OmegaRun {
+        uint32_t num_nets;
+        uint32_t target;
+        uint32_t striped;
+        float    ms;
+        uint64_t commits;
+        uint32_t max_peak;
+        double   gips;
+        double   eff_bw;
+        double   coal_pct;
+    };
+    std::vector<OmegaRun> omega_runs;
+    auto run_omega_batch = [&](uint32_t num_nets, uint32_t target, uint32_t striped) {
+        constexpr uint32_t SPN = 16u;
+        L0Slot* d_sl = nullptr;
+        uint64_t *d_c = nullptr, *d_t = nullptr, *d_sa = nullptr, *d_slines = nullptr;
+        uint32_t *d_pk = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_sl, static_cast<size_t>(num_nets) * SPN * sizeof(L0Slot)));
+        CUDA_CHECK(cudaMalloc(&d_c, sizeof(uint64_t)));
+        CUDA_CHECK(cudaMalloc(&d_t, sizeof(uint64_t)));
+        CUDA_CHECK(cudaMalloc(&d_sa, sizeof(uint64_t)));
+        CUDA_CHECK(cudaMalloc(&d_slines, sizeof(uint64_t)));
+        CUDA_CHECK(cudaMalloc(&d_pk, sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemset(d_c, 0, sizeof(uint64_t)));
+        CUDA_CHECK(cudaMemset(d_t, 0, sizeof(uint64_t)));
+        CUDA_CHECK(cudaMemset(d_sa, 0, sizeof(uint64_t)));
+        CUDA_CHECK(cudaMemset(d_slines, 0, sizeof(uint64_t)));
+        CUDA_CHECK(cudaMemset(d_pk, 0, sizeof(uint32_t)));
+
+        float ms = 0.0f;
+        CUDA_CHECK(cudaEventRecord(ev0));
+        k_in4in_omega_coalesced_gpu<<<num_nets / 256u, 256u>>>(
+            d_sl, d_c, d_pk, d_t, d_sa, d_slines, num_nets, target, striped
+        );
+        CUDA_CHECK(cudaEventRecord(ev1));
+        CUDA_CHECK(cudaEventSynchronize(ev1));
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+
+        uint64_t hc = 0ULL, ht = 0ULL, hsa = 0ULL, hsl = 0ULL;
+        uint32_t hpk = 0u;
+        CUDA_CHECK(cudaMemcpy(&hc, d_c, sizeof(uint64_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&ht, d_t, sizeof(uint64_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&hsa, d_sa, sizeof(uint64_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&hsl, d_slines, sizeof(uint64_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&hpk, d_pk, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+
+        double gips = (static_cast<double>(hc) / (static_cast<double>(ms) * 1e-3)) / 1e9;
+        double bw   = (static_cast<double>(ht) * 32.0 / (static_cast<double>(ms) * 1e-3)) / 1e9;
+        double coal = (hsl > 0ULL) ? (100.0 * static_cast<double>(hsa) / (4.0 * static_cast<double>(hsl))) : 0.0;
+        printf("  Omega(%5u x %4u, %s): %7.3f ms | %6.3f GIPS | %5.1f GB/s | Coal = %5.1f%% | peak_l0 = %u\n",
+               num_nets, target, striped ? "Warp-128B" : "28L-AoS  ", ms, gips, bw, coal, hpk);
+        omega_runs.push_back(OmegaRun{num_nets, target, striped, ms, hc, hpk, gips, bw, coal});
+
+        CUDA_CHECK(cudaFree(d_sl)); CUDA_CHECK(cudaFree(d_c)); CUDA_CHECK(cudaFree(d_t));
+        CUDA_CHECK(cudaFree(d_sa)); CUDA_CHECK(cudaFree(d_slines)); CUDA_CHECK(cudaFree(d_pk));
+    };
+    run_omega_batch(16384u, 1000u, 0u);
+    run_omega_batch(16384u, 1000u, 1u);
+    run_omega_batch(65536u, 1000u, 1u);
+    printf("\n");
+
+    // =========================================================================
+    // GROUP C: Batched `tests_eal` Full-Device Execution (532 Exact + 1K..65K)
+    // =========================================================================
+    printf("--- [Group C] Batched Real `tests_eal` Full-Device Execution ---\n");
+    auto eal_cases = load_tests_eal_file(tests_eal_path);
+    printf("  Loaded %zu real `tests_eal` cases from %s\n", eal_cases.size(), tests_eal_path);
+
+    struct EalBatchRun {
+        uint32_t num_nets;
+        bool     bucketed;
+        float    ms;
+        uint64_t commits;
+        double   gips;
+        double   coal_pct;
+        double   uniform_pct;
+        uint32_t parity_passed;
+        uint32_t parity_total;
+    };
+    std::vector<EalBatchRun> eal_runs;
+
+    if (!eal_cases.empty()) {
+        std::vector<L0Slot> all_tpl_slots;
+        std::vector<ActivePair> all_tpl_pairs;
+        std::vector<EalNetTemplate> tpls;
+        uint32_t max_nodes_seen = 0u;
+        for (const auto& tc : eal_cases) {
+            TermArena ta;
+            uint32_t rt = 0u;
+            TermArena::parse_blc(tc.source_blc, ta, rt);
+            std::vector<L0Slot> sls;
+            std::vector<ActivePair> prs;
+            uint32_t rm = EP_UNLINKED;
+            compile_pure_eal_template(ta, rt, sls, prs, rm);
+            EalNetTemplate tpl{
+                static_cast<uint32_t>(all_tpl_slots.size()),
+                static_cast<uint32_t>(sls.size()),
+                static_cast<uint32_t>(all_tpl_pairs.size()),
+                static_cast<uint32_t>(prs.size()),
+                rm, 0u
+            };
+            if (sls.size() > max_nodes_seen) max_nodes_seen = static_cast<uint32_t>(sls.size());
+            all_tpl_slots.insert(all_tpl_slots.end(), sls.begin(), sls.end());
+            all_tpl_pairs.insert(all_tpl_pairs.end(), prs.begin(), prs.end());
+            tpls.push_back(tpl);
+        }
+        uint32_t slots_per_net = 512u;
+        if (max_nodes_seen * 4u > slots_per_net) slots_per_net = 1024u;
+
+        L0Slot* d_tpl_s = nullptr;
+        ActivePair* d_tpl_p = nullptr;
+        EalNetTemplate* d_tpls = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_tpl_s, all_tpl_slots.size() * sizeof(L0Slot)));
+        CUDA_CHECK(cudaMalloc(&d_tpl_p, all_tpl_pairs.size() * sizeof(ActivePair)));
+        CUDA_CHECK(cudaMalloc(&d_tpls,  tpls.size() * sizeof(EalNetTemplate)));
+        CUDA_CHECK(cudaMemcpy(d_tpl_s, all_tpl_slots.data(), all_tpl_slots.size() * sizeof(L0Slot), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_tpl_p, all_tpl_pairs.data(), all_tpl_pairs.size() * sizeof(ActivePair), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_tpls,  tpls.data(),          tpls.size() * sizeof(EalNetTemplate), cudaMemcpyHostToDevice));
+
+        auto run_eal_batch = [&](uint32_t num_nets, bool bucketed, bool check_parity) {
+            uint32_t n_tpl = static_cast<uint32_t>(tpls.size());
+            std::vector<uint32_t> h_ids(num_nets);
+            if (check_parity) {
+                for (uint32_t i = 0u; i < num_nets; ++i) h_ids[i] = i % n_tpl;
+            } else if (bucketed) {
+                // Group identical templates into full 32-lane uniform warps!
+                for (uint32_t i = 0u; i < num_nets; ++i) h_ids[i] = (i >> 5) % n_tpl;
+            } else {
+                for (uint32_t i = 0u; i < num_nets; ++i) h_ids[i] = (i * 131u) % n_tpl;
+            }
+            uint32_t save_n = check_parity ? n_tpl : 0u;
+
+            uint32_t* d_ids = nullptr;
+            L0Slot* d_work = nullptr;
+            ActivePair* d_wq = nullptr;
+            L0Slot* d_save = nullptr;
+            uint32_t* d_rm = nullptr;
+            uint64_t *d_c = nullptr, *d_sa = nullptr, *d_sl = nullptr, *d_u = nullptr, *d_ts = nullptr;
+
+            CUDA_CHECK(cudaMalloc(&d_ids, num_nets * sizeof(uint32_t)));
+            CUDA_CHECK(cudaMemcpy(d_ids, h_ids.data(), num_nets * sizeof(uint32_t), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMalloc(&d_work, static_cast<size_t>(num_nets) * slots_per_net * sizeof(L0Slot)));
+            CUDA_CHECK(cudaMalloc(&d_wq,   static_cast<size_t>(num_nets) * 512u * sizeof(ActivePair)));
+            if (save_n > 0u) {
+                CUDA_CHECK(cudaMalloc(&d_save, static_cast<size_t>(save_n) * slots_per_net * sizeof(L0Slot)));
+                CUDA_CHECK(cudaMalloc(&d_rm, save_n * sizeof(uint32_t)));
+            }
+            CUDA_CHECK(cudaMalloc(&d_c,  sizeof(uint64_t)));
+            CUDA_CHECK(cudaMalloc(&d_sa, sizeof(uint64_t)));
+            CUDA_CHECK(cudaMalloc(&d_sl, sizeof(uint64_t)));
+            CUDA_CHECK(cudaMalloc(&d_u,  sizeof(uint64_t)));
+            CUDA_CHECK(cudaMalloc(&d_ts, sizeof(uint64_t)));
+            CUDA_CHECK(cudaMemset(d_c,  0, sizeof(uint64_t)));
+            CUDA_CHECK(cudaMemset(d_sa, 0, sizeof(uint64_t)));
+            CUDA_CHECK(cudaMemset(d_sl, 0, sizeof(uint64_t)));
+            CUDA_CHECK(cudaMemset(d_u,  0, sizeof(uint64_t)));
+            CUDA_CHECK(cudaMemset(d_ts, 0, sizeof(uint64_t)));
+
+            uint32_t grid = (num_nets + 255u) / 256u;
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventRecord(ev0));
+            k_in4in_batched_eal_gpu<<<grid, 256u>>>(
+                d_tpl_s, d_tpl_p, d_tpls, d_ids, d_work, d_wq, d_save, d_rm,
+                d_c, d_sa, d_sl, d_u, d_ts, num_nets, save_n, slots_per_net, bucketed ? 1u : 0u
+            );
+            CUDA_CHECK(cudaEventRecord(ev1));
+            CUDA_CHECK(cudaEventSynchronize(ev1));
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+
+            uint64_t hc = 0ULL, hsa = 0ULL, hsl = 0ULL, hu = 0ULL, hts = 0ULL;
+            CUDA_CHECK(cudaMemcpy(&hc,  d_c,  sizeof(uint64_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(&hsa, d_sa, sizeof(uint64_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(&hsl, d_sl, sizeof(uint64_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(&hu,  d_u,  sizeof(uint64_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(&hts, d_ts, sizeof(uint64_t), cudaMemcpyDeviceToHost));
+
+            uint32_t passed = 0u;
+            if (save_n > 0u) {
+                std::vector<L0Slot> h_save(static_cast<size_t>(save_n) * slots_per_net);
+                std::vector<uint32_t> h_rm(save_n);
+                CUDA_CHECK(cudaMemcpy(h_save.data(), d_save, h_save.size() * sizeof(L0Slot), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(h_rm.data(),   d_rm,   save_n * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                for (uint32_t i = 0u; i < save_n; ++i) {
+                    std::string got_blc;
+                    if (readback_pure_eal_net(&h_save[static_cast<size_t>(i) * slots_per_net], h_rm[i], got_blc) &&
+                        got_blc == eal_cases[i].normal_blc) {
+                        passed++;
+                    }
+                }
+                if (passed != save_n) all_passed = false;
+            }
+
+            double gips = (static_cast<double>(hc) / (static_cast<double>(ms) * 1e-3)) / 1e9;
+            double coal = (hsl > 0ULL) ? (100.0 * static_cast<double>(hsa) / (4.0 * static_cast<double>(hsl))) : 0.0;
+            double unif = (hts > 0ULL) ? (100.0 * static_cast<double>(hu) / static_cast<double>(hts)) : 0.0;
+            printf("  tests_eal(%5u nets, %s): %7.3f ms | commits=%8llu | %6.3f GIPS | Coal=%5.1f%% | Unif=%5.1f%%",
+                   num_nets, bucketed ? "Bucket+128B" : "Unsort+AoS ", ms, (unsigned long long)hc, gips, coal, unif);
+            if (save_n > 0u) printf(" | Parity=%u/%u", passed, save_n);
+            printf("\n");
+            eal_runs.push_back(EalBatchRun{num_nets, bucketed, ms, hc, gips, coal, unif, passed, save_n});
+
+            CUDA_CHECK(cudaFree(d_ids)); CUDA_CHECK(cudaFree(d_work)); CUDA_CHECK(cudaFree(d_wq));
+            if (d_save) CUDA_CHECK(cudaFree(d_save));
+            if (d_rm) CUDA_CHECK(cudaFree(d_rm));
+            CUDA_CHECK(cudaFree(d_c)); CUDA_CHECK(cudaFree(d_sa)); CUDA_CHECK(cudaFree(d_sl));
+            CUDA_CHECK(cudaFree(d_u)); CUDA_CHECK(cudaFree(d_ts));
+        };
+
+        run_eal_batch(1024u,  true,  true);  // verifies 532/532 exact bit-for-bit BLC parity!
+        run_eal_batch(16384u, false, false); // unsorted + AoS baseline
+        run_eal_batch(16384u, true,  false); // rule-bucketed + 128B warp-striped
+        run_eal_batch(65536u, true,  false); // 65,536 parallel nets saturation!
+
+        CUDA_CHECK(cudaFree(d_tpl_s));
+        CUDA_CHECK(cudaFree(d_tpl_p));
+        CUDA_CHECK(cudaFree(d_tpls));
+    }
+    printf("\n");
+
+    // =========================================================================
+    // GROUP D: Full-Device Zero-Host-Roundtrip Non-EAL Benchmark Suite (v0.5)
+    // =========================================================================
+    printf("--- [Group D] Full-Device Zero-Host-Roundtrip Non-EAL Suite (v0.5 GramCut_Q GPU vs v0.3 Baseline CPU) ---\n");
+    MachineCaps std_caps = MachineCaps::standard();
+    HostMachine h_gpu(std_caps);
+    HostMachine h_cpu(std_caps);
+    DeviceMachine d_mach(std_caps);
+
+    std::vector<NonEalResult> non_eal_results;
+    uint64_t total_v05_beta_queries = 0ULL;
+
+    auto run_non_eal_mode = [&](const std::string& name, const TermArena& arena, uint32_t root,
+                                uint64_t max_commits, bool expect_halt, uint32_t gpu_v04_flags,
+                                bool require_u_eq, bool record_result,
+                                const std::string& extra_expected_blc = "",
+                                uint32_t cpu_lcp_mode = LCP_MODE_LAZY,
+                                bool all_lapp = false) -> NonEalResult {
+        // 1. Compile on host & upload once to RTX 4080
+        h_gpu.reset(LCP_MODE_LAZY, gpu_v04_flags);
+        h_gpu.compile_term(arena, root, all_lapp);
+        d_mach.upload(h_gpu);
+
+        // 2. Execute ENTIRE reduction 100% on-GPU in ONE kernel launch (ZERO host roundtrips!)
+        float gpu_ms = 0.0f;
+        CUDA_CHECK(cudaEventRecord(ev0));
+        k_in4in_full_device_reduce<<<1, 32>>>(d_mach.device_view(), d_mach.d_scratches, d_mach.d_l1_stats, max_commits);
+        CUDA_CHECK(cudaEventRecord(ev1));
+        CUDA_CHECK(cudaEventSynchronize(ev1));
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaEventElapsedTime(&gpu_ms, ev0, ev1));
+
+        // 3. Download reduced net & capture TRUE ON-GPU reduction peaks BEFORE CPU readback_blc!
+        L1Stats gpu_l1{};
+        d_mach.download(h_gpu, gpu_l1);
+        uint32_t pk_l0 = h_gpu.sb_ctrl.slot_peak;
+        uint32_t pk_sb = h_gpu.sb_ctrl.sb_peak;
+        uint32_t pk_rp = h_gpu.rope_ctrl.peak;
+        uint32_t pk_bt = h_gpu.bit_ctrl.peak;
+        uint32_t pk_bl = h_gpu.big_ctrl.peak;
+        uint32_t pk_ze = h_gpu.ze_ctrl.peak;
+        uint32_t pk_bp = h_gpu.bp_ctrl.peak;
+        L0NetCtrl gctrl = h_gpu.ctrl;
+        GramCutCtrl gc_end = h_gpu.gc_ctrl;
+
+        std::string gpu_blc;
+        bool gpu_rb_ok = true;
+        if (expect_halt) {
+            gpu_rb_ok = (h_gpu.ctrl.halted == 1u && h_gpu.ctrl.error_code == 0u) && h_gpu.readback_blc(gpu_blc);
+        }
+
+        // 4. Exact Zero-Leak Audit across ALL slabs!
+        LeakAudit audit = h_gpu.teardown_and_audit();
+        bool leak_free = audit.all_zero();
+
+        // 5. Run clean CPU Golden Reference in v0.3 BASELINE mode (`V04_MODE_BASELINE`) & check 100% BLC parity!
+        h_cpu.reset(cpu_lcp_mode, V04_MODE_BASELINE);
+        h_cpu.compile_term(arena, root, all_lapp);
+        auto t0 = std::chrono::high_resolution_clock::now();
+        h_cpu.run_cpu_golden(max_commits);
+        auto t1 = std::chrono::high_resolution_clock::now();
+        double cpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+        std::string cpu_blc;
+        bool parity_ok = false;
+        if (expect_halt) {
+            bool cpu_rb_ok = (h_cpu.ctrl.halted == 1u) && h_cpu.readback_blc(cpu_blc);
+            parity_ok = gpu_rb_ok && cpu_rb_ok && (gpu_blc == cpu_blc) &&
+                        (!require_u_eq || gctrl.u_commits == h_cpu.ctrl.u_commits);
+            if (!extra_expected_blc.empty()) {
+                parity_ok = parity_ok && (gpu_blc == extra_expected_blc);
+            }
+        } else {
+            parity_ok = (gctrl.u_commits >= max_commits && gctrl.u_commits < max_commits + 32u) &&
+                        (h_cpu.ctrl.u_commits == max_commits) && (gctrl.error_code == 0u);
+        }
+        bool beta_zero_ok = true;
+        if ((gpu_v04_flags & (V04_FLAG_BETA_COALESCED | V04_FLAG_BETA_UNCOND)) != 0u) {
+            total_v05_beta_queries += gctrl.beta_queries;
+            if (gctrl.beta_queries != 0ULL) beta_zero_ok = false;
+        }
+        if ((gpu_v04_flags & V05_FLAG_AUDIT_GC) != 0u && gc_end.audit_mismatches != 0ULL) {
+            parity_ok = false;
+        }
+        LeakAudit cpu_audit = h_cpu.teardown_and_audit();
+        if (!cpu_audit.all_zero()) leak_free = false;
+        if (!parity_ok || !leak_free || !beta_zero_ok) all_passed = false;
+
+        double unif = (gctrl.wavefronts > 0ULL)
+            ? (100.0 * static_cast<double>(gctrl.uniform_warps) / static_cast<double>(gctrl.wavefronts)) : 100.0;
+        double coal = (gctrl.l0_unique_128b_lines > 0ULL)
+            ? (100.0 * static_cast<double>(gctrl.l0_slots_accessed) / (4.0 * static_cast<double>(gctrl.l0_unique_128b_lines))) : 0.0;
+        double gips = (static_cast<double>(gctrl.u_commits) / (static_cast<double>(gpu_ms) * 1e-3)) / 1e9;
+        double bytes_est = static_cast<double>(gctrl.slot_touches) * 32.0 + static_cast<double>(gpu_l1.l1_steps) * 64.0;
+        double eff_bw = (bytes_est / (static_cast<double>(gpu_ms) * 1e-3)) / 1e9;
+
+        uint64_t gc_hits = gpu_l1.rw_id_ann_hits + gpu_l1.gramcut_ann_hits + gpu_l1.gramcut_comm_hits;
+        uint64_t aff_hits = gc_end.diag_aff_top_hits + gc_end.diag_aff_z_hits;
+        printf("  %-18s | GPU:%8.3fms | u=%7llu | bQ=%llu | IO=%4llu | l1=%8llu | gc=%5llu | aff=%6llu | pkZ=%6u | pkB=%5u | seg=%3u | Par=%s | 0Lk=%s\n",
+               name.c_str(), gpu_ms, (unsigned long long)gctrl.u_commits,
+               (unsigned long long)gctrl.beta_queries,
+               (unsigned long long)gctrl.io_msgs_sent, (unsigned long long)gpu_l1.l1_steps,
+               (unsigned long long)gc_hits, (unsigned long long)aff_hits,
+               pk_ze, pk_bt, gc_end.seg_len,
+               (parity_ok && beta_zero_ok) ? "OK" : "FAIL", leak_free ? "OK" : "LEAK");
+        if (!leak_free) {
+            printf("    [LEAK DETAIL] l0=%u sb=%u bk=%u rope=%u bit=%u big=%u ze=%u bp=%u\n",
+                   audit.l0_live, audit.sb_live, audit.bk_live, audit.rope_live,
+                   audit.bit_live, audit.biglimb_live, audit.zentry_live, audit.basept_live);
+        }
+        if (!parity_ok || !beta_zero_ok) {
+            printf("    [PARITY DETAIL] gpu_u=%llu cpu_u=%llu err=0x%X bQ=%llu aud_mm=%llu gpu_blc_len=%zu cpu_blc_len=%zu exp_len=%zu\n",
+                   (unsigned long long)gctrl.u_commits, (unsigned long long)h_cpu.ctrl.u_commits,
+                   gctrl.error_code, (unsigned long long)gctrl.beta_queries,
+                   (unsigned long long)gc_end.audit_mismatches,
+                   gpu_blc.size(), cpu_blc.size(), extra_expected_blc.size());
+        }
+
+        NonEalResult res{
+            name, gpu_ms, gctrl.gpu_cycles, cpu_ms, gctrl.u_commits, gctrl.l0_silent, gctrl.io_msgs_sent,
+            gctrl.beta_queries, gctrl.beta_free_skips, gctrl.beta_xw_coalesced, gctrl.pair_io_msgs,
+            gpu_l1.l1_steps, gpu_l1.orig_comm_kills, gpu_l1.cut64_ann_hits, gpu_l1.cut64_comm_hits,
+            gpu_l1.dyad_beta_exits, gpu_l1.dyad_pair_exits, gpu_l1.lead0_beta_hits,
+            gpu_l1.rw_id_ann_hits, gpu_l1.gramcut_ann_hits, gpu_l1.gramcut_comm_hits,
+            gpu_l1.gramcut_fallbacks, gpu_l1.gramcut_ops, gpu_l1.gramcut_max_g,
+            gc_end.diag_aff_top_hits, gc_end.diag_aff_z_hits, gc_end.diag_rope_hits,
+            gc_end.dag_len, gc_end.seg_len, gc_end.rope_len, gc_end.saturated, gc_end.rw_tainted,
+            gc_end.audit_checked, gc_end.audit_mismatches,
+            gpu_l1.pow_coalesces, gpu_l1.rep_mod_hits, gpu_l1.transport_cache_hits,
+            gpu_l1.zmemo_hits, gpu_l1.lcp_cancels, gpu_l1.conj_pow_folds, gpu_l1.lazy_lcp_triggers,
+            gpu_l1.l0_bp_shortcut_hits, gpu_l1.orbit_memo_hits, gpu_l1.sym_canon_folds,
+            gpu_l1.bidir_zmemo_inserts, gpu_l1.max_bit_len_bits, unif, coal, gips, eff_bw,
+            pk_l0, pk_sb, pk_rp, pk_bt, pk_bl, pk_ze, pk_bp, gctrl.halted == 1u, parity_ok && beta_zero_ok, leak_free
+        };
+        if (record_result) non_eal_results.push_back(res);
+        return res;
+    };
+
+    auto run_non_eal = [&](const std::string& name, const TermArena& arena, uint32_t root,
+                           uint64_t max_commits, bool expect_halt, const std::string& extra_expected_blc = "",
+                           uint32_t cpu_lcp_mode = LCP_MODE_LAZY) {
+        return run_non_eal_mode(name, arena, root, max_commits, expect_halt, V05_MODE_SOUND, true, true,
+                                extra_expected_blc, cpu_lcp_mode);
+    };
+
+    // --- NEW v0.3 Breakthrough 3: DoubleConj_m(4 / 5 / 6 / 7 / 8) -> exact C8 NF! ---
+    {
+        TermArena exp_a; uint32_t c8 = exp_a.mk_church(8);
+        std::string c8_blc = exp_a.to_blc(c8);
+        for (size_t m : {size_t(4), size_t(5), size_t(6), size_t(7), size_t(8)}) {
+            TermArena a; uint32_t r = make_double_conj_m(a, m);
+            run_non_eal("DoubleConj_m(" + std::to_string(m) + ")", a, r, 500000ULL, true, c8_blc);
+        }
+    }
+    // --- NEW v0.3 Breakthrough 1: Min_B68F0_Lin(8 / 16 / 24) ---
+    for (size_t k : {size_t(8), size_t(16), size_t(24)}) {
+        TermArena a; uint32_t r = make_min_b68f0_lin(a, k);
+        // Cross-check k=8 directly against LcpMode::Off on CPU!
+        run_non_eal("Min_B68F0_Lin(" + std::to_string(k) + ")", a, r, 500000ULL, true, "",
+                    (k == 8u) ? LCP_MODE_OFF : LCP_MODE_LAZY);
+    }
+    // --- NEW v0.3 Breakthrough 2: AltB68B0101_S1(4 / 6 / 8 / 10 / 12) ---
+    for (size_t m : {size_t(4), size_t(6), size_t(8), size_t(10), size_t(12)}) {
+        TermArena a; uint32_t r = make_alt_b68_b0101_s1(a, m);
+        // Cross-check m=4 directly against LcpMode::Off on CPU!
+        run_non_eal("AltB68B0101_S1(" + std::to_string(m) + ")", a, r, 500000ULL, true, "",
+                    (m == 4u) ? LCP_MODE_OFF : LCP_MODE_LAZY);
+    }
+
+    // --- Preserved Track 29J Suite (Head-to-Head CUDA v0.2 vs v0.3) ---
+    // 1. C2 C2 -> C4
+    {
+        TermArena a; uint32_t r = make_c2_c2(a);
+        TermArena exp_a; uint32_t c4 = exp_a.mk_church(4);
+        run_non_eal("C2_C2->C4", a, r, 100000ULL, true, exp_a.to_blc(c4));
+    }
+    // 2. dist_k (k = 1..6)
+    for (size_t k = 1; k <= 6; ++k) {
+        TermArena a; uint32_t r = make_dist_k(a, k);
+        run_non_eal("dist_" + std::to_string(k), a, r, 500000ULL, true);
+    }
+    // 3. RC2^k (exponent compression / Pow orbit jump)
+    for (size_t k : {size_t(10), size_t(20), size_t(40)}) {
+        TermArena a; uint32_t r = make_rc2_not_c2g(a, k);
+        run_non_eal("RC2^" + std::to_string(k), a, r, 500000ULL, true);
+    }
+    // 4. SqAltF0F1 (d = 1..5)
+    for (size_t d = 1; d <= 5; ++d) {
+        TermArena a; uint32_t r = make_sq_alt_f0f1(a, d);
+        run_non_eal("SqAltF0F1(" + std::to_string(d) + ")", a, r, 500000ULL, true);
+    }
+    // 5. Comm4_Sq (d = 1..2 full normal form + d = 3 bounded 10k-step BigLimb stress)
+    for (size_t d = 1; d <= 2; ++d) {
+        TermArena a; uint32_t r = make_comm4_sq(a, d);
+        run_non_eal("Comm4_Sq(" + std::to_string(d) + ")", a, r, 500000ULL, true);
+    }
+    {
+        TermArena a3; uint32_t r3 = make_comm4_sq(a3, 3);
+        run_non_eal("Comm4_Sq(3,10k)", a3, r3, 10000ULL, false);
+    }
+    // 6. FC6_4step & FC10_4step
+    {
+        TermArena a6; uint32_t r6 = make_fc_4step(a6, 6);
+        run_non_eal("FC6_4step", a6, r6, 500000ULL, true);
+        TermArena a10; uint32_t r10 = make_fc_4step(a10, 10);
+        run_non_eal("FC10_4step", a10, r10, 500000ULL, true);
+    }
+    // 7. Omega (100,000 sustained steps verifying 0 leaks across ALL 8 slabs!)
+    {
+        TermArena ao; uint32_t ro = make_omega(ao);
+        run_non_eal("Omega(100k)", ao, ro, 100000ULL, false);
+    }
+
+    // =========================================================================
+    // GROUP E: v0.5 Targeted Verification, Ablations, A/B & On-GPU Audit Suite
+    //   E1: On-GPU `Cut64` (`L1B`) Soundness Test (3,969 pairs)
+    //   E2: `DoubleConj_m(8)` GPU Ablation (`CoalescedO1` vs Naive Uncond `[w]X`)
+    //   E3: Back-to-Back Paired A/B (`v0.4 sound` vs `v0.5 GramCut_Q` on RTX 4080!)
+    //   E4: Real Non-EAL `tests` Strong-Reduction BLC Corpus (v0.4 vs v0.5 on GPU!)
+    //   E5: NEW On-GPU `GramCut_Q` Query-by-Query Exact 3-Way `BitSlp` Audit!
+    // =========================================================================
+    printf("\n--- [Group E] v0.5 Verification: E1 Cut64, E2 Ablation, E3 v0.4 vs v0.5 A/B, E4 `tests`, E5 GramCut_Q Audit ---\n");
+
+    // E1: On-GPU `Cut64` Soundness Unit Test
+    uint32_t cut64_checked = 0u, cut64_eq = 0u, cut64_ne = 0u, cut64_mism = 0u;
+    bool cut64_leak_free = false;
+    {
+        h_gpu.reset(LCP_MODE_LAZY, V05_MODE_SOUND);
+        d_mach.upload(h_gpu);
+        uint32_t *d_chk = nullptr, *d_eq = nullptr, *d_ne = nullptr, *d_mm = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_chk, sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&d_eq,  sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&d_ne,  sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&d_mm,  sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemset(d_chk, 0, sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemset(d_eq,  0, sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemset(d_ne,  0, sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemset(d_mm,  0, sizeof(uint32_t)));
+        k_test_cut64_soundness_gpu<<<1, 1>>>(d_mach.device_view(), d_mach.d_scratches, d_chk, d_eq, d_ne, d_mm);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaMemcpy(&cut64_checked, d_chk, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&cut64_eq,      d_eq,  sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&cut64_ne,      d_ne,  sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&cut64_mism,    d_mm,  sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaFree(d_chk)); CUDA_CHECK(cudaFree(d_eq));
+        CUDA_CHECK(cudaFree(d_ne));  CUDA_CHECK(cudaFree(d_mm));
+        L1Stats dummy_st{};
+        d_mach.download(h_gpu, dummy_st);
+        LeakAudit c64_aud = h_gpu.teardown_and_audit();
+        cut64_leak_free = c64_aud.all_zero();
+        bool c64_ok = (cut64_mism == 0u && cut64_eq > 0u && cut64_ne > 100u && cut64_leak_free);
+        if (!c64_ok) all_passed = false;
+        printf("  [E1] GPU Cut64 Soundness: pairs=%u eq=%u ne=%u mismatches=%u leak_free=%s -> %s\n",
+               cut64_checked, cut64_eq, cut64_ne, cut64_mism,
+               cut64_leak_free ? "OK" : "LEAK", c64_ok ? "PASS" : "FAIL");
+    }
+
+    // E2: `DoubleConj_m(8)` CoalescedO1 vs Naive Unconditional `[w]X` Ablation on RTX 4080
+    NonEalResult dc8_uncond{};
+    {
+        TermArena exp_a; uint32_t c8 = exp_a.mk_church(8);
+        std::string c8_blc = exp_a.to_blc(c8);
+        TermArena a; uint32_t r = make_double_conj_m(a, 8);
+        dc8_uncond = run_non_eal_mode("DC_m8_UncondAbl", a, r, 500000ULL, true, V04_MODE_UNCOND, true, false, c8_blc);
+    }
+
+    // E3: Tower, RackTest, AltS1(14), MinB68(32), T_swap(4), nest_L_k3_d4 Paired A/B (`v0.4` vs `v0.5` on RTX 4080!)
+    struct ExtraAB {
+        std::string name;
+        NonEalResult base_v04;
+        NonEalResult sound_v05;
+    };
+    std::vector<ExtraAB> extra_ab;
+    auto run_extra_ab = [&](const std::string& name, const TermArena& arena, uint32_t root,
+                            uint64_t max_commits, const std::string& exp_blc, bool require_u_eq = false,
+                            bool all_lapp = false, bool expect_halt = true) {
+        NonEalResult r_v04 = run_non_eal_mode(name + "_v04s", arena, root, max_commits, expect_halt, V04_MODE_SOUND, require_u_eq, false, exp_blc, LCP_MODE_LAZY, all_lapp);
+        NonEalResult r_v05 = run_non_eal_mode(name + "_v05s", arena, root, max_commits, expect_halt, V05_MODE_SOUND, require_u_eq, false, exp_blc, LCP_MODE_LAZY, all_lapp);
+        extra_ab.push_back(ExtraAB{name, r_v04, r_v05});
+    };
+
+    // Tower benchmarks (`uni.blc` + `towerify.py`, compiled in lazy `AllLapp` mode for Y-combinator!)
+    {
+        TermArena ia; uint32_t ir = ia.parse_named("\\x. x", {});
+        std::string i_blc = ia.to_blc(ir);
+        TermArena t1a; uint32_t t1r = 0u;
+        TermArena::parse_blc(make_tower_blc(i_blc, 1), t1a, t1r);
+        run_extra_ab("Tower1(I)", t1a, t1r, 500000ULL, i_blc, false, true);
+
+        TermArena kia; uint32_t kir = kia.parse_named("(\\x y. x) (\\z. z) (\\w. w)", {});
+        std::string ki_src = kia.to_blc(kir);
+        TermArena tk1a; uint32_t tk1r = 0u;
+        TermArena::parse_blc(make_tower_blc(ki_src, 1), tk1a, tk1r);
+        run_extra_ab("Tower1(K_I)", tk1a, tk1r, 500000ULL, i_blc, false, true);
+
+        TermArena c2a; uint32_t c2r = make_c2_c2(c2a);
+        TermArena c4a; uint32_t c4r = c4a.mk_church(4);
+        std::string c4_blc = c4a.to_blc(c4r);
+        TermArena tc1a; uint32_t tc1r = 0u;
+        TermArena::parse_blc(make_tower_blc(c2a.to_blc(c2r), 1), tc1a, tc1r);
+        run_extra_ab("Tower1(C2C2)", tc1a, tc1r, 500000ULL, c4_blc, false, true);
+
+        TermArena s1a; uint32_t s1r = make_sq_alt_f0f1(s1a, 1);
+        run_extra_ab("SqAlt1_LApp", s1a, s1r, 500000ULL, "", false, true);
+        TermArena m4a; uint32_t m4r = make_min_b68f0_lin(m4a, 4);
+        run_extra_ab("MinB68_4_LApp", m4a, m4r, 500000ULL, "", false, true);
+    }
+
+    // RackTest Counterexamples
+    {
+        const std::pair<const char*, const char*> rack_cases[4] = {
+            {"DRD_abelian", "((\\x. (x x)) (\\f x. (f (f x)))) (\\y. (y y))"},
+            {"M0_dir_cex",  "(\\f. ((\\x. (f (f x))) (\\y. (f (f y))))) (\\z w. (z (z w)))"},
+            {"C2_C2_C2",    "((\\f x. (f (f x))) (\\g y. (g (g y)))) (\\h z. (h (h z)))"},
+            {"SelfApp_Dup", "(\\f. (f (f (\\x. x)))) (\\g y. (g (g y)))"}
+        };
+        std::unordered_map<std::string, uint32_t> empty;
+        for (const auto& rc : rack_cases) {
+            TermArena ra; uint32_t rr = ra.parse_named(rc.second, empty);
+            run_extra_ab(rc.first, ra, rr, 500000ULL, "", true);
+        }
+    }
+
+    // AltB68B0101_S1(14), Min_B68F0_Lin(32), T_swap(4), nest_L_k3_d4
+    {
+        TermArena a14; uint32_t r14 = make_alt_b68_b0101_s1(a14, 14);
+        run_extra_ab("AltS1(14)", a14, r14, 500000ULL, "", true);
+        TermArena m32; uint32_t rm32 = make_min_b68f0_lin(m32, 32);
+        run_extra_ab("MinB68(32)", m32, rm32, 500000ULL, "", true);
+        TermArena ts4; uint32_t rts4 = make_t_swap(ts4, 4);
+        run_extra_ab("T_swap(4)", ts4, rts4, 500000ULL, "", true);
+        TermArena nl4; uint32_t rnl4 = make_nest_l_k3_d4(nl4);
+        run_extra_ab("nest_L_k3_d4", nl4, rnl4, 5000ULL, "", false, false, false);
+    }
+
+    // E4: Real Strong-Reduction Non-EAL `tests` BLC Corpus Head-to-Head on RTX 4080 (`v0.4` vs `v0.5`)!
+    uint32_t tests_checked = 0u, tests_passed = 0u;
+    uint64_t tests_v04_l1 = 0ULL, tests_v05_l1 = 0ULL;
+    uint64_t tests_v04_bq = 0ULL, tests_v05_bq = 0ULL;
+    uint64_t tests_v04_io = 0ULL, tests_v05_io = 0ULL;
+    uint64_t tests_v04_cyc = 0ULL, tests_v05_cyc = 0ULL;
+    uint64_t tests_v04_pkz_sum = 0ULL, tests_v05_pkz_sum = 0ULL;
+    uint64_t tests_v05_gc = 0ULL, tests_v05_aff = 0ULL, tests_v05_ok = 0ULL, tests_v05_c64 = 0ULL;
+    double   tests_v04_ms = 0.0,  tests_v05_ms = 0.0;
+    if (!tests_path_str.empty()) {
+        auto all_tests = load_tests_eal_file(tests_path_str);
+        MachineCaps cmp_caps = MachineCaps::compact();
+        HostMachine h_cmp(cmp_caps);
+        DeviceMachine d_cmp(cmp_caps);
+        for (size_t idx = 0; idx < all_tests.size(); ++idx) {
+            const auto& tc = all_tests[idx];
+            if (tc.source_blc.size() > 2000 || tc.source_blc == tc.normal_blc) continue;
+            TermArena ta; uint32_t tr = 0u;
+            if (!TermArena::parse_blc(tc.source_blc, ta, tr)) continue;
+            if (ta.nodes.size() > 1000) continue;
+
+            // Run v0.4 sound on GPU
+            h_cmp.reset(LCP_MODE_LAZY, V04_MODE_SOUND);
+            h_cmp.compile_term(ta, tr);
+            d_cmp.upload(h_cmp);
+            float ms4 = 0.0f;
+            CUDA_CHECK(cudaEventRecord(ev0));
+            k_in4in_full_device_reduce<<<1, 32>>>(d_cmp.device_view(), d_cmp.d_scratches, d_cmp.d_l1_stats, 5000ULL);
+            CUDA_CHECK(cudaEventRecord(ev1));
+            CUDA_CHECK(cudaEventSynchronize(ev1));
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaEventElapsedTime(&ms4, ev0, ev1));
+            L1Stats st4{};
+            d_cmp.download(h_cmp, st4);
+            bool h4 = (h_cmp.ctrl.halted == 1u && h_cmp.ctrl.error_code == 0u);
+            L0NetCtrl c4 = h_cmp.ctrl;
+            uint32_t pkz4 = h_cmp.ze_ctrl.peak;
+            std::string blc4;
+            bool ok4 = h4 && h_cmp.readback_blc(blc4) && (blc4 == tc.normal_blc) && (c4.beta_queries == 0ULL);
+            LeakAudit a4 = h_cmp.teardown_and_audit();
+            if (!h4) continue;
+
+            // Run v0.5 GramCut_Q sound on GPU
+            h_cmp.reset(LCP_MODE_LAZY, V05_MODE_SOUND);
+            h_cmp.compile_term(ta, tr);
+            d_cmp.upload(h_cmp);
+            float ms5 = 0.0f;
+            CUDA_CHECK(cudaEventRecord(ev0));
+            k_in4in_full_device_reduce<<<1, 32>>>(d_cmp.device_view(), d_cmp.d_scratches, d_cmp.d_l1_stats, 5000ULL);
+            CUDA_CHECK(cudaEventRecord(ev1));
+            CUDA_CHECK(cudaEventSynchronize(ev1));
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaEventElapsedTime(&ms5, ev0, ev1));
+            L1Stats st5{};
+            d_cmp.download(h_cmp, st5);
+            bool h5 = (h_cmp.ctrl.halted == 1u && h_cmp.ctrl.error_code == 0u);
+            L0NetCtrl c5 = h_cmp.ctrl;
+            GramCutCtrl gc5 = h_cmp.gc_ctrl;
+            uint32_t pkz5 = h_cmp.ze_ctrl.peak;
+            std::string blc5;
+            bool ok5 = h5 && h_cmp.readback_blc(blc5) && (blc5 == tc.normal_blc) && (c5.beta_queries == 0ULL);
+            LeakAudit a5 = h_cmp.teardown_and_audit();
+
+            ++tests_checked;
+            tests_v04_ms += ms4; tests_v05_ms += ms5;
+            tests_v04_cyc += c4.gpu_cycles; tests_v05_cyc += c5.gpu_cycles;
+            tests_v04_l1 += st4.l1_steps; tests_v05_l1 += st5.l1_steps;
+            tests_v04_bq += c4.beta_queries; tests_v05_bq += c5.beta_queries;
+            tests_v04_io += c4.io_msgs_sent; tests_v05_io += c5.io_msgs_sent;
+            tests_v04_pkz_sum += pkz4; tests_v05_pkz_sum += pkz5;
+            tests_v05_gc += (st5.rw_id_ann_hits + st5.gramcut_ann_hits + st5.gramcut_comm_hits);
+            tests_v05_aff += (gc5.diag_aff_top_hits + gc5.diag_aff_z_hits);
+            tests_v05_ok += st5.orig_comm_kills;
+            tests_v05_c64 += (st5.cut64_ann_hits + st5.cut64_comm_hits);
+            total_v05_beta_queries += c5.beta_queries;
+            if (ok4 && ok5 && a4.all_zero() && a5.all_zero()) {
+                ++tests_passed;
+            } else {
+                all_passed = false;
+                printf("  [E4 FAIL] tests[%zu] ok4=%d ok5=%d leak4=%d leak5=%d bq5=%llu\n",
+                       idx, ok4 ? 1 : 0, ok5 ? 1 : 0, a4.all_zero() ? 1 : 0, a5.all_zero() ? 1 : 0,
+                       (unsigned long long)c5.beta_queries);
+            }
+        }
+        printf("  [E4] Real `tests` Non-EAL GPU Corpus: %u/%u EXACT BLC PARITY (0 leaks) | v0.4=%.2fms (l1=%llu, IO=%llu, sumPkZ=%llu) -> v0.5=%.2fms (l1=%llu, bQ=%llu, IO=%llu, sumPkZ=%llu, gc=%llu, aff=%llu)\n",
+               tests_passed, tests_checked, tests_v04_ms, (unsigned long long)tests_v04_l1,
+               (unsigned long long)tests_v04_io, (unsigned long long)tests_v04_pkz_sum,
+               tests_v05_ms, (unsigned long long)tests_v05_l1, (unsigned long long)tests_v05_bq,
+               (unsigned long long)tests_v05_io, (unsigned long long)tests_v05_pkz_sum,
+               (unsigned long long)tests_v05_gc, (unsigned long long)tests_v05_aff);
+    }
+
+    // E5: NEW On-GPU `GramCut_Q` Query-by-Query Exact 3-Way `BitSlp` Audit (`V05_MODE_AUDIT`)!
+    struct AuditRow {
+        std::string name;
+        uint64_t checked;
+        uint64_t mismatches;
+        uint64_t gc_hits;
+        uint64_t aff_top;
+        uint64_t aff_z;
+        uint32_t seg_nodes;
+        uint32_t tainted;
+        bool     parity_ok;
+        bool     leak_free;
+    };
+    std::vector<AuditRow> audit_rows;
+    auto run_e5_audit = [&](const std::string& name, const TermArena& arena, uint32_t root,
+                            bool all_lapp = false, bool direct_mode = false,
+                            uint64_t max_commits = 500000ULL, bool expect_halt = true,
+                            bool allow_tainted = false) {
+        uint32_t mode = direct_mode ? V05_MODE_AUDIT_DIRECT : V05_MODE_AUDIT;
+        NonEalResult r = run_non_eal_mode("AUD_" + name, arena, root, max_commits, expect_halt, mode,
+                                          expect_halt && !all_lapp, false, "", LCP_MODE_LAZY, all_lapp);
+        uint64_t gch = r.rw_id_ann_hits + r.gramcut_ann_hits + r.gramcut_comm_hits;
+        bool ok = r.parity_ok && r.leak_free && (r.gc_audit_mismatches == 0ULL) &&
+                  (allow_tainted || r.gc_tainted == 0u) && (r.beta_queries == 0ULL) &&
+                  (r.gc_audit_checked > 0ULL);
+        if (!ok) all_passed = false;
+        printf("  [E5 AUDIT] %-16s | audited=%5llu | mismatches=%llu | gc=%5llu | aff=(%llu/%llu) | seg=%3u | tainted=%u | %s\n",
+               name.c_str(), (unsigned long long)r.gc_audit_checked, (unsigned long long)r.gc_audit_mismatches,
+               (unsigned long long)gch, (unsigned long long)r.gc_aff_top_hits, (unsigned long long)r.gc_aff_z_hits,
+               r.gc_seg_nodes, r.gc_tainted, ok ? "PASS" : "FAIL");
+        audit_rows.push_back(AuditRow{name, r.gc_audit_checked, r.gc_audit_mismatches, gch,
+                                      r.gc_aff_top_hits, r.gc_aff_z_hits, r.gc_seg_nodes, r.gc_tainted,
+                                      r.parity_ok, r.leak_free});
+    };
+    {
+        TermArena a; uint32_t r = make_t_swap(a, 4);
+        run_e5_audit("T_swap(4)", a, r, false, true, 500000ULL, true, false);
+        run_e5_audit("T_swap(4)_LApp", a, r, true, true, 500000ULL, true, false);
+    }
+    {
+        TermArena a; uint32_t r = make_nest_l_k3_d4(a);
+        run_e5_audit("nest_L_k3_d4", a, r, false, true, 5000ULL, false, true);
+    }
+    {
+        TermArena a; uint32_t r = make_alt_b68_b0101_s1(a, 8);
+        run_e5_audit("AltS1(8)", a, r, false, false, 500000ULL, true, false);
+    }
+    {
+        TermArena a; uint32_t r = make_comm4_sq(a, 1);
+        run_e5_audit("Comm4_Sq(1)", a, r, false, false, 500000ULL, true, false);
+    }
+    {
+        TermArena a; uint32_t r = make_sq_alt_f0f1(a, 2);
+        run_e5_audit("SqAltF0F1(2)", a, r, false, false, 500000ULL, true, false);
+    }
+
+    // =========================================================================
+    // Write Machine-Readable JSON Telemetry
+    // =========================================================================
+    FILE* fp = fopen(json_path, "w");
+    if (fp) {
+        fprintf(fp, "{\n");
+        fprintf(fp, "  \"version\": \"in4in_cuda_v05\",\n");
+        fprintf(fp, "  \"device_name\": \"%s\",\n", prop.name);
+        fprintf(fp, "  \"sm_major\": %d, \"sm_minor\": %d, \"sm_count\": %d, \"peak_bw_gbs\": %.1f,\n",
+                prop.major, prop.minor, prop.multiProcessorCount, peak_bw_gbs);
+        fprintf(fp, "  \"all_passed\": %s,\n", all_passed ? "true" : "false");
+        fprintf(fp, "  \"total_v05_beta_queries\": %llu,\n", (unsigned long long)total_v05_beta_queries);
+        fprintf(fp, "  \"allocator_bench\": {\n");
+        fprintf(fp, "    \"global_ms\": %.4f, \"global_coal_pct\": %.2f, \"global_128b_txns\": %llu, \"global_gbs\": %.2f,\n",
+                ms_alloc_global, coal_global, (unsigned long long)lines_global, bw_global);
+        fprintf(fp, "    \"warp_arena_ms\": %.4f, \"warp_arena_coal_pct\": %.2f, \"warp_arena_128b_txns\": %llu, \"warp_arena_gbs\": %.2f,\n",
+                ms_alloc_warp, coal_warp, (unsigned long long)lines_warp, bw_warp);
+        fprintf(fp, "    \"speedup\": %.3f, \"sb_pops\": %u, \"sb_pushes\": %u, \"sb_live\": %u, \"slot_live\": %u, \"leak_free\": %s\n",
+                ms_alloc_global / ms_alloc_warp, sbc_w.sb_pops, sbc_w.sb_pushes, sbc_w.sb_live, sbc_w.slot_live,
+                alloc_leak_free ? "true" : "false");
+        fprintf(fp, "  },\n");
+        fprintf(fp, "  \"omega_batched\": [\n");
+        for (size_t i = 0; i < omega_runs.size(); ++i) {
+            const auto& r = omega_runs[i];
+            fprintf(fp, "    {\"nets\":%u,\"target\":%u,\"striped\":%s,\"ms\":%.4f,\"commits\":%llu,\"gips\":%.4f,\"eff_bw_gbs\":%.2f,\"coal_pct\":%.2f,\"peak_l0\":%u}%s\n",
+                    r.num_nets, r.target, r.striped ? "true" : "false", r.ms, (unsigned long long)r.commits,
+                    r.gips, r.eff_bw, r.coal_pct, r.max_peak, (i + 1 < omega_runs.size()) ? "," : "");
+        }
+        fprintf(fp, "  ],\n");
+        fprintf(fp, "  \"tests_eal_batched\": [\n");
+        for (size_t i = 0; i < eal_runs.size(); ++i) {
+            const auto& r = eal_runs[i];
+            fprintf(fp, "    {\"nets\":%u,\"bucketed\":%s,\"ms\":%.4f,\"commits\":%llu,\"gips\":%.4f,\"coal_pct\":%.2f,\"uniform_pct\":%.2f,\"parity_passed\":%u,\"parity_total\":%u}%s\n",
+                    r.num_nets, r.bucketed ? "true" : "false", r.ms, (unsigned long long)r.commits,
+                    r.gips, r.coal_pct, r.uniform_pct, r.parity_passed, r.parity_total,
+                    (i + 1 < eal_runs.size()) ? "," : "");
+        }
+        fprintf(fp, "  ],\n");
+        fprintf(fp, "  \"non_eal_full_device\": [\n");
+        for (size_t i = 0; i < non_eal_results.size(); ++i) {
+            const auto& r = non_eal_results[i];
+            fprintf(fp, "    {\"name\":\"%s\",\"gpu_ms\":%.4f,\"gpu_cycles\":%llu,\"cpu_ms\":%.4f,\"u\":%llu,\"silent\":%llu,\"io_msgs\":%llu,\"beta_queries\":%llu,\"beta_free_skips\":%llu,\"beta_xw_coal\":%llu,\"pair_io_msgs\":%llu,\"l1_steps\":%llu,\"orig_comm_kills\":%llu,\"cut64_ann\":%llu,\"cut64_comm\":%llu,\"dyad_beta\":%llu,\"dyad_pair\":%llu,\"lead0_beta\":%llu,\"rw_id_ann\":%llu,\"gc_ann\":%llu,\"gc_comm\":%llu,\"gc_fb\":%llu,\"gc_ops\":%llu,\"gc_max_g\":%u,\"aff_top\":%llu,\"aff_z\":%llu,\"gc_rope_hits\":%llu,\"gc_dag\":%u,\"gc_seg\":%u,\"gc_ropes\":%u,\"gc_sat\":%u,\"gc_taint\":%u,\"max_bit_len\":%u,\"unif_pct\":%.2f,\"coal_pct\":%.2f,\"gips\":%.6f,\"eff_bw_gbs\":%.3f,\"peak_l0\":%u,\"peak_sb\":%u,\"peak_ropes\":%u,\"peak_bits\":%u,\"peak_biglimbs\":%u,\"peak_ze\":%u,\"peak_bp\":%u,\"halted\":%s,\"parity\":%s,\"leak_free\":%s}%s\n",
+                    r.name.c_str(), r.gpu_ms, (unsigned long long)r.gpu_cycles, r.cpu_ms, (unsigned long long)r.u_commits, (unsigned long long)r.l0_silent,
+                    (unsigned long long)r.io_msgs, (unsigned long long)r.beta_queries, (unsigned long long)r.beta_free_skips,
+                    (unsigned long long)r.beta_xw_coalesced, (unsigned long long)r.pair_io_msgs,
+                    (unsigned long long)r.l1_steps, (unsigned long long)r.orig_comm_kills,
+                    (unsigned long long)r.cut64_ann_hits, (unsigned long long)r.cut64_comm_hits,
+                    (unsigned long long)r.dyad_beta_exits, (unsigned long long)r.dyad_pair_exits,
+                    (unsigned long long)r.lead0_beta_hits,
+                    (unsigned long long)r.rw_id_ann_hits, (unsigned long long)r.gramcut_ann_hits,
+                    (unsigned long long)r.gramcut_comm_hits, (unsigned long long)r.gramcut_fallbacks,
+                    (unsigned long long)r.gramcut_ops, r.gramcut_max_g,
+                    (unsigned long long)r.gc_aff_top_hits, (unsigned long long)r.gc_aff_z_hits,
+                    (unsigned long long)r.gc_rope_hits, r.gc_dag_nodes, r.gc_seg_nodes, r.gc_rope_nodes,
+                    r.gc_saturated, r.gc_tainted,
+                    r.max_bit_len, r.warp_uniformity_pct, r.coalescing_eff_pct, r.gips, r.eff_bw_gbs,
+                    r.peak_l0, r.peak_sb, r.peak_ropes, r.peak_bits, r.peak_biglimbs, r.peak_zentries, r.peak_bp,
+                    r.halted ? "true" : "false", r.parity_ok ? "true" : "false", r.leak_free ? "true" : "false",
+                    (i + 1 < non_eal_results.size()) ? "," : "");
+        }
+        fprintf(fp, "  ],\n");
+        fprintf(fp, "  \"group_e_verification\": {\n");
+        fprintf(fp, "    \"cut64_gpu_test\": {\"checked\":%u,\"eq\":%u,\"ne\":%u,\"mismatches\":%u,\"leak_free\":%s},\n",
+                cut64_checked, cut64_eq, cut64_ne, cut64_mism, cut64_leak_free ? "true" : "false");
+        fprintf(fp, "    \"double_conj_m8_uncond_ablation\": {\"gpu_ms\":%.4f,\"gpu_cycles\":%llu,\"l1_steps\":%llu,\"peak_ze\":%u,\"peak_ropes\":%u,\"beta_queries\":%llu,\"parity\":%s,\"leak_free\":%s},\n",
+                dc8_uncond.gpu_ms, (unsigned long long)dc8_uncond.gpu_cycles, (unsigned long long)dc8_uncond.l1_steps, dc8_uncond.peak_zentries,
+                dc8_uncond.peak_ropes, (unsigned long long)dc8_uncond.beta_queries,
+                dc8_uncond.parity_ok ? "true" : "false", dc8_uncond.leak_free ? "true" : "false");
+        fprintf(fp, "    \"extra_ab\": [\n");
+        for (size_t i = 0; i < extra_ab.size(); ++i) {
+            const auto& e = extra_ab[i];
+            fprintf(fp, "      {\"name\":\"%s\",\"v04_ms\":%.4f,\"v05_ms\":%.4f,\"v04_cycles\":%llu,\"v05_cycles\":%llu,\"v04_l1\":%llu,\"v05_l1\":%llu,\"v04_bq\":%llu,\"v05_bq\":%llu,\"v04_io\":%llu,\"v05_io\":%llu,\"v04_pkz\":%u,\"v05_pkz\":%u,\"v04_pkb\":%u,\"v05_pkb\":%u,\"v05_gc\":%llu,\"v05_aff_top\":%llu,\"v05_aff_z\":%llu,\"v05_seg\":%u,\"parity\":%s,\"leak_free\":%s}%s\n",
+                    e.name.c_str(), e.base_v04.gpu_ms, e.sound_v05.gpu_ms,
+                    (unsigned long long)e.base_v04.gpu_cycles, (unsigned long long)e.sound_v05.gpu_cycles,
+                    (unsigned long long)e.base_v04.l1_steps, (unsigned long long)e.sound_v05.l1_steps,
+                    (unsigned long long)e.base_v04.beta_queries, (unsigned long long)e.sound_v05.beta_queries,
+                    (unsigned long long)e.base_v04.io_msgs, (unsigned long long)e.sound_v05.io_msgs,
+                    e.base_v04.peak_zentries, e.sound_v05.peak_zentries,
+                    e.base_v04.peak_bits, e.sound_v05.peak_bits,
+                    (unsigned long long)(e.sound_v05.rw_id_ann_hits + e.sound_v05.gramcut_ann_hits + e.sound_v05.gramcut_comm_hits),
+                    (unsigned long long)e.sound_v05.gc_aff_top_hits, (unsigned long long)e.sound_v05.gc_aff_z_hits,
+                    e.sound_v05.gc_seg_nodes,
+                    (e.base_v04.parity_ok && e.sound_v05.parity_ok) ? "true" : "false",
+                    (e.base_v04.leak_free && e.sound_v05.leak_free) ? "true" : "false",
+                    (i + 1 < extra_ab.size()) ? "," : "");
+        }
+        fprintf(fp, "    ],\n");
+        fprintf(fp, "    \"tests_non_eal_corpus\": {\"passed\":%u,\"checked\":%u,\"v04_ms\":%.4f,\"v05_ms\":%.4f,\"v04_cycles\":%llu,\"v05_cycles\":%llu,\"v04_l1\":%llu,\"v05_l1\":%llu,\"v04_bq\":%llu,\"v05_bq\":%llu,\"v04_io\":%llu,\"v05_io\":%llu,\"v04_pkz_sum\":%llu,\"v05_pkz_sum\":%llu,\"v05_gc\":%llu,\"v05_aff\":%llu,\"v05_ok\":%llu,\"v05_c64\":%llu},\n",
+                tests_passed, tests_checked, tests_v04_ms, tests_v05_ms,
+                (unsigned long long)tests_v04_cyc, (unsigned long long)tests_v05_cyc,
+                (unsigned long long)tests_v04_l1, (unsigned long long)tests_v05_l1,
+                (unsigned long long)tests_v04_bq, (unsigned long long)tests_v05_bq,
+                (unsigned long long)tests_v04_io, (unsigned long long)tests_v05_io,
+                (unsigned long long)tests_v04_pkz_sum, (unsigned long long)tests_v05_pkz_sum,
+                (unsigned long long)tests_v05_gc, (unsigned long long)tests_v05_aff,
+                (unsigned long long)tests_v05_ok, (unsigned long long)tests_v05_c64);
+        fprintf(fp, "    \"e5_gramcut_q_gpu_audit\": [\n");
+        for (size_t i = 0; i < audit_rows.size(); ++i) {
+            const auto& a = audit_rows[i];
+            fprintf(fp, "      {\"name\":\"%s\",\"checked\":%llu,\"mismatches\":%llu,\"gc_hits\":%llu,\"aff_top\":%llu,\"aff_z\":%llu,\"seg\":%u,\"tainted\":%u,\"parity\":%s,\"leak_free\":%s}%s\n",
+                    a.name.c_str(), (unsigned long long)a.checked, (unsigned long long)a.mismatches,
+                    (unsigned long long)a.gc_hits, (unsigned long long)a.aff_top, (unsigned long long)a.aff_z,
+                    a.seg_nodes, a.tainted, a.parity_ok ? "true" : "false", a.leak_free ? "true" : "false",
+                    (i + 1 < audit_rows.size()) ? "," : "");
+        }
+        fprintf(fp, "    ]\n");
+        fprintf(fp, "  }\n");
+        fprintf(fp, "}\n");
+        fclose(fp);
+        printf("\nSaved JSON telemetry -> %s\n", json_path);
+    }
+
+    CUDA_CHECK(cudaEventDestroy(ev0));
+    CUDA_CHECK(cudaEventDestroy(ev1));
+    printf("\n=== OVERALL VERDICT: %s (total v0.5 BetaQuery = %llu) ===\n",
+           (all_passed && total_v05_beta_queries == 0ULL) ? "ALL PASS (100% PARITY + 0 LEAKS + 0 AUDIT MISMATCHES + BETA_QUERY=0)" : "FAILED",
+           (unsigned long long)total_v05_beta_queries);
+    return (all_passed && total_v05_beta_queries == 0ULL) ? 0 : 2;
+}

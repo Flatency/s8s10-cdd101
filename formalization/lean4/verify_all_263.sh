@@ -257,6 +257,11 @@ MODULES=(
   OnlineDynamicGramCutSynthesizer
   OnlineCellProbeChronogramAndLocalCausality
   ParametricTSwapKmAndGlobalOddHole
+  OpNetSpillConservationAndWExtEndgame
+  HierarchicalSegSLPAndLS10SqFFAudit
+  CompressedRangeTableDAG
+  Range2DAbsorptionAndNFWireAbBarrier
+  ParametricUnboundedC5Separation
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)
