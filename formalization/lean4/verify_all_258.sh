@@ -252,6 +252,11 @@ MODULES=(
   CanonicalQuotientGramCut
   LazyTreeMuxAndCopyTaxBarrier
   ReachableCliqueScalingAndOddHole
+  UnifiedWExtAndGSolOpNetBridge
+  OpNetDupPosNonFFAndSqFFClosure
+  OnlineDynamicGramCutSynthesizer
+  OnlineCellProbeChronogramAndLocalCausality
+  ParametricTSwapKmAndGlobalOddHole
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)

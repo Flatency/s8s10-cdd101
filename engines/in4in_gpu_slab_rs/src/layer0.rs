@@ -200,6 +200,10 @@ const L0_FLAG_DUP_SOLO: u32 = 1 << 7;
 /// Bit 8 of `L0Slot.tag_flags` (spare bit inside 32B POD!): set iff `Dup` has a valid `SL_2(F_65521)` key
 /// (implicitly `SL2_ID` when `bk_handle == 0`, or packed in `L0BkSlot.w[6..8]` when `bk_handle != 0`).
 const L0_FLAG_KEY_KNOWN: u32 = 1 << 8;
+/// Bit 9 of `L0Slot.tag_flags` (spare bit inside 32B POD!): set iff `l0_rw[id]` holds a non-`RW_ID` word.
+const L0_FLAG_RW_NON_ID: u32 = 1 << 9;
+/// Bit 10 of `L0Slot.tag_flags` (spare bit inside 32B POD!): set iff `l0_bk_rw[bk_handle]` holds a non-`RW_ID` word.
+const L0_FLAG_BK_RW_NON_ID: u32 = 1 << 10;
 
 // =============================================================================
 // v0.8.0 Zero-POD `SL_2(F_65521)` Directed Group Key Algebra (`FreeRack` L1A)
@@ -666,10 +670,13 @@ pub struct V08Config {
     /// 100% Lean-4-proved (`47C`) conservative `max_ts + 1` `RankWordDAG` + bidirectional
     /// hierarchical `OrderCut / GramCut` (`b ≤ 8`) fast-path (`0` false positives, exact `BitSlp` fallback).
     pub rank_gramcut_fast: bool,
+    /// 100% Lean-4-proved (`48C` `CanonicalQuotientGramCut.lean`) `GramCut_Q` Tier-1 inline `CutState`
+    /// (`g <= 8`, run-length-factored `S1`/`SR`) + `O(1)` invertible affine shifts (`top_aff` + `z_aff`).
+    pub gramcut_q_fast: bool,
     /// Diagnostic audit: cross-check EVERY `RankWord` / `GramCut` verdict against exact `BitSlp`!
     pub audit_rank_gramcut: bool,
     /// Experimental L1A key-equality ANN oracle (`orig_a == orig_b && mat_a == mat_b => ANN`;
-    /// OFF in proved-sound `v0.8.0`/`v0.8.1` defaults; toggleable for empirical ablation!).
+    /// OFF in proved-sound `v0.8.0`/`v0.8.1`/`v0.8.2` defaults; toggleable for empirical ablation!).
     pub exp_l1a_key_ann: bool,
     /// Diagnostic audit: when `exp_l1a_key_ann` fires in `DemandWalk`, cross-check against exact L1!
     pub audit_exp_l1a: bool,
@@ -677,6 +684,8 @@ pub struct V08Config {
 
 /// Alias for `v0.8.1` configuration preset clarity.
 pub type V081Config = V08Config;
+/// Alias for `v0.8.2` flagship configuration preset clarity.
+pub type V082Config = V08Config;
 
 impl V08Config {
     pub const fn v07_baseline() -> Self {
@@ -686,13 +695,14 @@ impl V08Config {
             sl2_comm_fast: false,
             cut64_fast: false,
             rank_gramcut_fast: false,
+            gramcut_q_fast: false,
             audit_rank_gramcut: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
         }
     }
 
-    /// Exact `v0.8.0` proved-sound preset (ablation control vs `v081_sound()`).
+    /// Exact `v0.8.0` proved-sound preset (ablation control vs `v081_sound()` / `v082_sound()`).
     pub const fn v08_sound() -> Self {
         Self {
             beta_free: BetaFreeMode::CoalescedO1,
@@ -700,14 +710,14 @@ impl V08Config {
             sl2_comm_fast: false,
             cut64_fast: true,
             rank_gramcut_fast: false,
+            gramcut_q_fast: false,
             audit_rank_gramcut: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
         }
     }
 
-    /// Flagship `v0.8.1` 100% proved-sound preset (`46F` + `47C` + `47F`):
-    /// `CoalescedO1` + `orig_comm_fast` + stackless `Cut64` + conservative `max_ts + 1` `OrderCut / GramCut(b ≤ 8)`.
+    /// Exact `v0.8.1` proved-sound preset (`46F` + `47C` + `47F`, Tier-2 `GramRope` only — ablation control).
     pub const fn v081_sound() -> Self {
         Self {
             beta_free: BetaFreeMode::CoalescedO1,
@@ -715,13 +725,14 @@ impl V08Config {
             sl2_comm_fast: false,
             cut64_fast: true,
             rank_gramcut_fast: true,
+            gramcut_q_fast: false,
             audit_rank_gramcut: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
         }
     }
 
-    /// Proved-sound `v0.8.1` + `SL_2(F_65521)` same-origin COMM kills (for `Omega(200k)` workloads).
+    /// Proved-sound `v0.8.1` + `SL_2(F_65521)` same-origin COMM kills.
     pub const fn v081_sound_sl2() -> Self {
         Self {
             beta_free: BetaFreeMode::CoalescedO1,
@@ -729,6 +740,39 @@ impl V08Config {
             sl2_comm_fast: true,
             cut64_fast: true,
             rank_gramcut_fast: true,
+            gramcut_q_fast: false,
+            audit_rank_gramcut: false,
+            exp_l1a_key_ann: false,
+            audit_exp_l1a: false,
+        }
+    }
+
+    /// Flagship `v0.8.2` 100% proved-sound preset (`46F` + `47C` + `47F` + `48C` + `49F`):
+    /// `CoalescedO1` + `orig_comm_fast` + stackless `Cut64` + `GramCut_Q` (`top_aff`/`z_aff` `O(1)`
+    /// invertible affine shifts + run-length-factored inline `CutState` `g <= 8` + exact `GramRope`).
+    pub const fn v082_sound() -> Self {
+        Self {
+            beta_free: BetaFreeMode::CoalescedO1,
+            orig_comm_fast: true,
+            sl2_comm_fast: false,
+            cut64_fast: true,
+            rank_gramcut_fast: true,
+            gramcut_q_fast: true,
+            audit_rank_gramcut: false,
+            exp_l1a_key_ann: false,
+            audit_exp_l1a: false,
+        }
+    }
+
+    /// Proved-sound `v0.8.2` + `SL_2(F_65521)` same-origin COMM kills (for `Omega(200k)` workloads).
+    pub const fn v082_sound_sl2() -> Self {
+        Self {
+            beta_free: BetaFreeMode::CoalescedO1,
+            orig_comm_fast: true,
+            sl2_comm_fast: true,
+            cut64_fast: true,
+            rank_gramcut_fast: true,
+            gramcut_q_fast: true,
             audit_rank_gramcut: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
@@ -742,6 +786,7 @@ impl V08Config {
             sl2_comm_fast: false,
             cut64_fast: true,
             rank_gramcut_fast: false,
+            gramcut_q_fast: false,
             audit_rank_gramcut: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
@@ -755,6 +800,7 @@ impl V08Config {
             sl2_comm_fast: true,
             cut64_fast: true,
             rank_gramcut_fast: false,
+            gramcut_q_fast: false,
             audit_rank_gramcut: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
@@ -768,6 +814,7 @@ impl V08Config {
             sl2_comm_fast: true,
             cut64_fast: true,
             rank_gramcut_fast: false,
+            gramcut_q_fast: false,
             audit_rank_gramcut: false,
             exp_l1a_key_ann: true,
             audit_exp_l1a: false,
@@ -926,13 +973,17 @@ pub struct L0CoreState {
     live_l0_bk: usize,
     /// `v0.8.1` zero-POD parallel RankWord side-table for `L0Slot` (`[traj_rw, 0]` / `[fwd_rw, bwd_rw]` / `[w_ab_rw, 0]`).
     l0_rw: Vec<[i32; 2]>,
-    /// `v0.8.1` zero-POD parallel RankWord side-table for `L0BkSlot` (`[p_acc, acc0, acc1, traj, wait_ta, wait_tb]`).
-    l0_bk_rw: Vec<[i32; 6]>,
+    /// `v0.8.2` zero-POD 16B cache-quarter-aligned parallel RankWord side-table for `L0BkSlot` (`[p_acc, acc0, acc1, traj]`).
+    l0_bk_rw: Vec<[i32; 4]>,
+    /// `v0.8.2` compact parallel `[a_traj_rw, b_traj_rw]` side-table for active `WaitPair` slots (indexed by `wk_slot`).
+    wait_pair_rw: Vec<[i32; 2]>,
     /// `v0.8.1` proved-sound conservative `max_ts + 1` `RankWordDAG` + `HierGramCut` (`b ≤ 8`) engine.
     pub rank_gramcut: RankGramCutEngine,
     /// Safety latch: if a wire ever simplifies to `ROPE_ID` via a non-free-group Thompson relation while
     /// `w_rw != RW_ID`, disables `GramCut` for the remainder of the term -> 100% exact `BitSlp` fallback!
     rw_tainted: bool,
+    /// Hot-path single-byte cache of `v08.rank_gramcut_fast && !rw_tainted && allocated && !saturated`.
+    rw_active: bool,
     next_orig_id: u32,
     pub root_mate: u32,
     active_ring: FlatPairRing,
@@ -983,8 +1034,10 @@ impl L0CoreState {
             live_l0_bk: 0,
             l0_rw: Vec::new(),
             l0_bk_rw: Vec::new(),
+            wait_pair_rw: Vec::new(),
             rank_gramcut: RankGramCutEngine::new_empty(),
             rw_tainted: false,
+            rw_active: false,
             next_orig_id: 1,
             root_mate: EP_UNLINKED,
             active_ring: FlatPairRing::new(cfg.active_ring_cap),
@@ -1054,27 +1107,38 @@ impl L0CoreState {
         self.lcp_scratch.reset();
         self.rank_gramcut.reset();
         self.rw_tainted = false;
+        self.sync_rw_active();
         self.stats = HwStats::default();
         self.l1_stats = LocalL1Stats::default();
+    }
+
+    #[inline(always)]
+    fn sync_rw_active(&mut self) {
+        self.rw_active = self.v08.rank_gramcut_fast
+            && !self.rw_tainted
+            && self.rank_gramcut.is_allocated()
+            && !self.rank_gramcut.is_saturated();
     }
 
     /// Preallocates parallel `RankWord` side-tables & `RankGramCutEngine` BEFORE `run()` starts
     /// so `zero_heap_alloc_during_run == true` holds strictly with `0` extra POD bytes!
     fn ensure_rank_gramcut_allocated(&mut self) {
         if !self.v08.rank_gramcut_fast {
+            self.rw_active = false;
             return;
         }
         if self.l0_rw.len() != self.l0_slots.len() {
             self.l0_rw = vec![[RW_ID; 2]; self.l0_slots.len()];
         }
         if self.l0_bk_rw.len() != self.l0_bk.len() {
-            self.l0_bk_rw = vec![[RW_ID; 6]; self.l0_bk.len()];
+            self.l0_bk_rw = vec![[RW_ID; 4]; self.l0_bk.len()];
+        }
+        if self.wait_pair_rw.len() != self.wait_dup_keys.len() {
+            self.wait_pair_rw = vec![[RW_ID; 2]; self.wait_dup_keys.len()];
         }
         if !self.rank_gramcut.is_allocated() {
             let rw_cap = self.l0_bk.len().clamp(16_384, 524_288);
-            let rule_cap = (rw_cap / 4).clamp(4_096, 65_536);
-            // Keep `gram_memo` + `ropes` + `rope_intern` inside L2/L3 cache with a graceful
-            // saturation circuit-breaker for unbounded mega-titans (`SqAltF0F1(6)`, `Comm4_Sq(3..4)`).
+            let rule_cap = (rw_cap / 16).clamp(4_096, 16_384);
             let memo_cap = if self.l0_bk.len() >= 262_144 {
                 262_144
             } else if self.l0_bk.len() >= 32_768 {
@@ -1084,19 +1148,18 @@ impl L0CoreState {
             };
             self.rank_gramcut = RankGramCutEngine::new(rw_cap, rule_cap, memo_cap);
         }
+        self.rank_gramcut.set_gramcut_q_enabled(self.v08.gramcut_q_fast);
+        self.sync_rw_active();
     }
 
     #[inline(always)]
     fn track_rw(&self) -> bool {
-        self.v08.rank_gramcut_fast
-            && !self.rw_tainted
-            && self.rank_gramcut.is_allocated()
-            && !self.rank_gramcut.is_saturated()
+        self.rw_active
     }
 
     #[inline(always)]
     fn rw_cat(&mut self, u: i32, v: i32) -> i32 {
-        if !self.track_rw() {
+        if !self.rw_active {
             return RW_ID;
         }
         if u == RW_UNKNOWN || v == RW_UNKNOWN {
@@ -1111,7 +1174,11 @@ impl L0CoreState {
         if u == -v {
             return RW_ID;
         }
-        self.rank_gramcut.dag.cat(u, v)
+        let res = self.rank_gramcut.dag.cat(u, v);
+        if res == RW_UNKNOWN && self.rank_gramcut.is_saturated() {
+            self.rw_active = false;
+        }
+        res
     }
 
     #[inline(always)]
@@ -1130,8 +1197,9 @@ impl L0CoreState {
     }
 
     #[inline(always)]
-    fn alloc_wait_key(&mut self, a_key: u64, b_key: u64) -> u16 {
-        if a_key == SL2_UNKNOWN && b_key == SL2_UNKNOWN {
+    fn alloc_wait_key_rw(&mut self, a_key: u64, b_key: u64, a_traj_rw: i32, b_traj_rw: i32) -> u16 {
+        let need_rw = self.rw_active && (a_traj_rw | b_traj_rw) != 0;
+        if a_key == SL2_UNKNOWN && b_key == SL2_UNKNOWN && !need_rw {
             return 0;
         }
         let idx = if self.wait_key_free_head != u32::MAX {
@@ -1143,26 +1211,37 @@ impl L0CoreState {
             self.wait_key_bump += 1;
             cur
         } else {
+            if need_rw {
+                self.taint_rw();
+            }
             return 0;
         };
         self.wait_dup_keys[idx as usize] = (a_key, b_key);
+        if !self.wait_pair_rw.is_empty() {
+            self.wait_pair_rw[idx as usize] = [a_traj_rw, b_traj_rw];
+        }
         (idx + 1) as u16
     }
 
     #[inline(always)]
-    fn free_wait_key(&mut self, slot1: u16) -> (u64, u64) {
+    fn free_wait_key_rw(&mut self, slot1: u16) -> (u64, u64, i32, i32) {
         if slot1 == 0 {
-            return (SL2_UNKNOWN, SL2_UNKNOWN);
+            return (SL2_UNKNOWN, SL2_UNKNOWN, RW_ID, RW_ID);
         }
         let idx = (slot1 - 1) as usize;
         let pair = self.wait_dup_keys[idx];
+        let rwp = if self.rw_active && !self.wait_pair_rw.is_empty() {
+            self.wait_pair_rw[idx]
+        } else {
+            [RW_ID; 2]
+        };
         self.wait_dup_keys[idx] = (self.wait_key_free_head as u64, 0);
         self.wait_key_free_head = idx as u32;
-        pair
+        (pair.0, pair.1, rwp[0], rwp[1])
     }
 
     #[inline(always)]
-    fn alloc_l0_bk_rw(&mut self, w: [u32; 8], rw: [i32; 6]) -> u32 {
+    fn alloc_l0_bk_rw(&mut self, w: [u32; 8], rw: [i32; 4]) -> (u32, bool) {
         let idx = if self.l0_bk_free_head != 0 {
             let cur = self.l0_bk_free_head;
             self.l0_bk_free_head = self.l0_bk[cur as usize].w[0];
@@ -1186,7 +1265,8 @@ impl L0CoreState {
             fresh
         };
         self.l0_bk[idx as usize].w = w;
-        if self.track_rw() {
+        let non_id = self.rw_active && (rw[0] | rw[1] | rw[2] | rw[3]) != 0;
+        if non_id {
             self.l0_bk_rw[idx as usize] = rw;
         }
         self.live_l0_bk += 1;
@@ -1194,7 +1274,7 @@ impl L0CoreState {
             self.stats.max_live_l0_bk = self.live_l0_bk;
         }
         self.stats.l0_slot_touches += 1;
-        idx
+        (idx, non_id)
     }
 
     #[inline(always)]
@@ -1248,10 +1328,11 @@ impl L0CoreState {
         let g = self.next_gen;
         self.next_gen = self.next_gen.wrapping_add(1).max(1);
         slot.meta = g;
-        self.l0_slots[id as usize] = slot;
-        if self.track_rw() {
+        if self.rw_active && (rw[0] | rw[1]) != 0 {
+            slot.tag_flags |= L0_FLAG_RW_NON_ID;
             self.l0_rw[id as usize] = rw;
         }
+        self.l0_slots[id as usize] = slot;
         self.live_l0 += 1;
         if self.live_l0 > self.stats.max_live_l0 {
             self.stats.max_live_l0 = self.live_l0;
@@ -1282,16 +1363,16 @@ impl L0CoreState {
     }
 
     #[inline(always)]
-    fn pop_l0_node_rw(&mut self, nid: u32) -> (L0Slot, Option<[u32; 8]>, [i32; 2], Option<[i32; 6]>) {
+    fn pop_l0_node_rw(&mut self, nid: u32) -> (L0Slot, Option<[u32; 8]>, [i32; 2], Option<[i32; 4]>) {
         let slot = self.l0_slots[nid as usize];
         debug_assert!(slot.is_live(), "popped dead L0Slot {}", nid);
-        let rw = if self.track_rw() {
+        let rw = if self.rw_active && (slot.tag_flags & L0_FLAG_RW_NON_ID) != 0 {
             self.l0_rw[nid as usize]
         } else {
             [RW_ID; 2]
         };
         let (bk, bk_rw) = if slot.bk_handle != 0 {
-            let brw = if self.track_rw() {
+            let brw = if self.rw_active && (slot.tag_flags & L0_FLAG_BK_RW_NON_ID) != 0 {
                 Some(self.l0_bk_rw[slot.bk_handle as usize])
             } else {
                 None
@@ -1318,6 +1399,7 @@ impl L0CoreState {
     fn taint_rw(&mut self) {
         if !self.rw_tainted {
             self.rw_tainted = true;
+            self.rw_active = false;
             self.l1_stats.gramcut_fallbacks += 1;
         }
     }
@@ -1516,7 +1598,7 @@ impl L0CoreState {
                 need_bk_for_key = false;
             }
         }
-        let bk_handle = if has_acc || need_bk_for_key {
+        let (bk_handle, bk_rw_non_id) = if has_acc || need_bk_for_key {
             let bp_val = if tag.is_dup() && own_traj >= 3 {
                 let v = shared.store.ropes[own_traj as usize]
                     .base_pt_idx
@@ -1529,10 +1611,10 @@ impl L0CoreState {
             let w7 = (eff_key >> 32) as u32;
             self.alloc_l0_bk_rw(
                 [p_acc, acc0, acc1, own_traj, oid, bp_val, w6, w7],
-                [p_acc_rw, acc0_rw, acc1_rw, own_traj_rw, RW_ID, RW_ID],
+                [p_acc_rw, acc0_rw, acc1_rw, own_traj_rw],
             )
         } else {
-            0
+            (0, false)
         };
         let mut tf = (tag as u32) | L0_FLAG_LIVE;
         if tag.principal_pol() {
@@ -1546,6 +1628,9 @@ impl L0CoreState {
         }
         if eff_key != SL2_UNKNOWN {
             tf |= L0_FLAG_KEY_KNOWN;
+        }
+        if bk_rw_non_id {
+            tf |= L0_FLAG_BK_RW_NON_ID;
         }
         self.alloc_l0_raw_rw(
             L0Slot {
@@ -1571,9 +1656,18 @@ impl L0CoreState {
             let bkh = slot.bk_handle as usize;
             let old = self.l0_bk[bkh].w[0];
             self.l0_bk[bkh].w[0] = new_p_acc;
-            let old_rw = if self.track_rw() {
-                let r = self.l0_bk_rw[bkh][0];
-                self.l0_bk_rw[bkh][0] = new_p_acc_rw;
+            let old_rw = if self.rw_active {
+                let r = if (slot.tag_flags & L0_FLAG_BK_RW_NON_ID) != 0 {
+                    let prev = self.l0_bk_rw[bkh][0];
+                    self.l0_bk_rw[bkh][0] = new_p_acc_rw;
+                    prev
+                } else {
+                    if new_p_acc_rw != RW_ID {
+                        self.l0_bk_rw[bkh] = [new_p_acc_rw, RW_ID, RW_ID, RW_ID];
+                        self.l0_slots[nid as usize].tag_flags |= L0_FLAG_BK_RW_NON_ID;
+                    }
+                    RW_ID
+                };
                 self.check_rw_id_sync(new_p_acc, new_p_acc_rw);
                 r
             } else {
@@ -1589,18 +1683,23 @@ impl L0CoreState {
             } else {
                 (0, 0)
             };
-            let old_traj_rw = if self.track_rw() {
+            let old_traj_rw = if self.rw_active && (slot.tag_flags & L0_FLAG_RW_NON_ID) != 0 {
                 self.l0_rw[nid as usize][0]
             } else {
                 RW_ID
             };
             let w = [new_p_acc, ROPE_ID, ROPE_ID, slot.aux, slot.aux2, 0, w6, w7];
-            let bkh = self.alloc_l0_bk_rw(w, [new_p_acc_rw, RW_ID, RW_ID, old_traj_rw, RW_ID, RW_ID]);
+            let (bkh, bk_non_id) = self.alloc_l0_bk_rw(
+                w,
+                [new_p_acc_rw, RW_ID, RW_ID, old_traj_rw],
+            );
             let sl = &mut self.l0_slots[nid as usize];
             sl.bk_handle = bkh;
             sl.aux = 0;
             sl.aux2 = 0;
-            sl.tag_flags |= L0_FLAG_NON_ID_BK;
+            sl.tag_flags = (sl.tag_flags & !L0_FLAG_RW_NON_ID)
+                | L0_FLAG_NON_ID_BK
+                | if bk_non_id { L0_FLAG_BK_RW_NON_ID } else { 0 };
             (ROPE_ID, RW_ID)
         }
     }
@@ -1639,7 +1738,7 @@ impl L0CoreState {
     }
 
     #[inline(always)]
-    fn unpack_core_rw(&self, rw: [i32; 2], bk_rw: Option<[i32; 6]>) -> (i32, i32, i32, i32) {
+    fn unpack_core_rw(&self, rw: [i32; 2], bk_rw: Option<[i32; 4]>) -> (i32, i32, i32, i32) {
         if let Some(w) = bk_rw {
             (w[0], w[1], w[2], w[3])
         } else {
@@ -1895,30 +1994,39 @@ impl L0CoreState {
                 w[6] = SL2_ID as u32;
                 w[7] = (SL2_ID >> 32) as u32;
             }
-            let old_traj_rw = if self.track_rw() {
+            let old_traj_rw = if self.rw_active && (slot.tag_flags & L0_FLAG_RW_NON_ID) != 0 {
                 self.l0_rw[nid as usize][0]
             } else {
                 RW_ID
             };
-            let mut rws = [RW_ID; 6];
+            let mut rws = [RW_ID; 4];
             rws[s as usize] = acc_rw;
             rws[3] = old_traj_rw;
-            let bkh = self.alloc_l0_bk_rw(w, rws);
+            let (bkh, bk_non_id) = self.alloc_l0_bk_rw(w, rws);
             let sl = &mut self.l0_slots[nid as usize];
             sl.bk_handle = bkh;
             sl.aux = 0;
             sl.aux2 = 0;
-            sl.tag_flags |= L0_FLAG_NON_ID_BK;
+            sl.tag_flags = (sl.tag_flags & !L0_FLAG_RW_NON_ID)
+                | L0_FLAG_NON_ID_BK
+                | if bk_non_id { L0_FLAG_BK_RW_NON_ID } else { 0 };
             true
         } else {
             let bkh = slot.bk_handle as usize;
             if self.l0_bk[bkh].w[s as usize] == ROPE_ID {
                 self.l0_bk[bkh].w[s as usize] = acc;
-                if self.track_rw() {
-                    if self.l0_bk_rw[bkh][s as usize] != RW_ID {
-                        self.taint_rw();
-                    } else {
-                        self.l0_bk_rw[bkh][s as usize] = acc_rw;
+                if self.rw_active {
+                    if (slot.tag_flags & L0_FLAG_BK_RW_NON_ID) != 0 {
+                        if self.l0_bk_rw[bkh][s as usize] != RW_ID {
+                            self.taint_rw();
+                        } else {
+                            self.l0_bk_rw[bkh][s as usize] = acc_rw;
+                        }
+                    } else if acc_rw != RW_ID {
+                        let mut rws = [RW_ID; 4];
+                        rws[s as usize] = acc_rw;
+                        self.l0_bk_rw[bkh] = rws;
+                        self.l0_slots[nid as usize].tag_flags |= L0_FLAG_BK_RW_NON_ID;
                     }
                 }
                 true
@@ -1937,11 +2045,11 @@ impl L0CoreState {
         L0Slot,
         Option<[u32; 8]>,
         [i32; 2],
-        Option<[i32; 6]>,
+        Option<[i32; 4]>,
         L0Slot,
         Option<[u32; 8]>,
         [i32; 2],
-        Option<[i32; 6]>,
+        Option<[i32; 4]>,
         ContractBuf,
         usize,
         usize,
@@ -1997,10 +2105,10 @@ impl L0CoreState {
     fn begin_contract_wait_rw(
         &mut self,
         wait_id: u32,
-    ) -> (L0Slot, [u32; 8], [i32; 2], [i32; 6], ContractBuf) {
+    ) -> (L0Slot, [u32; 8], [i32; 2], [i32; 4], ContractBuf) {
         let (w, wbk, wrw, wbkrw) = self.pop_l0_node_rw(wait_id);
         let bk = wbk.expect("Wait node must have L0BkSlot");
-        let bk_rw = wbkrw.unwrap_or([RW_ID; 6]);
+        let bk_rw = wbkrw.unwrap_or([RW_ID; 4]);
         let mut sock_outer = [EP_UNLINKED; 4];
         for i in 0..4 {
             let other = w.get_port((i + 1) as u8);
@@ -2183,7 +2291,7 @@ impl L0CoreState {
         core: L0Slot,
         core_bk: Option<[u32; 8]>,
         core_rw: [i32; 2],
-        core_bk_rw: Option<[i32; 6]>,
+        core_bk_rw: Option<[i32; 4]>,
         ext_c_start: u8,
         ext_c_len: usize,
         born: &mut u64,
@@ -2565,13 +2673,13 @@ impl L0CoreState {
         let mut born = 0u64;
         let (w, bk, wrw, bk_rw, mut buf) = self.begin_contract_wait_rw(wait_id);
         let wk_slot = (w.tag_flags >> 16) as u16;
-        let (a_key, b_key) = self.free_wait_key(wk_slot);
+        let (a_key, b_key, traj_a_rw, traj_b_rw) = self.free_wait_key_rw(wk_slot);
         self.stats.l0_wait_wakes += 1;
         self.stats.u_commits += 1;
         let w_ab = w.aux2;
         let w_ab_rw = wrw[0];
         let [aa0, aa1, ab0, ab1, traj_a, traj_b, orig_a, orig_b] = bk;
-        let [aa0_rw, aa1_rw, ab0_rw, ab1_rw, traj_a_rw, traj_b_rw] = bk_rw;
+        let [aa0_rw, aa1_rw, ab0_rw, ab1_rw] = bk_rw;
         let ans = code == 0;
 
         match w.tag() {
@@ -3064,7 +3172,7 @@ impl L0CoreState {
             let nu = if tag.is_mgr() {
                 let f = shared.store.retain_rope(cu.aux);
                 let b = shared.store.retain_rope(cu.aux2);
-                let [f_rw, b_rw] = if self.track_rw() {
+                let [f_rw, b_rw] = if self.rw_active && (cu.tag_flags & L0_FLAG_RW_NON_ID) != 0 {
                     self.l0_rw[u as usize]
                 } else {
                     [RW_ID; 2]
@@ -3076,12 +3184,15 @@ impl L0CoreState {
                 } else {
                     None
                 };
-                let u_rw = if self.track_rw() {
+                let u_rw = if self.rw_active && (cu.tag_flags & L0_FLAG_RW_NON_ID) != 0 {
                     self.l0_rw[u as usize]
                 } else {
                     [RW_ID; 2]
                 };
-                let u_bk_rw = if cu.bk_handle != 0 && self.track_rw() {
+                let u_bk_rw = if cu.bk_handle != 0
+                    && self.rw_active
+                    && (cu.tag_flags & L0_FLAG_BK_RW_NON_ID) != 0
+                {
                     Some(self.l0_bk_rw[cu.bk_handle as usize])
                 } else {
                     None
@@ -3377,6 +3488,9 @@ impl L0CoreState {
                 b_traj_rw,
                 self.v08.audit_rank_gramcut,
             );
+            if self.rank_gramcut.is_saturated() {
+                self.rw_active = false;
+            }
             self.l1_stats.gramcut_ops += gc_ops;
             if u32::from(gc_g) > self.l1_stats.gramcut_max_g {
                 self.l1_stats.gramcut_max_g = u32::from(gc_g);
@@ -4107,15 +4221,16 @@ impl L0CoreState {
                             is_wait_spawn = true;
                             self.stats.beta_queries += 1;
                             let w_for_query = shared.store.retain_rope(w_ab);
-                            let bkh = self.alloc_l0_bk_rw(
+                            let (bkh, bk_non_id) = self.alloc_l0_bk_rw(
                                 [aa0, aa1, ba0, ba1, 0, 0, 0, 0],
-                                [aa0_rw, aa1_rw, ba0_rw, ba1_rw, RW_ID, RW_ID],
+                                [aa0_rw, aa1_rw, ba0_rw, ba1_rw],
                             );
                             let wid = self.alloc_l0_raw_rw(
                                 L0Slot {
                                     tag_flags: (SlotTag::WaitBeta as u32)
                                         | L0_FLAG_LIVE
-                                        | L0_FLAG_NON_ID_BK,
+                                        | L0_FLAG_NON_ID_BK
+                                        | if bk_non_id { L0_FLAG_BK_RW_NON_ID } else { 0 },
                                     ports: [EP_UNLINKED; 3],
                                     bk_handle: bkh,
                                     aux: EP_UNLINKED,
@@ -4254,20 +4369,19 @@ impl L0CoreState {
                             }
 
                             if !fast_comm_committed {
-                                // 2. v0.8.1 Proved-Sound O(1) `RankWord` free-group identity (`a_traj · w_ab == b_traj => ANN`)!
-                                let rw_id_hit = self.track_rw()
+                                // 2. Zero-cost `RankWord` identical-trajectory check BEFORE `base_pt`/`Cut64`
+                                //    (defers `dag.cat` until after `base_pt` & `Cut64` so zero wasted DAG nodes!).
+                                let rw_id_trivial = self.rw_active
+                                    && w_ab_rw == RW_ID
                                     && a_traj_rw != RW_UNKNOWN
-                                    && w_ab_rw != RW_UNKNOWN
-                                    && b_traj_rw != RW_UNKNOWN
-                                    && ((w_ab_rw == RW_ID && a_traj_rw == b_traj_rw)
-                                        || self.rw_cat(a_traj_rw, w_ab_rw) == b_traj_rw);
-                                if rw_id_hit {
+                                    && a_traj_rw == b_traj_rw;
+                                if rw_id_trivial {
                                     if self.v08.audit_rank_gramcut {
                                         let exact_ord =
                                             self.audit_exact_pair_ord(shared, a_traj, w_ab, b_traj);
                                         assert_eq!(
                                             exact_ord, 0,
-                                            "v0.8.1 RankWord RW_ID AUDIT MISMATCH! u={} orig=({},{}) exact_ord={} dup_lapp={}",
+                                            "v0.8.2 RankWord RW_ID AUDIT MISMATCH! u={} orig=({},{}) exact_ord={} dup_lapp={}",
                                             self.stats.u_commits, a_orig, b_orig, exact_ord, self.stats.dup_lapp
                                         );
                                     }
@@ -4391,10 +4505,10 @@ impl L0CoreState {
                                             }
                                             self.end_contract(&buf);
                                         } else {
-                                            // 5. v0.8.1 Lean-4-Proved (`47C`) Conservative `max_ts + 1`
-                                            //    Two-Point Exact + Bidirectional `OrderCut / GramCut`!
+                                            // 5. v0.8.2 Lean-4-Proved (`47C` + `48C`) `GramCut_Q` (`top_aff`/`z_aff`
+                                            //    O(1) Affine Shifts + Inline `CutState` `g <= 8` + Exact `GramRope`)!
                                             let gramcut_res: Option<(i8, u64, u8, Option<(u32, bool)>)> =
-                                                if self.track_rw() {
+                                                if self.rw_active {
                                                     let (gc_ord, gc_ops, gc_g, p_ja_hint) =
                                                         self.rank_gramcut.decide_pair_ord(
                                                             a_traj_rw,
@@ -4402,6 +4516,9 @@ impl L0CoreState {
                                                             b_traj_rw,
                                                             self.v08.audit_rank_gramcut,
                                                         );
+                                                    if self.rank_gramcut.is_saturated() {
+                                                        self.rw_active = false;
+                                                    }
                                                     self.l1_stats.gramcut_ops += gc_ops;
                                                     if u32::from(gc_g) > self.l1_stats.gramcut_max_g {
                                                         self.l1_stats.gramcut_max_g = u32::from(gc_g);
@@ -4540,20 +4657,24 @@ impl L0CoreState {
                                                         self.end_contract(&buf);
                                                     } else {
                                                         is_wait_spawn = true;
-                                                        let wk_slot = if self.v08.tracks_sl2() {
-                                                            self.alloc_wait_key(a_key, b_key)
+                                                        let (ak_s, bk_s) = if self.v08.tracks_sl2() {
+                                                            (a_key, b_key)
                                                         } else {
-                                                            0
+                                                            (SL2_UNKNOWN, SL2_UNKNOWN)
                                                         };
-                                                        let bkh = self.alloc_l0_bk_rw(
+                                                        let wk_slot = self.alloc_wait_key_rw(
+                                                            ak_s, bk_s, a_traj_rw, b_traj_rw,
+                                                        );
+                                                        let (bkh, bk_non_id) = self.alloc_l0_bk_rw(
                                                             [aa0, aa1, ba0, ba1, a_traj, b_traj, a_orig, b_orig],
-                                                            [aa0_rw, aa1_rw, ba0_rw, ba1_rw, a_traj_rw, b_traj_rw],
+                                                            [aa0_rw, aa1_rw, ba0_rw, ba1_rw],
                                                         );
                                                         let wid = self.alloc_l0_raw_rw(
                                                             L0Slot {
                                                                 tag_flags: (SlotTag::WaitPair as u32)
                                                                     | L0_FLAG_LIVE
                                                                     | L0_FLAG_NON_ID_BK
+                                                                    | if bk_non_id { L0_FLAG_BK_RW_NON_ID } else { 0 }
                                                                     | ((wk_slot as u32) << 16),
                                                                 ports: [EP_UNLINKED; 3],
                                                                 bk_handle: bkh,
@@ -4924,7 +5045,7 @@ impl L0CoreState {
 
     #[inline]
     fn force_lapp_in_place(&mut self, nid: u32) {
-        let (out_m, fn_m, bkh) = {
+        let (out_m, fn_m, bkh, bk_rw_non_id) = {
             let sl = &mut self.l0_slots[nid as usize];
             debug_assert_eq!(sl.tag(), SlotTag::LApp);
             sl.tag_flags = (sl.tag_flags & !0xF & !L0_FLAG_POS) | (SlotTag::App as u32);
@@ -4932,11 +5053,11 @@ impl L0CoreState {
             let fn_m = sl.ports[2];
             sl.ports[0] = fn_m;
             sl.ports[2] = out_m;
-            (out_m, fn_m, sl.bk_handle)
+            (out_m, fn_m, sl.bk_handle, (sl.tag_flags & L0_FLAG_BK_RW_NON_ID) != 0)
         };
         if bkh != 0 {
             self.l0_bk[bkh as usize].w.swap(0, 2);
-            if self.track_rw() {
+            if self.rw_active && bk_rw_non_id {
                 self.l0_bk_rw[bkh as usize].swap(0, 2);
             }
         }
@@ -5356,6 +5477,10 @@ impl IN4INHwMachine {
         Self::new_v08(cfg, v081)
     }
 
+    pub fn new_v082(cfg: SlabConfig, v082: V082Config) -> Self {
+        Self::new_v08(cfg, v082)
+    }
+
     pub fn set_v08_config(&mut self, v08: V08Config) {
         self.l0.v08 = v08;
         self.l0.ensure_rank_gramcut_allocated();
@@ -5363,6 +5488,10 @@ impl IN4INHwMachine {
 
     pub fn set_v081_config(&mut self, v081: V081Config) {
         self.set_v08_config(v081);
+    }
+
+    pub fn set_v082_config(&mut self, v082: V082Config) {
+        self.set_v08_config(v082);
     }
 
     pub fn v08_config(&self) -> V08Config {
@@ -5406,7 +5535,7 @@ impl IN4INHwMachine {
         self.shared.store.bits.peak.load(Ordering::Relaxed)
     }
 
-    fn capacity_snapshot(&self) -> ([usize; 19], [usize; 17]) {
+    fn capacity_snapshot(&self) -> ([usize; 19], [usize; 18]) {
         (
             self.shared.store.capacity_signature(),
             [
@@ -5414,6 +5543,7 @@ impl IN4INHwMachine {
                 self.l0.l0_bk.capacity(),
                 self.l0.l0_rw.capacity(),
                 self.l0.l0_bk_rw.capacity(),
+                self.l0.wait_pair_rw.capacity(),
                 self.l0.rank_gramcut.capacity_sum(),
                 self.shared.req_ring.capacity(),
                 self.shared.ack_ring.capacity(),
@@ -5795,6 +5925,11 @@ impl IN4INHwMachine {
         }
 
         self.l0.drain_era(&self.shared);
+        self.l0.l1_stats.gramcut_aff_top_hits = self.l0.rank_gramcut.diag_aff_top_hits;
+        self.l0.l1_stats.gramcut_aff_z_hits = self.l0.rank_gramcut.diag_aff_z_hits;
+        self.l0.l1_stats.gramcut_qcut_exact_hits = self.l0.rank_gramcut.diag_qcut_exact_hits;
+        self.l0.l1_stats.gramcut_qcut_g_hits = self.l0.rank_gramcut.diag_qcut_g_hits;
+        self.l0.l1_stats.gramcut_rope_hits = self.l0.rank_gramcut.diag_rope_hits;
         let cap_after = self.capacity_snapshot();
         self.l0.stats.zero_heap_alloc_during_run = cap_before == cap_after;
         self.l0.stats.wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -6140,7 +6275,7 @@ impl IN4INHwMachine {
                 } else if slot.tag().is_wait() {
                     let wk_slot = (slot.tag_flags >> 16) as u16;
                     if wk_slot != 0 {
-                        let _ = self.l0.free_wait_key(wk_slot);
+                        let _ = self.l0.free_wait_key_rw(wk_slot);
                     }
                     self.l0.era.push_rope(slot.aux2);
                     if let Some(w) = bk {
@@ -6876,6 +7011,11 @@ impl IN4INHwMachine {
 
         canon.release_all(self);
         self.l0.drain_era(&self.shared);
+        self.l0.l1_stats.gramcut_aff_top_hits = self.l0.rank_gramcut.diag_aff_top_hits;
+        self.l0.l1_stats.gramcut_aff_z_hits = self.l0.rank_gramcut.diag_aff_z_hits;
+        self.l0.l1_stats.gramcut_qcut_exact_hits = self.l0.rank_gramcut.diag_qcut_exact_hits;
+        self.l0.l1_stats.gramcut_qcut_g_hits = self.l0.rank_gramcut.diag_qcut_g_hits;
+        self.l0.l1_stats.gramcut_rope_hits = self.l0.rank_gramcut.diag_rope_hits;
         let cap_after = self.capacity_snapshot();
         self.l0.stats.zero_heap_alloc_during_run = cap_before == cap_after;
         self.l0.stats.wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -6932,6 +7072,13 @@ impl ConvergedHwConfig {
     pub fn v081_sound() -> Self {
         Self {
             v08: V081Config::v081_sound(),
+            ..Self::default()
+        }
+    }
+
+    pub fn v082_sound() -> Self {
+        Self {
+            v08: V082Config::v082_sound(),
             ..Self::default()
         }
     }

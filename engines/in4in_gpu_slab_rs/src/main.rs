@@ -1,4 +1,4 @@
-//! CLI Benchmark & Hardware Telemetry Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.8.1`).
+//! CLI Benchmark & Hardware Telemetry Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.8.2`).
 
 use std::env;
 use std::fs;
@@ -84,6 +84,11 @@ struct BenchRow {
     gramcut_ops: u64,
     gramcut_fallbacks: u64,
     gramcut_max_g: u32,
+    gramcut_aff_top_hits: u64,
+    gramcut_aff_z_hits: u64,
+    gramcut_qcut_exact_hits: u64,
+    gramcut_qcut_g_hits: u64,
+    gramcut_rope_hits: u64,
     beta_xw_coalesced: u64,
     wait_pair_avoided: u64,
     rw_tainted: bool,
@@ -115,7 +120,7 @@ impl BenchRow {
                 "\"l0_eal_hit_rate_pct\":{:.2},\"l0_no_io_hit_rate_pct\":{:.2},",
                 "\"bytes_per_commit\":{:.2},\"io_msgs_sent\":{},\"io_worker_exec\":{},\"io_inline_fast\":{},",
                 "\"rep_mod_hits\":{},\"transport_cache_hits\":{},\"transport_fallbacks\":{},",
-                "\"shortcut_hits\":{},\"zmemo_hits\":{},\"pow_coalesces\":{},\"lcp_calls\":{},\"lcp_cancels\":{},\"conj_pow_folds\":{},\"suffix_strips\":{},\"lazy_lcp_triggers\":{},\"l0_bp_shortcut_hits\":{},\"orbit_memo_hits\":{},\"sym_canon_folds\":{},\"lead0_skips\":{},\"left_spine_jumps\":{},\"left_spine_hops_saved\":{},\"sh_inf_comm_kills\":{},\"dyad_beta_exits\":{},\"dyad_comm_exits\":{},\"inert_wrapper_strips\":{},\"core_jet_hits\":{},\"beta_dual_splits\":{},\"beta_lo_strips\":{},\"beta_thresh_hits\":{},\"local_id_fwd_hits\":{},\"local_id_fwd_installs\":{},\"sched_beta_before_dup\":{},\"sched_dup_deferred_waves\":{},\"beta_queries\":{},\"beta_free_skips\":{},\"orig_comm_kills\":{},\"sl2_comm_kills\":{},\"cut64_ann_hits\":{},\"cut64_comm_hits\":{},\"cut64_dir_hits\":{},\"l1a_key_ann_hits\":{},\"rw_id_ann_hits\":{},\"gramcut_ann_hits\":{},\"gramcut_comm_hits\":{},\"gramcut_dir_hits\":{},\"gramcut_ops\":{},\"gramcut_fallbacks\":{},\"gramcut_max_g\":{},\"beta_xw_coalesced\":{},\"wait_pair_avoided\":{},\"rw_tainted\":{},\"max_bit_height\":{},",
+                "\"shortcut_hits\":{},\"zmemo_hits\":{},\"pow_coalesces\":{},\"lcp_calls\":{},\"lcp_cancels\":{},\"conj_pow_folds\":{},\"suffix_strips\":{},\"lazy_lcp_triggers\":{},\"l0_bp_shortcut_hits\":{},\"orbit_memo_hits\":{},\"sym_canon_folds\":{},\"lead0_skips\":{},\"left_spine_jumps\":{},\"left_spine_hops_saved\":{},\"sh_inf_comm_kills\":{},\"dyad_beta_exits\":{},\"dyad_comm_exits\":{},\"inert_wrapper_strips\":{},\"core_jet_hits\":{},\"beta_dual_splits\":{},\"beta_lo_strips\":{},\"beta_thresh_hits\":{},\"local_id_fwd_hits\":{},\"local_id_fwd_installs\":{},\"sched_beta_before_dup\":{},\"sched_dup_deferred_waves\":{},\"beta_queries\":{},\"beta_free_skips\":{},\"orig_comm_kills\":{},\"sl2_comm_kills\":{},\"cut64_ann_hits\":{},\"cut64_comm_hits\":{},\"cut64_dir_hits\":{},\"l1a_key_ann_hits\":{},\"rw_id_ann_hits\":{},\"gramcut_ann_hits\":{},\"gramcut_comm_hits\":{},\"gramcut_dir_hits\":{},\"gramcut_ops\":{},\"gramcut_fallbacks\":{},\"gramcut_max_g\":{},\"gramcut_aff_top_hits\":{},\"gramcut_aff_z_hits\":{},\"gramcut_qcut_exact_hits\":{},\"gramcut_qcut_g_hits\":{},\"gramcut_rope_hits\":{},\"beta_xw_coalesced\":{},\"wait_pair_avoided\":{},\"rw_tainted\":{},\"max_bit_height\":{},",
                 "\"peak_l0\":{},\"peak_l0_bk\":{},\"peak_ropes\":{},\"peak_bits\":{},",
                 "\"peak_big_limbs\":{},\"peak_base_pts\":{},\"peak_zentries\":{},",
                 "\"max_bit_len_bits\":{},\"max_bit_len_digits\":{},",
@@ -185,6 +190,11 @@ impl BenchRow {
             self.gramcut_ops,
             self.gramcut_fallbacks,
             self.gramcut_max_g,
+            self.gramcut_aff_top_hits,
+            self.gramcut_aff_z_hits,
+            self.gramcut_qcut_exact_hits,
+            self.gramcut_qcut_g_hits,
+            self.gramcut_rope_hits,
             self.beta_xw_coalesced,
             self.wait_pair_avoided,
             self.rw_tainted,
@@ -312,6 +322,11 @@ fn run_one(
         gramcut_ops: l1.gramcut_ops,
         gramcut_fallbacks: l1.gramcut_fallbacks,
         gramcut_max_g: l1.gramcut_max_g,
+        gramcut_aff_top_hits: l1.gramcut_aff_top_hits,
+        gramcut_aff_z_hits: l1.gramcut_aff_z_hits,
+        gramcut_qcut_exact_hits: l1.gramcut_qcut_exact_hits,
+        gramcut_qcut_g_hits: l1.gramcut_qcut_g_hits,
+        gramcut_rope_hits: l1.gramcut_rope_hits,
         beta_xw_coalesced: l1.beta_xw_coalesced,
         wait_pair_avoided: l1.wait_pair_avoided,
         rw_tainted,
@@ -359,6 +374,8 @@ struct SuiteRow {
     total_gramcut_hits: u64,
     total_gramcut_ops: u64,
     total_gramcut_fallbacks: u64,
+    total_gramcut_aff_top_hits: u64,
+    total_gramcut_aff_z_hits: u64,
     total_wait_pair_avoided: u64,
     peak_ropes: usize,
     peak_bits: usize,
@@ -374,7 +391,7 @@ impl SuiteRow {
                 "\"mismatches\":{},\"timeouts\":{},\"leaks\":{},\"heap_growths\":{},",
                 "\"layer0_completed\":{},\"layer0_fallback\":{},\"cert_violations\":{},",
                 "\"total_u\":{},\"total_l1_steps\":{},\"total_beta_queries\":{},\"total_beta_free_skips\":{},",
-                "\"total_orig_comm_kills\":{},\"total_sl2_comm_kills\":{},\"total_cut64_hits\":{},\"total_l1a_key_ann_hits\":{},\"total_rw_id_ann_hits\":{},\"total_gramcut_hits\":{},\"total_gramcut_ops\":{},\"total_gramcut_fallbacks\":{},\"total_wait_pair_avoided\":{},",
+                "\"total_orig_comm_kills\":{},\"total_sl2_comm_kills\":{},\"total_cut64_hits\":{},\"total_l1a_key_ann_hits\":{},\"total_rw_id_ann_hits\":{},\"total_gramcut_hits\":{},\"total_gramcut_ops\":{},\"total_gramcut_fallbacks\":{},\"total_gramcut_aff_top_hits\":{},\"total_gramcut_aff_z_hits\":{},\"total_wait_pair_avoided\":{},",
                 "\"peak_ropes\":{},\"peak_bits\":{},\"wall_ms\":{:.4}",
                 "}}"
             ),
@@ -404,6 +421,8 @@ impl SuiteRow {
             self.total_gramcut_hits,
             self.total_gramcut_ops,
             self.total_gramcut_fallbacks,
+            self.total_gramcut_aff_top_hits,
+            self.total_gramcut_aff_z_hits,
             self.total_wait_pair_avoided,
             self.peak_ropes,
             self.peak_bits,
@@ -454,6 +473,8 @@ fn run_converged_suite(
     let mut tot_gc = 0u64;
     let mut tot_gc_ops = 0u64;
     let mut tot_gc_fb = 0u64;
+    let mut tot_gc_at = 0u64;
+    let mut tot_gc_az = 0u64;
     let mut tot_wp_av = 0u64;
     let mut peak_r = 0usize;
     let mut peak_b = 0usize;
@@ -488,6 +509,8 @@ fn run_converged_suite(
                     let mut lgc = 0u64;
                     let mut lgc_ops = 0u64;
                     let mut lgc_fb = 0u64;
+                    let mut lgc_at = 0u64;
+                    let mut lgc_az = 0u64;
                     let mut lwp_av = 0u64;
                     let mut lpr = 0usize;
                     let mut lpb = 0usize;
@@ -540,6 +563,8 @@ fn run_converged_suite(
                                     + res.l1_stats.gramcut_dir_hits;
                                 lgc_ops += res.l1_stats.gramcut_ops;
                                 lgc_fb += res.l1_stats.gramcut_fallbacks;
+                                lgc_at += res.l1_stats.gramcut_aff_top_hits;
+                                lgc_az += res.l1_stats.gramcut_aff_z_hits;
                                 lwp_av += res.l1_stats.wait_pair_avoided;
                                 lc += res.stats.cert_violations;
                                 if res.stats.layer0_completed {
@@ -610,7 +635,8 @@ fn run_converged_suite(
                     }
                     (
                         lp, lp_eta, lh, lm, lt, ll, lhg, ll0, lfb, lc, lu, ll1, lbq, lbsk, lok,
-                        ls2k, lc64, lkan, lrwid, lgc, lgc_ops, lgc_fb, lwp_av, lpr, lpb,
+                        ls2k, lc64, lkan, lrwid, lgc, lgc_ops, lgc_fb, lgc_at, lgc_az, lwp_av,
+                        lpr, lpb,
                     )
                 })
                 .expect("spawn suite worker");
@@ -619,7 +645,7 @@ fn run_converged_suite(
         for h in handles {
             let (
                 lp, lp_eta, lh, lm, lt, ll, lhg, ll0, lfb, lc, lu, ll1, lbq, lbsk, lok, ls2k,
-                lc64, lkan, lrwid, lgc, lgc_ops, lgc_fb, lwp_av, lpr, lpb,
+                lc64, lkan, lrwid, lgc, lgc_ops, lgc_fb, lgc_at, lgc_az, lwp_av, lpr, lpb,
             ) = h.join().unwrap();
             passed += lp;
             passed_beta_eta += lp_eta;
@@ -643,6 +669,8 @@ fn run_converged_suite(
             tot_gc += lgc;
             tot_gc_ops += lgc_ops;
             tot_gc_fb += lgc_fb;
+            tot_gc_at += lgc_at;
+            tot_gc_az += lgc_az;
             tot_wp_av += lwp_av;
             if lpr > peak_r {
                 peak_r = lpr;
@@ -680,6 +708,8 @@ fn run_converged_suite(
         total_gramcut_hits: tot_gc,
         total_gramcut_ops: tot_gc_ops,
         total_gramcut_fallbacks: tot_gc_fb,
+        total_gramcut_aff_top_hits: tot_gc_at,
+        total_gramcut_aff_z_hits: tot_gc_az,
         total_wait_pair_avoided: tot_wp_av,
         peak_ropes: peak_r,
         peak_bits: peak_b,
@@ -715,7 +745,7 @@ fn main() {
 
 fn print_bench(b: &BenchRow) {
     println!(
-        "[bench] {:20} {:15}: u={:8} l1={:10} l1/u={:7.2} wall={:9.2}ms | bQ={:5} bSk={:6} oK={:5} c64=({}/{}/{}) rwId={:5} gc=({}/{}) gcOp={:6} fb={:3} g={} wpAv={:5} tnt={} | pkR={:6} pkB={:6} pkZ={:7} pkBL={:4} leak={} zA={}",
+        "[bench] {:20} {:15}: u={:8} l1={:10} l1/u={:7.2} wall={:9.2}ms | bQ={:5} bSk={:6} oK={:5} c64=({}/{}/{}) rwId={:5} gc=({}/{}) gcOp={:6} aff=({}/{}) fb={:3} g={} tnt={} | pkR={:6} pkB={:6} pkZ={:7} pkBL={:4} leak={} zA={}",
         b.name,
         b.mode,
         b.u_commits,
@@ -732,9 +762,10 @@ fn print_bench(b: &BenchRow) {
         b.gramcut_ann_hits,
         b.gramcut_comm_hits,
         b.gramcut_ops,
+        b.gramcut_aff_top_hits,
+        b.gramcut_aff_z_hits,
         b.gramcut_fallbacks,
         b.gramcut_max_g,
-        b.wait_pair_avoided,
         if b.rw_tainted { 1 } else { 0 },
         b.peak_ropes,
         b.peak_bits,
@@ -764,14 +795,16 @@ fn parse_v08_mode(s: &str) -> (&'static str, V08Config) {
         ),
         "v08-sound" | "v08" => ("v08-sound", V08Config::v08_sound()),
         "v08-sound-sl2" => ("v08-sound-sl2", V08Config::v08_sound_sl2()),
-        "sound" | "v081-sound" | "v081" | "fast" => ("v081-sound", V08Config::v081_sound()),
+        "v081-sound" | "v081" => ("v081-sound", V08Config::v081_sound()),
+        "v081-sound-sl2" => ("v081-sound-sl2", V08Config::v081_sound_sl2()),
+        "sound" | "v082-sound" | "v082" | "fast" => ("v082-sound", V08Config::v082_sound()),
+        "sound-sl2" | "v082-sound-sl2" => ("v082-sound-sl2", V08Config::v082_sound_sl2()),
         "sound-uncond" => ("sound-uncond", V08Config::v08_sound_uncond()),
-        "sound-sl2" | "v081-sound-sl2" => ("v081-sound-sl2", V08Config::v081_sound_sl2()),
         "audit-gramcut" => (
             "audit-gramcut",
             V08Config {
                 audit_rank_gramcut: true,
-                ..V08Config::v081_sound()
+                ..V08Config::v082_sound()
             },
         ),
         "exp-l1a" | "l1a-ann" => ("exp-l1a", V08Config::v08_exp_l1a_ann()),
@@ -783,7 +816,7 @@ fn parse_v08_mode(s: &str) -> (&'static str, V08Config) {
             },
         ),
         other => panic!(
-            "Unknown --v08-mode '{}' (expected baseline|beta-free|coalesced|v08-sound|v081-sound|sound|sound-sl2|audit-gramcut|exp-l1a)",
+            "Unknown --v08-mode '{}' (expected baseline|beta-free|coalesced|v08-sound|v081-sound|v082-sound|sound|sound-sl2|audit-gramcut|exp-l1a)",
             other
         ),
     }
@@ -882,7 +915,7 @@ fn run_cli() {
 
     let sz = struct_size_audit();
     println!(
-        "IN4IN-HW (in4in_gpu_slab_rs v0.8.1, lcp={:?}, sched={:?}, mode={}) Struct Sizes: FastL0Cell={}B, L0Slot={}B, L0BkSlot={}B, L1RopeSlot={}B, L1BitSlot={}B, L1BitAuxSlot={}B, BigLimbSlot={}B, ZEntrySlot={}B, BasePtSlot={}B, IOMsg={}B",
+        "IN4IN-HW (in4in_gpu_slab_rs v0.8.2, lcp={:?}, sched={:?}, mode={}) Struct Sizes: FastL0Cell={}B, L0Slot={}B, L0BkSlot={}B, L1RopeSlot={}B, L1BitSlot={}B, L1BitAuxSlot={}B, BigLimbSlot={}B, ZEntrySlot={}B, BasePtSlot={}B, IOMsg={}B",
         lcp_mode,
         sched_policy,
         v08_mode_name,
@@ -1135,9 +1168,11 @@ fn run_cli() {
             let st = m.stats().clone();
             let l1 = m.l1_stats().clone();
             let tnt = m.rw_tainted();
+            let segs = m.l0.rank_gramcut.seg_rule_count();
+            let rlen = m.l0.rank_gramcut.block_rule_count();
             let aud = m.teardown_and_audit();
             println!(
-                "[prof {:15}] {:18} wall={:7.2}ms u={:5} l1={:8} | bQ={:4} oK={:4} c64=({:3}/{:3}) rwId={:4} gc=({:4}/{:4}) op={:6} fb={:2} g={} wpAv={:4} tnt={} | pkB={:5} pkZ={:6}",
+                "[prof {:15}] {:18} wall={:7.2}ms u={:5} l1={:8} | bQ={:4} oK={:4} c64=({:3}/{:3}) rwId={:4} gc=({:4}/{:4}) op={:6} aff=({:4}/{:5}) seg={:2} ropes={:6} fb={:2} g={} tnt={} | pkB={:5} pkZ={:6}",
                 v08_mode_name,
                 name,
                 st.wall_ms,
@@ -1151,9 +1186,12 @@ fn run_cli() {
                 l1.gramcut_ann_hits,
                 l1.gramcut_comm_hits,
                 l1.gramcut_ops,
+                l1.gramcut_aff_top_hits,
+                l1.gramcut_aff_z_hits,
+                segs,
+                rlen,
                 l1.gramcut_fallbacks,
                 l1.gramcut_max_g,
-                l1.wait_pair_avoided,
                 if tnt { 1 } else { 0 },
                 aud.peak_bits,
                 aud.peak_zentries,
@@ -1174,6 +1212,17 @@ fn run_cli() {
             let r = make_alt_b68_b0101_s1(&mut a, m_val);
             let cfg = if m_val >= 12 { SlabConfig::large() } else { SlabConfig::default() };
             prof(&format!("AltB68B0101_S1({})", m_val), &a, r, cfg);
+        }
+        for d in 1..=5usize {
+            let mut a = TermArena::new();
+            let r = make_sq_alt_f0f1(&mut a, d);
+            let cfg = if d >= 4 { SlabConfig::large() } else { SlabConfig::default() };
+            prof(&format!("SqAltF0F1({})", d), &a, r, cfg);
+        }
+        for d in 1..=2usize {
+            let mut a = TermArena::new();
+            let r = make_comm4_sq(&mut a, d);
+            prof(&format!("Comm4_Sq({})", d), &a, r, SlabConfig::default());
         }
         return;
     }

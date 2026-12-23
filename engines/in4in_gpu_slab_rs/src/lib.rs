@@ -1,16 +1,17 @@
 #![forbid(unsafe_code)]
-//! Track 48F: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.8.1`)
+//! Track 49F: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.8.2`)
 //!
 //! Next-Generation Flagship Hardware-First Converged Flat-Slab Engine:
 //! - 100% Safe (`#![forbid(unsafe_code)]`), Zero-Dependency, Zero-Heap-Per-Node
 //! - Bit-for-bit preserved 10 GPU/ASIC POD struct widths (`FastL0Cell=32B`, `L0Slot=32B`,
 //!   `L0BkSlot=32B`, `L1RopeSlot=64B`, `L1BitSlot=64B`, `L1BitAuxSlot=64B`, `BigLimbSlot=64B`,
 //!   `ZEntrySlot=32B`, `BasePtSlot=8B`, `IOMsg=32B`) — `0` extra bytes!
-//! - `v0.8.1` Upgrade 1 (`47C`): Proved-sound conservative `max_ts + 1` `RankWordDAG` + bidirectional
-//!   hierarchical `OrderCut / GramCut` (`b ≤ 8`) fast-path (`0` false positives, exact `BitSlp` fallback)
-//! - `v0.8.1` Upgrade 2 (`47F`): Stackless register-only `Cut64` (`eval_cut64_stackless`,
-//!   `cut64_apply_two_decide`, `cut64_loop_decide`) + `CoalescedO1` `base_pt`/`sh_exact` refinement
-//!   + zero-`WaitPair` inline pair resolution!
+//! - `v0.8.2` Upgrades (`48C` + `49F`): Proved-sound `GramCut_Q` `O(1)` invertible affine shifts
+//!   (`top_aff` on `top_sym == max_idx(w)` and `z_aff` on leading `0`-runs), run-length-factored
+//!   inline `CutState` (`g <= 8`, `S1`/`SR`) + Exact Barrier Decomposition, and zero-POD L0 flag-gated
+//!   `RankWord` tracking (`L0_FLAG_RW_NON_ID` / `L0_FLAG_BK_RW_NON_ID`)!
+//! - `v0.8.1` Upgrades (`47C` + `47F`): Proved-sound conservative `max_ts + 1` `RankWordDAG` +
+//!   exact barrier-decomposed `GramRope` + stackless register-only `Cut64` + zero-`WaitPair` inline!
 //! - `v0.8.0` Upgrades (`Germs` Beta-Free `[w]X` + `FreeRack` `L1A` Origin & `SL_2(F_65521)` + `Cut64` `L1B`)
 //! - `v0.7.0`..`v0.4.0` Breakthroughs (`CtlBetaThreshTable`, `CtlRevBasePtTable`, `CtlLocalIdForwardTable`,
 //!   `DyadInt`/`BBox`, `sh_∞`, `CtlCoreJetTable`, `lead0` zero-byte packing, Myers `LeftSpineJump`,

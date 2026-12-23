@@ -1,21 +1,18 @@
-//! Track 48F (`in4in_gpu_slab_rs v0.8.1`):
-//! Proved-Sound Conservative `max_ts + 1` `RankWordDAG` + Bidirectional Hierarchical
-//! `OrderCut / GramCut` (`b ≤ 8`) Fast-Path Engine.
+//! Track 49F (`in4in_gpu_slab_rs v0.8.2`):
+//! Proved-Sound Conservative `max_ts + 1` `RankWordDAG` + `48C` `GramCut_Q`
+//! (`O(1)` Invertible Affine Shifts `top_aff` / `z_aff`, Run-Length-Factored `ROPE_TAG_N1`
+//! Skeletons, Exact Barrier Decomposition & Fast `DemandTail` + `Z(1..=128)` Direct LUT).
 //!
-//! Mathematical Soundness Grounding (Track 47C, Lean 4.24.0 `LocalRankSoundnessAndGramCut.lean`):
-//! - `theorem_maxTs_beta_high_ray_exact` & `theorem_maxTs_ln_high_ray_exact`:
-//!   Conservative `e = max(1, max_idx(w)) + 1` (plus monotone `X_1^k` coalescing where
-//!   `F(0) = 0 < 1` and `max_idx ≤ 1`) preserves 100% of High-Ray shift laws while preventing
-//!   the `203×–398×` `seg_rules` explosion caused by aggressive `e ≤ max_ts` reuse.
-//! - `onlineRankReuse_preserves_all_PN_trichotomies` & `theorem_onlineRankReuse_trace_bisimulation`:
-//!   Every High-Ray-observable S8S10 `PN` query produces the exact same 3-way trichotomy
-//!   (`<`, `=`, `>`) under conservative `max_ts + 1` as under exact Thompson-`F` `[w]X`.
-//! - `truncCutState_sound` & `theorem_hier_gramCut_trichotomy_sound`:
-//!   Zero-terminated lower-bound truncation (`g ≤ 8`) + bidirectional evaluation on `z` and `z⁻¹`:
-//!     * `is_strict_accept(fwd)` => `z([0]) > [0]` (`COMM`, `+1`),
-//!     * `is_strict_accept(bwd)` => `z([0]) < [0]` (`COMM`, `-1`),
-//!     * `is_weak_accept(fwd) && is_weak_accept(bwd)` => `z([0]) == [0]` (`ANN`, `0`),
-//!     * otherwise `None` -> clean fallback to exact Thompson-`F` `BitSlp` (ZERO false positives!).
+//! Mathematical Soundness Grounding:
+//! - Track 47C (`LocalRankSoundnessAndGramCut.lean`, Lean 4.24.0):
+//!   `theorem_maxTs_beta_high_ray_exact`, `theorem_maxTs_ln_high_ray_exact`,
+//!   `onlineRankReuse_preserves_all_PN_trichotomies`, `truncCutState_sound`,
+//!   `theorem_hier_gramCut_trichotomy_sound`.
+//! - Track 48C (`CanonicalQuotientGramCut.lean`, Lean 4.24.0):
+//!   `topAffWord_append`, `topAffWord_inv`, `zAffWord_append`, `zAffWord_inv`,
+//!   `theorem_top_affine_shift_exact`, `theorem_zero_run_affine_shift_exact`,
+//!   `truncZeros_valid`, `truncZeros_le`, `truncZeros_mono`,
+//!   `theorem_quotient_gramCut_trichotomy_exact`.
 //!
 //! Hardware & Engineering Invariants:
 //! - `#![forbid(unsafe_code)]`, `0` external crates, `0` heap allocation during `run()`
@@ -37,6 +34,12 @@ const HASH_MAX_PROBE: usize = 16;
 const DEFAULT_EVAL_BUDGET: u64 = 65_536;
 const MAX_BUDGET_FAILS_BEFORE_SATURATE: u32 = 3;
 
+/// Overflow sentinel for `48C` `O(1)` affine shift monoids (`top_aff` / `z_aff`).
+/// Valid deltas and min-prefixes lie strictly within `[-AFF_LIMIT, +AFF_LIMIT]` so
+/// `aff_comp` and `aff_inv` never overflow `i32`!
+const AFF_OVF: i32 = i32::MIN;
+const AFF_LIMIT: i64 = 1_000_000_000;
+
 #[inline(always)]
 pub const fn rw_inv(w: i32) -> i32 {
     if w == RW_UNKNOWN {
@@ -46,8 +49,38 @@ pub const fn rw_inv(w: i32) -> i32 {
     }
 }
 
+#[inline(always)]
+const fn aff_comp(du: i32, pu: i32, dv: i32, pv: i32) -> (i32, i32) {
+    if pu == AFF_OVF || pv == AFF_OVF {
+        return (AFF_OVF, AFF_OVF);
+    }
+    let d = (du as i64) + (dv as i64);
+    let p2 = (du as i64) + (pv as i64);
+    let pu64 = pu as i64;
+    let p = if pu64 <= p2 { pu64 } else { p2 };
+    if d >= -AFF_LIMIT && d <= AFF_LIMIT && p >= -AFF_LIMIT && p <= AFF_LIMIT {
+        (d as i32, p as i32)
+    } else {
+        (AFF_OVF, AFF_OVF)
+    }
+}
+
+#[inline(always)]
+const fn aff_inv(d: i32, p: i32) -> (i32, i32) {
+    if p == AFF_OVF {
+        return (AFF_OVF, AFF_OVF);
+    }
+    let id = -(d as i64);
+    let ip = (p as i64) - (d as i64);
+    if id >= -AFF_LIMIT && id <= AFF_LIMIT && ip >= -AFF_LIMIT && ip <= AFF_LIMIT {
+        (id as i32, ip as i32)
+    } else {
+        (AFF_OVF, AFF_OVF)
+    }
+}
+
 // =============================================================================
-// 1. Flat Preallocated Conservative `max_ts + 1` `RankWordDAG`
+// 1. Flat Preallocated Conservative `max_ts + 1` `RankWordDAG` + `48C` `top_aff` / `z_aff`
 // =============================================================================
 
 const RW_KIND_ID: u8 = 0;
@@ -55,16 +88,30 @@ const RW_KIND_ATOM: u8 = 1; // X_e (e = u as u32 >= 1)
 const RW_KIND_POW1: u8 = 2; // X_1^{+k} (k = exp >= 2)
 const RW_KIND_CAT: u8 = 3; // u ++ v
 
+/// Compact 16-byte `RankWordDAG` hot node (`4` nodes per 64B cache line!) so L0 `rw_cat`
+/// lookups stay L1/L2-hot while `w_len` (saturated word length) rides for free in padding!
 #[derive(Copy, Clone, Debug, Default)]
 struct RwNode {
     kind: u8,
-    _pad: [u8; 3],
+    _pad: u8,
+    w_len: u16, // saturated concrete letter length (up to 65,535)
     max_idx: u32,
     uv_or_exp: u64, // ATOM: e as u64; POW1: exp; CAT: ((u as u32) as u64) | (((v as u32) as u64) << 32)
 }
 
+/// Parallel 16-byte `48C` invertible affine shift metadata (`top_aff` + `z_aff`),
+/// only touched on new DAG node allocation and when `top_sym == max_idx` or `top_sym == 0`!
+#[derive(Copy, Clone, Debug, Default)]
+struct RwAff {
+    top_delta: i32,
+    top_min: i32,
+    z_delta: i32,
+    z_min: i32,
+}
+
 const _: () = {
     assert!(core::mem::size_of::<RwNode>() == 16);
+    assert!(core::mem::size_of::<RwAff>() == 16);
 };
 
 impl RwNode {
@@ -92,6 +139,46 @@ impl RwNode {
     const fn v(self) -> i32 {
         ((self.uv_or_exp >> 32) as u32) as i32
     }
+
+    #[inline(always)]
+    const fn as_pow1_signed(self, neg: bool) -> Option<i64> {
+        let k = if self.kind == RW_KIND_ATOM && self.atom_e() == 1 {
+            1i64
+        } else if self.kind == RW_KIND_POW1 {
+            if self.uv_or_exp <= (i64::MAX as u64) {
+                self.uv_or_exp as i64
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        };
+        if neg {
+            k.checked_neg()
+        } else {
+            Some(k)
+        }
+    }
+}
+
+impl RwAff {
+    #[inline(always)]
+    const fn top_aff_dir(self, neg: bool) -> (i32, i32) {
+        if neg {
+            aff_inv(self.top_delta, self.top_min)
+        } else {
+            (self.top_delta, self.top_min)
+        }
+    }
+
+    #[inline(always)]
+    const fn z_aff_dir(self, neg: bool) -> (i32, i32) {
+        if neg {
+            aff_inv(self.z_delta, self.z_min)
+        } else {
+            (self.z_delta, self.z_min)
+        }
+    }
 }
 
 /// 8-byte epoch-stamped hash slot with 16-bit hash fingerprint:
@@ -112,6 +199,7 @@ struct WordOrdSlot {
 
 pub struct RankWordDAG {
     nodes: Vec<RwNode>,
+    affs: Vec<RwAff>,
     len: usize,
     intern: Vec<EpochSlot>,
     intern_mask: usize,
@@ -126,6 +214,7 @@ impl RankWordDAG {
         let hcap = (cap * 2).next_power_of_two();
         let mut dag = Self {
             nodes: vec![RwNode::default(); cap],
+            affs: vec![RwAff::default(); cap],
             len: 0,
             intern: vec![EpochSlot::default(); hcap],
             intern_mask: hcap - 1,
@@ -140,6 +229,7 @@ impl RankWordDAG {
     pub fn new_empty() -> Self {
         Self {
             nodes: Vec::new(),
+            affs: Vec::new(),
             len: 0,
             intern: Vec::new(),
             intern_mask: 0,
@@ -156,7 +246,7 @@ impl RankWordDAG {
 
     #[inline(always)]
     pub fn capacity_sum(&self) -> usize {
-        self.nodes.capacity() + self.intern.capacity()
+        self.nodes.capacity() + self.affs.capacity() + self.intern.capacity()
     }
 
     #[inline(always)]
@@ -170,15 +260,29 @@ impl RankWordDAG {
         }
         self.nodes[0] = RwNode {
             kind: RW_KIND_ID,
-            _pad: [0; 3],
+            _pad: 0,
+            w_len: 0,
             max_idx: 0,
             uv_or_exp: 0,
         };
+        self.affs[0] = RwAff {
+            top_delta: 0,
+            top_min: 0,
+            z_delta: 0,
+            z_min: 0,
+        };
         self.nodes[1] = RwNode {
             kind: RW_KIND_ATOM,
-            _pad: [0; 3],
+            _pad: 0,
+            w_len: 1,
             max_idx: 1,
             uv_or_exp: 1,
+        };
+        self.affs[1] = RwAff {
+            top_delta: 1,
+            top_min: 0,
+            z_delta: -1,
+            z_min: -1,
         };
         self.len = 2;
         self.max_sym_used = 1;
@@ -224,7 +328,15 @@ impl RankWordDAG {
         }
     }
 
-    fn intern_or_alloc(&mut self, kind: u8, max_idx: u32, uv_or_exp: u64) -> i32 {
+    #[inline]
+    fn intern_or_alloc_leaf(
+        &mut self,
+        kind: u8,
+        w_len: u16,
+        max_idx: u32,
+        uv_or_exp: u64,
+        aff: RwAff,
+    ) -> i32 {
         if self.nodes.is_empty() {
             return RW_UNKNOWN;
         }
@@ -255,10 +367,12 @@ impl RankWordDAG {
         let idx = self.len as u32;
         self.nodes[self.len] = RwNode {
             kind,
-            _pad: [0; 3],
+            _pad: 0,
+            w_len,
             max_idx,
             uv_or_exp,
         };
+        self.affs[self.len] = aff;
         self.len += 1;
         if free_bi != usize::MAX {
             self.intern[free_bi] = EpochSlot {
@@ -281,6 +395,40 @@ impl RankWordDAG {
         self.nodes[w.unsigned_abs() as usize].max_idx
     }
 
+    /// Exact `48C` `top_aff(w) = (delta_m, min_pref_m)` for `m = max_idx(w)` (`None` if unknown/overflow).
+    #[inline(always)]
+    pub fn top_aff(&self, w: i32) -> Option<(i32, i32)> {
+        if w == RW_UNKNOWN {
+            return None;
+        }
+        if w == RW_ID {
+            return Some((0, 0));
+        }
+        let (d, p) = self.affs[w.unsigned_abs() as usize].top_aff_dir(w < 0);
+        if p == AFF_OVF {
+            None
+        } else {
+            Some((d, p))
+        }
+    }
+
+    /// Exact `48C` `z_aff(w) = (delta_0, min_pref_0)` for leading zero runs (`None` if unknown/overflow).
+    #[inline(always)]
+    pub fn z_aff(&self, w: i32) -> Option<(i32, i32)> {
+        if w == RW_UNKNOWN {
+            return None;
+        }
+        if w == RW_ID {
+            return Some((0, 0));
+        }
+        let (d, p) = self.affs[w.unsigned_abs() as usize].z_aff_dir(w < 0);
+        if p == AFF_OVF {
+            None
+        } else {
+            Some((d, p))
+        }
+    }
+
     #[inline(always)]
     fn as_pow1_signed(&self, w: i32) -> Option<i64> {
         if w == RW_ID {
@@ -289,19 +437,7 @@ impl RankWordDAG {
         if w == RW_UNKNOWN {
             return None;
         }
-        let n = self.nodes[w.unsigned_abs() as usize];
-        let k = if n.kind == RW_KIND_ATOM && n.atom_e() == 1 {
-            1i64
-        } else if n.kind == RW_KIND_POW1 {
-            i64::try_from(n.exp()).ok()?
-        } else {
-            return None;
-        };
-        if w < 0 {
-            k.checked_neg()
-        } else {
-            Some(k)
-        }
+        self.nodes[w.unsigned_abs() as usize].as_pow1_signed(w < 0)
     }
 
     #[inline(always)]
@@ -314,7 +450,18 @@ impl RankWordDAG {
             self.overflowed = true;
             return RW_UNKNOWN;
         }
-        self.intern_or_alloc(RW_KIND_ATOM, e, e as u64)
+        self.intern_or_alloc_leaf(
+            RW_KIND_ATOM,
+            1,
+            e,
+            e as u64,
+            RwAff {
+                top_delta: 1,
+                top_min: 0,
+                z_delta: -1,
+                z_min: -1,
+            },
+        )
     }
 
     #[inline(always)]
@@ -335,7 +482,24 @@ impl RankWordDAG {
                 return RW_UNKNOWN;
             }
         };
-        let wid = self.intern_or_alloc(RW_KIND_POW1, 1, ak);
+        let aff = if ak <= (AFF_LIMIT as u64) {
+            let ai = ak as i32;
+            RwAff {
+                top_delta: ai,
+                top_min: 0,
+                z_delta: -ai,
+                z_min: -ai,
+            }
+        } else {
+            RwAff {
+                top_delta: AFF_OVF,
+                top_min: AFF_OVF,
+                z_delta: AFF_OVF,
+                z_min: AFF_OVF,
+            }
+        };
+        let wl = ak.min(u16::MAX as u64) as u16;
+        let wid = self.intern_or_alloc_leaf(RW_KIND_POW1, wl, 1, ak, aff);
         if wid == RW_UNKNOWN {
             RW_UNKNOWN
         } else if k < 0 {
@@ -350,24 +514,8 @@ impl RankWordDAG {
         self.pow1(-(k as i64))
     }
 
-    #[inline(always)]
-    fn split_cat(&self, w: i32) -> Option<(i32, i32)> {
-        if w == RW_ID || w == RW_UNKNOWN {
-            return None;
-        }
-        let n = self.nodes[w.unsigned_abs() as usize];
-        if n.kind != RW_KIND_CAT {
-            return None;
-        }
-        if w > 0 {
-            Some((n.u(), n.v()))
-        } else {
-            Some((-n.v(), -n.u()))
-        }
-    }
-
-    /// Associative free-group concatenation with O(1) bounded boundary cancellation
-    /// and canonical orientation interning (`inv(cat(u, v)) == -cat(u, v)`).
+    /// Associative free-group concatenation with single-load O(1) bounded boundary cancellation
+    /// and lazy `RwAff` computation (ONLY touches `self.affs` on brand-new DAG node creation!).
     pub fn cat(&mut self, mut u: i32, mut v: i32) -> i32 {
         if u == RW_UNKNOWN || v == RW_UNKNOWN {
             return RW_UNKNOWN;
@@ -382,7 +530,11 @@ impl RankWordDAG {
             if u == -v {
                 return RW_ID;
             }
-            if let (Some(ku), Some(kv)) = (self.as_pow1_signed(u), self.as_pow1_signed(v)) {
+            let nu = self.nodes[u.unsigned_abs() as usize];
+            let nv = self.nodes[v.unsigned_abs() as usize];
+            let ku_opt = nu.as_pow1_signed(u < 0);
+            let kv_opt = nv.as_pow1_signed(v < 0);
+            if let (Some(ku), Some(kv)) = (ku_opt, kv_opt) {
                 return match ku.checked_add(kv) {
                     Some(sum) => self.pow1(sum),
                     None => {
@@ -391,8 +543,16 @@ impl RankWordDAG {
                     }
                 };
             }
-            let su = self.split_cat(u);
-            let sv = self.split_cat(v);
+            let su = if nu.kind == RW_KIND_CAT {
+                Some(if u > 0 { (nu.u(), nu.v()) } else { (-nu.v(), -nu.u()) })
+            } else {
+                None
+            };
+            let sv = if nv.kind == RW_KIND_CAT {
+                Some(if v > 0 { (nv.u(), nv.v()) } else { (-nv.v(), -nv.u()) })
+            } else {
+                None
+            };
             match (su, sv) {
                 (Some((ul, ur)), Some((vl, vr))) => {
                     if ur == -vl {
@@ -413,7 +573,6 @@ impl RankWordDAG {
                             if mid == RW_UNKNOWN {
                                 return RW_UNKNOWN;
                             }
-                            // Merge into shorter side
                             u = self.cat_raw(ul, mid);
                             v = vr;
                             if u == RW_UNKNOWN {
@@ -422,14 +581,13 @@ impl RankWordDAG {
                             continue;
                         }
                     }
-                    break;
+                    return self.cat_raw_loaded(u, nu, v, nv);
                 }
                 (Some((ul, ur)), None) => {
                     if ur == -v {
                         return ul;
                     }
-                    if let (Some(kur), Some(kv)) = (self.as_pow1_signed(ur), self.as_pow1_signed(v))
-                    {
+                    if let (Some(kur), Some(kv)) = (self.as_pow1_signed(ur), kv_opt) {
                         if let Some(sum) = kur.checked_add(kv) {
                             let merged = self.pow1(sum);
                             if merged == RW_UNKNOWN {
@@ -440,14 +598,13 @@ impl RankWordDAG {
                             continue;
                         }
                     }
-                    break;
+                    return self.cat_raw_loaded(u, nu, v, nv);
                 }
                 (None, Some((vl, vr))) => {
                     if u == -vl {
                         return vr;
                     }
-                    if let (Some(ku), Some(kvl)) = (self.as_pow1_signed(u), self.as_pow1_signed(vl))
-                    {
+                    if let (Some(ku), Some(kvl)) = (ku_opt, self.as_pow1_signed(vl)) {
                         if let Some(sum) = ku.checked_add(kvl) {
                             let merged = self.pow1(sum);
                             if merged == RW_UNKNOWN {
@@ -458,12 +615,95 @@ impl RankWordDAG {
                             continue;
                         }
                     }
-                    break;
+                    return self.cat_raw_loaded(u, nu, v, nv);
                 }
-                (None, None) => break,
+                (None, None) => return self.cat_raw_loaded(u, nu, v, nv),
             }
         }
         self.cat_raw(u, v)
+    }
+
+    #[inline]
+    fn cat_raw_loaded(&mut self, u: i32, nu: RwNode, v: i32, nv: RwNode) -> i32 {
+        if self.nodes.is_empty() {
+            return RW_UNKNOWN;
+        }
+        let (cu, cv, flip, mcu, mcv) = if (u, v) <= (-v, -u) {
+            (u, v, false, nu.max_idx, nv.max_idx)
+        } else {
+            (-v, -u, true, nv.max_idx, nu.max_idx)
+        };
+        let packed = RwNode::pack_cat(cu, cv);
+        let h = Self::hash_node(RW_KIND_CAT, packed);
+        let ep = self.epoch;
+        let fp = (h >> 48) as u16;
+        let start = (h as usize) & self.intern_mask;
+        let mut free_bi = usize::MAX;
+        for step in 0..HASH_MAX_PROBE {
+            let bi = (start + step) & self.intern_mask;
+            let sl = self.intern[bi];
+            if sl.epoch != ep {
+                free_bi = bi;
+                break;
+            }
+            if sl.fp16 != fp {
+                continue;
+            }
+            let n = self.nodes[sl.val as usize];
+            if n.kind == RW_KIND_CAT && n.uv_or_exp == packed {
+                let wid = sl.val as i32;
+                return if flip { -wid } else { wid };
+            }
+        }
+        if self.len >= self.nodes.len() || self.len >= (i32::MAX as usize) {
+            self.overflowed = true;
+            return RW_UNKNOWN;
+        }
+        // Only compute `RwAff` on a cache miss (brand-new DAG node)!
+        let acu = self.affs[cu.unsigned_abs() as usize];
+        let acv = self.affs[cv.unsigned_abs() as usize];
+        let (tdu, tpu) = acu.top_aff_dir(cu < 0);
+        let (tdv, tpv) = acv.top_aff_dir(cv < 0);
+        let (td, tp) = if mcu > mcv {
+            (tdu, tpu)
+        } else if mcu < mcv {
+            (tdv, tpv)
+        } else {
+            aff_comp(tdu, tpu, tdv, tpv)
+        };
+        let (zdu, zpu) = acu.z_aff_dir(cu < 0);
+        let (zdv, zpv) = acv.z_aff_dir(cv < 0);
+        let (zd, zp) = aff_comp(zdu, zpu, zdv, zpv);
+
+        let mx = if mcu >= mcv { mcu } else { mcv };
+        let wl = nu.w_len.saturating_add(nv.w_len);
+        let idx = self.len as u32;
+        self.nodes[self.len] = RwNode {
+            kind: RW_KIND_CAT,
+            _pad: 0,
+            w_len: wl,
+            max_idx: mx,
+            uv_or_exp: packed,
+        };
+        self.affs[self.len] = RwAff {
+            top_delta: td,
+            top_min: tp,
+            z_delta: zd,
+            z_min: zp,
+        };
+        self.len += 1;
+        if free_bi != usize::MAX {
+            self.intern[free_bi] = EpochSlot {
+                epoch: ep,
+                fp16: fp,
+                val: idx,
+            };
+        }
+        if mx > self.max_sym_used {
+            self.max_sym_used = mx;
+        }
+        let wid = idx as i32;
+        if flip { -wid } else { wid }
     }
 
     fn cat_raw(&mut self, u: i32, v: i32) -> i32 {
@@ -479,29 +719,12 @@ impl RankWordDAG {
         if u == -v {
             return RW_ID;
         }
-        let mu = self.max_idx(u);
-        let mv = self.max_idx(v);
-        let mx = if mu >= mv { mu } else { mv };
-        // Canonical orientation so `(u, v)` and `(-v, -u)` share ONE node with opposite signs!
-        let (cu, cv, flip) = if (u, v) <= (-v, -u) {
-            (u, v, false)
-        } else {
-            (-v, -u, true)
-        };
-        let wid = self.intern_or_alloc(RW_KIND_CAT, mx, RwNode::pack_cat(cu, cv));
-        if wid == RW_UNKNOWN {
-            RW_UNKNOWN
-        } else if flip {
-            -wid
-        } else {
-            wid
-        }
+        let nu = self.nodes[u.unsigned_abs() as usize];
+        let nv = self.nodes[v.unsigned_abs() as usize];
+        self.cat_raw_loaded(u, nu, v, nv)
     }
 
     /// Conservative `46C`/`47C` `max_ts + 1` Beta bridge (`X_e · w`, machine-proved sound!).
-    /// Coalesces monotone pure-positive `X_1^{+k}` (`k >= 0`) at `e = 1` (`F(0) = 0 < 1`) so
-    /// Thompson-`F` `CoalescedO1` `X · X^k` cancellation stays 100% synced (`tnt = 0`) on
-    /// `DoubleConj_m`, while all non-`X_1^{+k}` words strictly enforce `e = max(1, max_idx(w)) + 1 >= 2`!
     #[inline]
     pub fn alloc_beta_bridge(&mut self, w: i32) -> i32 {
         if w == RW_UNKNOWN {
@@ -534,8 +757,6 @@ impl RankWordDAG {
     }
 
     /// Conservative `46C`/`47C` `max_ts + 1` `LN` fan address (`u · X_e^{-1}`, machine-proved sound!).
-    /// Strictly enforces `e = max(1, max_idx(u)) + 1 >= 2` (matching `47C` `policy = "max_ts"`),
-    /// slashing `seg_rules` by `203×–398×` on `AltS1` and `SqAltF0F1`!
     #[inline]
     pub fn alloc_ln_addr(&mut self, u: i32) -> i32 {
         if u == RW_UNKNOWN {
@@ -558,67 +779,74 @@ impl RankWordDAG {
 }
 
 // =============================================================================
-// 2. Proved-Sound Exact Barrier-Decomposed `GramRope` DAG-SLP + `L1B k=1` Engine
-//    (Zero-Heap During Run, Zero Truncation, Exact ValidStack Semantics!)
+// 2. Exact Barrier-Decomposed `GramRope` + `48C` `top_aff` / `z_aff` / `N1`
 // =============================================================================
-//
-// Mathematical Exactness Theorem (Exact Barrier Decomposition / Frame Rule):
-//   For ANY RankWord `u` with `max_idx(u) <= m`, ANY non-empty ValidStack `prefix`
-//   (ending in 0), and ANY ValidStack `tail` with `head(tail) > m`:
-//       u(prefix ++ tail) == u(prefix) ++ tail.
-//   Therefore `eval_rope_at(u, rid)` splits `rid` at the FIRST item with
-//   `top_sym > max_idx(u)` in O(depth), evaluates `u` on `prefix` ONLY (yielding
-//   100% tail-invariant memo sharing!), and re-attaches `tail` in O(|dl - dr|)
-//   via persistent AVL-balanced hash-consed `Cat` nodes — ZERO truncation even on
-//   exponentially large non-periodic stacks (AltS1, SqAltF0F1, Comm4_Sq)!
 
-const ITEM_TAG_SHIFT: u32 = 30;
 const ITEM_ID_MASK: u32 = (1u32 << 30) - 1;
-const ITEM_TAG_Z: u32 = 0;
-const ITEM_TAG_N: u32 = 1;
 
 const ROPE_TAG_EMPTY: u8 = 0;
 const ROPE_TAG_Z: u8 = 1;
-const ROPE_TAG_N: u8 = 2;
-const ROPE_TAG_CAT: u8 = 3;
-const ROPE_TAG_SENTINEL: u8 = 4;
+const ROPE_TAG_N: u8 = 2; // repeated segment: a = seg_id, b_or_cnt = rep >= 2
+const ROPE_TAG_CAT: u8 = 3; // a = left_rid, b_or_cnt = right_rid
+const ROPE_TAG_N1: u8 = 5; // run-length-factored singleton: top_sym = sym, a = tail_seg, b_or_cnt = top_cnt
 
+/// Zero-allocation sentinel bit carried directly in bit 31 of the `u32` rope handle!
+/// Eliminates ALL `CAT(pure, SENTINEL)` `RopeNode` allocations and `rope_intern` probes!
+const SENT_BIT: u32 = 1u32 << 31;
+
+/// Pre-populated direct LUT: `RID_EMPTY = 0`, `Z(1..=128) = 1..=128`, `RID_SENTINEL = SENT_BIT`!
+/// Eliminates ALL `rope_intern` hash probes for `Z(1..=128)` and sentinel wrappers!
 const RID_EMPTY: u32 = 0;
 const RID_ONE: u32 = 1;
-const RID_SENTINEL: u32 = 2;
-const MAX_ROPE_DEPTH: usize = 128;
+const Z_LUT_MAX: u64 = 128;
+const RID_SENTINEL: u32 = RID_EMPTY | SENT_BIT;
+const ROPE_BASE_LEN: usize = (Z_LUT_MAX as usize) + 1;
 
-#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
-pub struct GramItem {
-    id_tag: u32,
-    rep: u64,
+#[inline(always)]
+const fn is_sent(rid: u32) -> bool {
+    (rid & SENT_BIT) != 0
 }
 
-impl GramItem {
+#[inline(always)]
+const fn pure_rid(rid: u32) -> u32 {
+    rid & !SENT_BIT
+}
+
+#[inline(always)]
+const fn with_sent(rid: u32) -> u32 {
+    rid | SENT_BIT
+}
+const SINGLE_N1_LUT_LEN: usize = 128;
+
+const MAX_ROPE_DEPTH: usize = 128;
+const TOP_CNT_MASK: u64 = (1u64 << 20) - 1;
+
+/// Lightweight unpacked front item (`Z(cnt)` or `S1(sym, top_cnt, tail_seg)`).
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+struct UnpackedLeaf {
+    sym: u32,      // 0 => Z(cnt), >0 => S1(sym, cnt, tail_seg)
+    tail_seg: u32, // 0 for Z or trailing [0]
+    cnt: u64,
+}
+
+impl UnpackedLeaf {
     #[inline(always)]
-    pub const fn z(cnt: u64) -> Self {
+    const fn z(cnt: u64) -> Self {
         Self {
-            id_tag: ITEM_TAG_Z << ITEM_TAG_SHIFT,
-            rep: cnt,
+            sym: 0,
+            tail_seg: 0,
+            cnt,
         }
     }
 
     #[inline(always)]
-    pub const fn n(seg_id: u32, rep: u64) -> Self {
-        Self {
-            id_tag: (ITEM_TAG_N << ITEM_TAG_SHIFT) | (seg_id & ITEM_ID_MASK),
-            rep,
-        }
+    const fn s1(sym: u32, cnt: u64, tail_seg: u32) -> Self {
+        Self { sym, tail_seg, cnt }
     }
 
     #[inline(always)]
-    pub const fn tag(self) -> u32 {
-        self.id_tag >> ITEM_TAG_SHIFT
-    }
-
-    #[inline(always)]
-    pub const fn id(self) -> u32 {
-        self.id_tag & ITEM_ID_MASK
+    const fn is_z(self) -> bool {
+        self.sym == 0
     }
 }
 
@@ -631,19 +859,13 @@ struct SegNode {
 }
 
 /// 32-byte hash-consed persistent AVL-balanced `GramRope` node (exact half cache line!).
-/// Represents an EXACT ValidStack sequence of `Z(cnt)` and `N(seg_id, rep)` leaves
-/// (optionally terminated by `RID_SENTINEL` for exact demand-prefix memoization!)
-/// with cached `top_sym`, `max_top` (for O(depth) Exact Barrier Decomposition),
-/// and `sym_len` (exact concrete symbol length for O(depth) aligned DAG-SLP comparison!).
 #[derive(Copy, Clone, Debug, Default)]
 struct RopeNode {
-    tag: u8,
-    has_sent: u8, // 1 iff rightmost leaf is RID_SENTINEL
-    depth: u16,
+    meta: u32,
     top_sym: u32,
     max_top: u32,
-    a: u32,        // seg_id for N, left_rid for Cat, 0 for Z
-    b_or_cnt: u64, // right_rid as u64 for Cat, rep/cnt for Z/N
+    a: u32,        // tail_seg for N1, seg_id for N, left_rid for Cat, 0 for Z
+    b_or_cnt: u64, // right_rid as u64 for Cat, top_cnt for N1, rep for N, cnt for Z
     sym_len: u64,  // exact concrete symbol count (saturating at u64::MAX)
 }
 
@@ -652,6 +874,29 @@ const _: () = {
 };
 
 impl RopeNode {
+    #[inline(always)]
+    const fn pack_meta(tag: u8, has_sent: u8, depth: u16, top_cnt_lb: u32) -> u32 {
+        ((tag as u32) & 7)
+            | (((has_sent as u32) & 1) << 3)
+            | (((depth as u32) & 0xFF) << 4)
+            | ((top_cnt_lb & (TOP_CNT_MASK as u32)) << 12)
+    }
+
+    #[inline(always)]
+    const fn tag(self) -> u8 {
+        (self.meta & 7) as u8
+    }
+
+    #[inline(always)]
+    const fn depth(self) -> u16 {
+        ((self.meta >> 4) & 0xFF) as u16
+    }
+
+    #[inline(always)]
+    const fn top_cnt_lb(self) -> u32 {
+        self.meta >> 12
+    }
+
     #[inline(always)]
     const fn right(self) -> u32 {
         self.b_or_cnt as u32
@@ -684,7 +929,7 @@ struct GramMemoSlot {
     out_rid: u32,
 }
 
-/// 16-byte cache-aligned `L1B k=1` blind-cut memo slot `(w, c, h) -> (out_c, out_h)`.
+/// 24-byte `L1B k=1` blind-cut memo slot `(w, c, h) -> (out_c, out_h)`.
 #[derive(Copy, Clone, Debug, Default)]
 struct K1MemoSlot {
     epoch: u32,
@@ -697,7 +942,7 @@ struct K1MemoSlot {
 
 #[derive(Copy, Clone, Debug)]
 enum RopeEvalFrame {
-    Eval { w: i32, rid: u32, allow_strip: bool },
+    Eval { w: i32, rid: u32, allow_strip: bool, skip_memo: bool },
     Second { v: i32 },
     Store { w: i32, in_rid: u32 },
     Reattach { w: i32, orig_rid: u32, prefix: u32, tail: u32 },
@@ -720,11 +965,14 @@ enum CutErr {
 
 pub struct RankGramCutEngine {
     pub dag: RankWordDAG,
-    // 0-segment cons-trie: seg_nodes[0] = (0, 1, u32::MAX) sentinel [0]
+    pub gramcut_q_enabled: bool,
+    // 0-segment cons-trie: seg_nodes[0] = (0, 1, u32::MAX, 1) sentinel [0]
     seg_nodes: Vec<SegNode>,
     seg_len: usize,
     seg_intern: Vec<EpochSlot>,
     seg_mask: usize,
+    // L1-resident direct LUT for `N1(sym, 1, 0)` (`sym < 128`) — zero hash probes!
+    single_n1_lut: [u32; SINGLE_N1_LUT_LEN],
     // Hash-consed persistent AVL `GramRope` DAG-SLP pool (exact ValidStacks, ZERO truncation!)
     ropes: Vec<RopeNode>,
     rope_len: usize,
@@ -739,19 +987,20 @@ pub struct RankGramCutEngine {
     // Decided word cache `abs(z) -> ord (-1 / 0 / +1)`
     word_ord_cache: Vec<WordOrdSlot>,
     word_ord_mask: usize,
-    // Exact proved-equal `(rid_a, rid_b)` memo cache for aligned DAG-SLP comparison
+    // Exact proved-equal slice memo cache for aligned `GramRope` comparison
     eq_memo: Vec<EqMemoSlot>,
     eq_memo_mask: usize,
-    // Stackless evaluation frame stacks
+    // Stackless evaluation frame stacks + zero-fill-free reusable left-spine scratch
     eval_stk: Vec<RopeEvalFrame>,
     k1_stk: Vec<K1EvalFrame>,
-    intern_epoch: u16, // O(1) epoch for fingerprinted `seg_intern` & `rope_intern`
-    memo_epoch: u32,   // O(1) epoch for `gram_memo`, `k1_memo`, `word_ord_cache`, `eq_memo`
-    saturated: bool,   // Graceful circuit-breaker on mega-titans (`SqAltF0F1(6)`, `Comm4_Sq(3..4)`)
+    spine_buf: [u32; MAX_ROPE_DEPTH],
+    intern_epoch: u16, // O(1) epoch for fingerprinted intern tables
+    memo_epoch: u32,   // O(1) epoch for memo tables
+    saturated: bool,   // Graceful circuit-breaker on mega-titans
     budget_fails: u32,
     total_ops: u64,
     max_total_ops: u64,
-    // Diagnostic fallback-reason counters (zero POD overhead)
+    // Diagnostic telemetry counters (zero POD overhead)
     pub diag_budget_hits: u64,
     pub diag_stk_ovf: u64,
     pub diag_seg_ovf: u64,
@@ -761,14 +1010,17 @@ pub struct RankGramCutEngine {
     pub diag_unknown_rw: u64,
     pub diag_memo_hits: u64,
     pub diag_memo_misses: u64,
+    pub diag_aff_top_hits: u64,
+    pub diag_aff_z_hits: u64,
+    pub diag_qcut_exact_hits: u64,
+    pub diag_qcut_g_hits: u64,
+    pub diag_rope_hits: u64,
 }
 
 impl RankGramCutEngine {
     pub fn new(rw_cap: usize, rule_cap: usize, memo_cap: usize) -> Self {
         let rcap = rule_cap.max(512);
         let seg_hcap = (rcap * 2).next_power_of_two();
-        // L3-friendly rope slab (`32k` compact, `262k` default -> fits `Comm4_Sq(2)`,
-        // `524k` large/titan -> fits `AltS1(16)` & `SqAltF0F1(4)` with zero saturation!).
         let rope_cap: usize = if memo_cap >= 262_144 {
             524_288
         } else if memo_cap >= 65_536 {
@@ -780,14 +1032,16 @@ impl RankGramCutEngine {
         let mcap = memo_cap.max(4096).next_power_of_two();
         let k1_cap = 16_384;
         let wcap = 4_096;
-        let eq_cap = 65_536;
+        let eq_cap = 32_768;
 
         let mut eng = Self {
             dag: RankWordDAG::new(rw_cap),
+            gramcut_q_enabled: true,
             seg_nodes: vec![SegNode::default(); rcap],
             seg_len: 0,
             seg_intern: vec![EpochSlot::default(); seg_hcap],
             seg_mask: seg_hcap - 1,
+            single_n1_lut: [0u32; SINGLE_N1_LUT_LEN],
             ropes: vec![RopeNode::default(); rope_cap],
             rope_len: 0,
             rope_intern: vec![EpochSlot::default(); rope_hcap],
@@ -802,6 +1056,7 @@ impl RankGramCutEngine {
             eq_memo_mask: eq_cap - 1,
             eval_stk: Vec::with_capacity(16_384),
             k1_stk: Vec::with_capacity(4096),
+            spine_buf: [0u32; MAX_ROPE_DEPTH],
             intern_epoch: 1,
             memo_epoch: 1,
             saturated: false,
@@ -817,6 +1072,11 @@ impl RankGramCutEngine {
             diag_unknown_rw: 0,
             diag_memo_hits: 0,
             diag_memo_misses: 0,
+            diag_aff_top_hits: 0,
+            diag_aff_z_hits: 0,
+            diag_qcut_exact_hits: 0,
+            diag_qcut_g_hits: 0,
+            diag_rope_hits: 0,
         };
         eng.init_base_rules();
         eng
@@ -825,10 +1085,12 @@ impl RankGramCutEngine {
     pub fn new_empty() -> Self {
         Self {
             dag: RankWordDAG::new_empty(),
+            gramcut_q_enabled: true,
             seg_nodes: Vec::new(),
             seg_len: 0,
             seg_intern: Vec::new(),
             seg_mask: 0,
+            single_n1_lut: [0u32; SINGLE_N1_LUT_LEN],
             ropes: Vec::new(),
             rope_len: 0,
             rope_intern: Vec::new(),
@@ -843,6 +1105,7 @@ impl RankGramCutEngine {
             eq_memo_mask: 0,
             eval_stk: Vec::new(),
             k1_stk: Vec::new(),
+            spine_buf: [0u32; MAX_ROPE_DEPTH],
             intern_epoch: 1,
             memo_epoch: 1,
             saturated: false,
@@ -858,6 +1121,11 @@ impl RankGramCutEngine {
             diag_unknown_rw: 0,
             diag_memo_hits: 0,
             diag_memo_misses: 0,
+            diag_aff_top_hits: 0,
+            diag_aff_z_hits: 0,
+            diag_qcut_exact_hits: 0,
+            diag_qcut_g_hits: 0,
+            diag_rope_hits: 0,
         }
     }
 
@@ -874,6 +1142,11 @@ impl RankGramCutEngine {
     #[inline(always)]
     pub fn set_max_total_ops(&mut self, cap: u64) {
         self.max_total_ops = cap;
+    }
+
+    #[inline(always)]
+    pub fn set_gramcut_q_enabled(&mut self, en: bool) {
+        self.gramcut_q_enabled = en;
     }
 
     pub fn capacity_sum(&self) -> usize {
@@ -901,51 +1174,34 @@ impl RankGramCutEngine {
     }
 
     fn init_rope_base(&mut self) {
-        if self.ropes.len() < 3 {
+        if self.ropes.len() < ROPE_BASE_LEN {
             return;
         }
         self.ropes[RID_EMPTY as usize] = RopeNode {
-            tag: ROPE_TAG_EMPTY,
-            has_sent: 0,
-            depth: 0,
+            meta: RopeNode::pack_meta(ROPE_TAG_EMPTY, 0, 0, 0),
             top_sym: 0,
             max_top: 0,
             a: 0,
             b_or_cnt: 0,
             sym_len: 0,
         };
-        self.ropes[RID_ONE as usize] = RopeNode {
-            tag: ROPE_TAG_Z,
-            has_sent: 0,
-            depth: 0,
-            top_sym: 0,
-            max_top: 0,
-            a: 0,
-            b_or_cnt: 1,
-            sym_len: 1,
-        };
-        self.ropes[RID_SENTINEL as usize] = RopeNode {
-            tag: ROPE_TAG_SENTINEL,
-            has_sent: 1,
-            depth: 0,
-            top_sym: 0,
-            max_top: 0,
-            a: 0,
-            b_or_cnt: 0,
-            sym_len: 0,
-        };
-        self.rope_len = 3;
-        let h = Self::hash_rope(ROPE_TAG_Z, 0, 1);
-        let bi = (h as usize) & self.rope_mask;
-        self.rope_intern[bi] = EpochSlot {
-            epoch: self.intern_epoch,
-            fp16: (h >> 48) as u16,
-            val: RID_ONE,
-        };
+        // Pre-populate `Z(1..=128)` at direct indices `1..=128` -> 0 hash probes on `mk_z(1..=128)`!
+        for c in 1..=Z_LUT_MAX {
+            self.ropes[c as usize] = RopeNode {
+                meta: RopeNode::pack_meta(ROPE_TAG_Z, 0, 0, c as u32),
+                top_sym: 0,
+                max_top: 0,
+                a: 0,
+                b_or_cnt: c,
+                sym_len: c,
+            };
+        }
+        self.rope_len = ROPE_BASE_LEN;
+        self.single_n1_lut = [0u32; SINGLE_N1_LUT_LEN];
     }
 
     fn init_base_rules(&mut self) {
-        if self.seg_nodes.is_empty() || self.ropes.len() < 3 {
+        if self.seg_nodes.is_empty() || self.ropes.len() < ROPE_BASE_LEN {
             return;
         }
         self.seg_nodes[0] = SegNode {
@@ -994,6 +1250,11 @@ impl RankGramCutEngine {
         self.diag_unknown_rw = 0;
         self.diag_memo_hits = 0;
         self.diag_memo_misses = 0;
+        self.diag_aff_top_hits = 0;
+        self.diag_aff_z_hits = 0;
+        self.diag_qcut_exact_hits = 0;
+        self.diag_qcut_g_hits = 0;
+        self.diag_rope_hits = 0;
         self.init_base_rules();
     }
 
@@ -1052,46 +1313,15 @@ impl RankGramCutEngine {
     }
 
     #[inline(always)]
-    fn push_pos(&mut self, sym: u32, seg_id: u32) -> Result<u32, CutErr> {
-        let sn = self.seg_nodes[seg_id as usize];
-        if sn.sym == sym {
-            let nc = sn.cnt.checked_add(1).ok_or(CutErr::Overflow)?;
-            self.intern_seg(sym, nc, sn.nxt)
-        } else {
-            self.intern_seg(sym, 1, seg_id)
-        }
-    }
-
-    #[inline(always)]
-    fn push_pos_k(&mut self, sym: u32, k: u64, seg_id: u32) -> Result<u32, CutErr> {
-        if k == 0 {
-            return Ok(seg_id);
-        }
-        let sn = self.seg_nodes[seg_id as usize];
-        if sn.sym == sym {
-            let nc = sn.cnt.checked_add(k).ok_or(CutErr::Overflow)?;
-            self.intern_seg(sym, nc, sn.nxt)
-        } else {
-            self.intern_seg(sym, k, seg_id)
-        }
-    }
-
-    #[inline(always)]
-    fn pop_pos(&mut self, seg_id: u32) -> Result<u32, CutErr> {
-        let sn = self.seg_nodes[seg_id as usize];
-        if sn.cnt > 1 {
-            self.intern_seg(sn.sym, sn.cnt - 1, sn.nxt)
-        } else {
-            Ok(sn.nxt)
-        }
-    }
-
-    #[inline(always)]
-    fn hash_rope(tag: u8, a: u32, b_or_cnt: u64) -> u64 {
-        let x = ((tag as u64) << 56)
+    fn hash_rope(tag: u8, top_sym: u32, a: u32, b_or_cnt: u64) -> u64 {
+        // Fast single-multiply-per-lane mix + final avalanching (2× lower ALU latency than double mix64!)
+        let mut x = ((tag as u64) << 56)
+            ^ ((top_sym as u64).wrapping_mul(0x94d0_49bb_1331_11eb))
             ^ ((a as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
             ^ b_or_cnt.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        mix64(x)
+        x ^= x >> 31;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 29)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1100,16 +1330,14 @@ impl RankGramCutEngine {
         tag: u8,
         has_sent: u8,
         depth: u16,
+        top_cnt_lb: u32,
         top_sym: u32,
         max_top: u32,
         a: u32,
         b_or_cnt: u64,
         sym_len: u64,
     ) -> Result<u32, CutErr> {
-        if tag == ROPE_TAG_Z && b_or_cnt == 1 {
-            return Ok(RID_ONE);
-        }
-        let h = Self::hash_rope(tag, a, b_or_cnt);
+        let h = Self::hash_rope(tag, top_sym, a, b_or_cnt);
         let ep = self.intern_epoch;
         let fp = (h >> 48) as u16;
         let start = (h as usize) & self.rope_mask;
@@ -1125,7 +1353,7 @@ impl RankGramCutEngine {
                 continue;
             }
             let rn = self.ropes[sl.val as usize];
-            if rn.tag == tag && rn.a == a && rn.b_or_cnt == b_or_cnt {
+            if rn.tag() == tag && rn.top_sym == top_sym && rn.a == a && rn.b_or_cnt == b_or_cnt {
                 return Ok(sl.val);
             }
         }
@@ -1136,9 +1364,7 @@ impl RankGramCutEngine {
         }
         let id = self.rope_len as u32;
         self.ropes[self.rope_len] = RopeNode {
-            tag,
-            has_sent,
-            depth,
+            meta: RopeNode::pack_meta(tag, has_sent, depth, top_cnt_lb),
             top_sym,
             max_top,
             a,
@@ -1158,97 +1384,180 @@ impl RankGramCutEngine {
 
     #[inline(always)]
     fn mk_z(&mut self, cnt: u64) -> Result<u32, CutErr> {
-        if cnt == 1 {
-            return Ok(RID_ONE);
+        if cnt <= Z_LUT_MAX {
+            return Ok(cnt as u32);
         }
-        self.intern_rope(ROPE_TAG_Z, 0, 0, 0, 0, 0, cnt, cnt)
+        let lb = cnt.min(TOP_CNT_MASK) as u32;
+        self.intern_rope(ROPE_TAG_Z, 0, 0, lb, 0, 0, 0, cnt, cnt)
+    }
+
+    #[inline(always)]
+    fn mk_n1(&mut self, sym: u32, top_cnt: u64, tail_seg: u32) -> Result<u32, CutErr> {
+        if tail_seg == 0 && top_cnt == 1 && (sym as usize) < SINGLE_N1_LUT_LEN {
+            let cached = self.single_n1_lut[sym as usize];
+            if cached != 0 {
+                return Ok(cached);
+            }
+            let id = self.intern_rope(ROPE_TAG_N1, 0, 0, 1, sym, sym, 0, 1, 2)?;
+            self.single_n1_lut[sym as usize] = id;
+            return Ok(id);
+        }
+        let tail_len = if tail_seg == 0 {
+            1u64
+        } else {
+            self.seg_nodes[tail_seg as usize].sym_len
+        };
+        let sl = top_cnt.saturating_add(tail_len);
+        let lb = top_cnt.min(TOP_CNT_MASK) as u32;
+        self.intern_rope(ROPE_TAG_N1, 0, 0, lb, sym, sym, tail_seg, top_cnt, sl)
     }
 
     #[inline(always)]
     fn mk_n(&mut self, seg_id: u32, rep: u64) -> Result<u32, CutErr> {
         let sn = self.seg_nodes[seg_id as usize];
+        if rep == 1 {
+            return self.mk_n1(sn.sym, sn.cnt, sn.nxt);
+        }
         let sl = rep.saturating_mul(sn.sym_len);
-        self.intern_rope(ROPE_TAG_N, 0, 0, sn.sym, sn.sym, seg_id, rep, sl)
+        let lb = sn.cnt.min(TOP_CNT_MASK) as u32;
+        self.intern_rope(ROPE_TAG_N, 0, 0, lb, sn.sym, sn.sym, seg_id, rep, sl)
+    }
+
+    #[inline(always)]
+    fn hash_cat(l: u32, r: u32) -> u64 {
+        let mut x = ((ROPE_TAG_CAT as u64) << 56)
+            ^ ((l as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            ^ ((r as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+        x ^= x >> 31;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 29)
     }
 
     #[inline(always)]
     fn mk_cat_raw(&mut self, l: u32, r: u32) -> Result<u32, CutErr> {
+        debug_assert!(!is_sent(l) && !is_sent(r));
+        let h = Self::hash_cat(l, r);
+        let ep = self.intern_epoch;
+        let fp = (h >> 48) as u16;
+        let start = (h as usize) & self.rope_mask;
+        let mut free_bi = usize::MAX;
+        let r64 = r as u64;
+        for step in 0..HASH_MAX_PROBE {
+            let bi = (start + step) & self.rope_mask;
+            let sl = self.rope_intern[bi];
+            if sl.epoch != ep {
+                free_bi = bi;
+                break;
+            }
+            if sl.fp16 != fp {
+                continue;
+            }
+            let rn = self.ropes[sl.val as usize];
+            if rn.tag() == ROPE_TAG_CAT && rn.a == l && rn.b_or_cnt == r64 {
+                return Ok(sl.val);
+            }
+        }
+        // Cache miss ONLY: load child nodes `l` and `r` to construct the new `CAT` node!
+        if self.rope_len >= self.ropes.len() {
+            self.diag_state_ovf += 1;
+            self.saturated = true;
+            return Err(CutErr::Overflow);
+        }
         let nl = self.ropes[l as usize];
         let nr = self.ropes[r as usize];
-        let depth = 1 + nl.depth.max(nr.depth);
+        let depth = 1 + nl.depth().max(nr.depth());
         if (depth as usize) >= MAX_ROPE_DEPTH {
             self.diag_workbuf_ovf += 1;
             return Err(CutErr::Overflow);
         }
         let max_top = nl.max_top.max(nr.max_top);
         let sl = nl.sym_len.saturating_add(nr.sym_len);
-        self.intern_rope(ROPE_TAG_CAT, nr.has_sent, depth, nl.top_sym, max_top, l, r as u64, sl)
-    }
-
-    /// O(1) Sentinel-At-Root wrap: wraps any pure (`has_sent == 0`) rope with `RID_SENTINEL`
-    /// in a single `Cat(pure, RID_SENTINEL)` node without rebalancing into `pure`!
-    #[inline(always)]
-    fn attach_sentinel(&mut self, pure: u32) -> Result<u32, CutErr> {
-        if pure == RID_EMPTY {
-            return Ok(RID_SENTINEL);
+        let id = self.rope_len as u32;
+        self.ropes[self.rope_len] = RopeNode {
+            meta: RopeNode::pack_meta(ROPE_TAG_CAT, 0, depth, nl.top_cnt_lb()),
+            top_sym: nl.top_sym,
+            max_top,
+            a: l,
+            b_or_cnt: r64,
+            sym_len: sl,
+        };
+        self.rope_len += 1;
+        if free_bi != usize::MAX {
+            self.rope_intern[free_bi] = EpochSlot {
+                epoch: ep,
+                fp16: fp,
+                val: id,
+            };
         }
-        debug_assert_eq!(self.ropes[pure as usize].has_sent, 0);
-        self.mk_cat_raw(pure, RID_SENTINEL)
+        Ok(id)
     }
 
-    /// O(1) Sentinel-At-Root unwrap: 0 allocations, 1 array read!
-    #[inline(always)]
-    fn strip_sentinel(&self, rid: u32) -> u32 {
-        if rid == RID_SENTINEL {
-            return RID_EMPTY;
-        }
-        let rn = self.ropes[rid as usize];
-        debug_assert!(rn.tag == ROPE_TAG_CAT && rn.right() == RID_SENTINEL);
-        rn.a
-    }
-
-    /// Persistent AVL-balanced concatenation preserving Sentinel-At-Root Normal Form.
+    /// Persistent AVL-balanced concatenation preserving zero-allocation `SENT_BIT` tagging!
     fn join_balanced(&mut self, l: u32, r: u32) -> Result<u32, CutErr> {
+        debug_assert!(!is_sent(l));
         if l == RID_EMPTY {
             return Ok(r);
         }
-        if r == RID_EMPTY {
-            return Ok(l);
+        let had_sent = is_sent(r);
+        let rp = pure_rid(r);
+        if rp == RID_EMPTY {
+            return Ok(if had_sent { with_sent(l) } else { l });
         }
-        if r == RID_SENTINEL {
-            return self.attach_sentinel(l);
-        }
-        let nr = self.ropes[r as usize];
-        if nr.has_sent != 0 {
-            let r_pure = self.strip_sentinel(r);
-            let merged = self.join_balanced(l, r_pure)?;
-            return self.attach_sentinel(merged);
-        }
+        let res = self.join_balanced_pure(l, rp)?;
+        Ok(if had_sent { with_sent(res) } else { res })
+    }
+
+    fn join_balanced_pure(&mut self, l: u32, r: u32) -> Result<u32, CutErr> {
         let nl = self.ropes[l as usize];
-        debug_assert_eq!(nl.has_sent, 0);
-        // Adjacent leaf coalescing
-        if nl.tag == ROPE_TAG_Z && nr.tag == ROPE_TAG_Z {
-            let sum = nl.cnt().checked_add(nr.cnt()).ok_or(CutErr::Overflow)?;
-            return self.mk_z(sum);
+        let nr = self.ropes[r as usize];
+        let tl = nl.tag();
+        let tr = nr.tag();
+        if tl != ROPE_TAG_CAT && tr != ROPE_TAG_CAT {
+            match (tl, tr) {
+                (ROPE_TAG_Z, ROPE_TAG_Z) => {
+                    let sum = nl.cnt().checked_add(nr.cnt()).ok_or(CutErr::Overflow)?;
+                    return self.mk_z(sum);
+                }
+                (ROPE_TAG_N1, ROPE_TAG_N1)
+                    if nl.top_sym == nr.top_sym && nl.a == nr.a && nl.cnt() == nr.cnt() =>
+                {
+                    let sid = self.intern_seg(nl.top_sym, nl.cnt(), nl.a)?;
+                    return self.mk_n(sid, 2);
+                }
+                (ROPE_TAG_N1, ROPE_TAG_N) if nl.top_sym == nr.top_sym => {
+                    let sn = self.seg_nodes[nr.a as usize];
+                    if sn.cnt == nl.cnt() && sn.nxt == nl.a {
+                        let sum = nr.cnt().checked_add(1).ok_or(CutErr::Overflow)?;
+                        return self.mk_n(nr.a, sum);
+                    }
+                }
+                (ROPE_TAG_N, ROPE_TAG_N1) if nl.top_sym == nr.top_sym => {
+                    let sn = self.seg_nodes[nl.a as usize];
+                    if sn.cnt == nr.cnt() && sn.nxt == nr.a {
+                        let sum = nl.cnt().checked_add(1).ok_or(CutErr::Overflow)?;
+                        return self.mk_n(nl.a, sum);
+                    }
+                }
+                (ROPE_TAG_N, ROPE_TAG_N) if nl.a == nr.a => {
+                    let sum = nl.cnt().checked_add(nr.cnt()).ok_or(CutErr::Overflow)?;
+                    return self.mk_n(nl.a, sum);
+                }
+                _ => return self.mk_cat_raw(l, r),
+            }
         }
-        if nl.tag == ROPE_TAG_N && nr.tag == ROPE_TAG_N && nl.a == nr.a {
-            let sum = nl.cnt().checked_add(nr.cnt()).ok_or(CutErr::Overflow)?;
-            return self.mk_n(nl.a, sum);
-        }
-        let dl = nl.depth;
-        let dr = nr.depth;
+        let dl = nl.depth();
+        let dr = nr.depth();
         if dl > dr + 1 {
-            // l is guaranteed CAT
             let ll = nl.a;
             let lr = nl.right();
-            let new_r = self.join_balanced(lr, r)?;
-            let dll = self.ropes[ll as usize].depth;
-            let dnr = self.ropes[new_r as usize].depth;
+            let new_r = self.join_balanced_pure(lr, r)?;
+            let dll = self.ropes[ll as usize].depth();
+            let dnr = self.ropes[new_r as usize].depth();
             if dnr > dll + 1 {
                 let nrr_node = self.ropes[new_r as usize];
                 let nrl = nrr_node.a;
                 let nrr = nrr_node.right();
-                if self.ropes[nrr as usize].depth >= self.ropes[nrl as usize].depth {
+                if self.ropes[nrr as usize].depth() >= self.ropes[nrl as usize].depth() {
                     let left = self.mk_cat_raw(ll, nrl)?;
                     self.mk_cat_raw(left, nrr)
                 } else {
@@ -1261,17 +1570,16 @@ impl RankGramCutEngine {
                 self.mk_cat_raw(ll, new_r)
             }
         } else if dr > dl + 1 {
-            // r is guaranteed CAT
             let rl = nr.a;
             let rr = nr.right();
-            let new_l = self.join_balanced(l, rl)?;
-            let dnl = self.ropes[new_l as usize].depth;
-            let drr = self.ropes[rr as usize].depth;
+            let new_l = self.join_balanced_pure(l, rl)?;
+            let dnl = self.ropes[new_l as usize].depth();
+            let drr = self.ropes[rr as usize].depth();
             if dnl > drr + 1 {
                 let nll_node = self.ropes[new_l as usize];
                 let nll = nll_node.a;
                 let nlr = nll_node.right();
-                if self.ropes[nll as usize].depth >= self.ropes[nlr as usize].depth {
+                if self.ropes[nll as usize].depth() >= self.ropes[nlr as usize].depth() {
                     let right = self.mk_cat_raw(nlr, rr)?;
                     self.mk_cat_raw(nll, right)
                 } else {
@@ -1290,18 +1598,22 @@ impl RankGramCutEngine {
 
     #[inline(always)]
     fn prepend_z(&mut self, cnt: u64, rest: u32) -> Result<u32, CutErr> {
-        if rest == RID_EMPTY {
-            return self.mk_z(cnt);
+        let had_sent = is_sent(rest);
+        let rp = pure_rid(rest);
+        if rp == RID_EMPTY {
+            let z = self.mk_z(cnt)?;
+            return Ok(if had_sent { with_sent(z) } else { z });
         }
-        let nr = self.ropes[rest as usize];
-        if nr.tag == ROPE_TAG_Z {
+        let nr = self.ropes[rp as usize];
+        if nr.tag() == ROPE_TAG_Z {
             let sum = cnt.checked_add(nr.cnt()).ok_or(CutErr::Overflow)?;
-            return self.mk_z(sum);
+            let z = self.mk_z(sum)?;
+            return Ok(if had_sent { with_sent(z) } else { z });
         }
-        if nr.tag != ROPE_TAG_SENTINEL && nr.top_sym == 0 {
+        if nr.top_sym == 0 {
             let (first, tail) = self.unpack_front(rest)?;
-            debug_assert_eq!(first.tag(), ITEM_TAG_Z);
-            let sum = cnt.checked_add(first.rep).ok_or(CutErr::Overflow)?;
+            debug_assert!(first.is_z());
+            let sum = cnt.checked_add(first.cnt).ok_or(CutErr::Overflow)?;
             let z = self.mk_z(sum)?;
             return self.join_balanced(z, tail);
         }
@@ -1310,58 +1622,61 @@ impl RankGramCutEngine {
     }
 
     #[inline(always)]
-    fn prepend_n(&mut self, seg_id: u32, rep: u64, rest: u32) -> Result<u32, CutErr> {
-        if rest == RID_EMPTY {
-            return self.mk_n(seg_id, rep);
+    fn prepend_n1(&mut self, sym: u32, top_cnt: u64, tail_seg: u32, rest: u32) -> Result<u32, CutErr> {
+        let rp = pure_rid(rest);
+        if rp == RID_EMPTY {
+            let n = self.mk_n1(sym, top_cnt, tail_seg)?;
+            return Ok(if is_sent(rest) { with_sent(n) } else { n });
         }
-        let nr = self.ropes[rest as usize];
-        if nr.tag == ROPE_TAG_N && nr.a == seg_id {
-            let sum = rep.checked_add(nr.cnt()).ok_or(CutErr::Overflow)?;
-            return self.mk_n(seg_id, sum);
-        }
-        let n = self.mk_n(seg_id, rep)?;
+        let n = self.mk_n1(sym, top_cnt, tail_seg)?;
         self.join_balanced(n, rest)
     }
 
-    /// Pops the leftmost leaf (`Z(total_cnt)` coalescing any contiguous leading `Z`s,
-    /// OR a single `N(seg_id, 1)` decrementing `rep`) in O(depth), zero heap allocation!
-    fn unpack_front_single(&mut self, mut rid: u32) -> Result<(GramItem, u32), CutErr> {
-        let had_sent = if rid == RID_SENTINEL {
-            return Err(CutErr::NeedMore);
-        } else if self.ropes[rid as usize].has_sent != 0 {
-            rid = self.strip_sentinel(rid);
-            true
-        } else {
-            false
-        };
-        let mut right_stk = [0u32; MAX_ROPE_DEPTH];
+    fn unpack_front_single(&mut self, rid: u32) -> Result<(UnpackedLeaf, u32), CutErr> {
+        let had_sent = is_sent(rid);
+        let mut cur = pure_rid(rid);
+        if cur == RID_EMPTY {
+            return if had_sent {
+                Err(CutErr::NeedMore)
+            } else {
+                Err(CutErr::Overflow)
+            };
+        }
         let mut rlen = 0usize;
         loop {
-            let rn = self.ropes[rid as usize];
-            match rn.tag {
+            let rn = self.ropes[cur as usize];
+            match rn.tag() {
                 ROPE_TAG_CAT => {
                     if rlen >= MAX_ROPE_DEPTH {
                         self.diag_workbuf_ovf += 1;
                         return Err(CutErr::Overflow);
                     }
-                    right_stk[rlen] = rn.right();
+                    self.spine_buf[rlen] = rn.right();
                     rlen += 1;
-                    rid = rn.a;
+                    cur = rn.a;
                 }
                 ROPE_TAG_Z => {
                     let mut rest = RID_EMPTY;
                     while rlen > 0 {
                         rlen -= 1;
-                        rest = self.join_balanced(rest, right_stk[rlen])?;
+                        let r = self.spine_buf[rlen];
+                        rest = self.join_balanced(rest, r)?;
                     }
-                    let rest_out = if had_sent {
-                        self.attach_sentinel(rest)?
-                    } else {
-                        rest
-                    };
-                    return Ok((GramItem::z(rn.cnt()), rest_out));
+                    let rest_out = if had_sent { with_sent(rest) } else { rest };
+                    return Ok((UnpackedLeaf::z(rn.cnt()), rest_out));
+                }
+                ROPE_TAG_N1 => {
+                    let mut rest = RID_EMPTY;
+                    while rlen > 0 {
+                        rlen -= 1;
+                        let r = self.spine_buf[rlen];
+                        rest = self.join_balanced(rest, r)?;
+                    }
+                    let rest_out = if had_sent { with_sent(rest) } else { rest };
+                    return Ok((UnpackedLeaf::s1(rn.top_sym, rn.cnt(), rn.a), rest_out));
                 }
                 ROPE_TAG_N => {
+                    let sn = self.seg_nodes[rn.a as usize];
                     let mut rest = if rn.cnt() > 1 {
                         self.mk_n(rn.a, rn.cnt() - 1)?
                     } else {
@@ -1369,42 +1684,39 @@ impl RankGramCutEngine {
                     };
                     while rlen > 0 {
                         rlen -= 1;
-                        rest = self.join_balanced(rest, right_stk[rlen])?;
+                        let r = self.spine_buf[rlen];
+                        rest = self.join_balanced(rest, r)?;
                     }
-                    let rest_out = if had_sent {
-                        self.attach_sentinel(rest)?
-                    } else {
-                        rest
-                    };
-                    return Ok((GramItem::n(rn.a, 1), rest_out));
+                    let rest_out = if had_sent { with_sent(rest) } else { rest };
+                    return Ok((UnpackedLeaf::s1(sn.sym, sn.cnt, sn.nxt), rest_out));
                 }
-                ROPE_TAG_SENTINEL => return Err(CutErr::NeedMore),
                 _ => return Err(CutErr::Overflow),
             }
         }
     }
 
     #[inline]
-    fn unpack_front(&mut self, rid: u32) -> Result<(GramItem, u32), CutErr> {
+    fn unpack_front(&mut self, rid: u32) -> Result<(UnpackedLeaf, u32), CutErr> {
         let (mut atom, mut rest) = self.unpack_front_single(rid)?;
-        if atom.tag() == ITEM_TAG_Z {
-            while rest != RID_EMPTY
-                && self.ropes[rest as usize].tag != ROPE_TAG_SENTINEL
-                && self.ropes[rest as usize].top_sym == 0
+        if atom.is_z() {
+            while pure_rid(rest) != RID_EMPTY
+                && self.ropes[pure_rid(rest) as usize].top_sym == 0
             {
                 let (next_z, next_rest) = self.unpack_front_single(rest)?;
-                debug_assert_eq!(next_z.tag(), ITEM_TAG_Z);
-                atom.rep = atom.rep.checked_add(next_z.rep).ok_or(CutErr::Overflow)?;
+                debug_assert!(next_z.is_z());
+                atom.cnt = atom.cnt.checked_add(next_z.cnt).ok_or(CutErr::Overflow)?;
                 rest = next_rest;
             }
         }
         Ok((atom, rest))
     }
 
-    /// Exact Barrier Decomposition split: splits non-empty `rid` into `(prefix, tail)`
-    /// at the FIRST leaf with `top_sym > mx` in O(depth)!
-    /// Guarantees `prefix.max_top <= mx` and (`tail == RID_EMPTY` || `tail.top_sym > mx`).
     fn split_barrier(&mut self, rid: u32, mx: u32) -> Result<(u32, u32), CutErr> {
+        if is_sent(rid) {
+            let pure = pure_rid(rid);
+            let (p, t) = self.split_barrier(pure, mx)?;
+            return Ok((p, with_sent(t)));
+        }
         let rn = self.ropes[rid as usize];
         if rn.top_sym > mx {
             return Ok((RID_EMPTY, rid));
@@ -1412,13 +1724,6 @@ impl RankGramCutEngine {
         if rn.max_top <= mx {
             return Ok((rid, RID_EMPTY));
         }
-        if rn.has_sent != 0 {
-            let pure = rn.a;
-            let (p, t) = self.split_barrier(pure, mx)?;
-            let ts = self.attach_sentinel(t)?;
-            return Ok((p, ts));
-        }
-        // Must be pure CAT because every leaf has top_sym == max_top.
         let l = rn.a;
         let r = rn.right();
         if self.ropes[l as usize].max_top > mx {
@@ -1434,156 +1739,249 @@ impl RankGramCutEngine {
         }
     }
 
-    /// Fast in-place replacement of the leftmost leaf (when `new_leaf` has depth 0, same tree shape):
-    /// rebuilds ONLY the single left spine with `mk_cat_raw` — ZERO `join_balanced` calls!
     #[inline]
-    fn rebuild_left_spine(
+    fn rebuild_left_spine_buf(
         &mut self,
         mut acc: u32,
-        right_stk: &[u32; MAX_ROPE_DEPTH],
         mut rlen: usize,
         had_sent: bool,
     ) -> Result<u32, CutErr> {
         while rlen > 0 {
             rlen -= 1;
-            acc = self.mk_cat_raw(acc, right_stk[rlen])?;
+            let r = self.spine_buf[rlen];
+            acc = self.mk_cat_raw(acc, r)?;
         }
-        if had_sent {
-            self.attach_sentinel(acc)
-        } else {
-            Ok(acc)
+        Ok(if had_sent { with_sent(acc) } else { acc })
+    }
+
+    /// Applies exact `48C` `top_aff` shift `c -> c + dm` (`c + dm >= 1`) to the leftmost leaf
+    /// of `rid` in `O(1)` for bare leaves and `O(depth)` left-spine walk for `CAT` ropes!
+    #[inline]
+    fn apply_top_aff_rope(&mut self, rid: u32, mx: u32, dm: i32) -> Result<u32, CutErr> {
+        if dm == 0 {
+            return Ok(rid);
+        }
+        let had_sent = is_sent(rid);
+        let mut cur = pure_rid(rid);
+        let rn0 = self.ropes[cur as usize];
+        if rn0.tag() == ROPE_TAG_N1 {
+            debug_assert_eq!(rn0.top_sym, mx);
+            let nc = (rn0.cnt() as i64)
+                .checked_add(dm as i64)
+                .filter(|&v| v >= 1)
+                .ok_or(CutErr::Overflow)? as u64;
+            let nl = self.mk_n1(mx, nc, rn0.a)?;
+            return Ok(if had_sent { with_sent(nl) } else { nl });
+        }
+        let mut rlen = 0usize;
+        loop {
+            let rn = self.ropes[cur as usize];
+            match rn.tag() {
+                ROPE_TAG_CAT => {
+                    if rlen >= MAX_ROPE_DEPTH {
+                        return Err(CutErr::Overflow);
+                    }
+                    self.spine_buf[rlen] = rn.right();
+                    rlen += 1;
+                    cur = rn.a;
+                }
+                ROPE_TAG_N1 => {
+                    debug_assert_eq!(rn.top_sym, mx);
+                    let nc = (rn.cnt() as i64)
+                        .checked_add(dm as i64)
+                        .filter(|&v| v >= 1)
+                        .ok_or(CutErr::Overflow)? as u64;
+                    let nl = self.mk_n1(mx, nc, rn.a)?;
+                    return self.rebuild_left_spine_buf(nl, rlen, had_sent);
+                }
+                ROPE_TAG_N => {
+                    let sn = self.seg_nodes[rn.a as usize];
+                    debug_assert_eq!(sn.sym, mx);
+                    let nc = (sn.cnt as i64)
+                        .checked_add(dm as i64)
+                        .filter(|&v| v >= 1)
+                        .ok_or(CutErr::Overflow)? as u64;
+                    let nl1 = self.mk_n1(mx, nc, sn.nxt)?;
+                    let mut rest = self.mk_n(rn.a, rn.cnt() - 1)?;
+                    while rlen > 0 {
+                        rlen -= 1;
+                        let r = self.spine_buf[rlen];
+                        rest = self.join_balanced(rest, r)?;
+                    }
+                    let merged = self.join_balanced(nl1, rest)?;
+                    return Ok(if had_sent { with_sent(merged) } else { merged });
+                }
+                _ => return Err(CutErr::Overflow),
+            }
+        }
+    }
+
+    /// Applies exact `48C` `z_aff` shift `n0 -> n0 + d0` (`n0 + d0 >= 1`) to the leftmost `Z` leaf
+    /// of `rid` in `O(1)` (`1` integer add via `Z_LUT_MAX`) for bare `Z` leaves and `O(depth)` for `CAT` ropes!
+    #[inline]
+    fn apply_z_aff_rope(&mut self, rid: u32, d0: i32) -> Result<u32, CutErr> {
+        if d0 == 0 {
+            return Ok(rid);
+        }
+        let had_sent = is_sent(rid);
+        let mut cur = pure_rid(rid);
+        let rn0 = self.ropes[cur as usize];
+        if rn0.tag() == ROPE_TAG_Z {
+            let nc = (rn0.cnt() as i64)
+                .checked_add(d0 as i64)
+                .filter(|&v| v >= 1)
+                .ok_or(CutErr::Overflow)? as u64;
+            let nl = self.mk_z(nc)?;
+            return Ok(if had_sent { with_sent(nl) } else { nl });
+        }
+        let mut rlen = 0usize;
+        loop {
+            let rn = self.ropes[cur as usize];
+            match rn.tag() {
+                ROPE_TAG_CAT => {
+                    if rlen >= MAX_ROPE_DEPTH {
+                        return Err(CutErr::Overflow);
+                    }
+                    self.spine_buf[rlen] = rn.right();
+                    rlen += 1;
+                    cur = rn.a;
+                }
+                ROPE_TAG_Z => {
+                    let nc = (rn.cnt() as i64)
+                        .checked_add(d0 as i64)
+                        .filter(|&v| v >= 1)
+                        .ok_or(CutErr::Overflow)? as u64;
+                    let nl = self.mk_z(nc)?;
+                    return self.rebuild_left_spine_buf(nl, rlen, had_sent);
+                }
+                _ => return Err(CutErr::Overflow),
+            }
         }
     }
 
     fn step_pos_rope(&mut self, rid: u32, i: u32) -> Result<u32, CutErr> {
-        if self.ropes[rid as usize].top_sym > i {
+        if rid == RID_SENTINEL {
+            return Err(CutErr::NeedMore);
+        }
+        let had_sent = is_sent(rid);
+        let mut cur = pure_rid(rid);
+        if self.ropes[cur as usize].top_sym > i {
             return Ok(rid);
         }
-        // Fast same-shape in-place leaf replacement (eliminates double spine walk + join_balanced!)
         {
-            let had_sent = if rid == RID_SENTINEL {
-                return Err(CutErr::NeedMore);
-            } else {
-                self.ropes[rid as usize].has_sent != 0
-            };
-            let mut cur = if had_sent { self.strip_sentinel(rid) } else { rid };
-            let mut right_stk = [0u32; MAX_ROPE_DEPTH];
             let mut rlen = 0usize;
             loop {
                 let rn = self.ropes[cur as usize];
-                match rn.tag {
+                match rn.tag() {
                     ROPE_TAG_CAT => {
                         if rlen >= MAX_ROPE_DEPTH {
                             break;
                         }
-                        right_stk[rlen] = rn.right();
+                        self.spine_buf[rlen] = rn.right();
                         rlen += 1;
                         cur = rn.a;
                     }
-                    ROPE_TAG_N if rn.cnt() == 1 => {
-                        let sid = rn.a;
-                        if self.seg_nodes[sid as usize].sym > i {
+                    ROPE_TAG_N1 => {
+                        if rn.top_sym > i {
                             return Ok(rid);
                         }
-                        let nsid = self.push_pos(i, sid)?;
-                        let nl = self.mk_n(nsid, 1)?;
-                        return self.rebuild_left_spine(nl, &right_stk, rlen, had_sent);
+                        let nl = if rn.top_sym == i {
+                            let nc = rn.cnt().checked_add(1).ok_or(CutErr::Overflow)?;
+                            self.mk_n1(i, nc, rn.a)?
+                        } else {
+                            let sid = self.intern_seg(rn.top_sym, rn.cnt(), rn.a)?;
+                            self.mk_n1(i, 1, sid)?
+                        };
+                        return self.rebuild_left_spine_buf(nl, rlen, had_sent);
                     }
                     ROPE_TAG_Z if rn.cnt() >= 2 => {
                         let nl = self.mk_z(rn.cnt() - 1)?;
-                        return self.rebuild_left_spine(nl, &right_stk, rlen, had_sent);
+                        return self.rebuild_left_spine_buf(nl, rlen, had_sent);
                     }
                     _ => break,
                 }
             }
         }
         let (top, rest) = self.unpack_front(rid)?;
-        if top.tag() == ITEM_TAG_N {
-            let sid = top.id();
-            if self.seg_nodes[sid as usize].sym > i {
+        if !top.is_z() {
+            if top.sym > i {
                 return Ok(rid);
             }
-            let nsid = self.push_pos(i, sid)?;
-            return self.prepend_n(nsid, 1, rest);
+            return if top.sym == i {
+                let nc = top.cnt.checked_add(1).ok_or(CutErr::Overflow)?;
+                self.prepend_n1(i, nc, top.tail_seg, rest)
+            } else {
+                let sid = self.intern_seg(top.sym, top.cnt, top.tail_seg)?;
+                self.prepend_n1(i, 1, sid, rest)
+            };
         }
-        // top is Z(n0)
-        let n0 = top.rep;
+        let n0 = top.cnt;
         if n0 >= 2 {
             return self.prepend_z(n0 - 1, rest);
         }
         if rest == RID_EMPTY {
-            let nsid = self.push_pos(i, 0)?;
-            return self.mk_n(nsid, 1);
+            return self.mk_n1(i, 1, 0);
         }
         let (second, rest2) = self.unpack_front(rest)?;
-        if second.tag() == ITEM_TAG_Z {
+        if second.is_z() || second.sym < i {
             return Ok(rest);
         }
-        let sid = second.id();
-        let s1 = self.seg_nodes[sid as usize].sym;
-        if s1 < i {
-            return Ok(rest);
-        }
-        if s1 == i {
-            let rem_sid = self.pop_pos(sid)?;
-            let tail = if rem_sid == 0 {
+        if second.sym == i {
+            let tail = if second.cnt >= 2 {
+                self.prepend_n1(i, second.cnt - 1, second.tail_seg, rest2)?
+            } else if second.tail_seg == 0 {
                 self.prepend_z(1, rest2)?
             } else {
-                self.prepend_n(rem_sid, 1, rest2)?
+                let tn = self.seg_nodes[second.tail_seg as usize];
+                self.prepend_n1(tn.sym, tn.cnt, tn.nxt, rest2)?
             };
-            let nsid = self.push_pos(i, 0)?;
-            return self.prepend_n(nsid, 1, tail);
+            return self.prepend_n1(i, 1, 0, tail);
         }
-        let nsid = self.push_pos(i, 0)?;
-        self.prepend_n(nsid, 1, rest)
+        self.prepend_n1(i, 1, 0, rest)
     }
 
     fn step_neg_rope(&mut self, rid: u32, i: u32) -> Result<u32, CutErr> {
-        if self.ropes[rid as usize].top_sym > i {
+        if rid == RID_SENTINEL {
+            return Err(CutErr::NeedMore);
+        }
+        let had_sent = is_sent(rid);
+        let mut cur = pure_rid(rid);
+        if self.ropes[cur as usize].top_sym > i {
             return Ok(rid);
         }
-        // Fast same-shape in-place leaf replacement (eliminates double spine walk + join_balanced!)
         {
-            let had_sent = if rid == RID_SENTINEL {
-                return Err(CutErr::NeedMore);
-            } else {
-                self.ropes[rid as usize].has_sent != 0
-            };
-            let mut cur = if had_sent { self.strip_sentinel(rid) } else { rid };
-            let mut right_stk = [0u32; MAX_ROPE_DEPTH];
             let mut rlen = 0usize;
             loop {
                 let rn = self.ropes[cur as usize];
-                match rn.tag {
+                match rn.tag() {
                     ROPE_TAG_CAT => {
                         if rlen >= MAX_ROPE_DEPTH {
                             break;
                         }
-                        right_stk[rlen] = rn.right();
+                        self.spine_buf[rlen] = rn.right();
                         rlen += 1;
                         cur = rn.a;
                     }
                     ROPE_TAG_Z => {
                         let nc = rn.cnt().checked_add(1).ok_or(CutErr::Overflow)?;
                         let nl = self.mk_z(nc)?;
-                        return self.rebuild_left_spine(nl, &right_stk, rlen, had_sent);
+                        return self.rebuild_left_spine_buf(nl, rlen, had_sent);
                     }
-                    ROPE_TAG_N if rn.cnt() == 1 => {
-                        let sid = rn.a;
-                        let sn = self.seg_nodes[sid as usize];
-                        if sn.sym > i {
+                    ROPE_TAG_N1 => {
+                        if rn.top_sym > i {
                             return Ok(rid);
                         }
-                        if sn.sym == i {
-                            if sn.cnt >= 2 {
-                                let nsid = self.pop_pos(sid)?;
-                                let nl = self.mk_n(nsid, 1)?;
-                                return self.rebuild_left_spine(nl, &right_stk, rlen, had_sent);
-                            }
-                            if sn.nxt != 0 {
-                                let nl = self.mk_n(sn.nxt, 1)?;
-                                return self.rebuild_left_spine(nl, &right_stk, rlen, had_sent);
-                            }
+                        if rn.top_sym < i {
+                            return self.join_balanced(RID_ONE, rid);
+                        }
+                        if rn.cnt() >= 2 {
+                            let nl = self.mk_n1(i, rn.cnt() - 1, rn.a)?;
+                            return self.rebuild_left_spine_buf(nl, rlen, had_sent);
+                        }
+                        if rn.a != 0 {
+                            let tn = self.seg_nodes[rn.a as usize];
+                            let nl = self.mk_n1(tn.sym, tn.cnt, tn.nxt)?;
+                            return self.rebuild_left_spine_buf(nl, rlen, had_sent);
                         }
                         break;
                     }
@@ -1592,109 +1990,103 @@ impl RankGramCutEngine {
             }
         }
         let (top, rest) = self.unpack_front(rid)?;
-        if top.tag() == ITEM_TAG_Z {
-            let nc = top.rep.checked_add(1).ok_or(CutErr::Overflow)?;
+        if top.is_z() {
+            let nc = top.cnt.checked_add(1).ok_or(CutErr::Overflow)?;
             return self.prepend_z(nc, rest);
         }
-        let sid = top.id();
-        let sn = self.seg_nodes[sid as usize];
-        if sn.sym > i {
+        if top.sym > i {
             return Ok(rid);
         }
-        if sn.sym < i {
+        if top.sym < i {
             return self.prepend_z(1, rid);
         }
-        // sn.sym == i
-        if sn.cnt >= 2 {
-            let nsid = self.pop_pos(sid)?;
-            return self.prepend_n(nsid, 1, rest);
+        if top.cnt >= 2 {
+            return self.prepend_n1(i, top.cnt - 1, top.tail_seg, rest);
         }
-        if sn.nxt != 0 {
-            return self.prepend_n(sn.nxt, 1, rest);
+        if top.tail_seg != 0 {
+            let tn = self.seg_nodes[top.tail_seg as usize];
+            return self.prepend_n1(tn.sym, tn.cnt, tn.nxt, rest);
         }
         if rest == RID_EMPTY {
             return Ok(RID_ONE);
         }
         let (second, rest2) = self.unpack_front(rest)?;
-        if second.tag() == ITEM_TAG_Z {
-            let tail = if second.rep > 1 {
-                self.prepend_z(second.rep - 1, rest2)?
+        if second.is_z() {
+            let tail = if second.cnt > 1 {
+                self.prepend_z(second.cnt - 1, rest2)?
             } else {
                 rest2
             };
-            let mid = self.prepend_n(sid, 1, tail)?;
+            let mid = self.prepend_n1(i, 1, 0, tail)?;
             return self.prepend_z(1, mid);
         }
-        let sid2 = second.id();
-        let s2 = self.seg_nodes[sid2 as usize].sym;
-        if s2 > i {
+        if second.sym > i {
             return self.prepend_z(1, rest);
         }
-        let nsid2 = self.push_pos(i, sid2)?;
-        let mid = self.prepend_n(nsid2, 1, rest2)?;
+        let mid = if second.sym == i {
+            let nc = second.cnt.checked_add(1).ok_or(CutErr::Overflow)?;
+            self.prepend_n1(i, nc, second.tail_seg, rest2)?
+        } else {
+            let sid2 = self.intern_seg(second.sym, second.cnt, second.tail_seg)?;
+            self.prepend_n1(i, 1, sid2, rest2)?
+        };
         self.prepend_z(1, mid)
     }
 
     fn step_pow1_rope(&mut self, rid: u32, k: i64) -> Result<u32, CutErr> {
-        if k == 0 || self.ropes[rid as usize].top_sym > 1 {
+        if k == 0 {
+            return Ok(rid);
+        }
+        if rid == RID_SENTINEL {
+            return Err(CutErr::NeedMore);
+        }
+        if self.ropes[pure_rid(rid) as usize].top_sym > 1 {
             return Ok(rid);
         }
         let (top, rest) = self.unpack_front(rid)?;
         if k < 0 {
             let m = k.unsigned_abs();
-            if top.tag() == ITEM_TAG_Z {
-                let nc = top.rep.checked_add(m).ok_or(CutErr::Overflow)?;
+            if top.is_z() {
+                let nc = top.cnt.checked_add(m).ok_or(CutErr::Overflow)?;
                 return self.prepend_z(nc, rest);
             }
-            let sid = top.id();
-            let sn = self.seg_nodes[sid as usize];
-            if sn.sym > 1 {
+            if top.sym > 1 {
                 return Ok(rid);
             }
-            if m < sn.cnt {
-                let nsid = self.push_pos_k(1, sn.cnt - m, sn.nxt)?;
-                return self.prepend_n(nsid, 1, rest);
+            if m < top.cnt {
+                return self.prepend_n1(1, top.cnt - m, 0, rest);
             }
-            let mut rem = m - (sn.cnt - 1);
-            let s1 = self.push_pos(1, sn.nxt)?;
-            let pre = self.prepend_n(s1, 1, rest)?;
+            let rem = m - top.cnt;
+            let pre = self.prepend_n1(1, 1, 0, rest)?;
             let mut cur = self.step_neg_rope(pre, 1)?;
-            rem -= 1;
             if rem > 0 {
                 let (ct, cr) = self.unpack_front(cur)?;
-                debug_assert_eq!(ct.tag(), ITEM_TAG_Z);
-                let nc = ct.rep.checked_add(rem).ok_or(CutErr::Overflow)?;
+                debug_assert!(ct.is_z());
+                let nc = ct.cnt.checked_add(rem).ok_or(CutErr::Overflow)?;
                 cur = self.prepend_z(nc, cr)?;
             }
             Ok(cur)
         } else {
             let m = k as u64;
-            if top.tag() == ITEM_TAG_N {
-                let sid = top.id();
-                let sn = self.seg_nodes[sid as usize];
-                if sn.sym > 1 {
+            if !top.is_z() {
+                if top.sym > 1 {
                     return Ok(rid);
                 }
-                let nc = sn.cnt.checked_add(m).ok_or(CutErr::Overflow)?;
-                let nsid = self.push_pos_k(1, nc, sn.nxt)?;
-                return self.prepend_n(nsid, 1, rest);
+                let nc = top.cnt.checked_add(m).ok_or(CutErr::Overflow)?;
+                return self.prepend_n1(1, nc, 0, rest);
             }
-            let n0 = top.rep;
+            let n0 = top.cnt;
             if m < n0 {
                 return self.prepend_z(n0 - m, rest);
             }
-            let mut rem = m - (n0 - 1);
+            let rem = m - n0;
             let pre = self.prepend_z(1, rest)?;
             let mut cur = self.step_pos_rope(pre, 1)?;
-            rem -= 1;
             if rem > 0 {
                 let (ct, cr) = self.unpack_front(cur)?;
-                debug_assert_eq!(ct.tag(), ITEM_TAG_N);
-                let sid1 = ct.id();
-                let sn1 = self.seg_nodes[sid1 as usize];
-                let nc = sn1.cnt.checked_add(rem).ok_or(CutErr::Overflow)?;
-                let nsid1 = self.push_pos_k(1, nc, sn1.nxt)?;
-                cur = self.prepend_n(nsid1, 1, cr)?;
+                debug_assert_eq!(ct.sym, 1);
+                let nc = ct.cnt.checked_add(rem).ok_or(CutErr::Overflow)?;
+                cur = self.prepend_n1(1, nc, 0, cr)?;
             }
             Ok(cur)
         }
@@ -1702,11 +2094,11 @@ impl RankGramCutEngine {
 
     #[inline(always)]
     fn memo_bucket(w: i32, in_rid: u32, mask: usize) -> usize {
-        let h = mix64(
-            ((w as u32) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                ^ ((in_rid as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)),
-        );
-        ((h as usize) & !3usize) & mask
+        let mut x = ((w as u32) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ ((in_rid as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+        x ^= x >> 31;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        (((x ^ (x >> 29)) as usize) & !3usize) & mask
     }
 
     #[inline(always)]
@@ -1747,8 +2139,6 @@ impl RankGramCutEngine {
         };
     }
 
-    /// Pre-seeds `(w, RID_ONE) -> out_rid` when `COMM` constructs `p_ja = a_traj · w_ab`
-    /// so child `DupPos` nodes immediately hit `gram_memo` in 1 op!
     #[inline(always)]
     pub fn seed_from_zero(&mut self, w: i32, out_rid: u32, _exact: bool) {
         if !self.saturated
@@ -1809,14 +2199,14 @@ impl RankGramCutEngine {
 
     #[inline(always)]
     fn eq_slice_bucket(&self, x: u32, ox: u64, y: u32, oy: u64, len: u64) -> usize {
-        let h = mix64(
-            (x as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                ^ (y as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
-                ^ ox.rotate_left(13)
-                ^ oy.rotate_left(29)
-                ^ len.wrapping_mul(0x94d0_49bb_1331_11eb),
-        );
-        ((h as usize) & !3usize) & self.eq_memo_mask
+        let mut h = (x as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (y as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+            ^ ox.rotate_left(13)
+            ^ oy.rotate_left(29)
+            ^ len.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^= h >> 31;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        (((h ^ (h >> 29)) as usize) & !3usize) & self.eq_memo_mask
     }
 
     #[inline(always)]
@@ -1883,8 +2273,6 @@ impl RankGramCutEngine {
         };
     }
 
-    /// Exact leaf-slice comparator for `Z`/`N` leaves at arbitrary concrete symbol offsets
-    /// `(off_a, off_b)` over `len` symbols — ZERO `RopeNode` allocations!
     fn cmp_leaf_slices(
         &self,
         na: RopeNode,
@@ -1893,25 +2281,34 @@ impl RankGramCutEngine {
         off_b: u64,
         mut rem: u64,
     ) -> Option<Ordering> {
-        if na.tag == ROPE_TAG_Z && nb.tag == ROPE_TAG_Z {
+        if na.tag() == ROPE_TAG_Z && nb.tag() == ROPE_TAG_Z {
             return Some(Ordering::Equal);
         }
-        if na.tag == ROPE_TAG_N && nb.tag == ROPE_TAG_N && na.a == nb.a {
+        if na.tag() == ROPE_TAG_N && nb.tag() == ROPE_TAG_N && na.a == nb.a {
             let sl = self.seg_nodes[na.a as usize].sym_len;
             if sl > 0 && (off_a % sl) == (off_b % sl) {
                 return Some(Ordering::Equal);
             }
         }
+        if na.tag() == ROPE_TAG_N1
+            && nb.tag() == ROPE_TAG_N1
+            && na.top_sym == nb.top_sym
+            && na.a == nb.a
+            && na.cnt() == nb.cnt()
+            && off_a == off_b
+        {
+            return Some(Ordering::Equal);
+        }
         struct LeafCur {
             is_z: bool,
             seg_root: u32,
-            cur_seg: u32, // u32::MAX means restart from seg_root
+            cur_seg: u32,
             cur_sym: u32,
             cur_cnt: u64,
         }
         impl LeafCur {
             fn init(eng: &RankGramCutEngine, rn: RopeNode, off: u64) -> Self {
-                if rn.tag == ROPE_TAG_Z {
+                if rn.tag() == ROPE_TAG_Z {
                     return Self {
                         is_z: true,
                         seg_root: 0,
@@ -1920,13 +2317,49 @@ impl RankGramCutEngine {
                         cur_cnt: u64::MAX,
                     };
                 }
+                if rn.tag() == ROPE_TAG_N1 {
+                    let mut skip = off;
+                    if skip < rn.cnt() {
+                        return Self {
+                            is_z: false,
+                            seg_root: u32::MAX,
+                            cur_seg: rn.a,
+                            cur_sym: rn.top_sym,
+                            cur_cnt: rn.cnt() - skip,
+                        };
+                    }
+                    skip -= rn.cnt();
+                    let mut s = rn.a;
+                    loop {
+                        if s == 0 {
+                            return Self {
+                                is_z: false,
+                                seg_root: u32::MAX,
+                                cur_seg: u32::MAX,
+                                cur_sym: 0,
+                                cur_cnt: 1,
+                            };
+                        }
+                        let sn = eng.seg_nodes[s as usize];
+                        if skip < sn.cnt {
+                            return Self {
+                                is_z: false,
+                                seg_root: u32::MAX,
+                                cur_seg: sn.nxt,
+                                cur_sym: sn.sym,
+                                cur_cnt: sn.cnt - skip,
+                            };
+                        }
+                        skip -= sn.cnt;
+                        s = sn.nxt;
+                    }
+                }
                 let root = rn.a;
                 let sl = eng.seg_nodes[root as usize].sym_len;
                 let mut skip = if sl > 0 { off % sl } else { 0 };
                 let mut s = root;
                 loop {
                     if s == 0 {
-                        // Trailing 0 (count 1); skip must be 0
                         return Self {
                             is_z: false,
                             seg_root: root,
@@ -1996,9 +2429,6 @@ impl RankGramCutEngine {
         None
     }
 
-    /// ZERO-ALLOCATION Exact Length-Aligned DAG-SLP 3-Way Comparator (`cmpStack`) on two `GramRope`s!
-    /// Operates purely on virtual symbol slices `(rid, off, len)` without allocating a single `RopeNode`
-    /// or calling `join_balanced`, resolving identical $2^{40}$-symbol AVL ropes in O(DAG_size)!
     pub fn cmp_ropes_aligned(&mut self, rid_a: u32, rid_b: u32) -> Option<Ordering> {
         if rid_a == rid_b {
             return Some(Ordering::Equal);
@@ -2036,14 +2466,12 @@ impl RankGramCutEngine {
         depth: usize,
         steps: &mut u32,
     ) -> Option<Ordering> {
-        // 0. Fast O(1) identity check before descending!
         if a == b && off_a == off_b {
             return Some(Ordering::Equal);
         }
-        // 1. Descend `a` while `[off_a, off_a + len)` lies entirely within left or right child!
         loop {
             let na = self.ropes[a as usize];
-            if na.tag != ROPE_TAG_CAT {
+            if na.tag() != ROPE_TAG_CAT {
                 break;
             }
             let ll = self.ropes[na.a as usize].sym_len;
@@ -2056,10 +2484,9 @@ impl RankGramCutEngine {
                 break;
             }
         }
-        // 2. Descend `b` while `[off_b, off_b + len)` lies entirely within left or right child!
         loop {
             let nb = self.ropes[b as usize];
-            if nb.tag != ROPE_TAG_CAT {
+            if nb.tag() != ROPE_TAG_CAT {
                 break;
             }
             let ll = self.ropes[nb.a as usize].sym_len;
@@ -2072,27 +2499,23 @@ impl RankGramCutEngine {
                 break;
             }
         }
-        // 3. O(1) identical slice check!
         if a == b && off_a == off_b {
             return Some(Ordering::Equal);
         }
-        // 4. Exact memoized proved-equal slice check!
-        if self.eq_memo_has(a, off_a, b, off_b, len) {
+        let na = self.ropes[a as usize];
+        let nb = self.ropes[b as usize];
+        if off_a == 0 && off_b == 0 && na.top_sym != nb.top_sym {
+            return Some(nb.top_sym.cmp(&na.top_sym));
+        }
+        let has_cat = na.tag() == ROPE_TAG_CAT || nb.tag() == ROPE_TAG_CAT;
+        if has_cat && self.eq_memo_has(a, off_a, b, off_b, len) {
             return Some(Ordering::Equal);
         }
         *steps += 1;
         if *steps > 65_536 || depth > 512 {
             return None;
         }
-        let na = self.ropes[a as usize];
-        let nb = self.ropes[b as usize];
-        // 5. O(1) first-symbol separation at slice offset 0!
-        if off_a == 0 && off_b == 0 && na.top_sym != nb.top_sym {
-            return Some(nb.top_sym.cmp(&na.top_sym));
-        }
-        // 6. Virtual split at `min(mid_a, mid_b)` (ZERO `RopeNode` allocations!):
-        //    always splits the shorter prefix first so offsets align to `0` immediately!
-        if na.tag == ROPE_TAG_CAT && nb.tag == ROPE_TAG_CAT {
+        if na.tag() == ROPE_TAG_CAT && nb.tag() == ROPE_TAG_CAT {
             let al = na.a;
             let bl = nb.a;
             let mid_a = self.ropes[al as usize].sym_len - off_a;
@@ -2148,10 +2571,9 @@ impl RankGramCutEngine {
             }
             return Some(ord);
         }
-        if na.tag == ROPE_TAG_CAT {
+        if na.tag() == ROPE_TAG_CAT {
             let al = na.a;
             let mid = self.ropes[al as usize].sym_len - off_a;
-            debug_assert!(mid > 0 && mid < len);
             let o1 = self.cmp_slices_rec(al, off_a, b, off_b, mid, depth + 1, steps)?;
             if o1 != Ordering::Equal {
                 return Some(o1);
@@ -2170,10 +2592,9 @@ impl RankGramCutEngine {
             }
             return Some(o2);
         }
-        if nb.tag == ROPE_TAG_CAT {
+        if nb.tag() == ROPE_TAG_CAT {
             let bl = nb.a;
             let mid = self.ropes[bl as usize].sym_len - off_b;
-            debug_assert!(mid > 0 && mid < len);
             let o1 = self.cmp_slices_rec(a, off_a, bl, off_b, mid, depth + 1, steps)?;
             if o1 != Ordering::Equal {
                 return Some(o1);
@@ -2192,16 +2613,9 @@ impl RankGramCutEngine {
             }
             return Some(o2);
         }
-        // 7. Both are leaves (`Z` or `N`): exact O(1)/RLE slice comparison!
-        let ord = self.cmp_leaf_slices(na, off_a, nb, off_b, len)?;
-        if ord == Ordering::Equal {
-            self.eq_memo_put(a, off_a, b, off_b, len);
-        }
-        Some(ord)
+        self.cmp_leaf_slices(na, off_a, nb, off_b, len)
     }
 
-    /// Exact stackless comparator on two `GramRope`s (`cmpStack` over their concrete expansions),
-    /// with O(1) identical-`Cat`-subtree skipping AND O(1) `N`/`Z` run skipping!
     pub fn cmp_exact_ropes(&self, rid_a: u32, rid_b: u32) -> Option<Ordering> {
         if rid_a == rid_b {
             return Some(Ordering::Equal);
@@ -2209,7 +2623,7 @@ impl RankGramCutEngine {
         struct Cursor {
             stk: [u32; MAX_ROPE_DEPTH],
             len: usize,
-            cur_seg: u32, // u32::MAX if idle
+            cur_seg: u32,
             cur_n_seg: u32,
             cur_n_rem: u64,
             cur_sym: u32,
@@ -2265,10 +2679,16 @@ impl RankGramCutEngine {
                     self.len -= 1;
                     let rid = self.stk[self.len];
                     let rn = eng.ropes[rid as usize];
-                    match rn.tag {
+                    match rn.tag() {
                         ROPE_TAG_Z => {
                             self.cur_sym = 0;
                             self.cur_cnt = rn.cnt();
+                            return Ok(true);
+                        }
+                        ROPE_TAG_N1 => {
+                            self.cur_sym = rn.top_sym;
+                            self.cur_cnt = rn.cnt();
+                            self.cur_seg = rn.a;
                             return Ok(true);
                         }
                         ROPE_TAG_N => {
@@ -2315,15 +2735,7 @@ impl RankGramCutEngine {
                 let na = self.ropes[ra as usize];
                 let nb = self.ropes[rb as usize];
                 if na.top_sym != nb.top_sym {
-                    // Larger first symbol = smaller point in ValidStack!
                     return Some(nb.top_sym.cmp(&na.top_sym));
-                }
-                if na.tag == ROPE_TAG_N && nb.tag == ROPE_TAG_N && na.a == nb.a {
-                    if na.cnt() == nb.cnt() {
-                        ca.len -= 1;
-                        cb.len -= 1;
-                        continue;
-                    }
                 }
             }
             let ha = ca.refill(self).ok()?;
@@ -2345,30 +2757,74 @@ impl RankGramCutEngine {
         None
     }
 
-    /// Exact Barrier-Decomposed + Sentinel-Driven Demand-Prefix `GramRope` evaluator!
-    /// Returns `(out_rid, ops_used)`. ZERO truncation — 100% mathematically exact!
     fn eval_rope_at(
         &mut self,
         wid: i32,
         in_rid: u32,
         work_budget: u64,
     ) -> Result<(u32, u64), CutErr> {
+        debug_assert!(!is_sent(in_rid));
         if wid == RW_ID {
             return Ok((in_rid, 0));
         }
         if wid == RW_UNKNOWN {
             return Err(CutErr::Overflow);
         }
-        let mx0 = self.dag.max_idx(wid);
+        let aid0 = wid.unsigned_abs() as usize;
+        let node0 = self.dag.nodes[aid0];
+        let mx0 = node0.max_idx;
         let rn0 = self.ropes[in_rid as usize];
         if rn0.top_sym > mx0 {
             return Ok((in_rid, 0));
+        }
+        // Fast O(1) entry check: zero-delta affine shifts + bare Z-LUT shifts BEFORE memo!
+        let mut entry_aff_top: Option<i32> = None;
+        let mut entry_aff_z: Option<i32> = None;
+        if self.gramcut_q_enabled {
+            if rn0.top_sym == mx0 && mx0 >= 1 {
+                let (dm, pm) = self.dag.affs[aid0].top_aff_dir(wid < 0);
+                if pm != AFF_OVF && (rn0.top_cnt_lb() as i64) + (pm as i64) >= 1 {
+                    if dm == 0 {
+                        self.diag_aff_top_hits += 1;
+                        return Ok((in_rid, 0));
+                    }
+                    entry_aff_top = Some(dm);
+                }
+            } else if rn0.top_sym == 0 {
+                let (d0, p0) = self.dag.affs[aid0].z_aff_dir(wid < 0);
+                if p0 != AFF_OVF && (rn0.top_cnt_lb() as i64) + (p0 as i64) >= 1 {
+                    if d0 == 0 {
+                        self.diag_aff_z_hits += 1;
+                        return Ok((in_rid, 0));
+                    }
+                    if rn0.tag() == ROPE_TAG_Z {
+                        let nc = (rn0.cnt() as i64) + (d0 as i64);
+                        if nc >= 1 && (nc as u64) <= Z_LUT_MAX {
+                            self.diag_aff_z_hits += 1;
+                            return Ok((nc as u32, 0));
+                        }
+                    }
+                    entry_aff_z = Some(d0);
+                }
+            }
         }
         if let Some(hit) = self.memo_get(wid, in_rid) {
             if hit != RID_EMPTY {
                 self.diag_memo_hits += 1;
                 return Ok((hit, 1));
             }
+        }
+        if let Some(dm) = entry_aff_top {
+            self.diag_aff_top_hits += 1;
+            let out = self.apply_top_aff_rope(in_rid, mx0, dm)?;
+            self.memo_put(wid, in_rid, out);
+            return Ok((out, 1));
+        }
+        if let Some(d0) = entry_aff_z {
+            self.diag_aff_z_hits += 1;
+            let out = self.apply_z_aff_rope(in_rid, d0)?;
+            self.memo_put(wid, in_rid, out);
+            return Ok((out, 1));
         }
         self.eval_stk.clear();
         if self.eval_stk.capacity() < 32 {
@@ -2378,6 +2834,7 @@ impl RankGramCutEngine {
             w: wid,
             rid: in_rid,
             allow_strip: true,
+            skip_memo: true,
         });
         let mut res_rid: u32 = in_rid;
         let mut ops: u64 = 0;
@@ -2389,79 +2846,138 @@ impl RankGramCutEngine {
                     w,
                     rid,
                     allow_strip,
+                    skip_memo,
                 } => {
                     if w == RW_ID {
                         res_rid = rid;
                         continue;
                     }
-                    let rn = self.ropes[rid as usize];
-                    if rn.tag == ROPE_TAG_SENTINEL {
+                    let p = pure_rid(rid);
+                    if p == RID_EMPTY {
                         need_more = true;
                     } else {
-                        let mx = self.dag.max_idx(w);
+                        let rn = self.ropes[p as usize];
+                        let aid = w.unsigned_abs() as usize;
+                        let node = self.dag.nodes[aid];
+                        let mx = node.max_idx;
                         // 1. Exact O(1) invisible-subword skip!
                         if rn.top_sym > mx {
                             res_rid = rid;
                             continue;
                         }
-                        // 2. 4-way memo lookup BEFORE barrier splitting (1-cycle hit on repeated calls!)
-                        if let Some(hit) = self.memo_get(w, rid) {
-                            self.diag_memo_hits += 1;
-                            if hit == RID_EMPTY {
-                                need_more = true;
-                            } else {
-                                res_rid = hit;
-                                continue;
-                            }
-                        } else if rn.max_top > mx {
-                            // 3. Exact Barrier Decomposition: strip tail starting with top_sym > mx!
-                            let (prefix, tail) = self.split_barrier(rid, mx)?;
-                            if self.eval_stk.len() + 2 > self.eval_stk.capacity() {
-                                self.diag_stk_ovf += 1;
-                                self.eval_stk.clear();
-                                return Err(CutErr::Overflow);
-                            }
-                            self.eval_stk.push(RopeEvalFrame::Reattach {
-                                w,
-                                orig_rid: rid,
-                                prefix,
-                                tail,
-                            });
-                            self.eval_stk.push(RopeEvalFrame::Eval {
-                                w,
-                                rid: prefix,
-                                allow_strip: true,
-                            });
-                            continue;
-                        } else {
-                            let node = self.dag.nodes[w.unsigned_abs() as usize];
-                            // 4. O(1) Sentinel-At-Root Demand-Prefix Split for deep `CAT` ropes!
-                            //    Zero tail allocations (`tail = np.b` directly + `had_sent` bit)!
-                            let mut did_strip = false;
-                            if allow_strip
-                                && node.kind == RW_KIND_CAT
-                                && rn.tag == ROPE_TAG_CAT
-                                && rn.depth >= 4
-                            {
-                                let had_sent = rn.has_sent != 0;
-                                let pure = if had_sent { rn.a } else { rid };
-                                let np = self.ropes[pure as usize];
-                                if np.tag == ROPE_TAG_CAT {
-                                    let stripped = self.attach_sentinel(np.a)?;
-                                    let tail = np.right();
-                                    match self.memo_get(w, stripped) {
-                                        Some(RID_EMPTY) => {
-                                            // Known to need more -> skip stripping at 0 cost!
+                        // 2. Exact `48C` O(1) `top_aff` / `z_aff` shift check!
+                        let mut aff_hit = false;
+                        let mut aff_nz_top: Option<i32> = None;
+                        let mut aff_nz_z: Option<i32> = None;
+                        if self.gramcut_q_enabled {
+                            if rn.top_sym == mx && mx >= 1 {
+                                let (dm, pm) = self.dag.affs[aid].top_aff_dir(w < 0);
+                                if pm != AFF_OVF && (rn.top_cnt_lb() as i64) + (pm as i64) >= 1 {
+                                    if dm == 0 {
+                                        self.diag_aff_top_hits += 1;
+                                        res_rid = rid;
+                                        aff_hit = true;
+                                    } else {
+                                        aff_nz_top = Some(dm);
+                                    }
+                                }
+                            } else if rn.top_sym == 0 {
+                                let (d0, p0) = self.dag.affs[aid].z_aff_dir(w < 0);
+                                if p0 != AFF_OVF && (rn.top_cnt_lb() as i64) + (p0 as i64) >= 1 {
+                                    if d0 == 0 {
+                                        self.diag_aff_z_hits += 1;
+                                        res_rid = rid;
+                                        aff_hit = true;
+                                    } else if rn.tag() == ROPE_TAG_Z {
+                                        let nc = (rn.cnt() as i64) + (d0 as i64);
+                                        if nc >= 1 && (nc as u64) <= Z_LUT_MAX {
+                                            self.diag_aff_z_hits += 1;
+                                            res_rid = if is_sent(rid) {
+                                                with_sent(nc as u32)
+                                            } else {
+                                                nc as u32
+                                            };
+                                            aff_hit = true;
+                                        } else {
+                                            aff_nz_z = Some(d0);
                                         }
+                                    } else {
+                                        aff_nz_z = Some(d0);
+                                    }
+                                }
+                            }
+                        }
+                        if aff_hit {
+                            continue;
+                        }
+                        // 3. 4-way memo lookup BEFORE barrier splitting / non-zero spine shift!
+                        if !skip_memo {
+                            if let Some(hit) = self.memo_get(w, rid) {
+                                self.diag_memo_hits += 1;
+                                if hit == RID_EMPTY {
+                                    need_more = true;
+                                } else {
+                                    res_rid = hit;
+                                    continue;
+                                }
+                            }
+                        }
+                        if !need_more {
+                            if let Some(dm) = aff_nz_top {
+                                self.diag_aff_top_hits += 1;
+                                let out_rid = self.apply_top_aff_rope(rid, mx, dm)?;
+                                self.memo_put(w, rid, out_rid);
+                                res_rid = out_rid;
+                                continue;
+                            } else if let Some(d0) = aff_nz_z {
+                                self.diag_aff_z_hits += 1;
+                                let out_rid = self.apply_z_aff_rope(rid, d0)?;
+                                self.memo_put(w, rid, out_rid);
+                                res_rid = out_rid;
+                                continue;
+                            } else if rn.max_top > mx {
+                                // 4. Exact Barrier Decomposition
+                                let (prefix, tail) = self.split_barrier(rid, mx)?;
+                                if self.eval_stk.len() + 2 > self.eval_stk.capacity() {
+                                    self.diag_stk_ovf += 1;
+                                    self.eval_stk.clear();
+                                    return Err(CutErr::Overflow);
+                                }
+                                self.eval_stk.push(RopeEvalFrame::Reattach {
+                                    w,
+                                    orig_rid: rid,
+                                    prefix,
+                                    tail,
+                                });
+                                self.eval_stk.push(RopeEvalFrame::Eval {
+                                    w,
+                                    rid: prefix,
+                                    allow_strip: true,
+                                    skip_memo: false,
+                                });
+                                continue;
+                            } else {
+                                // 5. Zero-Allocation `SENT_BIT` Demand-Prefix Split!
+                                let mut did_strip = false;
+                                if allow_strip
+                                    && node.kind == RW_KIND_CAT
+                                    && rn.tag() == ROPE_TAG_CAT
+                                    && rn.depth() >= 3
+                                {
+                                    let had_sent = is_sent(rid);
+                                    let stripped = with_sent(rn.a); // 1 CPU instruction, 0 allocations!
+                                    let tail = rn.right();
+                                    match self.memo_get(w, stripped) {
+                                        Some(RID_EMPTY) => {}
                                         Some(hit_s) => {
                                             self.diag_memo_hits += 1;
                                             let full_out = if hit_s == stripped {
                                                 rid
                                             } else {
-                                                let pure_out = self.strip_sentinel(hit_s);
-                                                let merged = self.join_balanced(pure_out, tail)?;
+                                                let merged =
+                                                    self.join_balanced(pure_rid(hit_s), tail)?;
                                                 if had_sent {
-                                                    self.attach_sentinel(merged)?
+                                                    with_sent(merged)
                                                 } else {
                                                     merged
                                                 }
@@ -2487,86 +3003,88 @@ impl RankGramCutEngine {
                                                 w,
                                                 rid: stripped,
                                                 allow_strip: true,
+                                                skip_memo: true,
                                             });
                                             did_strip = true;
                                         }
                                     }
                                 }
-                            }
-                            if did_strip {
-                                continue;
-                            }
-                            self.diag_memo_misses += 1;
-                            ops += 1;
-                            if ops > work_budget {
-                                self.diag_budget_hits += 1;
-                                self.eval_stk.clear();
-                                return Err(CutErr::Budget);
-                            }
-                            let inv = w < 0;
-                            match node.kind {
-                                RW_KIND_ATOM => {
-                                    let e = node.atom_e();
-                                    let step_res = if inv {
-                                        self.step_neg_rope(rid, e)
-                                    } else {
-                                        self.step_pos_rope(rid, e)
-                                    };
-                                    match step_res {
-                                        Ok(out_rid) => {
-                                            self.memo_put(w, rid, out_rid);
-                                            res_rid = out_rid;
+                                if did_strip {
+                                    continue;
+                                }
+                                self.diag_memo_misses += 1;
+                                ops += 1;
+                                if ops > work_budget {
+                                    self.diag_budget_hits += 1;
+                                    self.eval_stk.clear();
+                                    return Err(CutErr::Budget);
+                                }
+                                let inv = w < 0;
+                                match node.kind {
+                                    RW_KIND_ATOM => {
+                                        let e = node.atom_e();
+                                        let step_res = if inv {
+                                            self.step_neg_rope(rid, e)
+                                        } else {
+                                            self.step_pos_rope(rid, e)
+                                        };
+                                        match step_res {
+                                            Ok(out_rid) => {
+                                                self.memo_put(w, rid, out_rid);
+                                                res_rid = out_rid;
+                                            }
+                                            Err(CutErr::NeedMore) => {
+                                                self.memo_put(w, rid, RID_EMPTY);
+                                                need_more = true;
+                                            }
+                                            Err(e) => {
+                                                self.eval_stk.clear();
+                                                return Err(e);
+                                            }
                                         }
-                                        Err(CutErr::NeedMore) => {
-                                            self.memo_put(w, rid, RID_EMPTY);
-                                            need_more = true;
+                                    }
+                                    RW_KIND_POW1 => {
+                                        let k_signed =
+                                            i64::try_from(node.exp()).map_err(|_| CutErr::Overflow)?;
+                                        let k = if inv { -k_signed } else { k_signed };
+                                        match self.step_pow1_rope(rid, k) {
+                                            Ok(out_rid) => {
+                                                self.memo_put(w, rid, out_rid);
+                                                res_rid = out_rid;
+                                            }
+                                            Err(CutErr::NeedMore) => {
+                                                self.memo_put(w, rid, RID_EMPTY);
+                                                need_more = true;
+                                            }
+                                            Err(e) => {
+                                                self.eval_stk.clear();
+                                                return Err(e);
+                                            }
                                         }
-                                        Err(e) => {
+                                    }
+                                    RW_KIND_CAT => {
+                                        let (u, v) = if inv {
+                                            (-node.v(), -node.u())
+                                        } else {
+                                            (node.u(), node.v())
+                                        };
+                                        if self.eval_stk.len() + 3 > self.eval_stk.capacity() {
+                                            self.diag_stk_ovf += 1;
                                             self.eval_stk.clear();
-                                            return Err(e);
+                                            return Err(CutErr::Overflow);
                                         }
+                                        self.eval_stk.push(RopeEvalFrame::Store { w, in_rid: rid });
+                                        self.eval_stk.push(RopeEvalFrame::Second { v });
+                                        self.eval_stk.push(RopeEvalFrame::Eval {
+                                            w: u,
+                                            rid,
+                                            allow_strip: true,
+                                            skip_memo: false,
+                                        });
                                     }
-                                }
-                                RW_KIND_POW1 => {
-                                    let k_signed =
-                                        i64::try_from(node.exp()).map_err(|_| CutErr::Overflow)?;
-                                    let k = if inv { -k_signed } else { k_signed };
-                                    match self.step_pow1_rope(rid, k) {
-                                        Ok(out_rid) => {
-                                            self.memo_put(w, rid, out_rid);
-                                            res_rid = out_rid;
-                                        }
-                                        Err(CutErr::NeedMore) => {
-                                            self.memo_put(w, rid, RID_EMPTY);
-                                            need_more = true;
-                                        }
-                                        Err(e) => {
-                                            self.eval_stk.clear();
-                                            return Err(e);
-                                        }
+                                    _ => {
+                                        res_rid = rid;
                                     }
-                                }
-                                RW_KIND_CAT => {
-                                    let (u, v) = if inv {
-                                        (-node.v(), -node.u())
-                                    } else {
-                                        (node.u(), node.v())
-                                    };
-                                    if self.eval_stk.len() + 3 > self.eval_stk.capacity() {
-                                        self.diag_stk_ovf += 1;
-                                        self.eval_stk.clear();
-                                        return Err(CutErr::Overflow);
-                                    }
-                                    self.eval_stk.push(RopeEvalFrame::Store { w, in_rid: rid });
-                                    self.eval_stk.push(RopeEvalFrame::Second { v });
-                                    self.eval_stk.push(RopeEvalFrame::Eval {
-                                        w: u,
-                                        rid,
-                                        allow_strip: true,
-                                    });
-                                }
-                                _ => {
-                                    res_rid = rid;
                                 }
                             }
                         }
@@ -2582,6 +3100,7 @@ impl RankGramCutEngine {
                         w: v,
                         rid: res_rid,
                         allow_strip: true,
+                        skip_memo: false,
                     });
                 }
                 RopeEvalFrame::Store { w, in_rid } => {
@@ -2608,14 +3127,13 @@ impl RankGramCutEngine {
                     tail,
                     had_sent,
                 } => {
-                    debug_assert_eq!(self.ropes[res_rid as usize].has_sent, 1);
+                    debug_assert!(is_sent(res_rid));
                     let full_out = if res_rid == stripped {
                         orig_rid
                     } else {
-                        let pure_out = self.strip_sentinel(res_rid);
-                        let merged = self.join_balanced(pure_out, tail)?;
+                        let merged = self.join_balanced(pure_rid(res_rid), tail)?;
                         if had_sent {
-                            self.attach_sentinel(merged)?
+                            with_sent(merged)
                         } else {
                             merged
                         }
@@ -2642,6 +3160,7 @@ impl RankGramCutEngine {
                                 w: dw,
                                 rid: orig_rid,
                                 allow_strip: false,
+                                skip_memo: true,
                             });
                             recovered = true;
                             break;
@@ -2659,7 +3178,6 @@ impl RankGramCutEngine {
 
     // -------------------------------------------------------------------------
     // Fast `L1B k=1` Blind Cut `(c, h)` fallback (`OrderCuts/README.md §2`):
-    // 100% mathematically proved lower bound for catching huge-word `COMM`s!
     // -------------------------------------------------------------------------
     #[inline(always)]
     fn step_k1_pos(c: u32, h: u32, i: u32) -> (u32, u32) {
@@ -2732,7 +3250,8 @@ impl RankGramCutEngine {
                         rh = h;
                         continue;
                     }
-                    let mx = self.dag.max_idx(w);
+                    let node = self.dag.nodes[w.unsigned_abs() as usize];
+                    let mx = node.max_idx;
                     if c == 0 && h > mx {
                         rc = 0;
                         rh = h;
@@ -2755,7 +3274,6 @@ impl RankGramCutEngine {
                         self.k1_stk.clear();
                         return Err(CutErr::Budget);
                     }
-                    let node = self.dag.nodes[w.unsigned_abs() as usize];
                     let inv = w < 0;
                     match node.kind {
                         RW_KIND_ATOM => {
@@ -2844,7 +3362,6 @@ impl RankGramCutEngine {
         if rn.top_sym != 0 {
             Ordering::Less
         } else {
-            // Starts with 0 and is NOT `Z(1)` -> either `Z(>=2)` or `Cat(Z(>=1), non-empty)` -> strictly > [0]!
             Ordering::Greater
         }
     }
@@ -2890,7 +3407,8 @@ impl RankGramCutEngine {
                     }
                 }
                 self.word_ord_put(z, ord);
-                let dep = (self.ropes[rid as usize].depth as usize).min(255) as u8;
+                self.diag_rope_hits += 1;
+                let dep = (self.ropes[rid as usize].depth() as usize).min(255) as u8;
                 return (Some(ord), total_ops, dep.max(1));
             }
             Err(CutErr::Budget) => {
@@ -2903,7 +3421,6 @@ impl RankGramCutEngine {
             Err(CutErr::Overflow | CutErr::NeedMore) => {}
         }
 
-        // Fast L1B k=1 blind cut fallback for huge-word COMM/ANN!
         let k1_f = self.eval_k1(z, 512).ok();
         let k1_b = self.eval_k1(-z, 512).ok();
         if let Some((cf, hf, opf)) = k1_f {
@@ -2929,10 +3446,7 @@ impl RankGramCutEngine {
         (None, total_ops, 0)
     }
 
-    /// Flagship `v0.8.1` Exact Barrier-Decomposed `GramRope` Pair Decider!
-    /// Evaluates `(a_traj · w_ab)([0])` vs `b_traj([0])` EXACTLY with O(depth) barrier splitting
-    /// and O(1) identical-subtree comparison — ZERO truncation, ZERO unwinding, ZERO false positives!
-    /// Returns `(Option<Ordering>, ops_used, peak_depth, Option<(rid_ja, true)>)`.
+    /// Flagship `v0.8.2` Proved-Sound `GramCut_Q` Pair Decider!
     pub fn decide_pair_ord(
         &mut self,
         a_traj: i32,
@@ -2948,16 +3462,12 @@ impl RankGramCutEngine {
         if w_ab == RW_ID && a_traj == b_traj {
             return (Some(Ordering::Equal), 0, 1, None);
         }
-        // Graceful mega-titan circuit-breaker: if the L3-sized rope slab saturated or
-        // evaluation hit repeated budget caps, fall back to parallel exact `BitSlp` in ~1 ns!
         if self.saturated {
             return (None, 0, 0, None);
         }
 
         let mut total_ops = 0u64;
         let mut p_ja_hint: Option<(u32, bool)> = None;
-
-        // 1. Evaluate `rid_a = a_traj([0])` then `rid_ja = w_ab(rid_a)` and `rid_b = b_traj([0])` EXACTLY!
         let ja_res = match self.eval_rope_at(a_traj, RID_ONE, DEFAULT_EVAL_BUDGET) {
             Ok((rid_a, op1)) => {
                 total_ops += op1;
@@ -2977,7 +3487,7 @@ impl RankGramCutEngine {
                             }
                             None
                         }
-                        Err(CutErr::Overflow | CutErr::NeedMore) => None,
+                        Err(_) => None,
                     }
                 }
             }
@@ -2989,7 +3499,7 @@ impl RankGramCutEngine {
                 }
                 None
             }
-            Err(CutErr::Overflow | CutErr::NeedMore) => None,
+            Err(_) => None,
         };
         if let Some(rid_ja) = ja_res {
             p_ja_hint = Some((rid_ja, true));
@@ -3011,7 +3521,7 @@ impl RankGramCutEngine {
                     }
                     None
                 }
-                Err(CutErr::Overflow | CutErr::NeedMore) => None,
+                Err(_) => None,
             }
         };
 
@@ -3021,14 +3531,15 @@ impl RankGramCutEngine {
                 self.saturated = true;
             }
             let peak_d = self.ropes[rid_ja as usize]
-                .depth
-                .max(self.ropes[rid_b as usize].depth)
+                .depth()
+                .max(self.ropes[rid_b as usize].depth())
                 .min(255) as u8;
             if let Some(ord) = self.cmp_ropes_aligned(rid_ja, rid_b) {
                 if verify_both_sides {
                     let rev = self.cmp_ropes_aligned(rid_b, rid_ja);
                     assert_eq!(rev, Some(ord.reverse()), "GramRope cmp antisymmetry violation!");
                 }
+                self.diag_rope_hits += 1;
                 return (Some(ord), total_ops, peak_d.max(1), p_ja_hint);
             }
         } else {
@@ -3038,7 +3549,7 @@ impl RankGramCutEngine {
             }
         }
 
-        // 2. Fallback: fast L1B k=1 blind cut (512-op budget) on `z = a_traj · w_ab · (-b_traj)`
+        // Fast L1B k=1 blind cut fallback (512-op budget)
         self.diag_trunc_ambig += 1;
         if self.saturated {
             return (None, total_ops, 0, p_ja_hint);
@@ -3088,11 +3599,17 @@ impl RankGramCutEngine {
                 return;
             }
             let rn = eng.ropes[rid as usize];
-            match rn.tag {
+            match rn.tag() {
                 ROPE_TAG_Z => {
                     for _ in 0..rn.cnt() {
                         out.push(0);
                     }
+                }
+                ROPE_TAG_N1 => {
+                    for _ in 0..rn.cnt() {
+                        out.push(rn.top_sym);
+                    }
+                    emit_seg(eng, rn.a, out);
                 }
                 ROPE_TAG_N => {
                     for _ in 0..rn.cnt() {
@@ -3111,10 +3628,52 @@ impl RankGramCutEngine {
         out
     }
 
-    /// Single-step helper exposed for verification tests (`test_v081_rank_gramcut_*`).
-    /// Evaluates `wid([0])` exactly via barrier-decomposed `GramRope` and returns `rid`.
+    /// Single-step helper exposed for verification tests (`test_v081_rank_gramcut_*` & `test_v082_*`).
     pub fn debug_eval_rope(&mut self, wid: i32) -> Option<u32> {
         self.eval_rope_at(wid, RID_ONE, 100_000).ok().map(|(rid, _)| rid)
+    }
+
+    /// Evaluates `wid` starting from an arbitrary concrete `ValidStack` (encoded into a `GramRope`)
+    /// so unit tests can directly verify `48C` `theorem_top_affine_shift_exact` & `theorem_zero_run_affine_shift_exact`!
+    pub fn debug_eval_rope_from_stack(&mut self, wid: i32, stack: &[u32]) -> Option<Vec<u32>> {
+        // Encode concrete ValidStack into canonical `GramRope` leaves (`Z` and `N1`)
+        let mut rid = RID_EMPTY;
+        let mut i = 0usize;
+        while i < stack.len() {
+            if stack[i] == 0 {
+                let mut c = 0u64;
+                while i < stack.len() && stack[i] == 0 {
+                    c += 1;
+                    i += 1;
+                }
+                let leaf = self.mk_z(c).ok()?;
+                rid = self.join_balanced(rid, leaf).ok()?;
+            } else {
+                // Parse one strictly-decreasing positive segment ending in a single `0`
+                let mut runs: Vec<(u32, u64)> = Vec::new();
+                while i < stack.len() && stack[i] != 0 {
+                    let s = stack[i];
+                    let mut c = 0u64;
+                    while i < stack.len() && stack[i] == s {
+                        c += 1;
+                        i += 1;
+                    }
+                    runs.push((s, c));
+                }
+                if i < stack.len() && stack[i] == 0 {
+                    i += 1;
+                }
+                let mut tail_seg = 0u32;
+                for &(s, c) in runs[1..].iter().rev() {
+                    tail_seg = self.intern_seg(s, c, tail_seg).ok()?;
+                }
+                let (s0, c0) = runs[0];
+                let leaf = self.mk_n1(s0, c0, tail_seg).ok()?;
+                rid = self.join_balanced(rid, leaf).ok()?;
+            }
+        }
+        let (out_rid, _) = self.eval_rope_at(wid, rid, 100_000).ok()?;
+        Some(self.expand_rope_concrete(out_rid))
     }
 }
 
@@ -3127,7 +3686,6 @@ pub fn cmp_concrete_stack(a: &[u32], b: &[u32]) -> Ordering {
     let n = a.len().min(b.len());
     for i in 0..n {
         if a[i] != b[i] {
-            // Larger symbol = smaller point!
             return b[i].cmp(&a[i]);
         }
     }
@@ -3190,7 +3748,6 @@ pub fn concrete_act_neg(e: u32, s: &[u32]) -> Vec<u32> {
         out.extend_from_slice(s);
         return out;
     }
-    // h == e
     if s.len() == 1 {
         return Vec::new();
     }

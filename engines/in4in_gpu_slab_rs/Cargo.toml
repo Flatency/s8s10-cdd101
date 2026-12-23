@@ -1,8 +1,8 @@
 [package]
 name = "in4in_gpu_slab_rs"
-version = "0.8.1"
+version = "0.8.2"
 edition = "2021"
-description = "Track 48F: Flagship Pure-Rust Flat-Slab Engine IN4IN-HW v0.8.1 (Proved-Sound max_ts+1 Rank Reuse + Hierarchical OrderCut/GramCut + Stackless Cut64 + Zero-Byte Lead0 + Germs Beta-Free [w]X)"
+description = "Track 49F: Flagship Pure-Rust Flat-Slab Engine IN4IN-HW v0.8.2 (Proved-Sound GramCut_Q O(1) Affine Shifts top_aff/z_aff + Run-Length-Factored CutState + Conservative max_ts+1 Rank Reuse + Stackless Cut64 + Germs Beta-Free [w]X)"
 
 [dependencies]
 

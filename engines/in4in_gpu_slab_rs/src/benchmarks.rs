@@ -433,3 +433,35 @@ pub fn make_nest_sz3_distinct(arena: &mut TermArena, d: usize) -> TermId {
     }
     cur.unwrap()
 }
+
+/// Track 48E Parametric Halting `K_m` Clique-Scaling Family:
+/// `T_swap(d) = driver_R(d) B_3`, where `B_3 = λa b d. C_2 (λc. (d (b (a c))) (d c)) d`
+/// and `driver_R(d) = λx. x (x (... (x x)))` (`d` copies of `x`, right-associated).
+/// Produces exact reachable cliques `K_{floor(d/2)+1}` (`T_swap(4) -> K_3`, `T_swap(6) -> K_4`)!
+pub fn make_t_swap(arena: &mut TermArena, d: usize) -> TermId {
+    let d = d.max(2);
+    let mut drv = String::from("x");
+    for _ in 1..d {
+        drv = format!("(x {})", drv);
+    }
+    let mut env = HashMap::new();
+    env.insert("C2".into(), arena.church(2));
+    let src = format!(
+        "(λx. {}) (λa b d. C2 (λc. (d (b (a c))) (d c)) d)",
+        drv
+    );
+    let root = parse_named(arena, &src, &env).unwrap();
+    debug_assert!(arena.is_closed(root));
+    root
+}
+
+/// Track 48E Crown-Jewel Reachable Type-II `C_5` Odd-Hole Term (`r_K = 2 < 3 = r_+ = r_NFA`):
+/// `nest_L_k3_d4 = driver_L(4) B_3`, where `driver_L(4) = λx. ((x x) x) x`.
+pub fn make_nest_l_k3_d4(arena: &mut TermArena) -> TermId {
+    let mut env = HashMap::new();
+    env.insert("C2".into(), arena.church(2));
+    let src = "(λx. (((x x) x) x)) (λa b d. C2 (λc. (d (b (a c))) (d c)) d)";
+    let root = parse_named(arena, src, &env).unwrap();
+    debug_assert!(arena.is_closed(root));
+    root
+}
