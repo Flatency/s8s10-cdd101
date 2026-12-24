@@ -1,11 +1,19 @@
 #![forbid(unsafe_code)]
-//! Track 51F: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.8.3`)
+//! Track 53F: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.8.4`)
 //!
 //! Next-Generation Flagship Hardware-First Converged Flat-Slab Engine:
 //! - 100% Safe (`#![forbid(unsafe_code)]`), Zero-Dependency, Zero-Heap-Per-Node
 //! - Bit-for-bit preserved 10 GPU/ASIC POD struct widths (`FastL0Cell=32B`, `L0Slot=32B`,
 //!   `L0BkSlot=32B`, `L1RopeSlot=64B`, `L1BitSlot=64B`, `L1BitAuxSlot=64B`, `BigLimbSlot=64B`,
 //!   `ZEntrySlot=32B`, `BasePtSlot=8B`, `IOMsg=32B`) — `0` extra bytes!
+//! - `v0.8.4` Upgrades (`52C` + `52F` + `53F`):
+//!   - Persistent Power-of-2 Left-Spine Binary-Lifting `JumpRope` in `BitSlabStore` (`O(log |D|)`
+//!     hops completely independent of unfolded length `M`: `7` hops on `FibWord(1000)` of length
+//!     `7.033 × 10^{208}` bits vs `998` naive left-spine steps — `142.6×` fewer hops!) +
+//!     lazy 32B `DagJumpNode` binary-lifting acceleration on deep `RangeTable_DAG` ropes (`H >= 8`)!
+//!   - Sprint 52F 8B Zero-Load Fast-Reject `RtRecSlot` (`32B` half-cache-line aligned: `p_len32` +
+//!     `p_fc_kind`) + 64B cache-aligned hot-chunk `DagRopeNode` + zero-load `RwNode` affine
+//!     pre-filter bits + zero-load `has_canon_unions` guard + single-pass root `eval_at` miss!
 //! - `v0.8.3` Upgrades (`50C` + `51F`): Proved-sound Compressed `RangeTable_DAG`
 //!   (`(p_rope_id, [lo, hi], q_rope_id)` over 64B cache-line persistent AVL RLE-normal `DagRope`
 //!   with exact 118-bit lengths, 61-bit Mersenne rolling hash fast-reject, deterministic

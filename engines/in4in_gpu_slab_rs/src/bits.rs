@@ -273,6 +273,8 @@ pub struct LocalL1Stats {
     pub rt_dag_max_w: u32,
     pub rt_dag_max_h: u32,
     pub rt_dag_soft_clears: u64,
+    pub rt_dag_fast_rejects: u64,
+    pub rt_dag_ljumps: u64,
     pub beta_xw_coalesced: u64,
     pub wait_pair_avoided: u64,
     pub max_bit_len: FlatLen,
@@ -386,6 +388,8 @@ impl LocalL1Stats {
             self.rt_dag_max_h = other.rt_dag_max_h;
         }
         self.rt_dag_soft_clears += other.rt_dag_soft_clears;
+        self.rt_dag_fast_rejects += other.rt_dag_fast_rejects;
+        self.rt_dag_ljumps += other.rt_dag_ljumps;
         self.beta_xw_coalesced += other.beta_xw_coalesced;
         self.wait_pair_avoided += other.wait_pair_avoided;
         if other.max_bit_len > self.max_bit_len {
@@ -398,28 +402,172 @@ impl LocalL1Stats {
     }
 }
 
-/// Auxiliary preallocated flat-slab Myers skew-binary left-spine jump entry (Track 31D / 33E),
-/// 1:1 indexed by `BitIdx` (ZERO bytes added to `64B` `L1BitSlot` / `64B` `L1BitAuxSlot`!).
+/// Maximum power-of-2 binary-lifting levels per `JumpBlock` (`2^1 = 2` up to `2^15 = 32,768` hops!).
+pub const BL_MAX_LEVELS: usize = 15;
+
+/// Compact 8-byte per-`BitIdx` header for Sprint 52C / `v0.8.4` Persistent Power-of-2
+/// Left-Spine Binary-Lifting `JumpRope` (ZERO bytes added to `64B` `L1BitSlot` / `64B` `L1BitAuxSlot`,
+/// and 50% smaller than `v0.8.3`'s 16-byte Myers `LeftSpineJumpSlot`!).
 ///
-/// Invariant when `state == 3` (ready):
-///   `self == tgt_idx · rs_idx`, where `tgt_idx` is a borrowed strict left-child descendant
-///   `jump_steps` (`3, 7, 15, 31, ...`) hops down the left spine, and `rs_idx` is an owned
-///   `+1 RC` concatenated right-suffix (`length(rs_idx) < length(self)`, strictly acyclic!).
-pub struct LeftSpineJumpSlot {
-    /// 0 = unset, 1 = installing, 2 = trivial (step=1 -> use slot.left/right), 3 = merged jump ready.
-    pub state: AtomicU32,
-    pub tgt_idx: AtomicU32,
-    pub rs_idx: AtomicU32,
-    pub jump_steps: AtomicU32,
+/// `state_levels`:
+/// - low 8 bits: `0 = unset`, `1 = installing`, `2 = trivial (left_depth < 2 or pool full)`, `3 = ready`
+/// - bits 8..16: `levels` (`1..=15`) when ready (`block_idx` holds a 1-based `JumpBlock` index).
+pub struct LeftSpineJumpHeader {
+    pub state_levels: AtomicU32,
+    pub block_idx: AtomicU32,
 }
 
-impl LeftSpineJumpSlot {
+impl LeftSpineJumpHeader {
     fn new_empty() -> Self {
         Self {
-            state: AtomicU32::new(0),
-            tgt_idx: AtomicU32::new(0),
-            rs_idx: AtomicU32::new(0),
-            jump_steps: AtomicU32::new(0),
+            state_levels: AtomicU32::new(0),
+            block_idx: AtomicU32::new(0),
+        }
+    }
+}
+
+/// Fixed 128-byte (2 cache lines!) preallocated binary-lifting jump block (`k = 1..=15`, `2^1..2^15`).
+///
+/// Invariant for every populated `lv in 0..levels` (representing jump `2^(lv + 1)`):
+/// - `entries[lv]` packs `((rs_idx as u64) << 32) | (tgt_idx as u64)`,
+/// - `self == tgt_idx · rs_idx`, where `tgt_idx` is the borrowed exact `2^(lv + 1)`-th left-spine
+///   descendant of `self` (kept alive by `self`'s own `left_idx` chain!) and `rs_idx` is an owned
+///   `+1 RC` concatenated right-suffix (`length(rs_idx) < length(self)`, strictly acyclic!).
+pub struct JumpBlock {
+    pub entries: [AtomicU64; BL_MAX_LEVELS],
+    pub next_free: AtomicU32,
+    pub _pad: AtomicU32,
+}
+
+impl JumpBlock {
+    fn new_empty() -> Self {
+        Self {
+            entries: core::array::from_fn(|_| AtomicU64::new(0)),
+            next_free: AtomicU32::new(0),
+            _pad: AtomicU32::new(0),
+        }
+    }
+}
+
+/// Lock-free preallocated flat slab of `JumpBlock`s (index `0` reserved as NULL) with ABA-safe
+/// tagged Treiber free-list recycling (`0` heap growth during `run()`, `0` leaks on teardown!).
+pub struct JumpBlockSlab {
+    pub blocks: Vec<JumpBlock>,
+    free_head: AtomicU64,
+    bump: AtomicU32,
+    pub allocated: AtomicU64,
+    pub reclaimed: AtomicU64,
+    pub live: AtomicUsize,
+    pub peak: AtomicUsize,
+}
+
+impl JumpBlockSlab {
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(128);
+        let mut blocks = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            blocks.push(JumpBlock::new_empty());
+        }
+        Self {
+            blocks,
+            free_head: AtomicU64::new(0),
+            bump: AtomicU32::new(1),
+            allocated: AtomicU64::new(0),
+            reclaimed: AtomicU64::new(0),
+            live: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.blocks.capacity()
+    }
+
+    pub fn reset_if_empty(&self) {
+        debug_assert_eq!(self.live.load(Ordering::Relaxed), 0);
+        self.free_head.store(0, Ordering::Relaxed);
+        self.bump.store(1, Ordering::Relaxed);
+        self.allocated.store(0, Ordering::Relaxed);
+        self.reclaimed.store(0, Ordering::Relaxed);
+        self.peak.store(0, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_peak(&self, v: usize) {
+        let mut cur = self.peak.load(Ordering::Relaxed);
+        while v > cur {
+            match self
+                .peak
+                .compare_exchange_weak(cur, v, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(x) => cur = x,
+            }
+        }
+    }
+
+    fn try_alloc_raw(&self) -> Option<u32> {
+        loop {
+            let head = self.free_head.load(Ordering::Acquire);
+            let idx = head as u32;
+            if idx == 0 {
+                let mut cur_b = self.bump.load(Ordering::Relaxed);
+                loop {
+                    if (cur_b as usize) >= self.blocks.len() {
+                        return None;
+                    }
+                    match self.bump.compare_exchange_weak(
+                        cur_b,
+                        cur_b + 1,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => {
+                            self.allocated.fetch_add(1, Ordering::Relaxed);
+                            let lv = self.live.fetch_add(1, Ordering::Relaxed) + 1;
+                            self.record_peak(lv);
+                            return Some(cur_b);
+                        }
+                        Err(x) => cur_b = x,
+                    }
+                }
+            }
+            let tag = (head >> 32) as u32;
+            let next = self.blocks[idx as usize].next_free.load(Ordering::Relaxed);
+            let new_head = ((tag.wrapping_add(1) as u64) << 32) | (next as u64);
+            if self
+                .free_head
+                .compare_exchange_weak(head, new_head, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.allocated.fetch_add(1, Ordering::Relaxed);
+                let lv = self.live.fetch_add(1, Ordering::Relaxed) + 1;
+                self.record_peak(lv);
+                return Some(idx);
+            }
+        }
+    }
+
+    fn free_raw(&self, idx: u32) {
+        debug_assert!(idx >= 1);
+        self.reclaimed.fetch_add(1, Ordering::Relaxed);
+        self.live.fetch_sub(1, Ordering::Relaxed);
+        loop {
+            let head = self.free_head.load(Ordering::Acquire);
+            let old_idx = head as u32;
+            let tag = (head >> 32) as u32;
+            self.blocks[idx as usize]
+                .next_free
+                .store(old_idx, Ordering::Relaxed);
+            let new_head = ((tag.wrapping_add(1) as u64) << 32) | (idx as u64);
+            if self
+                .free_head
+                .compare_exchange_weak(head, new_head, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
         }
     }
 }
@@ -431,7 +579,8 @@ impl LeftSpineJumpSlot {
 pub struct BitSlabStore {
     pub hot: Vec<L1BitSlot>,
     pub aux: Vec<L1BitAuxSlot>,
-    pub spine_jumps: Vec<LeftSpineJumpSlot>,
+    pub spine_jumps: Vec<LeftSpineJumpHeader>,
+    pub jump_blocks: JumpBlockSlab,
     pub big_limbs: BigLimbSlab,
     pub memo: CtlMemoTable,
     pub trans: CtlTransTable,
@@ -454,18 +603,20 @@ impl BitSlabStore {
         drop_cap: usize,
     ) -> Self {
         let cap = bit_cap.max(256);
+        let jblk_cap = (cap / 16).clamp(2_048, 65_536);
         let mut hot = Vec::with_capacity(cap);
         let mut aux = Vec::with_capacity(cap);
         let mut spine_jumps = Vec::with_capacity(cap);
         for _ in 0..cap {
             hot.push(L1BitSlot::new_empty());
             aux.push(L1BitAuxSlot::new_empty());
-            spine_jumps.push(LeftSpineJumpSlot::new_empty());
+            spine_jumps.push(LeftSpineJumpHeader::new_empty());
         }
         Self {
             hot,
             aux,
             spine_jumps,
+            jump_blocks: JumpBlockSlab::new(jblk_cap),
             big_limbs: BigLimbSlab::new(big_limb_cap),
             memo: CtlMemoTable::new(memo_cap),
             trans: CtlTransTable::new(trans_cap),
@@ -485,12 +636,22 @@ impl BitSlabStore {
         (
             self.hot.capacity(),
             self.aux.capacity(),
-            self.spine_jumps.capacity(),
+            self.spine_jumps.capacity() + self.jump_blocks.capacity(),
             self.big_limbs.capacity(),
             self.memo.capacity(),
             self.trans.capacity(),
             self.drop_cache.capacity(),
         )
+    }
+
+    #[inline]
+    pub fn jump_blocks_live(&self) -> usize {
+        self.jump_blocks.live.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn jump_blocks_peak(&self) -> usize {
+        self.jump_blocks.peak.load(Ordering::Relaxed)
     }
 
     pub fn reset_if_empty(&self, clear_memo: bool) {
@@ -500,6 +661,7 @@ impl BitSlabStore {
         self.allocated.store(0, Ordering::Relaxed);
         self.reclaimed.store(0, Ordering::Relaxed);
         self.peak.store(0, Ordering::Relaxed);
+        self.jump_blocks.reset_if_empty();
         self.big_limbs.reset_if_empty();
         if clear_memo {
             self.memo.clear();
@@ -619,11 +781,24 @@ impl BitSlabStore {
             let hash = self.compute_slot_hash(idx);
             self.memo.clear_bucket(bucket, hash, idx);
         }
-        let jst = self.spine_jumps[idx as usize].state.swap(0, Ordering::AcqRel);
-        if jst == 3 {
-            let rs = self.spine_jumps[idx as usize].rs_idx.swap(0, Ordering::Relaxed);
-            if rs >= 3 {
-                era.push_bit(rs);
+        let jst = self.spine_jumps[idx as usize]
+            .state_levels
+            .swap(0, Ordering::AcqRel);
+        if (jst & 0xFF) == 3 {
+            let levels = ((jst >> 8) & 0xFF) as usize;
+            let bidx = self.spine_jumps[idx as usize]
+                .block_idx
+                .swap(0, Ordering::Relaxed);
+            if bidx != 0 {
+                let blk = &self.jump_blocks.blocks[bidx as usize];
+                for lv in 0..levels.min(BL_MAX_LEVELS) {
+                    let raw = blk.entries[lv].load(Ordering::Relaxed);
+                    let rs = (raw >> 32) as u32;
+                    if rs >= 3 {
+                        era.push_bit(rs);
+                    }
+                }
+                self.jump_blocks.free_raw(bidx);
             }
         }
         let kf = slot.kind_flags.load(Ordering::Relaxed);
@@ -700,19 +875,38 @@ impl BitSlabStore {
         }
     }
 
-    /// Read-only lock-free lookup of a ready Myers skew-binary left-spine jump `(tgt, rs, jump_steps)`.
+    /// Read-only lock-free lookup of a ready binary-lifting jump header `(block_idx, levels)`.
     #[inline(always)]
-    pub fn try_left_jump_readonly(&self, idx: u32) -> Option<(u32, u32, u32)> {
+    pub fn try_binary_lift_header(&self, idx: u32) -> Option<(u32, usize)> {
         if idx < 3 {
             return None;
         }
-        let js = &self.spine_jumps[idx as usize];
-        if js.state.load(Ordering::Acquire) == 3 {
-            Some((
-                js.tgt_idx.load(Ordering::Relaxed),
-                js.rs_idx.load(Ordering::Relaxed),
-                js.jump_steps.load(Ordering::Relaxed),
-            ))
+        let jh = &self.spine_jumps[idx as usize];
+        let st = jh.state_levels.load(Ordering::Acquire);
+        if (st & 0xFF) == 3 {
+            let levels = ((st >> 8) & 0xFF) as usize;
+            let bidx = jh.block_idx.load(Ordering::Relaxed);
+            if bidx != 0 && levels > 0 {
+                return Some((bidx, levels));
+            }
+        }
+        None
+    }
+
+    /// Reads binary-lifting level `k` (`1 <= k <= levels`, jump of `2^k` left-spine steps) -> `(tgt, rs)`.
+    #[inline(always)]
+    pub fn binary_lift_entry(&self, block_idx: u32, level_1based: usize) -> (u32, u32) {
+        let raw = self.jump_blocks.blocks[block_idx as usize].entries[level_1based - 1]
+            .load(Ordering::Relaxed);
+        (raw as u32, (raw >> 32) as u32)
+    }
+
+    /// Read-only lock-free lookup of level `k` (`1 <= k <= 15`) on node `idx`.
+    #[inline(always)]
+    pub fn try_binary_lift_level(&self, idx: u32, level_1based: usize) -> Option<(u32, u32)> {
+        let (bidx, levels) = self.try_binary_lift_header(idx)?;
+        if level_1based >= 1 && level_1based <= levels {
+            Some(self.binary_lift_entry(bidx, level_1based))
         } else {
             None
         }
@@ -1241,7 +1435,10 @@ impl<'a> BitCtx<'a> {
         let uid = self.store.next_uid.fetch_add(1, Ordering::Relaxed);
         aux.uid.store(uid, Ordering::Relaxed);
         self.store.spine_jumps[idx as usize]
-            .state
+            .state_levels
+            .store(0, Ordering::Relaxed);
+        self.store.spine_jumps[idx as usize]
+            .block_idx
             .store(0, Ordering::Relaxed);
 
         // Publish slot with Release before exposing via CTL_MEMO!
@@ -2083,60 +2280,65 @@ impl<'a> BitCtx<'a> {
         self.cat_owned(oa, ob)
     }
 
-    // =========================================================================
-    // v0.5.0 Upgrade 2 (Track 31D / 33E): Myers Skew-Binary `LeftSpineJump`
-    // =========================================================================
-
-    #[inline(always)]
-    fn read_jump_step(&self, v: u32) -> (u32, u32, u32) {
-        if v < 3 || !self.store.kind(v).is_internal() {
-            return (0, 0, 0);
+    /// Raw lazy-cat `Cat(a, b)` preserving exact left-spine DAG structure (for Sprint 52C `JumpRope`
+    /// arbitrary-precision `FibWord(1..1000)` construction with zero `HeadBuf` coalescing!).
+    pub fn bit_cat_lazy(&mut self, a: PassIdx, b: PassIdx) -> u32 {
+        let ai = a.idx();
+        let bi = b.idx();
+        if ai == BIT_EMPTY {
+            self.release_pass(a);
+            return self.take_pass(b);
         }
-        let js = &self.store.spine_jumps[v as usize];
-        if js.state.load(Ordering::Acquire) == 3 {
-            (
-                js.jump_steps.load(Ordering::Relaxed),
-                js.tgt_idx.load(Ordering::Relaxed),
-                js.rs_idx.load(Ordering::Relaxed),
-            )
-        } else {
-            (1, self.store.left(v), self.store.right(v))
+        if bi == BIT_EMPTY {
+            self.release_pass(b);
+            return self.take_pass(a);
         }
+        let oa = self.take_pass(a);
+        let ob = self.take_pass(b);
+        self.mk_cat_kind(oa, ob, BitKind::Cat)
     }
 
+    // =========================================================================
+    // v0.8.4 Upgrade 1 (Track 52C): Persistent Power-of-2 Binary-Lifting `JumpRope`
+    // =========================================================================
+
     #[inline]
-    fn get_or_install_left_jump(&mut self, u: u32) -> Option<(u32, u32, u32)> {
-        if u < 3 || self.store.left_depth(u) < 3 {
+    fn get_or_install_binary_lift(&mut self, u: u32) -> Option<(u32, usize)> {
+        if u < 3 || self.store.left_depth(u) < 2 {
             return None;
         }
         let st = self.store.spine_jumps[u as usize]
-            .state
+            .state_levels
             .load(Ordering::Acquire);
-        if st == 3 {
-            let js = &self.store.spine_jumps[u as usize];
-            return Some((
-                js.tgt_idx.load(Ordering::Relaxed),
-                js.rs_idx.load(Ordering::Relaxed),
-                js.jump_steps.load(Ordering::Relaxed),
-            ));
-        }
-        if st != 0 {
+        let code = st & 0xFF;
+        if code == 3 {
+            let levels = ((st >> 8) & 0xFF) as usize;
+            let bidx = self.store.spine_jumps[u as usize]
+                .block_idx
+                .load(Ordering::Relaxed);
+            if bidx != 0 && levels > 0 {
+                return Some((bidx, levels));
+            }
             return None;
         }
-        self.install_left_spine_jumps_iter(u);
-        self.store.try_left_jump_readonly(u)
+        if code != 0 {
+            return None;
+        }
+        self.install_binary_lift_iter(u);
+        self.store.try_binary_lift_header(u)
     }
 
     #[inline(never)]
-    fn install_left_spine_jumps_iter(&mut self, root: u32) {
+    fn install_binary_lift_iter(&mut self, root: u32) {
         if self.store.live.load(Ordering::Relaxed) * 4 >= self.store.hot.len() * 3 {
             return;
         }
         let mut stack = [0u32; 256];
-        for _chunk in 0..64 {
-            if self.store.spine_jumps[root as usize]
-                .state
+        for _chunk in 0..256 {
+            if (self.store.spine_jumps[root as usize]
+                .state_levels
                 .load(Ordering::Acquire)
+                & 0xFF)
                 != 0
             {
                 break;
@@ -2148,10 +2350,11 @@ impl<'a> BitCtx<'a> {
             let mut ring_pos = 0usize;
             let mut total_uninit = 0usize;
             while cur >= 3
-                && self.store.left_depth(cur) >= 3
-                && self.store.spine_jumps[cur as usize]
-                    .state
+                && self.store.left_depth(cur) >= 2
+                && (self.store.spine_jumps[cur as usize]
+                    .state_levels
                     .load(Ordering::Acquire)
+                    & 0xFF)
                     == 0
             {
                 stack[ring_pos] = cur;
@@ -2166,41 +2369,67 @@ impl<'a> BitCtx<'a> {
             for i in 0..count {
                 let idx = (ring_pos + 256 - 1 - i) & 255;
                 let v = stack[idx];
-                let js = &self.store.spine_jumps[v as usize];
-                if js.state.load(Ordering::Acquire) != 0 {
+                let jh = &self.store.spine_jumps[v as usize];
+                if (jh.state_levels.load(Ordering::Acquire) & 0xFF) != 0 {
                     continue;
                 }
                 let l = self.store.left(v);
-                let (s1, m, rs_l) = self.read_jump_step(l);
-                let (s2, t, rs_m) = if s1 > 0 {
-                    self.read_jump_step(m)
-                } else {
-                    (0, 0, 0)
-                };
-                if s1 > 0
-                    && s1 == s2
-                    && self.store.live.load(Ordering::Relaxed) * 4 < self.store.hot.len() * 3
-                {
-                    if js
-                        .state
-                        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                    {
-                        let r_own = self.store.retain(self.store.right(v));
-                        let rs_l_own = self.store.retain(rs_l);
-                        let rs_lr = self.cat_owned(rs_l_own, r_own);
-                        let rs_m_own = self.store.retain(rs_m);
-                        let rs_merged = self.cat_owned(rs_m_own, rs_lr);
-                        js.tgt_idx.store(t, Ordering::Relaxed);
-                        js.rs_idx.store(rs_merged, Ordering::Relaxed);
-                        js.jump_steps.store(1 + s1 + s2, Ordering::Relaxed);
-                        js.state.store(3, Ordering::Release);
-                    }
-                } else {
-                    let _ = js
-                        .state
+                if l < 3 || !self.store.kind(l).is_internal() {
+                    let _ = jh
+                        .state_levels
                         .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire);
+                    continue;
                 }
+                if self.store.live.load(Ordering::Relaxed) * 4 >= self.store.hot.len() * 3 {
+                    let _ = jh
+                        .state_levels
+                        .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire);
+                    continue;
+                }
+                if jh
+                    .state_levels
+                    .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    continue;
+                }
+                let Some(bidx) = self.store.jump_blocks.try_alloc_raw() else {
+                    jh.state_levels.store(2, Ordering::Release);
+                    continue;
+                };
+                // Level 1 (2^1 = 2 hops): v = left(l) ++ (right(l) ++ right(v))
+                let tgt1 = self.store.left(l);
+                let lr_own = self.store.retain(self.store.right(l));
+                let rv_own = self.store.retain(self.store.right(v));
+                let rs1 = self.cat_owned(lr_own, rv_own);
+                let blk = &self.store.jump_blocks.blocks[bidx as usize];
+                blk.entries[0].store(((rs1 as u64) << 32) | (tgt1 as u64), Ordering::Relaxed);
+                let mut levels = 1usize;
+                let mut cur_tgt = tgt1;
+                let mut cur_rs = rs1;
+                while levels < BL_MAX_LEVELS {
+                    if self.store.live.load(Ordering::Relaxed) * 4 >= self.store.hot.len() * 3 {
+                        break;
+                    }
+                    let Some((next_tgt, mid_rs)) =
+                        self.store.try_binary_lift_level(cur_tgt, levels)
+                    else {
+                        break;
+                    };
+                    // Exact associativity: v = cur_tgt ++ cur_rs = (next_tgt ++ mid_rs) ++ cur_rs
+                    //                        = next_tgt ++ (mid_rs ++ cur_rs)
+                    let mid_rs_own = self.store.retain(mid_rs);
+                    let cur_rs_own = self.store.retain(cur_rs);
+                    let next_rs = self.cat_owned(mid_rs_own, cur_rs_own);
+                    blk.entries[levels]
+                        .store(((next_rs as u64) << 32) | (next_tgt as u64), Ordering::Relaxed);
+                    cur_tgt = next_tgt;
+                    cur_rs = next_rs;
+                    levels += 1;
+                }
+                jh.block_idx.store(bidx, Ordering::Relaxed);
+                jh.state_levels
+                    .store(3 | ((levels as u32) << 8), Ordering::Release);
             }
             if total_uninit <= 256 {
                 break;
@@ -2208,29 +2437,28 @@ impl<'a> BitCtx<'a> {
         }
     }
 
-    /// Direct `O(log |D|)` front-drop fast-path for `k <= 21` (Track 31D / 33E) returning `(result, hops)`.
-    /// Uses Myers skew-binary `LeftSpineJump` pointers when descending internal left spines.
-    pub fn bit_drop_front_small_with_hops(&mut self, s: PassIdx, k: u64) -> (u32, u32) {
-        if k == 0 {
+    /// Direct `O(log |D|)` arbitrary-precision `FlatLen` front-drop (`JumpRope` power-of-2 binary
+    /// lifting, Sprint 52C) returning `(result, descent_hops)`.
+    /// Achieves `<= 7` hops on `FibWord(1000)` (length `7.033 x 10^208` bits!) vs `998` naive steps!
+    pub fn bit_drop_front_with_hops(&mut self, s: PassIdx, k: &FlatLen) -> (u32, u32) {
+        if k.is_zero() {
             return (self.take_pass(s), 0);
         }
         let si = s.idx();
         let ln = self.store.length(si);
-        let ku = FlatLen::from_u64(k);
-        if ku >= ln {
+        if k >= &ln {
             self.release_pass(s);
             return (BIT_EMPTY, 1);
         }
-        if !self.store.kind(si).is_internal() || self.store.left_depth(si) < 3 {
-            return (self.bit_drop(s, &ku), 1);
+        if !self.store.kind(si).is_internal() || self.store.left_depth(si) < 2 {
+            return (self.bit_drop(s, k), 1);
         }
         let mut cur = self.take_pass(s);
-        let mut skip = ku;
+        let mut skip = *k;
         let mut siblings = [0u32; 128];
         let mut sib_len = 0usize;
         let mut hops = 0u32;
         let bottom = loop {
-            hops += 1;
             if skip.is_zero() {
                 break cur;
             }
@@ -2239,43 +2467,82 @@ impl<'a> BitCtx<'a> {
                 self.emit_era_bit(cur);
                 break BIT_EMPTY;
             }
-            if self.store.kind(cur).is_internal() {
-                if let Some((tgt, rs, jsteps)) = self.get_or_install_left_jump(cur) {
-                    let tl = self.store.length(tgt);
-                    if skip < tl {
-                        if sib_len == 128 {
-                            let mut acc = siblings[0];
-                            for i in 1..128 {
-                                acc = self.deque_push_front(siblings[i], acc);
+            if !self.store.kind(cur).is_internal() {
+                hops += 1;
+                break self.bit_drop(PassIdx::Move(cur), &skip);
+            }
+            let left_ch = self.store.left(cur);
+            let ll = self.store.length(left_ch);
+            if skip <= ll {
+                if self.store.left_depth(cur) >= 2 {
+                    if let Some((mut bidx, mut levels)) = self.get_or_install_binary_lift(cur) {
+                        let mut j = levels;
+                        let mut exact_hit = 0u32;
+                        let mut hit_exact = false;
+                        while j >= 1 {
+                            if j <= levels {
+                                let (tgt, rs) = self.store.binary_lift_entry(bidx, j);
+                                let tl = self.store.length(tgt);
+                                if skip < tl {
+                                    if sib_len == 128 {
+                                        let mut acc = siblings[0];
+                                        for i in 1..128 {
+                                            acc = self.cat_owned(siblings[i], acc);
+                                        }
+                                        siblings[0] = acc;
+                                        sib_len = 1;
+                                    }
+                                    siblings[sib_len] = self.store.retain(rs);
+                                    sib_len += 1;
+                                    let nxt = self.store.retain(tgt);
+                                    self.emit_era_bit(cur);
+                                    cur = nxt;
+                                    hops += 1;
+                                    self.stats.left_spine_jumps += 1;
+                                    self.stats.left_spine_hops_saved += (1u64 << j) - 1;
+                                    if !self.store.kind(cur).is_internal() {
+                                        break;
+                                    }
+                                    if let Some((nb, nl)) = self.store.try_binary_lift_header(cur) {
+                                        bidx = nb;
+                                        levels = nl;
+                                        if j > levels + 1 {
+                                            j = levels + 1;
+                                        }
+                                    } else {
+                                        break;
+                                    }
+                                } else if skip == tl {
+                                    exact_hit = self.store.retain(rs);
+                                    self.emit_era_bit(cur);
+                                    hops += 1;
+                                    self.stats.left_spine_jumps += 1;
+                                    self.stats.left_spine_hops_saved += (1u64 << j) - 1;
+                                    hit_exact = true;
+                                    break;
+                                }
                             }
-                            siblings[0] = acc;
-                            sib_len = 1;
+                            j -= 1;
                         }
-                        siblings[sib_len] = self.store.retain(rs);
-                        sib_len += 1;
-                        let nxt = self.store.retain(tgt);
-                        self.emit_era_bit(cur);
-                        cur = nxt;
-                        self.stats.left_spine_jumps += 1;
-                        self.stats.left_spine_hops_saved += (jsteps - 1) as u64;
-                        continue;
-                    } else if skip == tl {
-                        let nxt = self.store.retain(rs);
-                        self.emit_era_bit(cur);
-                        self.stats.left_spine_jumps += 1;
-                        self.stats.left_spine_hops_saved += (jsteps - 1) as u64;
-                        break nxt;
+                        if hit_exact {
+                            break exact_hit;
+                        }
+                        if !self.store.kind(cur).is_internal() {
+                            continue;
+                        }
                     }
                 }
+                // Single left-child edge (2^0 = 1 hop) or right branch if skip > left_len(cur)
                 let l = self.store.retain(self.store.left(cur));
                 let r = self.store.retain(self.store.right(cur));
                 self.emit_era_bit(cur);
-                let ll = self.store.length(l);
-                if skip < ll {
+                let cur_ll = self.store.length(l);
+                hops += 1;
+                if skip < cur_ll {
                     if sib_len == 128 {
                         let mut acc = siblings[0];
                         for i in 1..128 {
-                            acc = self.deque_push_front(siblings[i], acc);
+                            acc = self.cat_owned(siblings[i], acc);
                         }
                         siblings[0] = acc;
                         sib_len = 1;
@@ -2283,16 +2550,20 @@ impl<'a> BitCtx<'a> {
                     siblings[sib_len] = r;
                     sib_len += 1;
                     cur = l;
-                } else if skip == ll {
+                } else if skip == cur_ll {
                     self.emit_era_bit(l);
                     break r;
                 } else {
                     self.emit_era_bit(l);
-                    skip = skip.sub_ref(&ll);
+                    skip = skip.sub_ref(&cur_ll);
                     cur = r;
                 }
             } else {
-                break self.bit_drop(PassIdx::Move(cur), &skip);
+                let r = self.store.retain(self.store.right(cur));
+                self.emit_era_bit(cur);
+                skip = skip.sub_ref(&ll);
+                cur = r;
+                hops += 1;
             }
         };
         let res = if sib_len == 0 {
@@ -2301,6 +2572,74 @@ impl<'a> BitCtx<'a> {
             let mut acc = siblings[0];
             for i in 1..sib_len {
                 acc = self.cat_owned(siblings[i], acc);
+            }
+            if bottom == BIT_EMPTY {
+                acc
+            } else {
+                self.cat_owned(bottom, acc)
+            }
+        };
+        (res, hops)
+    }
+
+    /// Direct `O(log |D|)` front-drop fast-path for `u64` offsets returning `(result, hops)`.
+    #[inline]
+    pub fn bit_drop_front_small_with_hops(&mut self, s: PassIdx, k: u64) -> (u32, u32) {
+        self.bit_drop_front_with_hops(s, &FlatLen::from_u64(k))
+    }
+
+    /// Naive un-jumped left/right spine descent `drop_front(k)` returning `(result, hops)`
+    /// (reference oracle for Suite C `JumpRope` vs naive left-spine microbenchmark!).
+    pub fn bit_drop_front_naive_with_hops(&mut self, s: PassIdx, k: &FlatLen) -> (u32, u32) {
+        if k.is_zero() {
+            return (self.take_pass(s), 0);
+        }
+        let si = s.idx();
+        let ln = self.store.length(si);
+        if k >= &ln {
+            self.release_pass(s);
+            return (BIT_EMPTY, 1);
+        }
+        let mut cur = self.take_pass(s);
+        let mut skip = *k;
+        let mut siblings: Vec<u32> = Vec::new();
+        let mut hops = 0u32;
+        let bottom = loop {
+            if skip.is_zero() {
+                break cur;
+            }
+            let c_len = self.store.length(cur);
+            if skip >= c_len {
+                self.emit_era_bit(cur);
+                break BIT_EMPTY;
+            }
+            if !self.store.kind(cur).is_internal() {
+                hops += 1;
+                break self.bit_drop(PassIdx::Move(cur), &skip);
+            }
+            let l = self.store.retain(self.store.left(cur));
+            let r = self.store.retain(self.store.right(cur));
+            self.emit_era_bit(cur);
+            let ll = self.store.length(l);
+            hops += 1;
+            if skip < ll {
+                siblings.push(r);
+                cur = l;
+            } else if skip == ll {
+                self.emit_era_bit(l);
+                break r;
+            } else {
+                self.emit_era_bit(l);
+                skip = skip.sub_ref(&ll);
+                cur = r;
+            }
+        };
+        let res = if siblings.is_empty() {
+            bottom
+        } else {
+            let mut acc = siblings[0];
+            for &sib in &siblings[1..] {
+                acc = self.cat_owned(sib, acc);
             }
             if bottom == BIT_EMPTY {
                 acc
@@ -2335,7 +2674,7 @@ impl<'a> BitCtx<'a> {
         self.stats.deque_refills += 1;
 
         if self.store.left_depth(node) >= 6 {
-            let _ = self.get_or_install_left_jump(node);
+            let _ = self.get_or_install_binary_lift(node);
         }
         let refill_bits = self.bit_get_range64(node, &ku, 64);
         let total_drop = ku.add_ref(&FlatLen::from_u64(64));
@@ -2452,31 +2791,60 @@ impl<'a> BitCtx<'a> {
                 }
                 BitKind::Cat | BitKind::DequeCons | BitKind::DequeSnoc => {
                     if self.store.left_depth(cur) >= 6 {
-                        if let Some((tgt, rs, jsteps)) = self.get_or_install_left_jump(cur) {
-                            let tl = self.store.length(tgt);
-                            if skip < tl {
-                                if sib_len == 128 {
-                                    let mut acc = siblings[0];
-                                    for i in 1..128 {
-                                        acc = self.deque_push_front(siblings[i], acc);
+                        if let Some((mut bidx, mut levels)) = self.get_or_install_binary_lift(cur) {
+                            let mut j = levels;
+                            let mut jumped_any = false;
+                            let mut exact_hit = 0u32;
+                            let mut hit_exact = false;
+                            while j >= 1 {
+                                if j <= levels {
+                                    let (tgt, rs) = self.store.binary_lift_entry(bidx, j);
+                                    let tl = self.store.length(tgt);
+                                    if skip < tl {
+                                        if sib_len == 128 {
+                                            let mut acc = siblings[0];
+                                            for i in 1..128 {
+                                                acc = self.deque_push_front(siblings[i], acc);
+                                            }
+                                            siblings[0] = acc;
+                                            sib_len = 1;
+                                        }
+                                        siblings[sib_len] = self.store.retain(rs);
+                                        sib_len += 1;
+                                        let nxt = self.store.retain(tgt);
+                                        self.emit_era_bit(cur);
+                                        cur = nxt;
+                                        jumped_any = true;
+                                        self.stats.left_spine_jumps += 1;
+                                        self.stats.left_spine_hops_saved += (1u64 << j) - 1;
+                                        if !self.store.kind(cur).is_internal() {
+                                            break;
+                                        }
+                                        if let Some((nb, nl)) = self.store.try_binary_lift_header(cur) {
+                                            bidx = nb;
+                                            levels = nl;
+                                            if j > levels + 1 {
+                                                j = levels + 1;
+                                            }
+                                        } else {
+                                            break;
+                                        }
+                                    } else if skip == tl {
+                                        exact_hit = self.store.retain(rs);
+                                        self.emit_era_bit(cur);
+                                        self.stats.left_spine_jumps += 1;
+                                        self.stats.left_spine_hops_saved += (1u64 << j) - 1;
+                                        hit_exact = true;
+                                        break;
                                     }
-                                    siblings[0] = acc;
-                                    sib_len = 1;
                                 }
-                                siblings[sib_len] = self.store.retain(rs);
-                                sib_len += 1;
-                                let nxt = self.store.retain(tgt);
-                                self.emit_era_bit(cur);
-                                cur = nxt;
-                                self.stats.left_spine_jumps += 1;
-                                self.stats.left_spine_hops_saved += (jsteps - 1) as u64;
+                                j -= 1;
+                            }
+                            if hit_exact {
+                                break exact_hit;
+                            }
+                            if jumped_any {
                                 continue;
-                            } else if skip == tl {
-                                let nxt = self.store.retain(rs);
-                                self.emit_era_bit(cur);
-                                self.stats.left_spine_jumps += 1;
-                                self.stats.left_spine_hops_saved += (jsteps - 1) as u64;
-                                break nxt;
                             }
                         }
                     }
@@ -2648,22 +3016,25 @@ impl<'a> BitCtx<'a> {
                     }
                     BitKind::Cat | BitKind::DequeCons | BitKind::DequeSnoc => {
                         if self.store.left_depth(si) >= 6 {
-                            if let Some((tgt, rs, jsteps)) = self.get_or_install_left_jump(si) {
-                                let tl = self.store.length(tgt);
-                                if k < &tl {
-                                    let tgt_own = self.store.retain(tgt);
-                                    let rs_own = self.store.retain(rs);
-                                    self.release_pass(s);
-                                    self.stats.left_spine_jumps += 1;
-                                    self.stats.left_spine_hops_saved += (jsteps - 1) as u64;
-                                    let dl = self.bit_drop(PassIdx::Move(tgt_own), k);
-                                    return self.cat_owned(dl, rs_own);
-                                } else if k == &tl {
-                                    let rs_own = self.store.retain(rs);
-                                    self.release_pass(s);
-                                    self.stats.left_spine_jumps += 1;
-                                    self.stats.left_spine_hops_saved += (jsteps - 1) as u64;
-                                    return rs_own;
+                            if let Some((bidx, levels)) = self.get_or_install_binary_lift(si) {
+                                for j in (1..=levels).rev() {
+                                    let (tgt, rs) = self.store.binary_lift_entry(bidx, j);
+                                    let tl = self.store.length(tgt);
+                                    if k < &tl {
+                                        let tgt_own = self.store.retain(tgt);
+                                        let rs_own = self.store.retain(rs);
+                                        self.release_pass(s);
+                                        self.stats.left_spine_jumps += 1;
+                                        self.stats.left_spine_hops_saved += (1u64 << j) - 1;
+                                        let dl = self.bit_drop(PassIdx::Move(tgt_own), k);
+                                        return self.cat_owned(dl, rs_own);
+                                    } else if k == &tl {
+                                        let rs_own = self.store.retain(rs);
+                                        self.release_pass(s);
+                                        self.stats.left_spine_jumps += 1;
+                                        self.stats.left_spine_hops_saved += (1u64 << j) - 1;
+                                        return rs_own;
+                                    }
                                 }
                             }
                         }
@@ -2890,11 +3261,33 @@ impl<'a> BitCtx<'a> {
                 out
             }
             BitKind::Cat | BitKind::DequeCons | BitKind::DequeSnoc => {
-                if let Some((tgt, _, jsteps)) = self.store.try_left_jump_readonly(nd) {
-                    if end <= self.store.length(tgt) {
-                        self.stats.left_spine_jumps += 1;
-                        self.stats.left_spine_hops_saved += (jsteps - 1) as u64;
-                        return self.bit_get_range64(tgt, start, length);
+                if let Some((mut bidx, mut levels)) = self.store.try_binary_lift_header(nd) {
+                    let mut cur = nd;
+                    let mut j = levels;
+                    let mut jumped_any = false;
+                    while j >= 1 {
+                        if j <= levels {
+                            let (tgt, _) = self.store.binary_lift_entry(bidx, j);
+                            if end <= self.store.length(tgt) {
+                                cur = tgt;
+                                jumped_any = true;
+                                self.stats.left_spine_jumps += 1;
+                                self.stats.left_spine_hops_saved += (1u64 << j) - 1;
+                                if let Some((nb, nl)) = self.store.try_binary_lift_header(cur) {
+                                    bidx = nb;
+                                    levels = nl;
+                                    if j > levels + 1 {
+                                        j = levels + 1;
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        j -= 1;
+                    }
+                    if jumped_any {
+                        return self.bit_get_range64(cur, start, length);
                     }
                 }
                 let left = self.store.left(nd);

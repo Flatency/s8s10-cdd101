@@ -1,10 +1,15 @@
-//! Track 51F (`in4in_gpu_slab_rs v0.8.3`):
+//! Track 53F (`in4in_gpu_slab_rs v0.8.4`):
 //! Proved-Sound Compressed `RangeTable_DAG` Engine (`(p_rope_id, [lo, hi], q_rope_id)`)
-//! over Persistent AVL-Balanced RLE-Normal Hash-Consed `DagRope` (118-bit exact lengths!)
-//! + `48C` `O(1)` Invertible Affine Shifts (`top_aff` / `z_aff`) + 61-bit Mersenne Rolling
-//! Hash Fast-Reject + 100% Deterministic Zero-Collision `slice_eq` + `O(1)` Epoch Soft-Clear!
+//! over Cache-Aligned 64B Persistent AVL RLE-Normal `DagRope` (118-bit exact lengths!)
+//! + Sprint 52C Persistent Left-Spine Binary-Lifting (`DagJumpNode = 32B`, `O(log H)` descent!)
+//! + Sprint 52F 8B Zero-Load Fast-Reject `RtRecSlot` (`32B`, zero `ropes[p]` loads on reject!)
+//! + `48C` `O(1)` Invertible Affine Shifts (`top_aff` / `z_aff`) with Zero-Load `RwNode` Pre-Filter
+//! + 61-bit Mersenne Rolling Hash + 100% Deterministic Zero-Collision `slice_eq` + `O(1)` Epoch Soft-Clear!
 //!
 //! Mathematical Soundness Grounding:
+//! - Track 52C (`LeftSpineJumpNearLinearRangeTable.lean`, Lean 4.24.0, 60 theorems, 0 external imports):
+//!   `theorem_jumpPtr_exact_invariant`, `theorem_jumpTable_size_olog_dagSize`,
+//!   `theorem_popLeftSpineJump_exact_and_olog_dagSize`, `theorem_left_spine_jump_m_independent_near_linear`.
 //! - Track 50C (`CompressedRangeTableDAG.lean`, Lean 4.24.0, 160 theorems, 0 external imports):
 //!   `evalRope_cat_of_valid`, `flattenRope_ropeDropPrefix`, `ropeCharAt_eq_flatten`,
 //!   `ropeCanonicalCmp_eq_cmpStack`, `theorem_compTopAffRec_exact`, `theorem_compZAffRec_exact`,
@@ -25,7 +30,8 @@ use core::cmp::Ordering;
 
 use crate::bigint::{add_mod_p1, mul_mod_p1, POW_B1, SMALL_POW_B1, ZERO_H1, ZERO_POW2_H1};
 use crate::rank_gramcut::{
-    CutErr, EpochSlot, RankWordDAG, RwKind, AFF_OVF_I64, RW_ID, RW_UNKNOWN,
+    CutErr, EpochSlot, RankWordDAG, RwKind, AFF_OVF_I64, RW_FLAG_TOP_NEG_OK, RW_FLAG_TOP_POS_OK,
+    RW_FLAG_Z_NEG_AT1, RW_FLAG_Z_NEG_OK, RW_FLAG_Z_POS_AT1, RW_FLAG_Z_POS_OK, RW_ID, RW_UNKNOWN,
 };
 
 pub const DAG_SYM_INF: u32 = u32::MAX;
@@ -45,6 +51,9 @@ const DAG_MAX_ROPE_HEIGHT: u8 = 220;
 const DAG_LEN_HI_MASK: u64 = (1u64 << 54) - 1;
 const DAG_MAX_LEN: u128 = ((DAG_LEN_HI_MASK as u128) << 64) | (u64::MAX as u128);
 const DAG_MAX_CHAIN_LEN: usize = 64;
+const DAG_LJUMP_MIN_HEIGHT: u8 = 48;
+const DAG_LJUMP_MAX_LEVELS: usize = 5; // 2^1=2 .. 2^5=32 left hops per 32B cache slot!
+const DAG_LJUMP_CACHE_CAP: usize = 4096; // 4096 * 32B = 128 KB L2-hot, O(1) epoch flush!
 
 #[inline(always)]
 fn run_geom_and_pow_p1(cnt: u64) -> (u64, u64) {
@@ -66,26 +75,41 @@ fn run_geom_and_pow_p1(cnt: u64) -> (u64, u64) {
     (g, p)
 }
 
-/// 64-byte (exact 1 CPU cache line!) persistent AVL-balanced RLE-normal `DagRope` node.
-/// Stores exact 118-bit unfolded length (up to `3.32 × 10^{35}`, easily covering `SqAltF0F1(5)`
-/// `6.28 × 10^{19}` and `RC2^40` `1.1 × 10^{12}`!), exact 61-bit Mersenne rolling hash `(h1, p1)`,
-/// and `O(1)` boundary metadata `(first_sym, first_cnt, last_sym, last_cnt)`.
+/// 64-byte (exact 1 CPU cache line, 64B-aligned!) persistent AVL-balanced RLE-normal `DagRope` node.
+/// Sprint 52F 4×16B hot-chunk layout: hot fields `(len_lo, len_hi_kh, first_cnt, first_sym, a)` sit
+/// in the first 32 bytes; cold fields `(last_cnt, last_sym, b, h1, p1)` sit in bytes 32..64.
+/// Stores exact 118-bit unfolded length (up to `3.32 × 10^{35}`), exact 61-bit Mersenne rolling hash
+/// `(h1, p1)`, and `O(1)` boundary metadata `(first_sym, first_cnt, last_sym, last_cnt)`.
+#[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, Default)]
 struct DagRopeNode {
     len_lo: u64,
     len_hi_kh: u64, // bits 0..54: len_hi; bits 54..62: height (u8); bits 62..64: kind (u8)
+    first_cnt: u64,
+    first_sym: u32, // INF if EMPTY
+    a: u32,         // RUN: sym; CAT: left_rid
+    last_cnt: u64,
+    last_sym: u32,  // INF if EMPTY
+    b: u32,         // RUN: 0;   CAT: right_rid
     h1: u64,
     p1: u64,
-    first_cnt: u64,
-    last_cnt: u64,
-    a: u32,         // RUN: sym; CAT: left_rid
-    b: u32,         // RUN: 0;   CAT: right_rid
-    first_sym: u32, // INF if EMPTY
-    last_sym: u32,  // INF if EMPTY
+}
+
+/// 32-byte (exact half cache-line!) epoch-stamped Sprint 52C left-spine binary-lifting cache slot
+/// for deep `DagRope`s (`height >= 48`), storing exact `2^1..2^5`-th left-spine ancestors (`tgt[k]`).
+/// Direct-mapped 128KB L2-hot cache => ZERO per-rope `mk_cat_raw` write overhead & `O(1)` epoch flush!
+#[repr(C, align(32))]
+#[derive(Copy, Clone, Debug, Default)]
+struct DagJumpNode {
+    epoch: u32,
+    rid: u32,
+    levels: u32, // number of valid entries in `tgt` (`1..=5`)
+    tgt: [u32; DAG_LJUMP_MAX_LEVELS],
 }
 
 const _: () = {
     assert!(core::mem::size_of::<DagRopeNode>() == 64);
+    assert!(core::mem::size_of::<DagJumpNode>() == 32);
 };
 
 impl DagRopeNode {
@@ -113,14 +137,20 @@ impl DagRopeNode {
     }
 }
 
-/// 8-byte epoch-stamped direct head pointer per signed `RankWordId`.
+/// 16-byte epoch-stamped direct head pointer + 64-bit exact symbol-set zero-load pre-filter
+/// per signed `RankWordId` (rejects non-matching `first_sym` in 1 cycle with ZERO `rt_recs` loads!).
+#[repr(C, align(16))]
 #[derive(Copy, Clone, Debug, Default)]
 struct RtHead {
     epoch: u32,
     head: u32,
+    sym_mask: u64,
 }
 
-/// 24-byte compressed `RangeTable_DAG` record `(p, [lo, hi], q)` with inline `p_first` 1-cycle reject!
+/// 32-byte (exact half cache-line, power-of-2!) compressed `RangeTable_DAG` record `(p, [lo, hi], q)`
+/// with Sprint 52F 8B zero-load inline fast-reject metadata (`p_len32`, `p_fc_kind`)!
+/// Rejects non-matching records and resolves small `RUN` hits with ZERO `ropes[rec.p]` loads!
+#[repr(C, align(32))]
 #[derive(Copy, Clone, Debug, Default)]
 struct RtRecSlot {
     p: u32,
@@ -129,11 +159,15 @@ struct RtRecSlot {
     hi: u32,
     next: u32,
     p_first: u32,
+    /// Exact `p.len()` if `p.len() < u32::MAX`, else `u32::MAX`.
+    p_len32: u32,
+    /// Bit 31: `1` iff `p.kind() == DAG_ROPE_RUN`; bits 0..31: `min(p.first_cnt, 0x7FFF_FFFF)`.
+    p_fc_kind: u32,
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<RtHead>() == 8);
-    assert!(core::mem::size_of::<RtRecSlot>() == 24);
+    assert!(core::mem::size_of::<RtHead>() == 16);
+    assert!(core::mem::size_of::<RtRecSlot>() == 32);
 };
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -157,6 +191,7 @@ impl RtRecVal {
 }
 
 /// 64-byte exact proved-equal slice memo entry (supports full 118-bit offsets & lengths!).
+#[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, Default)]
 struct DagEqMemoSlot {
     epoch: u32,
@@ -173,6 +208,7 @@ const _: () = {
 };
 
 /// 16-byte direct cache for `eval(w, [0]) -> out_rid` (4-way cache-aligned!).
+#[repr(C, align(16))]
 #[derive(Copy, Clone, Debug, Default)]
 struct ZeroEvalSlot {
     epoch: u32,
@@ -213,9 +249,14 @@ pub struct RangeTableDagEngine {
     // Persistent AVL RLE-normal `DagRope` pool + exact union-find canonical representatives
     ropes: Vec<DagRopeNode>,
     canon_parent: Vec<u32>,
+    has_canon_unions: bool,
     rope_len: usize,
     rope_intern: Vec<EpochSlot>,
     rope_mask: usize,
+    // Sprint 52C compact direct-mapped left-spine binary-lifting cache (128KB, ZERO mk_cat writes!)
+    ljump_cache: Vec<DagJumpNode>,
+    ljump_mask: usize,
+    ljump_len: usize,
     // L1-resident direct LUTs (zero hash probes for common small ropes!)
     run1_lut: [u32; DAG_SYM_LUT_LEN],
     pair_0e_lut: [u32; DAG_SYM_LUT_LEN],
@@ -243,6 +284,8 @@ pub struct RangeTableDagEngine {
     pub diag_rt_hits: u64,
     pub diag_rt_misses: u64,
     pub diag_rt_inserts: u64,
+    pub diag_rt_fast_rejects: u64,
+    pub diag_dag_ljumps: u64,
     pub diag_rt_max_w: u32,
     pub diag_rt_max_h: u32,
     pub diag_aff_top_hits: u64,
@@ -260,17 +303,28 @@ impl RangeTableDagEngine {
     pub fn new(rw_cap: usize, rope_cap: usize, rec_cap: usize) -> Self {
         let rcap = rope_cap.max(4096);
         let rhcap = (rcap * 2).next_power_of_two();
+        let lj_cap = DAG_LJUMP_CACHE_CAP;
         let heads_cap = rw_cap.max(1024) * 2;
         let recs_cap = rec_cap.max(4096);
         let zm_cap = (recs_cap / 2).clamp(4096, 131_072).next_power_of_two();
-        let eq_cap = if rcap >= 524_288 { 65_536 } else { 8_192 };
+        let eq_cap = if rcap >= 1_048_576 {
+            65_536
+        } else if rcap >= 524_288 {
+            16_384
+        } else {
+            8_192
+        };
 
         let mut eng = Self {
             ropes: vec![DagRopeNode::default(); rcap],
             canon_parent: vec![0u32; rcap],
+            has_canon_unions: false,
             rope_len: 0,
             rope_intern: vec![EpochSlot::default(); rhcap],
             rope_mask: rhcap - 1,
+            ljump_cache: vec![DagJumpNode::default(); lj_cap],
+            ljump_mask: lj_cap - 1,
+            ljump_len: 0,
             run1_lut: [0u32; DAG_SYM_LUT_LEN],
             pair_0e_lut: [0u32; DAG_SYM_LUT_LEN],
             pair_e0_lut: [0u32; DAG_SYM_LUT_LEN],
@@ -291,6 +345,8 @@ impl RangeTableDagEngine {
             diag_rt_hits: 0,
             diag_rt_misses: 0,
             diag_rt_inserts: 0,
+            diag_rt_fast_rejects: 0,
+            diag_dag_ljumps: 0,
             diag_rt_max_w: 0,
             diag_rt_max_h: 0,
             diag_aff_top_hits: 0,
@@ -311,9 +367,13 @@ impl RangeTableDagEngine {
         Self {
             ropes: Vec::new(),
             canon_parent: Vec::new(),
+            has_canon_unions: false,
             rope_len: 0,
             rope_intern: Vec::new(),
             rope_mask: 0,
+            ljump_cache: Vec::new(),
+            ljump_mask: 0,
+            ljump_len: 0,
             run1_lut: [0u32; DAG_SYM_LUT_LEN],
             pair_0e_lut: [0u32; DAG_SYM_LUT_LEN],
             pair_e0_lut: [0u32; DAG_SYM_LUT_LEN],
@@ -334,6 +394,8 @@ impl RangeTableDagEngine {
             diag_rt_hits: 0,
             diag_rt_misses: 0,
             diag_rt_inserts: 0,
+            diag_rt_fast_rejects: 0,
+            diag_dag_ljumps: 0,
             diag_rt_max_w: 0,
             diag_rt_max_h: 0,
             diag_aff_top_hits: 0,
@@ -364,6 +426,26 @@ impl RangeTableDagEngine {
     }
 
     #[inline(always)]
+    pub fn ljump_count(&self) -> usize {
+        self.ljump_len
+    }
+
+    #[inline(always)]
+    pub const fn rt_rec_slot_size() -> usize {
+        core::mem::size_of::<RtRecSlot>()
+    }
+
+    #[inline(always)]
+    pub const fn dag_rope_node_size() -> usize {
+        core::mem::size_of::<DagRopeNode>()
+    }
+
+    #[inline(always)]
+    pub const fn dag_jump_node_size() -> usize {
+        core::mem::size_of::<DagJumpNode>()
+    }
+
+    #[inline(always)]
     pub fn rt_epoch(&self) -> u32 {
         self.rt_epoch
     }
@@ -372,6 +454,7 @@ impl RangeTableDagEngine {
         self.ropes.capacity()
             + self.canon_parent.capacity()
             + self.rope_intern.capacity()
+            + self.ljump_cache.capacity()
             + self.rt_heads.capacity()
             + self.rt_recs.capacity()
             + self.zero_eval_memo.capacity()
@@ -384,38 +467,42 @@ impl RangeTableDagEngine {
         if self.ropes.len() < DAG_ROPE_BASE_LEN {
             return;
         }
+        if self.has_canon_unions {
+            let n = self.rope_len.min(self.canon_parent.len());
+            self.canon_parent[..n].fill(0);
+            self.has_canon_unions = false;
+        }
         let (elo, ehi) = DagRopeNode::pack_len_hi_kh(0, 0, DAG_ROPE_EMPTY);
         self.ropes[DAG_RID_EMPTY as usize] = DagRopeNode {
             len_lo: elo,
             len_hi_kh: ehi,
+            first_cnt: 0,
+            first_sym: DAG_SYM_INF,
+            a: 0,
+            last_cnt: 0,
+            last_sym: DAG_SYM_INF,
+            b: 0,
             h1: 0,
             p1: 1,
-            first_cnt: 0,
-            last_cnt: 0,
-            a: 0,
-            b: 0,
-            first_sym: DAG_SYM_INF,
-            last_sym: DAG_SYM_INF,
         };
-        self.canon_parent[DAG_RID_EMPTY as usize] = DAG_RID_EMPTY;
         for c in 1..=DAG_Z_LUT_MAX {
             let (g, p1) = run_geom_and_pow_p1(c);
             let (lo, hi) = DagRopeNode::pack_len_hi_kh(c as u128, 1, DAG_ROPE_RUN);
             self.ropes[c as usize] = DagRopeNode {
                 len_lo: lo,
                 len_hi_kh: hi,
+                first_cnt: c,
+                first_sym: 0,
+                a: 0,
+                last_cnt: c,
+                last_sym: 0,
+                b: 0,
                 h1: g, // (0 + 1) * g == g
                 p1,
-                first_cnt: c,
-                last_cnt: c,
-                a: 0,
-                b: 0,
-                first_sym: 0,
-                last_sym: 0,
             };
-            self.canon_parent[c as usize] = c as u32;
         }
         self.rope_len = DAG_ROPE_BASE_LEN;
+        self.ljump_len = 0;
         self.rt_rec_len = 0;
         self.run1_lut = [0u32; DAG_SYM_LUT_LEN];
         self.run1_lut[0] = DAG_RID_ZERO;
@@ -452,6 +539,7 @@ impl RangeTableDagEngine {
         if self.rt_epoch == u32::MAX {
             self.zero_eval_memo.fill(ZeroEvalSlot::default());
             self.eq_memo.fill(DagEqMemoSlot::default());
+            self.ljump_cache.fill(DagJumpNode::default());
             self.rt_epoch = 1;
         } else {
             self.rt_epoch += 1;
@@ -482,6 +570,7 @@ impl RangeTableDagEngine {
         if self.rt_epoch == u32::MAX {
             self.zero_eval_memo.fill(ZeroEvalSlot::default());
             self.eq_memo.fill(DagEqMemoSlot::default());
+            self.ljump_cache.fill(DagJumpNode::default());
             self.rt_epoch = 1;
         } else {
             self.rt_epoch += 1;
@@ -497,6 +586,8 @@ impl RangeTableDagEngine {
         self.diag_rt_hits = 0;
         self.diag_rt_misses = 0;
         self.diag_rt_inserts = 0;
+        self.diag_rt_fast_rejects = 0;
+        self.diag_dag_ljumps = 0;
         self.diag_rt_max_w = 0;
         self.diag_rt_max_h = 0;
         self.diag_aff_top_hits = 0;
@@ -513,23 +604,35 @@ impl RangeTableDagEngine {
 
     #[inline(always)]
     fn find_canon(&mut self, mut u: u32) -> u32 {
+        if !self.has_canon_unions || (u as usize) < DAG_ROPE_BASE_LEN {
+            return u;
+        }
         let mut p = self.canon_parent[u as usize];
-        while p != u {
+        if p == 0 {
+            return u;
+        }
+        loop {
             let gp = self.canon_parent[p as usize];
+            if gp == 0 {
+                return p;
+            }
             self.canon_parent[u as usize] = gp;
             u = p;
             p = gp;
         }
-        u
     }
 
     #[inline(always)]
     fn union_canon(&mut self, u: u32, v: u32) {
+        if u == DAG_RID_EMPTY || v == DAG_RID_EMPTY {
+            return;
+        }
         let ru = self.find_canon(u);
         let rv = self.find_canon(v);
         if ru == rv {
             return;
         }
+        self.has_canon_unions = true;
         // Prefer strictly shallower valid AVL tree as canonical representative (tie-break smaller ID)
         let hu = self.ropes[ru as usize].height();
         let hv = self.ropes[rv as usize].height();
@@ -538,6 +641,55 @@ impl RangeTableDagEngine {
         } else {
             self.canon_parent[ru as usize] = rv;
         }
+    }
+
+    #[inline(always)]
+    fn ljump_slot(&self, u: u32) -> usize {
+        (u.wrapping_mul(0x9e37_79b1) as usize) & self.ljump_mask
+    }
+
+    /// Looks up or builds a 32B epoch-stamped binary-lifting jump entry (`2^1..2^5` left hops)
+    /// for deep `DagRope`s (`height >= 48`). ZERO per-rope write overhead on `mk_cat_raw`!
+    #[inline]
+    fn get_or_build_ljump(&mut self, u: u32) -> Option<DagJumpNode> {
+        if self.ljump_cache.is_empty() {
+            return None;
+        }
+        let slot = self.ljump_slot(u);
+        let cur_e = self.ljump_cache[slot];
+        if cur_e.epoch == self.rt_epoch && cur_e.rid == u {
+            return Some(cur_e);
+        }
+        let mut tgt = [0u32; DAG_LJUMP_MAX_LEVELS];
+        let mut cur = u;
+        let mut step = 0u32;
+        let mut levels = 0u32;
+        let mut next_pow = 2u32;
+        while step < 32 {
+            let rn = self.ropes[cur as usize];
+            if rn.kind() != DAG_ROPE_CAT {
+                break;
+            }
+            cur = rn.a;
+            step += 1;
+            if step == next_pow {
+                tgt[levels as usize] = cur;
+                levels += 1;
+                next_pow <<= 1;
+            }
+        }
+        if levels == 0 {
+            return None;
+        }
+        let node = DagJumpNode {
+            epoch: self.rt_epoch,
+            rid: u,
+            levels,
+            tgt,
+        };
+        self.ljump_cache[slot] = node;
+        self.ljump_len += 1;
+        Some(node)
     }
 
     // -------------------------------------------------------------------------
@@ -616,16 +768,15 @@ impl RangeTableDagEngine {
         self.ropes[self.rope_len] = DagRopeNode {
             len_lo: lo,
             len_hi_kh: hi,
+            first_cnt: cnt,
+            first_sym: sym,
+            a: sym,
+            last_cnt: cnt,
+            last_sym: sym,
+            b: 0,
             h1,
             p1,
-            first_cnt: cnt,
-            last_cnt: cnt,
-            a: sym,
-            b: 0,
-            first_sym: sym,
-            last_sym: sym,
         };
-        self.canon_parent[self.rope_len] = id;
         self.rope_len += 1;
         if free_bi != usize::MAX {
             self.rope_intern[free_bi] = EpochSlot {
@@ -687,16 +838,15 @@ impl RangeTableDagEngine {
         self.ropes[self.rope_len] = DagRopeNode {
             len_lo: lo,
             len_hi_kh: hi,
+            first_cnt: nl.first_cnt,
+            first_sym: nl.first_sym,
+            a: l,
+            last_cnt: nr.last_cnt,
+            last_sym: nr.last_sym,
+            b: r,
             h1: hv1,
             p1: pw1,
-            first_cnt: nl.first_cnt,
-            last_cnt: nr.last_cnt,
-            a: l,
-            b: r,
-            first_sym: nl.first_sym,
-            last_sym: nr.last_sym,
         };
-        self.canon_parent[self.rope_len] = id;
         self.rope_len += 1;
         if free_bi != usize::MAX {
             self.rope_intern[free_bi] = EpochSlot {
@@ -1072,10 +1222,30 @@ impl RangeTableDagEngine {
         if rem >= n0.len() {
             return DAG_SYM_INF;
         }
+        if rem < (n0.first_cnt as u128) {
+            return n0.first_sym;
+        }
         loop {
             let rn = self.ropes[cur as usize];
             if rn.kind() != DAG_ROPE_CAT {
                 return rn.a;
+            }
+            if rn.height() >= DAG_LJUMP_MIN_HEIGHT && !self.ljump_cache.is_empty() {
+                let jn = self.ljump_cache[self.ljump_slot(cur)];
+                if jn.epoch == self.rt_epoch && jn.rid == cur {
+                    let mut jumped = false;
+                    for lv in (0..(jn.levels as usize)).rev() {
+                        let t = jn.tgt[lv];
+                        if rem < self.ropes[t as usize].len() {
+                            cur = t;
+                            jumped = true;
+                            break;
+                        }
+                    }
+                    if jumped {
+                        continue;
+                    }
+                }
             }
             let l = rn.a;
             let ll = self.ropes[l as usize].len();
@@ -1088,7 +1258,54 @@ impl RangeTableDagEngine {
         }
     }
 
-    fn prefix_hash(&self, u: u32, k: u128) -> u64 {
+    #[inline(always)]
+    pub fn char_at_fast(&mut self, u: u32, idx: u128) -> u32 {
+        if u == DAG_RID_EMPTY {
+            return DAG_SYM_INF;
+        }
+        let mut cur = u;
+        let mut rem = idx;
+        let n0 = self.ropes[cur as usize];
+        if rem >= n0.len() {
+            return DAG_SYM_INF;
+        }
+        if rem < (n0.first_cnt as u128) {
+            return n0.first_sym;
+        }
+        loop {
+            let rn = self.ropes[cur as usize];
+            if rn.kind() != DAG_ROPE_CAT {
+                return rn.a;
+            }
+            let l = rn.a;
+            let ll = self.ropes[l as usize].len();
+            if rem < ll {
+                if rn.height() >= DAG_LJUMP_MIN_HEIGHT {
+                    if let Some(jn) = self.get_or_build_ljump(cur) {
+                        let mut jumped = false;
+                        for lv in (0..(jn.levels as usize)).rev() {
+                            let t = jn.tgt[lv];
+                            if rem < self.ropes[t as usize].len() {
+                                cur = t;
+                                self.diag_dag_ljumps += 1;
+                                jumped = true;
+                                break;
+                            }
+                        }
+                        if jumped {
+                            continue;
+                        }
+                    }
+                }
+                cur = l;
+            } else {
+                rem -= ll;
+                cur = rn.b;
+            }
+        }
+    }
+
+    fn prefix_hash_fast(&mut self, u: u32, k: u128) -> u64 {
         if k == 0 {
             return 0;
         }
@@ -1560,8 +1777,8 @@ impl RangeTableDagEngine {
         }
         if nu.first_cnt != nv.first_cnt {
             let l = (nu.first_cnt.min(nv.first_cnt)) as u128;
-            let su = self.char_at(u, l);
-            let sv = self.char_at(v, l);
+            let su = self.char_at_fast(u, l);
+            let sv = self.char_at_fast(v, l);
             if su == DAG_SYM_INF {
                 return Ok(Ordering::Less);
             }
@@ -1657,7 +1874,23 @@ impl RangeTableDagEngine {
         };
     }
 
-    /// Ultra-fast `RangeTable_DAG` lookup on direct `rt_heads[wid_slot]` chain!
+    #[inline(always)]
+    fn rt_rec_sym_mask(p: u32, p_first: u32, lo: u32, hi: u32) -> u64 {
+        if p == DAG_RID_EMPTY {
+            if lo > hi {
+                return 0;
+            }
+            let lc = lo.min(63);
+            let hc = hi.min(63);
+            ((!0u64) >> (63 - (hc - lc))) << lc
+        } else {
+            1u64 << p_first.min(63)
+        }
+    }
+
+    /// Ultra-fast `RangeTable_DAG` lookup on direct `rt_heads[wid_slot]` chain with:
+    /// 1. 1-cycle zero-load `RtHead::sym_mask` bit-test (rejects before touching ANY `rt_recs`!),
+    /// 2. Sprint 52F 8B zero-load inline fast-reject (`p_len32`, `p_fc_kind`, `RUN`-vs-`CAT`)!
     #[inline]
     fn rt_lookup(&mut self, wid: i32, x: u32) -> Result<Option<(u32, RtRecVal)>, CutErr> {
         let slot = Self::wid_slot(wid);
@@ -1668,11 +1901,22 @@ impl RangeTableDagEngine {
         if hd.epoch != self.rt_table_epoch {
             return Ok(None);
         }
+        // Check `sym_mask` BEFORE touching `rt_recs` or `find_canon` (`first_sym` is canon-invariant)!
+        let xf_raw = if x == DAG_RID_ZERO {
+            0u32
+        } else {
+            self.ropes[x as usize].first_sym
+        };
+        if (hd.sym_mask & (1u64 << xf_raw.min(63))) == 0 {
+            self.diag_rt_fast_rejects += 1;
+            return Ok(None);
+        }
         let x = self.find_canon(x);
         let rn_x = self.ropes[x as usize];
         let xf = rn_x.first_sym;
         let xlen = rn_x.len();
         let xfc = rn_x.first_cnt;
+        let x_kind = rn_x.kind();
 
         let mut idx = hd.head;
         while idx != u32::MAX {
@@ -1695,87 +1939,130 @@ impl RangeTableDagEngine {
                     )));
                 }
             } else if rec.p_first == xf {
-                let rp = self.ropes[rec.p as usize];
-                let plen = rp.len();
-                if xlen >= plen {
-                    if rp.kind() == DAG_ROPE_RUN {
-                        // O(1) RUN prefix check: 0 hashes, 0 slice_eq!
-                        if xfc >= rp.first_cnt {
-                            if xlen == plen {
-                                if rec.hi == DAG_SYM_INF {
-                                    return Ok(Some((
-                                        rec.q,
-                                        RtRecVal {
-                                            p: rec.p,
-                                            q: rec.q,
-                                            lo: rec.lo,
-                                            hi: rec.hi,
-                                        },
-                                    )));
-                                }
-                            } else if xfc > rp.first_cnt {
-                                // Next symbol at index `plen` is `xf` in O(1)!
-                                if xf >= rec.lo && xf <= rec.hi {
-                                    let out = self.replace_prefix(x, plen, rec.q)?;
-                                    return Ok(Some((
-                                        out,
-                                        RtRecVal {
-                                            p: rec.p,
-                                            q: rec.q,
-                                            lo: rec.lo,
-                                            hi: rec.hi,
-                                        },
-                                    )));
-                                }
-                            } else {
-                                // xfc == rp.first_cnt < xlen
-                                if rn_x.kind() == DAG_ROPE_CAT && rn_x.a == rec.p {
-                                    let xs = rn_x.b;
-                                    let nxt = self.ropes[xs as usize].first_sym;
-                                    if nxt >= rec.lo && nxt <= rec.hi {
-                                        let out = if rec.q == DAG_RID_EMPTY {
-                                            xs
-                                        } else {
-                                            self.concat(rec.q, xs)?
-                                        };
-                                        return Ok(Some((
-                                            out,
-                                            RtRecVal {
-                                                p: rec.p,
-                                                q: rec.q,
-                                                lo: rec.lo,
-                                                hi: rec.hi,
-                                            },
-                                        )));
-                                    }
+                // Sprint 52F Zero-Load Inline Fast-Reject using 8B packed metadata in 32B `RtRecSlot`!
+                if rec.p_len32 != u32::MAX && xlen < (rec.p_len32 as u128) {
+                    self.diag_rt_fast_rejects += 1;
+                    idx = rec.next;
+                    continue;
+                }
+                let p_is_run = (rec.p_fc_kind & 0x8000_0000) != 0;
+                let p_fc31 = rec.p_fc_kind & 0x7FFF_FFFF;
+                if !p_is_run && x_kind == DAG_ROPE_RUN {
+                    // RLE-normal invariant: a CAT prefix has >= 2 distinct symbols, a RUN has 1!
+                    self.diag_rt_fast_rejects += 1;
+                    idx = rec.next;
+                    continue;
+                }
+                if p_fc31 != 0x7FFF_FFFF {
+                    if p_is_run {
+                        if xfc < (p_fc31 as u64) {
+                            self.diag_rt_fast_rejects += 1;
+                            idx = rec.next;
+                            continue;
+                        }
+                    } else if xfc != (p_fc31 as u64) {
+                        self.diag_rt_fast_rejects += 1;
+                        idx = rec.next;
+                        continue;
+                    }
+                }
+                if p_is_run {
+                    // Zero-load `RUN` hit path when `p_len32 < u32::MAX && p_fc31 < 0x7FFF_FFFF`!
+                    let plen = if rec.p_len32 != u32::MAX {
+                        rec.p_len32 as u128
+                    } else {
+                        self.ropes[rec.p as usize].len()
+                    };
+                    let p_fc = if p_fc31 != 0x7FFF_FFFF {
+                        p_fc31 as u64
+                    } else {
+                        plen as u64
+                    };
+                    if xlen >= plen && xfc >= p_fc {
+                        if xlen == plen {
+                            if rec.hi == DAG_SYM_INF {
+                                return Ok(Some((
+                                    rec.q,
+                                    RtRecVal {
+                                        p: rec.p,
+                                        q: rec.q,
+                                        lo: rec.lo,
+                                        hi: rec.hi,
+                                    },
+                                )));
+                            }
+                        } else if xfc > p_fc {
+                            if xf >= rec.lo && xf <= rec.hi {
+                                let out = if rec.q == DAG_RID_EMPTY && plen <= (i64::MAX as u128) {
+                                    self.shift_first_cnt(x, -(plen as i64))?
                                 } else {
-                                    let nxt = if rec.lo == 0 && rec.hi == DAG_SYM_INF {
-                                        0
-                                    } else {
-                                        self.char_at(x, plen)
-                                    };
-                                    if nxt >= rec.lo && nxt <= rec.hi {
-                                        let out = self.replace_prefix(x, plen, rec.q)?;
-                                        return Ok(Some((
-                                            out,
-                                            RtRecVal {
-                                                p: rec.p,
-                                                q: rec.q,
-                                                lo: rec.lo,
-                                                hi: rec.hi,
-                                            },
-                                        )));
-                                    }
-                                }
+                                    self.replace_prefix(x, plen, rec.q)?
+                                };
+                                return Ok(Some((
+                                    out,
+                                    RtRecVal {
+                                        p: rec.p,
+                                        q: rec.q,
+                                        lo: rec.lo,
+                                        hi: rec.hi,
+                                    },
+                                )));
+                            }
+                        } else if x_kind == DAG_ROPE_CAT && rn_x.a == rec.p {
+                            let xs = rn_x.b;
+                            let nxt = self.ropes[xs as usize].first_sym;
+                            if nxt >= rec.lo && nxt <= rec.hi {
+                                let out = if rec.q == DAG_RID_EMPTY {
+                                    xs
+                                } else {
+                                    self.concat(rec.q, xs)?
+                                };
+                                return Ok(Some((
+                                    out,
+                                    RtRecVal {
+                                        p: rec.p,
+                                        q: rec.q,
+                                        lo: rec.lo,
+                                        hi: rec.hi,
+                                    },
+                                )));
+                            }
+                        } else {
+                            let nxt = if rec.lo == 0 && rec.hi == DAG_SYM_INF {
+                                0
+                            } else {
+                                self.char_at_fast(x, plen)
+                            };
+                            if nxt >= rec.lo && nxt <= rec.hi {
+                                let out = self.replace_prefix(x, plen, rec.q)?;
+                                return Ok(Some((
+                                    out,
+                                    RtRecVal {
+                                        p: rec.p,
+                                        q: rec.q,
+                                        lo: rec.lo,
+                                        hi: rec.hi,
+                                    },
+                                )));
                             }
                         }
-                    } else if xfc == rp.first_cnt {
-                        // CAT prefix: RLE-normal proves `x.first_cnt == p.first_cnt` is NECESSARY!
+                    }
+                } else {
+                    // CAT prefix: single-pass spine descent + O(H) height-matched splice!
+                    let plen = if rec.p_len32 != u32::MAX {
+                        rec.p_len32 as u128
+                    } else {
+                        self.ropes[rec.p as usize].len()
+                    };
+                    let fc_ok =
+                        p_fc31 != 0x7FFF_FFFF || xfc == self.ropes[rec.p as usize].first_cnt;
+                    if fc_ok && xlen >= plen {
                         if xlen == plen {
                             if rec.hi == DAG_SYM_INF {
                                 let cp = self.find_canon(rec.p);
                                 if x == cp
-                                    || (rn_x.h1 == rp.h1 && self.slice_eq(x, 0, cp, 0, plen)?)
+                                    || (rn_x.h1 == self.ropes[rec.p as usize].h1
+                                        && self.slice_eq(x, 0, cp, 0, plen)?)
                                 {
                                     return Ok(Some((
                                         rec.q,
@@ -1789,8 +2076,6 @@ impl RangeTableDagEngine {
                                 }
                             }
                         } else {
-                            // Descend left spine of `x` to exact subtree boundary `len(cur) >= plen`!
-                            // Invariant: `x == cur ++ spine_buf[slen-1] ++ ... ++ spine_buf[0]`.
                             let mut cur = x;
                             let mut slen = 0usize;
                             let mut cur_len = xlen;
@@ -1812,14 +2097,14 @@ impl RangeTableDagEngine {
                                 cur = l;
                                 cur_len = ll;
                             }
+                            let rp_h1 = self.ropes[rec.p as usize].h1;
                             if cur_len == plen {
-                                // Exact subtree boundary on left spine (`slen >= 1`)!
                                 let nxt = self.ropes[self.spine_buf[slen - 1] as usize].first_sym;
                                 if nxt >= rec.lo && nxt <= rec.hi {
                                     let c_cur = self.find_canon(cur);
                                     let c_p = self.find_canon(rec.p);
                                     let eq = c_cur == c_p
-                                        || (self.ropes[c_cur as usize].h1 == rp.h1
+                                        || (self.ropes[c_cur as usize].h1 == rp_h1
                                             && self.slice_eq(c_cur, 0, c_p, 0, plen)?);
                                     if eq {
                                         let out = self.splice_head_and_spine(
@@ -1839,14 +2124,13 @@ impl RangeTableDagEngine {
                                     }
                                 }
                             } else {
-                                // `cur` is the smallest left-spine subtree strictly larger than `plen`!
                                 let nxt_ok = if rec.lo == 0 && rec.hi == DAG_SYM_INF {
                                     true
                                 } else {
-                                    let nxt = self.char_at(cur, plen);
+                                    let nxt = self.char_at_fast(cur, plen);
                                     nxt >= rec.lo && nxt <= rec.hi
                                 };
-                                if nxt_ok && self.prefix_hash(cur, plen) == rp.h1 {
+                                if nxt_ok && self.prefix_hash_fast(cur, plen) == rp_h1 {
                                     let c_p = self.find_canon(rec.p);
                                     if self.slice_eq(cur, 0, c_p, 0, plen)? {
                                         let cur_rem = self.drop_prefix(cur, plen)?;
@@ -1873,7 +2157,7 @@ impl RangeTableDagEngine {
         Ok(None)
     }
 
-    /// Inserts `rec` into `wid`'s chain with exact zero-collision dedup + sound interval coalescing!
+    /// Inserts `rec` into `wid`'s chain with Sprint 52F 8B zero-load pre-filter + sound coalescing!
     fn rt_insert(&mut self, wid: i32, mut rec: RtRecVal) -> Result<(), CutErr> {
         let slot = Self::wid_slot(wid);
         if slot >= self.rt_heads.len() {
@@ -1881,16 +2165,34 @@ impl RangeTableDagEngine {
         }
         rec.p = self.find_canon(rec.p);
         rec.q = self.find_canon(rec.q);
-        let p_first = if rec.p == DAG_RID_EMPTY {
-            DAG_SYM_INF
+        let (p_first, p_len32, p_fc_kind) = if rec.p == DAG_RID_EMPTY {
+            (DAG_SYM_INF, 0u32, 0u32)
         } else {
-            self.ropes[rec.p as usize].first_sym
+            let rp = self.ropes[rec.p as usize];
+            let plen = rp.len();
+            let len32 = if plen < (u32::MAX as u128) {
+                plen as u32
+            } else {
+                u32::MAX
+            };
+            let fc31 = if rp.first_cnt < 0x7FFF_FFFFu64 {
+                rp.first_cnt as u32
+            } else {
+                0x7FFF_FFFFu32
+            };
+            let is_run_bit = if rp.kind() == DAG_ROPE_RUN {
+                0x8000_0000u32
+            } else {
+                0u32
+            };
+            (rp.first_sym, len32, is_run_bit | fc31)
         };
+        let rec_mask = Self::rt_rec_sym_mask(rec.p, p_first, rec.lo, rec.hi);
         let hd = self.rt_heads[slot];
-        let mut old_head = if hd.epoch == self.rt_table_epoch {
-            hd.head
+        let (mut old_head, mut old_mask) = if hd.epoch == self.rt_table_epoch {
+            (hd.head, hd.sym_mask)
         } else {
-            u32::MAX
+            (u32::MAX, 0u64)
         };
 
         let mut chain_len = 0usize;
@@ -1898,7 +2200,7 @@ impl RangeTableDagEngine {
         while cur != u32::MAX {
             let ex = self.rt_recs[cur as usize];
             chain_len += 1;
-            if ex.p_first == p_first {
+            if ex.p_first == p_first && ex.p_len32 == p_len32 && ex.p_fc_kind == p_fc_kind {
                 // Cheap register-only interval touch check BEFORE loading `ropes[ex.p]`!
                 let touch = (rec.lo as u64) <= (ex.hi as u64) + 1
                     && (ex.lo as u64) <= (rec.hi as u64) + 1;
@@ -1910,6 +2212,7 @@ impl RangeTableDagEngine {
                     if ex.q == rec.q || self.rope_eq(ex.q, rec.q)? {
                         self.rt_recs[cur as usize].lo = ex.lo.min(rec.lo);
                         self.rt_recs[cur as usize].hi = ex.hi.max(rec.hi);
+                        self.rt_heads[slot].sym_mask = old_mask | rec_mask;
                         return Ok(());
                     }
                 }
@@ -1923,6 +2226,7 @@ impl RangeTableDagEngine {
             // Independent O(1) RangeTable flush (keeps ALL DagRopes intact, zero PoolFull!)
             self.flush_rt_table_only();
             old_head = u32::MAX;
+            old_mask = 0;
             chain_len = 0;
         }
         let new_idx = self.rt_rec_len as u32;
@@ -1933,11 +2237,14 @@ impl RangeTableDagEngine {
             hi: rec.hi,
             next: old_head,
             p_first,
+            p_len32,
+            p_fc_kind,
         };
         self.rt_rec_len += 1;
         self.rt_heads[slot] = RtHead {
             epoch: self.rt_table_epoch,
             head: new_idx,
+            sym_mask: old_mask | rec_mask,
         };
         self.diag_rt_inserts += 1;
         let new_w = (chain_len + 1) as u32;
@@ -2006,7 +2313,7 @@ impl RangeTableDagEngine {
                     },
                 ));
             }
-            let s1 = self.char_at(x, 1);
+            let s1 = self.char_at_fast(x, 1);
             if s1 < e {
                 let tail1 = self.drop_left_run(x)?;
                 return Ok((
@@ -2082,7 +2389,7 @@ impl RangeTableDagEngine {
                     },
                 ));
             }
-            let s1 = self.char_at(x, 1);
+            let s1 = self.char_at_fast(x, 1);
             if s1 > 0 {
                 let re = self.mk_run(e, 1)?;
                 let tail1 = self.drop_left_run(x)?;
@@ -2097,7 +2404,7 @@ impl RangeTableDagEngine {
                 ));
             }
             let (_, r0e, re0) = self.atom_ids(e)?;
-            let s2 = self.char_at(x, 2);
+            let s2 = self.char_at_fast(x, 2);
             if s2 > e {
                 let tail1 = self.drop_left_run(x)?;
                 return Ok((
@@ -2168,7 +2475,7 @@ impl RangeTableDagEngine {
                 ));
             }
             let r = m - (c0 - 1);
-            let s1 = self.char_at(x, c0 as u128);
+            let s1 = self.char_at_fast(x, c0 as u128);
             let r1r = self.mk_run(1, r)?;
             let q = self.concat(r1r, DAG_RID_ZERO)?;
             if s1 > 1 {
@@ -2228,7 +2535,7 @@ impl RangeTableDagEngine {
                 ));
             }
             let r = m - (c0 - 1);
-            let s2 = self.char_at(x, (c0 as u128) + 1);
+            let s2 = self.char_at_fast(x, (c0 as u128) + 1);
             let r1c = self.mk_run(1, c0)?;
             let p = self.concat(r1c, DAG_RID_ZERO)?;
             if s2 > 1 {
@@ -2310,76 +2617,114 @@ impl RangeTableDagEngine {
         if wid == RW_UNKNOWN || !self.is_allocated() {
             return Err(CutErr::Overflow);
         }
-        // Direct leaf execution at entry (zero eval_stk / RangeTable overhead!)
-        match dag.node_kind(wid) {
+        // Single-load `RwNode` check at entry (zero eval_stk / RangeTable overhead on leaves!)
+        let inv0 = wid < 0;
+        let (kind0, mx0, af0) = dag.node_info(wid);
+        let (u0_dir, v0_dir) = match kind0 {
             RwKind::Id => return Ok((in_rid, 0)),
             RwKind::Atom(e) => {
-                let (out, _) = self.atomic_step(e, wid < 0, in_rid)?;
+                let (out, _) = self.atomic_step(e, inv0, in_rid)?;
                 return Ok((out, 1));
             }
             RwKind::Pow1(exp) => {
                 let k_signed = i64::try_from(exp).map_err(|_| CutErr::Overflow)?;
-                let k = if wid < 0 { -k_signed } else { k_signed };
+                let k = if inv0 { -k_signed } else { k_signed };
                 let (out, _) = self.pow1_step(k, in_rid)?;
                 return Ok((out, 1));
             }
-            RwKind::Cat(_, _) => {}
-        }
+            RwKind::Cat(u, v) => {
+                if inv0 {
+                    (-v, -u)
+                } else {
+                    (u, v)
+                }
+            }
+        };
         if in_rid == DAG_RID_ZERO {
             if let Some(hit) = self.zero_memo_get(wid) {
                 self.diag_zero_memo_hits += 1;
                 return Ok((hit, 1));
             }
-        }
-        // Fast entry checks (0 stack overhead!)
-        let rnx0 = self.ropes[in_rid as usize];
-        let mx0 = dag.max_idx(wid);
-        let s0 = rnx0.first_sym;
-        if s0 > mx0 {
-            self.diag_invisible_skips += 1;
-            return Ok((in_rid, 0));
-        }
-        if s0 == mx0 && mx0 >= 1 {
-            let (dm, pm) = dag.top_aff_i64_raw(wid);
-            if pm != AFF_OVF_I64 && (rnx0.first_cnt as i128) + (pm as i128) >= 1 {
-                self.diag_aff_top_hits += 1;
-                let out = self.shift_first_cnt(in_rid, dm)?;
-                if in_rid == DAG_RID_ZERO {
+            let z_at1_bit = if inv0 { RW_FLAG_Z_NEG_AT1 } else { RW_FLAG_Z_POS_AT1 };
+            if (af0 & z_at1_bit) != 0 {
+                let (d0, p0) = dag.z_aff_i64_raw(wid);
+                if p0 != AFF_OVF_I64 && 1i128 + (p0 as i128) >= 1 {
+                    self.diag_aff_z_hits += 1;
+                    let nc = 1i128 + (d0 as i128);
+                    if nc < 1 || nc > (u64::MAX as i128) {
+                        return Err(CutErr::Overflow);
+                    }
+                    let out = self.mk_run(0, nc as u64)?;
                     self.zero_memo_put(wid, out);
+                    return Ok((out, 1));
                 }
-                return Ok((out, 1));
             }
-        } else if s0 == 0 {
-            let (d0, p0) = dag.z_aff_i64_raw(wid);
-            if p0 != AFF_OVF_I64 && (rnx0.first_cnt as i128) + (p0 as i128) >= 1 {
-                self.diag_aff_z_hits += 1;
-                let out = self.shift_first_cnt(in_rid, d0)?;
-                if in_rid == DAG_RID_ZERO {
-                    self.zero_memo_put(wid, out);
-                }
-                return Ok((out, 1));
-            }
-        }
-        if let Some((out, _)) = self.rt_lookup(wid, in_rid)? {
-            self.diag_rt_hits += 1;
-            if in_rid == DAG_RID_ZERO {
+            if let Some((out, _)) = self.rt_lookup(wid, DAG_RID_ZERO)? {
+                self.diag_rt_hits += 1;
                 self.zero_memo_put(wid, out);
+                return Ok((out, 1));
             }
-            return Ok((out, 1));
+        } else {
+            let rnx0 = self.ropes[in_rid as usize];
+            let s0 = rnx0.first_sym;
+            if s0 > mx0 {
+                self.diag_invisible_skips += 1;
+                return Ok((in_rid, 0));
+            }
+            if s0 == mx0 && mx0 >= 1 {
+                let top_bit = if inv0 { RW_FLAG_TOP_NEG_OK } else { RW_FLAG_TOP_POS_OK };
+                if (af0 & top_bit) != 0 {
+                    let (dm, pm) = dag.top_aff_i64_raw(wid);
+                    if pm != AFF_OVF_I64 && (rnx0.first_cnt as i128) + (pm as i128) >= 1 {
+                        self.diag_aff_top_hits += 1;
+                        let out = self.shift_first_cnt(in_rid, dm)?;
+                        return Ok((out, 1));
+                    }
+                }
+            } else if s0 == 0 {
+                let z_bit = if inv0 { RW_FLAG_Z_NEG_OK } else { RW_FLAG_Z_POS_OK };
+                if (af0 & z_bit) != 0 {
+                    let (d0, p0) = dag.z_aff_i64_raw(wid);
+                    if p0 != AFF_OVF_I64 && (rnx0.first_cnt as i128) + (p0 as i128) >= 1 {
+                        self.diag_aff_z_hits += 1;
+                        let out = self.shift_first_cnt(in_rid, d0)?;
+                        return Ok((out, 1));
+                    }
+                }
+            }
+            if let Some((out, _)) = self.rt_lookup(wid, in_rid)? {
+                self.diag_rt_hits += 1;
+                return Ok((out, 1));
+            }
         }
 
+        // Root miss: expand `(u0_dir, v0_dir)` directly (ZERO duplicate root `rt_lookup`!)
+        self.diag_rt_misses += 1;
+        let mut ops = 1u64;
+        if ops > work_budget {
+            self.diag_budget_hits += 1;
+            return Err(CutErr::Budget);
+        }
         self.eval_stk.clear();
         if self.eval_stk.capacity() < 32 {
             return Err(CutErr::Overflow);
         }
         if in_rid == DAG_RID_ZERO {
-            self.eval_stk.push(RtEvalFrame::EvalZero { w: wid });
+            self.eval_stk.push(RtEvalFrame::StoreZero { w: wid });
+            self.eval_stk
+                .push(RtEvalFrame::SecondFromZero { v: v0_dir });
+            self.eval_stk.push(RtEvalFrame::EvalZero { w: u0_dir });
         } else {
-            self.eval_stk.push(RtEvalFrame::Eval { w: wid, x: in_rid });
+            self.eval_stk.push(RtEvalFrame::Merge {
+                w: wid,
+                r1: RtRecVal::id_all(),
+            });
+            self.eval_stk.push(RtEvalFrame::Second { v: v0_dir });
+            self.eval_stk
+                .push(RtEvalFrame::Eval { w: u0_dir, x: in_rid });
         }
         let mut res_st = in_rid;
         let mut res_rec = RtRecVal::id_all();
-        let mut ops = 0u64;
 
         while let Some(fr) = self.eval_stk.pop() {
             match fr {
@@ -2394,7 +2739,8 @@ impl RangeTableDagEngine {
                         continue;
                     }
                     let inv = w < 0;
-                    let (u_dir, v_dir) = match dag.node_kind(w) {
+                    let (knd, _, af) = dag.node_info(w);
+                    let (u_dir, v_dir) = match knd {
                         RwKind::Id => {
                             res_st = DAG_RID_ZERO;
                             continue;
@@ -2431,16 +2777,19 @@ impl RangeTableDagEngine {
                             }
                         }
                     };
-                    let (d0, p0) = dag.z_aff_i64_raw(w);
-                    if p0 != AFF_OVF_I64 && 1i128 + (p0 as i128) >= 1 {
-                        self.diag_aff_z_hits += 1;
-                        let nc = 1i128 + (d0 as i128);
-                        if nc < 1 || nc > (u64::MAX as i128) {
-                            return Err(CutErr::Overflow);
+                    let z_at1_bit = if inv { RW_FLAG_Z_NEG_AT1 } else { RW_FLAG_Z_POS_AT1 };
+                    if (af & z_at1_bit) != 0 {
+                        let (d0, p0) = dag.z_aff_i64_raw(w);
+                        if p0 != AFF_OVF_I64 && 1i128 + (p0 as i128) >= 1 {
+                            self.diag_aff_z_hits += 1;
+                            let nc = 1i128 + (d0 as i128);
+                            if nc < 1 || nc > (u64::MAX as i128) {
+                                return Err(CutErr::Overflow);
+                            }
+                            res_st = self.mk_run(0, nc as u64)?;
+                            self.zero_memo_put(w, res_st);
+                            continue;
                         }
-                        res_st = self.mk_run(0, nc as u64)?;
-                        self.zero_memo_put(w, res_st);
-                        continue;
                     }
                     if let Some((out, _)) = self.rt_lookup(w, DAG_RID_ZERO)? {
                         self.diag_rt_hits += 1;
@@ -2481,7 +2830,8 @@ impl RangeTableDagEngine {
                         continue;
                     }
                     let inv = w < 0;
-                    let (u_dir, v_dir) = match dag.node_kind(w) {
+                    let (knd, mx, af) = dag.node_info(w);
+                    let (u_dir, v_dir) = match knd {
                         RwKind::Id => {
                             res_st = x;
                             res_rec = RtRecVal::id_all();
@@ -2522,7 +2872,6 @@ impl RangeTableDagEngine {
                         }
                     };
                     let rnx = self.ropes[x as usize];
-                    let mx = dag.max_idx(w);
                     let sx = rnx.first_sym;
                     if sx > mx {
                         self.diag_invisible_skips += 1;
@@ -2536,66 +2885,72 @@ impl RangeTableDagEngine {
                         continue;
                     }
                     if sx == mx && mx >= 1 {
-                        let (dm, pm) = dag.top_aff_i64_raw(w);
-                        if pm != AFF_OVF_I64 && (rnx.first_cnt as i128) + (pm as i128) >= 1 {
-                            self.diag_aff_top_hits += 1;
-                            res_st = self.shift_first_cnt(x, dm)?;
-                            res_rec = if pm == 0 && dm >= 0 {
-                                let q = if dm > 0 {
-                                    self.mk_run(mx, dm as u64)?
+                        let top_bit = if inv { RW_FLAG_TOP_NEG_OK } else { RW_FLAG_TOP_POS_OK };
+                        if (af & top_bit) != 0 {
+                            let (dm, pm) = dag.top_aff_i64_raw(w);
+                            if pm != AFF_OVF_I64 && (rnx.first_cnt as i128) + (pm as i128) >= 1 {
+                                self.diag_aff_top_hits += 1;
+                                res_st = self.shift_first_cnt(x, dm)?;
+                                res_rec = if pm == 0 && dm >= 0 {
+                                    let q = if dm > 0 {
+                                        self.mk_run(mx, dm as u64)?
+                                    } else {
+                                        DAG_RID_EMPTY
+                                    };
+                                    RtRecVal {
+                                        p: DAG_RID_EMPTY,
+                                        q,
+                                        lo: mx,
+                                        hi: mx,
+                                    }
                                 } else {
-                                    DAG_RID_EMPTY
+                                    let k = (1i128 - (pm as i128)) as u64;
+                                    let kd = ((k as i128) + (dm as i128)) as u64;
+                                    let p = self.mk_run(mx, k)?;
+                                    let q = self.mk_run(mx, kd)?;
+                                    RtRecVal {
+                                        p,
+                                        q,
+                                        lo: 0,
+                                        hi: DAG_SYM_INF,
+                                    }
                                 };
-                                RtRecVal {
-                                    p: DAG_RID_EMPTY,
-                                    q,
-                                    lo: mx,
-                                    hi: mx,
-                                }
-                            } else {
-                                let k = (1i128 - (pm as i128)) as u64;
-                                let kd = ((k as i128) + (dm as i128)) as u64;
-                                let p = self.mk_run(mx, k)?;
-                                let q = self.mk_run(mx, kd)?;
-                                RtRecVal {
-                                    p,
-                                    q,
-                                    lo: 0,
-                                    hi: DAG_SYM_INF,
-                                }
-                            };
-                            continue;
+                                continue;
+                            }
                         }
                     } else if sx == 0 {
-                        let (d0, p0) = dag.z_aff_i64_raw(w);
-                        if p0 != AFF_OVF_I64 && (rnx.first_cnt as i128) + (p0 as i128) >= 1 {
-                            self.diag_aff_z_hits += 1;
-                            res_st = self.shift_first_cnt(x, d0)?;
-                            res_rec = if p0 == 0 && d0 >= 0 {
-                                let q = if d0 > 0 {
-                                    self.mk_run(0, d0 as u64)?
+                        let z_bit = if inv { RW_FLAG_Z_NEG_OK } else { RW_FLAG_Z_POS_OK };
+                        if (af & z_bit) != 0 {
+                            let (d0, p0) = dag.z_aff_i64_raw(w);
+                            if p0 != AFF_OVF_I64 && (rnx.first_cnt as i128) + (p0 as i128) >= 1 {
+                                self.diag_aff_z_hits += 1;
+                                res_st = self.shift_first_cnt(x, d0)?;
+                                res_rec = if p0 == 0 && d0 >= 0 {
+                                    let q = if d0 > 0 {
+                                        self.mk_run(0, d0 as u64)?
+                                    } else {
+                                        DAG_RID_EMPTY
+                                    };
+                                    RtRecVal {
+                                        p: DAG_RID_EMPTY,
+                                        q,
+                                        lo: 0,
+                                        hi: 0,
+                                    }
                                 } else {
-                                    DAG_RID_EMPTY
+                                    let k0 = (1i128 - (p0 as i128)) as u64;
+                                    let k0d = ((k0 as i128) + (d0 as i128)) as u64;
+                                    let p = self.mk_run(0, k0)?;
+                                    let q = self.mk_run(0, k0d)?;
+                                    RtRecVal {
+                                        p,
+                                        q,
+                                        lo: 0,
+                                        hi: DAG_SYM_INF,
+                                    }
                                 };
-                                RtRecVal {
-                                    p: DAG_RID_EMPTY,
-                                    q,
-                                    lo: 0,
-                                    hi: 0,
-                                }
-                            } else {
-                                let k0 = (1i128 - (p0 as i128)) as u64;
-                                let k0d = ((k0 as i128) + (d0 as i128)) as u64;
-                                let p = self.mk_run(0, k0)?;
-                                let q = self.mk_run(0, k0d)?;
-                                RtRecVal {
-                                    p,
-                                    q,
-                                    lo: 0,
-                                    hi: DAG_SYM_INF,
-                                }
-                            };
-                            continue;
+                                continue;
+                            }
                         }
                     }
 

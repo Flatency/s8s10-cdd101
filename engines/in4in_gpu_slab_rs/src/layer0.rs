@@ -690,8 +690,10 @@ pub struct V08Config {
 pub type V081Config = V08Config;
 /// Alias for `v0.8.2` configuration preset clarity.
 pub type V082Config = V08Config;
-/// Alias for `v0.8.3` flagship configuration preset clarity.
+/// Alias for `v0.8.3` configuration preset clarity.
 pub type V083Config = V08Config;
+/// Alias for `v0.8.4` flagship configuration preset clarity (`52C` JumpRope + `52F` 8B Zero-Load RtRecSlot).
+pub type V084Config = V08Config;
 
 impl V08Config {
     pub const fn v07_baseline() -> Self {
@@ -822,6 +824,18 @@ impl V08Config {
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
         }
+    }
+
+    /// Flagship `v0.8.4` 100% proved-sound preset (`52C` Persistent `JumpRope` Left-Spine Binary-Lifting
+    /// + `52F` 8B Zero-Load Fast-Reject `RtRecSlot` + Zero-Load `RwNode` Affine Pre-Filter +
+    /// Compressed `RangeTable_DAG`; ZERO unproved heuristics, `BetaQuery = 0`!).
+    pub const fn v084_sound() -> Self {
+        Self::v083_sound()
+    }
+
+    /// Proved-sound `v0.8.4` + `SL_2(F_65521)` same-origin COMM kills (for `Omega(200k)` workloads).
+    pub const fn v084_sound_sl2() -> Self {
+        Self::v083_sound_sl2()
     }
 
     pub const fn v08_sound_uncond() -> Self {
@@ -1194,7 +1208,12 @@ impl L0CoreState {
         if !alloc_ok {
             let rw_cap = self.l0_bk.len().clamp(16_384, 524_288);
             if need_rt {
-                let (rope_cap, rec_cap) = if self.l0_bk.len() >= 262_144 {
+                // `suite_worker()` uses `l0_bk_cap == 1 << 21` (> 524,288) for large EAL/L1 suite nets,
+                // while its `RangeTable_DAG` stays shallow (`H <= 12`): use `524K` ropes (`0` soft clears,
+                // `0` fallbacks on `tests` & `uni_tower2`!) at half the RAM of `v0.8.3`'s `102MB` titan slab!
+                let (rope_cap, rec_cap) = if self.l0_bk.len() > 524_288 {
+                    (524_288, 262_144)
+                } else if self.l0_bk.len() >= 262_144 {
                     (1_048_576, 262_144)
                 } else if self.l0_bk.len() >= 32_768 {
                     (262_144, 131_072)
@@ -5553,6 +5572,10 @@ impl IN4INHwMachine {
         Self::new_v08(cfg, v083)
     }
 
+    pub fn new_v084(cfg: SlabConfig, v084: V084Config) -> Self {
+        Self::new_v08(cfg, v084)
+    }
+
     pub fn set_v08_config(&mut self, v08: V08Config) {
         self.l0.v08 = v08;
         self.l0.ensure_rank_gramcut_allocated();
@@ -5568,6 +5591,10 @@ impl IN4INHwMachine {
 
     pub fn set_v083_config(&mut self, v083: V083Config) {
         self.set_v08_config(v083);
+    }
+
+    pub fn set_v084_config(&mut self, v084: V084Config) {
+        self.set_v08_config(v084);
     }
 
     pub fn v08_config(&self) -> V08Config {
@@ -5993,9 +6020,14 @@ impl IN4INHwMachine {
                 } else {
                     // Cap serial L0 GramCut ops in multi-core mode so 4T parallel BitSlp workers
                     // are never starved on mega-titans (`SqAltF0F1(6)`, `Comm4_Sq(3..4)`), while
-                    // `SqAltF0F1(1..5)` (`146K` ops in `v0.8.3`) & `Comm4_Sq(1..2)` (`46K` ops)
-                    // still complete 100% (`fb=0, pkZ=0`)!
-                    self.l0.rank_gramcut.set_max_total_ops(350_000);
+                    // `SqAltF0F1(1..5)` (`146K` ops in RangeTable_DAG) & `Comm4_Sq(1..2)` (`46K` ops)
+                    // still complete 100% (`fb=0, pkZ=0`), and legacy v0.8.1/v0.8.2 retains `350K`!
+                    let mt_op_cap = if self.l0.v08.rangetable_dag_fast {
+                        200_000
+                    } else {
+                        350_000
+                    };
+                    self.l0.rank_gramcut.set_max_total_ops(mt_op_cap);
                     self.run_mt_scoped(threads, ww, max_commits, max_wall_s, t0);
                 }
             }
@@ -6421,6 +6453,7 @@ impl IN4INHwMachine {
                 && live_big_limbs == 0
                 && live_base_pts == 0
                 && live_zentries == 0
+                && self.shared.store.bits.jump_blocks_live() == 0
                 && alloc_r == recl_r
                 && alloc_b == recl_b,
         }
@@ -7109,6 +7142,8 @@ impl IN4INHwMachine {
         self.l0.l1_stats.rt_dag_max_w = self.l0.rank_gramcut.rt_dag.diag_rt_max_w;
         self.l0.l1_stats.rt_dag_max_h = self.l0.rank_gramcut.rt_dag.diag_rt_max_h;
         self.l0.l1_stats.rt_dag_soft_clears = self.l0.rank_gramcut.rt_dag.diag_soft_clears;
+        self.l0.l1_stats.rt_dag_fast_rejects = self.l0.rank_gramcut.rt_dag.diag_rt_fast_rejects;
+        self.l0.l1_stats.rt_dag_ljumps = self.l0.rank_gramcut.rt_dag.diag_dag_ljumps;
     }
 }
 
@@ -7170,6 +7205,13 @@ impl ConvergedHwConfig {
     pub fn v083_sound() -> Self {
         Self {
             v08: V083Config::v083_sound(),
+            ..Self::default()
+        }
+    }
+
+    pub fn v084_sound() -> Self {
+        Self {
+            v08: V084Config::v084_sound(),
             ..Self::default()
         }
     }

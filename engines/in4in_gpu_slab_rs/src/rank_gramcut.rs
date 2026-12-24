@@ -102,12 +102,21 @@ const RW_KIND_ATOM: u8 = 1; // X_e (e = u as u32 >= 1)
 const RW_KIND_POW1: u8 = 2; // X_1^{+k} (k = exp >= 2)
 const RW_KIND_CAT: u8 = 3; // u ++ v
 
+/// Zero-byte-overhead `RwAff` pre-filter flags packed into `RwNode.aff_flags` (keeps `RwNode == 16B`!):
+/// eliminates useless `self.affs[w]` cache-line loads when affine bounds overflow or `1 + z_min < 1`!
+pub(crate) const RW_FLAG_TOP_POS_OK: u8 = 1 << 0;
+pub(crate) const RW_FLAG_TOP_NEG_OK: u8 = 1 << 1;
+pub(crate) const RW_FLAG_Z_POS_OK: u8 = 1 << 2;
+pub(crate) const RW_FLAG_Z_NEG_OK: u8 = 1 << 3;
+pub(crate) const RW_FLAG_Z_POS_AT1: u8 = 1 << 4;
+pub(crate) const RW_FLAG_Z_NEG_AT1: u8 = 1 << 5;
+
 /// Compact 16-byte `RankWordDAG` hot node (`4` nodes per 64B cache line!) so L0 `rw_cat`
-/// lookups stay L1/L2-hot while `w_len` (saturated word length) rides for free in padding!
+/// lookups stay L1/L2-hot while `aff_flags` & `w_len` ride for free!
 #[derive(Copy, Clone, Debug, Default)]
 struct RwNode {
     kind: u8,
-    _pad: u8,
+    aff_flags: u8,
     w_len: u16, // saturated concrete letter length (up to 65,535)
     max_idx: u32,
     uv_or_exp: u64, // ATOM: e as u64; POW1: exp; CAT: ((u as u32) as u64) | (((v as u32) as u64) << 32)
@@ -176,6 +185,32 @@ impl RwNode {
 }
 
 impl RwAff {
+    #[inline(always)]
+    const fn pack_flags(self) -> u8 {
+        let mut f = 0u8;
+        if self.top_min != AFF_OVF_I64 {
+            f |= RW_FLAG_TOP_POS_OK;
+            let (_, ip) = aff_inv(self.top_delta, self.top_min);
+            if ip != AFF_OVF_I64 {
+                f |= RW_FLAG_TOP_NEG_OK;
+            }
+        }
+        if self.z_min != AFF_OVF_I64 {
+            f |= RW_FLAG_Z_POS_OK;
+            if self.z_min >= 0 {
+                f |= RW_FLAG_Z_POS_AT1;
+            }
+            let (_, zp) = aff_inv(self.z_delta, self.z_min);
+            if zp != AFF_OVF_I64 {
+                f |= RW_FLAG_Z_NEG_OK;
+                if zp >= 0 {
+                    f |= RW_FLAG_Z_NEG_AT1;
+                }
+            }
+        }
+        f
+    }
+
     #[inline(always)]
     const fn top_aff_dir(self, neg: bool) -> (i64, i64) {
         if neg {
@@ -272,32 +307,34 @@ impl RankWordDAG {
         if self.nodes.len() < 2 {
             return;
         }
-        self.nodes[0] = RwNode {
-            kind: RW_KIND_ID,
-            _pad: 0,
-            w_len: 0,
-            max_idx: 0,
-            uv_or_exp: 0,
-        };
-        self.affs[0] = RwAff {
+        let aff0 = RwAff {
             top_delta: 0,
             top_min: 0,
             z_delta: 0,
             z_min: 0,
         };
-        self.nodes[1] = RwNode {
-            kind: RW_KIND_ATOM,
-            _pad: 0,
-            w_len: 1,
-            max_idx: 1,
-            uv_or_exp: 1,
+        self.nodes[0] = RwNode {
+            kind: RW_KIND_ID,
+            aff_flags: aff0.pack_flags(),
+            w_len: 0,
+            max_idx: 0,
+            uv_or_exp: 0,
         };
-        self.affs[1] = RwAff {
+        self.affs[0] = aff0;
+        let aff1 = RwAff {
             top_delta: 1,
             top_min: 0,
             z_delta: -1,
             z_min: -1,
         };
+        self.nodes[1] = RwNode {
+            kind: RW_KIND_ATOM,
+            aff_flags: aff1.pack_flags(),
+            w_len: 1,
+            max_idx: 1,
+            uv_or_exp: 1,
+        };
+        self.affs[1] = aff1;
         self.len = 2;
         self.max_sym_used = 1;
         self.overflowed = false;
@@ -381,7 +418,7 @@ impl RankWordDAG {
         let idx = self.len as u32;
         self.nodes[self.len] = RwNode {
             kind,
-            _pad: 0,
+            aff_flags: aff.pack_flags(),
             w_len,
             max_idx,
             uv_or_exp,
@@ -409,18 +446,20 @@ impl RankWordDAG {
         self.nodes[w.unsigned_abs() as usize].max_idx
     }
 
+    /// Single-load `RwNode` accessor returning `(RwKind, max_idx, aff_flags)` in ONE 16B load!
     #[inline(always)]
-    pub(crate) fn node_kind(&self, w: i32) -> RwKind {
+    pub(crate) fn node_info(&self, w: i32) -> (RwKind, u32, u8) {
         if w == RW_ID || w == RW_UNKNOWN {
-            return RwKind::Id;
+            return (RwKind::Id, 0, 0);
         }
         let n = self.nodes[w.unsigned_abs() as usize];
-        match n.kind {
+        let k = match n.kind {
             RW_KIND_ATOM => RwKind::Atom(n.atom_e()),
             RW_KIND_POW1 => RwKind::Pow1(n.exp()),
             RW_KIND_CAT => RwKind::Cat(n.u(), n.v()),
             _ => RwKind::Id,
-        }
+        };
+        (k, n.max_idx, n.aff_flags)
     }
 
     #[inline(always)]
@@ -717,20 +756,21 @@ impl RankWordDAG {
 
         let mx = if mcu >= mcv { mcu } else { mcv };
         let wl = nu.w_len.saturating_add(nv.w_len);
-        let idx = self.len as u32;
-        self.nodes[self.len] = RwNode {
-            kind: RW_KIND_CAT,
-            _pad: 0,
-            w_len: wl,
-            max_idx: mx,
-            uv_or_exp: packed,
-        };
-        self.affs[self.len] = RwAff {
+        let aff_new = RwAff {
             top_delta: td,
             top_min: tp,
             z_delta: zd,
             z_min: zp,
         };
+        let idx = self.len as u32;
+        self.nodes[self.len] = RwNode {
+            kind: RW_KIND_CAT,
+            aff_flags: aff_new.pack_flags(),
+            w_len: wl,
+            max_idx: mx,
+            uv_or_exp: packed,
+        };
+        self.affs[self.len] = aff_new;
         self.len += 1;
         if free_bi != usize::MAX {
             self.intern[free_bi] = EpochSlot {

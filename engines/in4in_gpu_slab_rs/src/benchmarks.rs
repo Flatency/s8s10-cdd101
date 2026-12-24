@@ -566,3 +566,63 @@ pub fn make_ut_d5r_dkeep1(arena: &mut TermArena) -> TermId {
     debug_assert!(arena.is_closed(root));
     root
 }
+
+/// Sprint 52B Second Reusable `[F, F]` Bump Combinator `utUB`:
+/// `λz. ((((λa. a a) (λa. a (λb. (λc. c c) (λc. a)))) ((λa b. b a) z)) (λx. x))`.
+pub fn make_ut_ub(arena: &mut TermArena) -> TermId {
+    let empty = HashMap::new();
+    let root = parse_named(
+        arena,
+        "λz. ((((λa. a a) (λa. a (λb. (λc. c c) (λc. a)))) ((λa b. b a) z)) (λx. x))",
+        &empty,
+    )
+    .unwrap();
+    debug_assert!(arena.is_closed(root));
+    root
+}
+
+/// Helper `K_I_k(base) = (λ_. ... (λ_. base) I ... ) I` (Sprint 51B / 52B).
+pub fn make_ki_depth(arena: &mut TermArena, k: usize, base: TermId) -> TermId {
+    let mut cur = base;
+    for _ in 0..k {
+        let lam_cur = arena.lam(cur);
+        let v0 = arena.var(0);
+        let id = arena.lam(v0);
+        cur = arena.app(lam_cur, id);
+    }
+    debug_assert!(arena.is_closed(cur));
+    cur
+}
+
+/// Sprint 51B Pure-Kernel Machine-Certified `[F, F]` Self-Squaring Closed-UTLC Witness:
+/// `utDirectUA3KI3 = utUA (utUA (utUA (KI_3 I)))`.
+pub fn make_ut_direct_ua3_ki3(arena: &mut TermArena) -> TermId {
+    let v0 = arena.var(0);
+    let id = arena.lam(v0);
+    let mut cur = make_ki_depth(arena, 3, id);
+    for _ in 0..3 {
+        let ua = make_ut_ua(arena);
+        cur = arena.app(ua, cur);
+    }
+    debug_assert!(arena.is_closed(cur));
+    cur
+}
+
+/// Sprint 52B Adversarial Non-Periodic Thue-Morse `[F, F]` Composition Siege Family:
+/// `TM_UA_UB(n)_KI(ki) = f_0 (f_1 (... (f_{n-1} (KI_{ki} I))))` where `f_i = utUB` if
+/// `popcount(i)` is odd else `utUA` (specifically `TM_UA_UB(12)_KI3`!).
+pub fn make_tm_ua_ub(arena: &mut TermArena, n: usize, ki: usize) -> TermId {
+    let v0 = arena.var(0);
+    let id = arena.lam(v0);
+    let mut cur = make_ki_depth(arena, ki, id);
+    for i in (0..n).rev() {
+        let fn_term = if (i.count_ones() & 1) == 1 {
+            make_ut_ub(arena)
+        } else {
+            make_ut_ua(arena)
+        };
+        cur = arena.app(fn_term, cur);
+    }
+    debug_assert!(arena.is_closed(cur));
+    cur
+}

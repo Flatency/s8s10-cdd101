@@ -1,4 +1,4 @@
-//! CLI Benchmark & Hardware Telemetry Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.8.3`).
+//! CLI Benchmark & Hardware Telemetry Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.8.4`).
 
 use std::env;
 use std::fs;
@@ -9,14 +9,16 @@ use std::time::Instant;
 use in4in_gpu_slab_rs::benchmarks::{
     make_alt_b68_b0101_s1, make_comm4_sq, make_d_alt_s1, make_dead_fan, make_double_conj_m,
     make_fc_4step, make_min_b68f0_lin, make_omega, make_rc2_not_c2g, make_sq_alt_f0f1,
-    make_ut_tower_b2sol,
+    make_tm_ua_ub, make_ut_direct_ua3_ki3, make_ut_tower_b2sol,
 };
+use in4in_gpu_slab_rs::bigint::FlatLen;
+use in4in_gpu_slab_rs::bits::{BitCtx, BitSlabStore, LocalL1Stats, PassIdx, BIT_ONE, BIT_ZERO};
 use in4in_gpu_slab_rs::layer0::{
     reduce_converged_hw, reduce_converged_hw_reusable, BetaFreeMode, ConvergedHwConfig,
     IN4INHwMachine, SchedPolicy, ScheduleMode, V08Config,
 };
 use in4in_gpu_slab_rs::layer1::LcpMode;
-use in4in_gpu_slab_rs::slab::SlabConfig;
+use in4in_gpu_slab_rs::slab::{FlatEraRing, SlabConfig, ERA_TAG_BIT};
 use in4in_gpu_slab_rs::struct_size_audit;
 use in4in_gpu_slab_rs::term::{parse_test_file, towerify_blc, TermArena, TermId, TestCase};
 
@@ -96,6 +98,8 @@ struct BenchRow {
     rt_dag_max_w: u32,
     rt_dag_max_h: u32,
     rt_dag_soft_clears: u64,
+    rt_dag_fast_rejects: u64,
+    rt_dag_ljumps: u64,
     beta_xw_coalesced: u64,
     wait_pair_avoided: u64,
     rw_tainted: bool,
@@ -127,7 +131,7 @@ impl BenchRow {
                 "\"l0_eal_hit_rate_pct\":{:.2},\"l0_no_io_hit_rate_pct\":{:.2},",
                 "\"bytes_per_commit\":{:.2},\"io_msgs_sent\":{},\"io_worker_exec\":{},\"io_inline_fast\":{},",
                 "\"rep_mod_hits\":{},\"transport_cache_hits\":{},\"transport_fallbacks\":{},",
-                "\"shortcut_hits\":{},\"zmemo_hits\":{},\"pow_coalesces\":{},\"lcp_calls\":{},\"lcp_cancels\":{},\"conj_pow_folds\":{},\"suffix_strips\":{},\"lazy_lcp_triggers\":{},\"l0_bp_shortcut_hits\":{},\"orbit_memo_hits\":{},\"sym_canon_folds\":{},\"lead0_skips\":{},\"left_spine_jumps\":{},\"left_spine_hops_saved\":{},\"sh_inf_comm_kills\":{},\"dyad_beta_exits\":{},\"dyad_comm_exits\":{},\"inert_wrapper_strips\":{},\"core_jet_hits\":{},\"beta_dual_splits\":{},\"beta_lo_strips\":{},\"beta_thresh_hits\":{},\"local_id_fwd_hits\":{},\"local_id_fwd_installs\":{},\"sched_beta_before_dup\":{},\"sched_dup_deferred_waves\":{},\"beta_queries\":{},\"beta_free_skips\":{},\"orig_comm_kills\":{},\"sl2_comm_kills\":{},\"cut64_ann_hits\":{},\"cut64_comm_hits\":{},\"cut64_dir_hits\":{},\"l1a_key_ann_hits\":{},\"rw_id_ann_hits\":{},\"gramcut_ann_hits\":{},\"gramcut_comm_hits\":{},\"gramcut_dir_hits\":{},\"gramcut_ops\":{},\"gramcut_fallbacks\":{},\"gramcut_max_g\":{},\"gramcut_aff_top_hits\":{},\"gramcut_aff_z_hits\":{},\"gramcut_qcut_exact_hits\":{},\"gramcut_qcut_g_hits\":{},\"gramcut_rope_hits\":{},\"rt_dag_hits\":{},\"rt_dag_misses\":{},\"rt_dag_inserts\":{},\"rt_dag_max_w\":{},\"rt_dag_max_h\":{},\"rt_dag_soft_clears\":{},\"beta_xw_coalesced\":{},\"wait_pair_avoided\":{},\"rw_tainted\":{},\"max_bit_height\":{},",
+                "\"shortcut_hits\":{},\"zmemo_hits\":{},\"pow_coalesces\":{},\"lcp_calls\":{},\"lcp_cancels\":{},\"conj_pow_folds\":{},\"suffix_strips\":{},\"lazy_lcp_triggers\":{},\"l0_bp_shortcut_hits\":{},\"orbit_memo_hits\":{},\"sym_canon_folds\":{},\"lead0_skips\":{},\"left_spine_jumps\":{},\"left_spine_hops_saved\":{},\"sh_inf_comm_kills\":{},\"dyad_beta_exits\":{},\"dyad_comm_exits\":{},\"inert_wrapper_strips\":{},\"core_jet_hits\":{},\"beta_dual_splits\":{},\"beta_lo_strips\":{},\"beta_thresh_hits\":{},\"local_id_fwd_hits\":{},\"local_id_fwd_installs\":{},\"sched_beta_before_dup\":{},\"sched_dup_deferred_waves\":{},\"beta_queries\":{},\"beta_free_skips\":{},\"orig_comm_kills\":{},\"sl2_comm_kills\":{},\"cut64_ann_hits\":{},\"cut64_comm_hits\":{},\"cut64_dir_hits\":{},\"l1a_key_ann_hits\":{},\"rw_id_ann_hits\":{},\"gramcut_ann_hits\":{},\"gramcut_comm_hits\":{},\"gramcut_dir_hits\":{},\"gramcut_ops\":{},\"gramcut_fallbacks\":{},\"gramcut_max_g\":{},\"gramcut_aff_top_hits\":{},\"gramcut_aff_z_hits\":{},\"gramcut_qcut_exact_hits\":{},\"gramcut_qcut_g_hits\":{},\"gramcut_rope_hits\":{},\"rt_dag_hits\":{},\"rt_dag_misses\":{},\"rt_dag_inserts\":{},\"rt_dag_max_w\":{},\"rt_dag_max_h\":{},\"rt_dag_soft_clears\":{},\"rt_dag_fast_rejects\":{},\"rt_dag_ljumps\":{},\"beta_xw_coalesced\":{},\"wait_pair_avoided\":{},\"rw_tainted\":{},\"max_bit_height\":{},",
                 "\"peak_l0\":{},\"peak_l0_bk\":{},\"peak_ropes\":{},\"peak_bits\":{},",
                 "\"peak_big_limbs\":{},\"peak_base_pts\":{},\"peak_zentries\":{},",
                 "\"max_bit_len_bits\":{},\"max_bit_len_digits\":{},",
@@ -208,6 +212,8 @@ impl BenchRow {
             self.rt_dag_max_w,
             self.rt_dag_max_h,
             self.rt_dag_soft_clears,
+            self.rt_dag_fast_rejects,
+            self.rt_dag_ljumps,
             self.beta_xw_coalesced,
             self.wait_pair_avoided,
             self.rw_tainted,
@@ -346,6 +352,8 @@ fn run_one(
         rt_dag_max_w: l1.rt_dag_max_w,
         rt_dag_max_h: l1.rt_dag_max_h,
         rt_dag_soft_clears: l1.rt_dag_soft_clears,
+        rt_dag_fast_rejects: l1.rt_dag_fast_rejects,
+        rt_dag_ljumps: l1.rt_dag_ljumps,
         beta_xw_coalesced: l1.beta_xw_coalesced,
         wait_pair_avoided: l1.wait_pair_avoided,
         rw_tainted,
@@ -400,6 +408,8 @@ struct SuiteRow {
     max_rt_dag_w: u32,
     max_rt_dag_h: u32,
     total_rt_dag_soft_clears: u64,
+    total_rt_dag_fast_rejects: u64,
+    total_rt_dag_ljumps: u64,
     total_wait_pair_avoided: u64,
     peak_ropes: usize,
     peak_bits: usize,
@@ -415,7 +425,7 @@ impl SuiteRow {
                 "\"mismatches\":{},\"timeouts\":{},\"leaks\":{},\"heap_growths\":{},",
                 "\"layer0_completed\":{},\"layer0_fallback\":{},\"cert_violations\":{},",
                 "\"total_u\":{},\"total_l1_steps\":{},\"total_beta_queries\":{},\"total_beta_free_skips\":{},",
-                "\"total_orig_comm_kills\":{},\"total_sl2_comm_kills\":{},\"total_cut64_hits\":{},\"total_l1a_key_ann_hits\":{},\"total_rw_id_ann_hits\":{},\"total_gramcut_hits\":{},\"total_gramcut_ops\":{},\"total_gramcut_fallbacks\":{},\"total_gramcut_aff_top_hits\":{},\"total_gramcut_aff_z_hits\":{},\"total_rt_dag_hits\":{},\"total_rt_dag_inserts\":{},\"max_rt_dag_w\":{},\"max_rt_dag_h\":{},\"total_rt_dag_soft_clears\":{},\"total_wait_pair_avoided\":{},",
+                "\"total_orig_comm_kills\":{},\"total_sl2_comm_kills\":{},\"total_cut64_hits\":{},\"total_l1a_key_ann_hits\":{},\"total_rw_id_ann_hits\":{},\"total_gramcut_hits\":{},\"total_gramcut_ops\":{},\"total_gramcut_fallbacks\":{},\"total_gramcut_aff_top_hits\":{},\"total_gramcut_aff_z_hits\":{},\"total_rt_dag_hits\":{},\"total_rt_dag_inserts\":{},\"max_rt_dag_w\":{},\"max_rt_dag_h\":{},\"total_rt_dag_soft_clears\":{},\"total_rt_dag_fast_rejects\":{},\"total_rt_dag_ljumps\":{},\"total_wait_pair_avoided\":{},",
                 "\"peak_ropes\":{},\"peak_bits\":{},\"wall_ms\":{:.4}",
                 "}}"
             ),
@@ -452,6 +462,8 @@ impl SuiteRow {
             self.max_rt_dag_w,
             self.max_rt_dag_h,
             self.total_rt_dag_soft_clears,
+            self.total_rt_dag_fast_rejects,
+            self.total_rt_dag_ljumps,
             self.total_wait_pair_avoided,
             self.peak_ropes,
             self.peak_bits,
@@ -509,6 +521,8 @@ fn run_converged_suite(
     let mut max_rtw = 0u32;
     let mut max_rth = 0u32;
     let mut tot_rtsc = 0u64;
+    let mut tot_rtfr = 0u64;
+    let mut tot_rtlj = 0u64;
     let mut tot_wp_av = 0u64;
     let mut peak_r = 0usize;
     let mut peak_b = 0usize;
@@ -550,6 +564,8 @@ fn run_converged_suite(
                     let mut lrtw = 0u32;
                     let mut lrth_max = 0u32;
                     let mut lrtsc = 0u64;
+                    let mut lrtfr = 0u64;
+                    let mut lrtlj = 0u64;
                     let mut lwp_av = 0u64;
                     let mut lpr = 0usize;
                     let mut lpb = 0usize;
@@ -613,6 +629,8 @@ fn run_converged_suite(
                                     lrth_max = res.l1_stats.rt_dag_max_h;
                                 }
                                 lrtsc += res.l1_stats.rt_dag_soft_clears;
+                                lrtfr += res.l1_stats.rt_dag_fast_rejects;
+                                lrtlj += res.l1_stats.rt_dag_ljumps;
                                 lwp_av += res.l1_stats.wait_pair_avoided;
                                 lc += res.stats.cert_violations;
                                 if res.stats.layer0_completed {
@@ -684,7 +702,7 @@ fn run_converged_suite(
                     (
                         lp, lp_eta, lh, lm, lt, ll, lhg, ll0, lfb, lc, lu, ll1, lbq, lbsk, lok,
                         ls2k, lc64, lkan, lrwid, lgc, lgc_ops, lgc_fb, lgc_at, lgc_az, lrth, lrti,
-                        lrtw, lrth_max, lrtsc, lwp_av, lpr, lpb,
+                        lrtw, lrth_max, lrtsc, lrtfr, lrtlj, lwp_av, lpr, lpb,
                     )
                 })
                 .expect("spawn suite worker");
@@ -694,7 +712,7 @@ fn run_converged_suite(
             let (
                 lp, lp_eta, lh, lm, lt, ll, lhg, ll0, lfb, lc, lu, ll1, lbq, lbsk, lok, ls2k,
                 lc64, lkan, lrwid, lgc, lgc_ops, lgc_fb, lgc_at, lgc_az, lrth, lrti, lrtw,
-                lrth_max, lrtsc, lwp_av, lpr, lpb,
+                lrth_max, lrtsc, lrtfr, lrtlj, lwp_av, lpr, lpb,
             ) = h.join().unwrap();
             passed += lp;
             passed_beta_eta += lp_eta;
@@ -729,6 +747,8 @@ fn run_converged_suite(
                 max_rth = lrth_max;
             }
             tot_rtsc += lrtsc;
+            tot_rtfr += lrtfr;
+            tot_rtlj += lrtlj;
             tot_wp_av += lwp_av;
             if lpr > peak_r {
                 peak_r = lpr;
@@ -773,6 +793,8 @@ fn run_converged_suite(
         max_rt_dag_w: max_rtw,
         max_rt_dag_h: max_rth,
         total_rt_dag_soft_clears: tot_rtsc,
+        total_rt_dag_fast_rejects: tot_rtfr,
+        total_rt_dag_ljumps: tot_rtlj,
         total_wait_pair_avoided: tot_wp_av,
         peak_ropes: peak_r,
         peak_bits: peak_b,
@@ -862,10 +884,19 @@ fn parse_v08_mode(s: &str) -> (&'static str, V08Config) {
         "v081-sound-sl2" => ("v081-sound-sl2", V08Config::v081_sound_sl2()),
         "v082-sound" | "v082" => ("v082-sound", V08Config::v082_sound()),
         "v082-sound-sl2" => ("v082-sound-sl2", V08Config::v082_sound_sl2()),
-        "sound" | "v083-sound" | "v083" | "fast" => ("v083-sound", V08Config::v083_sound()),
-        "sound-sl2" | "v083-sound-sl2" => ("v083-sound-sl2", V08Config::v083_sound_sl2()),
+        "v083-sound" | "v083" => ("v083-sound", V08Config::v083_sound()),
+        "v083-sound-sl2" => ("v083-sound-sl2", V08Config::v083_sound_sl2()),
+        "sound" | "v084-sound" | "v084" | "fast" => ("v084-sound", V08Config::v084_sound()),
+        "sound-sl2" | "v084-sound-sl2" => ("v084-sound-sl2", V08Config::v084_sound_sl2()),
         "sound-uncond" => ("sound-uncond", V08Config::v08_sound_uncond()),
-        "audit-gramcut" | "audit-v083" => (
+        "audit-gramcut" | "audit-v084" => (
+            "audit-v084",
+            V08Config {
+                audit_rank_gramcut: true,
+                ..V08Config::v084_sound()
+            },
+        ),
+        "audit-v083" => (
             "audit-v083",
             V08Config {
                 audit_rank_gramcut: true,
@@ -904,6 +935,8 @@ fn run_cli() {
     let mut bench_sched = false;
     let mut profile_ladders = false;
     let mut profile_v083 = false;
+    let mut profile_v084 = false;
+    let mut bench_jumprope = false;
     let mut audit_v08 = false;
     let mut suite_only: Option<String> = None;
     let mut threads_arg: usize = 4;
@@ -926,6 +959,8 @@ fn run_cli() {
             "--bench-sched" => bench_sched = true,
             "--profile-ladders" => profile_ladders = true,
             "--profile-v083" => profile_v083 = true,
+            "--profile-v084" => profile_v084 = true,
+            "--bench-jumprope" => bench_jumprope = true,
             "--audit-v08" => audit_v08 = true,
             "--beta-free" => {
                 v08_mode_name = "beta-free";
@@ -989,7 +1024,7 @@ fn run_cli() {
 
     let sz = struct_size_audit();
     println!(
-        "IN4IN-HW (in4in_gpu_slab_rs v0.8.3, lcp={:?}, sched={:?}, mode={}) Struct Sizes: FastL0Cell={}B, L0Slot={}B, L0BkSlot={}B, L1RopeSlot={}B, L1BitSlot={}B, L1BitAuxSlot={}B, BigLimbSlot={}B, ZEntrySlot={}B, BasePtSlot={}B, IOMsg={}B",
+        "IN4IN-HW (in4in_gpu_slab_rs v0.8.4, lcp={:?}, sched={:?}, mode={}) Struct Sizes: FastL0Cell={}B, L0Slot={}B, L0BkSlot={}B, L1RopeSlot={}B, L1BitSlot={}B, L1BitAuxSlot={}B, BigLimbSlot={}B, ZEntrySlot={}B, BasePtSlot={}B, IOMsg={}B",
         lcp_mode,
         sched_policy,
         v08_mode_name,
@@ -1041,10 +1076,210 @@ fn run_cli() {
         && !bench_sched
         && !profile_ladders
         && !profile_v083
+        && !profile_v084
+        && !bench_jumprope
         && !audit_v08
     {
-        println!("Usage: in4in_gpu_slab_rs --bench-all|--bench-ladders|--bench-sched|--bench-conv-ladders|--bench-titans|--profile-ladders|--profile-v083|--audit-v08 [--v08-mode baseline|v08-sound|v081-sound|v082-sound|v083-sound|sound|audit-v083] [--lcp-mode off|lazy|always] [--sched-policy fifo|lifo|demand-prio|beta-first] [--comm4-cap S] [--json-out results.json]");
+        println!("Usage: in4in_gpu_slab_rs --bench-all|--bench-ladders|--bench-sched|--bench-conv-ladders|--bench-titans|--profile-ladders|--profile-v083|--profile-v084|--bench-jumprope|--audit-v08 [--v08-mode baseline|v08-sound|v081-sound|v082-sound|v083-sound|v084-sound|sound|audit-v084] [--lcp-mode off|lazy|always] [--sched-policy fifo|lifo|demand-prio|beta-first] [--comm4-cap S] [--json-out results.json]");
         println!("       in4in_gpu_slab_rs --suite tests_eal|tests|uni_tower2 [--v08-mode ...] [--threads 1|4] [--timeout S]");
+        return;
+    }
+
+    if bench_jumprope {
+        // Suite C: Persistent `JumpRope` Binary-Lifting Microbench on `FibWord(100..1000)`!
+        let cfg = SlabConfig::default();
+        let store = BitSlabStore::new(
+            cfg.bit_cap,
+            cfg.big_limb_cap,
+            cfg.bit_memo_cap,
+            cfg.trans_cap,
+            cfg.drop_cache_cap,
+        );
+        let mut stats = LocalL1Stats::default();
+        let mut era = FlatEraRing::new(cfg.era_ring_cap);
+        let mut fib_nodes: Vec<u32> = Vec::with_capacity(1002);
+        {
+            let mut ctx = BitCtx {
+                store: &store,
+                stats: &mut stats,
+                era: &mut era,
+            };
+            // Exact 52C 0-indexed Fibonacci word: F_0 = "1" (len 1), F_1 = "0" (len 1), F_n = F_{n-1} ++ F_{n-2}
+            // => length(F_1000) = Fib(1001) = 7.03303677... x 10^208 (209 decimal digits, 694 bits!)
+            let f0 = store.retain(BIT_ONE);
+            let f1 = store.retain(BIT_ZERO);
+            fib_nodes.push(f0);
+            fib_nodes.push(f1);
+            for i in 2..=1000usize {
+                let prev1 = fib_nodes[i - 1];
+                let prev2 = fib_nodes[i - 2];
+                let next = ctx.bit_cat_lazy(PassIdx::Share(prev1), PassIdx::Share(prev2));
+                fib_nodes.push(next);
+            }
+        }
+        let ns = [100usize, 200, 500, 750, 1000];
+        let mut rows: Vec<String> = Vec::new();
+        for &n in &ns {
+            let fn_id = fib_nodes[n];
+            let ldepth = store.left_depth(fn_id);
+            let len_fl = store.length(fn_id);
+            let len_dec = len_fl.to_decimal_string();
+            let half_k = store.length(fib_nodes[n / 2]);
+
+            let (j_hops_1, n_hops_1, j_hops_half, n_hops_half, parity_ok, j_us_1, n_us_1, j_us_half, n_us_half) = {
+                let mut ctx = BitCtx {
+                    store: &store,
+                    stats: &mut stats,
+                    era: &mut era,
+                };
+                let (j1, jh1) = ctx.bit_drop_front_with_hops(PassIdx::Share(fn_id), &FlatLen::ONE);
+                let (n1, nh1) = ctx.bit_drop_front_naive_with_hops(PassIdx::Share(fn_id), &FlatLen::ONE);
+                let ok1 = ctx.bit_eq_sync(j1, n1);
+                ctx.emit_era_bit(j1);
+                ctx.emit_era_bit(n1);
+
+                let (jh_id, jh_hops) = ctx.bit_drop_front_with_hops(PassIdx::Share(fn_id), &half_k);
+                let (nh_id, nh_hops) = ctx.bit_drop_front_naive_with_hops(PassIdx::Share(fn_id), &half_k);
+                let okh = ctx.bit_eq_sync(jh_id, nh_id);
+                ctx.emit_era_bit(jh_id);
+                ctx.emit_era_bit(nh_id);
+
+                let batches = 10u32;
+                let per_batch = 20u32;
+                let total_iters = (batches * per_batch) as f64;
+                let drain_era = |era: &mut FlatEraRing| {
+                    while let Some((tag, idx)) = era.pop() {
+                        if tag == ERA_TAG_BIT {
+                            store.era_release_one(idx, era);
+                        }
+                    }
+                };
+                drain_era(ctx.era);
+
+                let mut j_ns1 = 0.0f64;
+                for _ in 0..batches {
+                    let t0 = Instant::now();
+                    for _ in 0..per_batch {
+                        let (r, _) = ctx.bit_drop_front_with_hops(PassIdx::Share(fn_id), &FlatLen::ONE);
+                        ctx.emit_era_bit(r);
+                    }
+                    j_ns1 += t0.elapsed().as_secs_f64() * 1e6;
+                    drain_era(ctx.era);
+                }
+                let j_us1 = j_ns1 / total_iters;
+
+                let mut n_ns1 = 0.0f64;
+                for _ in 0..batches {
+                    let t1 = Instant::now();
+                    for _ in 0..per_batch {
+                        let (r, _) = ctx.bit_drop_front_naive_with_hops(PassIdx::Share(fn_id), &FlatLen::ONE);
+                        ctx.emit_era_bit(r);
+                    }
+                    n_ns1 += t1.elapsed().as_secs_f64() * 1e6;
+                    drain_era(ctx.era);
+                }
+                let n_us1 = n_ns1 / total_iters;
+
+                let mut j_nsh = 0.0f64;
+                for _ in 0..batches {
+                    let t2 = Instant::now();
+                    for _ in 0..per_batch {
+                        let (r, _) = ctx.bit_drop_front_with_hops(PassIdx::Share(fn_id), &half_k);
+                        ctx.emit_era_bit(r);
+                    }
+                    j_nsh += t2.elapsed().as_secs_f64() * 1e6;
+                    drain_era(ctx.era);
+                }
+                let j_ush = j_nsh / total_iters;
+
+                let mut n_nsh = 0.0f64;
+                for _ in 0..batches {
+                    let t3 = Instant::now();
+                    for _ in 0..per_batch {
+                        let (r, _) = ctx.bit_drop_front_naive_with_hops(PassIdx::Share(fn_id), &half_k);
+                        ctx.emit_era_bit(r);
+                    }
+                    n_nsh += t3.elapsed().as_secs_f64() * 1e6;
+                    drain_era(ctx.era);
+                }
+                let n_ush = n_nsh / total_iters;
+
+                (jh1, nh1, jh_hops, nh_hops, ok1 && okh, j_us1, n_us1, j_ush, n_ush)
+            };
+            while let Some((tag, idx)) = era.pop() {
+                if tag == ERA_TAG_BIT {
+                    store.era_release_one(idx, &mut era);
+                }
+            }
+            let row = format!(
+                "{{\"n\":{},\"digits\":{},\"bit_len\":{},\"left_depth\":{},\"pop1_jump_hops\":{},\"pop1_naive_hops\":{},\"pop1_hop_ratio\":{:.2},\"pop1_jump_us\":{:.3},\"pop1_naive_us\":{:.3},\"pop1_speedup\":{:.2},\"pophalf_jump_hops\":{},\"pophalf_naive_hops\":{},\"pophalf_hop_ratio\":{:.2},\"pophalf_jump_us\":{:.3},\"pophalf_naive_us\":{:.3},\"pophalf_speedup\":{:.2},\"parity_ok\":{}}}",
+                n,
+                len_dec.len(),
+                len_fl.bit_len(),
+                ldepth,
+                j_hops_1,
+                n_hops_1,
+                (n_hops_1 as f64) / (j_hops_1.max(1) as f64),
+                j_us_1,
+                n_us_1,
+                n_us_1 / j_us_1.max(1e-9),
+                j_hops_half,
+                n_hops_half,
+                (n_hops_half as f64) / (j_hops_half.max(1) as f64),
+                j_us_half,
+                n_us_half,
+                n_us_half / j_us_half.max(1e-9),
+                parity_ok,
+            );
+            println!(
+                "[jumprope] FibWord({:4}) digits={:3} bits={:3} ldepth={:4} | pop1: jump={:2} vs naive={:4} ({:6.1}x hops, {:6.2}us vs {:7.2}us = {:5.2}x) | pop(Fib(n/2)): jump={:2} vs naive={:4} ({:5.1}x hops, {:6.2}us vs {:7.2}us = {:5.2}x) | par={}",
+                n,
+                len_dec.len(),
+                len_fl.bit_len(),
+                ldepth,
+                j_hops_1,
+                n_hops_1,
+                (n_hops_1 as f64) / (j_hops_1.max(1) as f64),
+                j_us_1,
+                n_us_1,
+                n_us_1 / j_us_1.max(1e-9),
+                j_hops_half,
+                n_hops_half,
+                (n_hops_half as f64) / (j_hops_half.max(1) as f64),
+                j_us_half,
+                n_us_half,
+                n_us_half / j_us_half.max(1e-9),
+                parity_ok,
+            );
+            rows.push(row);
+        }
+        for &id in &fib_nodes[0..] {
+            era.push_bit(id);
+        }
+        while let Some((tag, idx)) = era.pop() {
+            if tag == ERA_TAG_BIT {
+                store.era_release_one(idx, &mut era);
+            }
+        }
+        let leak_free = store.live.load(Ordering::Relaxed) == 0
+            && store.big_limbs.live.load(Ordering::Relaxed) == 0
+            && store.jump_blocks_live() == 0;
+        println!(
+            "[jumprope] teardown: live_bits={} live_big_limbs={} live_jump_blocks={} peak_jump_blocks={} leak_free={}",
+            store.live.load(Ordering::Relaxed),
+            store.big_limbs.live.load(Ordering::Relaxed),
+            store.jump_blocks_live(),
+            store.jump_blocks_peak(),
+            leak_free
+        );
+        if let Some(out_p) = json_out {
+            let payload = format!(
+                "{{\"suite\":\"jumprope_fibword\",\"leak_free\":{},\"rows\":[\n  {}\n]}}\n",
+                leak_free,
+                rows.join(",\n  ")
+            );
+            fs::write(&out_p, payload).expect("write jumprope json");
+        }
         return;
     }
 
@@ -1298,6 +1533,99 @@ fn run_cli() {
             let mut a = TermArena::new();
             let r = make_comm4_sq(&mut a, d);
             prof(&format!("Comm4_Sq({})", d), &a, r, SlabConfig::default());
+        }
+        return;
+    }
+
+    if profile_v084 {
+        let mut out_rows: Vec<BenchRow> = Vec::new();
+        let mut prof4 = |name: &str, a: &TermArena, r: TermId, cfg: SlabConfig, smode: ScheduleMode, spol: SchedPolicy, max_wall_s: f64| {
+            let b = run_one(name, a, r, cfg, smode, spol, lcp_mode, v08_cfg, 5_000_000, max_wall_s);
+            println!(
+                "[v084 {:10}] {:18} {:10} wall={:7.2}ms u={:7} l1={:9} | bQ={} gc=({:5}/{:4}) op={:7} rt=(H:{:6} I:{:6} fR:{:7} lJ:{:6} W:{:2} D:{:3} sc:{}) fb={:2} | pkB={:6} pkZ={:7} zA={} leak={} halt={}",
+                v08_mode_name,
+                b.name,
+                b.mode,
+                b.wall_ms,
+                b.u_commits,
+                b.l1_steps,
+                b.beta_queries,
+                b.gramcut_ann_hits,
+                b.gramcut_comm_hits,
+                b.gramcut_ops,
+                b.rt_dag_hits,
+                b.rt_dag_inserts,
+                b.rt_dag_fast_rejects,
+                b.rt_dag_ljumps,
+                b.rt_dag_max_w,
+                b.rt_dag_max_h,
+                b.rt_dag_soft_clears,
+                b.gramcut_fallbacks,
+                b.peak_bits,
+                b.peak_zentries,
+                b.zero_heap_alloc_during_run,
+                b.leak_free,
+                b.halted,
+            );
+            out_rows.push(b);
+        };
+        for &k in &[20usize, 40] {
+            let mut a = TermArena::new();
+            let r = make_rc2_not_c2g(&mut a, k);
+            prof4(&format!("RC2^{}", k), &a, r, SlabConfig::default(), ScheduleMode::Warp(32), SchedPolicy::Fifo, 30.0);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_double_conj_m(&mut a, 8);
+            prof4("DoubleConj_m(8)", &a, r, SlabConfig::large(), ScheduleMode::Warp(32), SchedPolicy::Fifo, 30.0);
+        }
+        for &m_val in &[6usize, 8] {
+            let mut a = TermArena::new();
+            let r = make_d_alt_s1(&mut a, m_val);
+            prof4(&format!("D(AltS1({}))", m_val), &a, r, SlabConfig::large(), ScheduleMode::Warp(32), SchedPolicy::Fifo, 30.0);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_ut_direct_ua3_ki3(&mut a);
+            prof4("utDirectUA3KI3", &a, r, SlabConfig::default(), ScheduleMode::Warp(32), SchedPolicy::Fifo, 15.0);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_tm_ua_ub(&mut a, 12, 3);
+            prof4("TM_UA_UB(12)_KI3", &a, r, SlabConfig::default(), ScheduleMode::Warp(32), SchedPolicy::Fifo, 15.0);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_alt_b68_b0101_s1(&mut a, 16);
+            prof4("AltS1(16)", &a, r, SlabConfig::large(), ScheduleMode::Warp(32), SchedPolicy::Fifo, 30.0);
+        }
+        for d in 5..=6usize {
+            let mut a = TermArena::new();
+            let r = make_sq_alt_f0f1(&mut a, d);
+            let cfg = if d >= 6 { SlabConfig::titan() } else { SlabConfig::large() };
+            prof4(&format!("SqAltF0F1({})", d), &a, r, cfg, ScheduleMode::Warp(32), SchedPolicy::Fifo, 30.0);
+            prof4(&format!("SqAltF0F1({})", d), &a, r, cfg, ScheduleMode::MultiCoreWarp { threads: 4, warp_width: 32 }, SchedPolicy::Fifo, 30.0);
+        }
+        for d in 2..=3usize {
+            let mut a = TermArena::new();
+            let r = make_comm4_sq(&mut a, d);
+            let cfg = if d >= 3 { SlabConfig::large() } else { SlabConfig::default() };
+            prof4(&format!("Comm4_Sq({})", d), &a, r, cfg, ScheduleMode::Warp(32), SchedPolicy::Fifo, 30.0);
+            prof4(&format!("Comm4_Sq({})", d), &a, r, cfg, ScheduleMode::MultiCoreWarp { threads: 4, warp_width: 32 }, SchedPolicy::Fifo, 30.0);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_comm4_sq(&mut a, 4);
+            prof4("Comm4_Sq(4)", &a, r, SlabConfig::titan(), ScheduleMode::MultiCoreWarp { threads: 4, warp_width: 1 }, SchedPolicy::Lifo, comm4_cap);
+        }
+        if let Some(out_p) = json_out {
+            let bj: Vec<String> = out_rows.iter().map(|b| b.to_json()).collect();
+            let payload = format!(
+                "{{\"engine\":\"in4in_gpu_slab_rs\",\"version\":\"0.8.4\",\"v08_mode\":\"{}\",\"benchmarks\":[\n  {}\n]}}\n",
+                v08_mode_name,
+                bj.join(",\n  ")
+            );
+            fs::write(&out_p, payload).expect("write profile_v084 json");
         }
         return;
     }
@@ -1944,7 +2272,7 @@ fn run_cli() {
             concat!(
                 "{{\n",
                 "  \"engine\": \"in4in_gpu_slab_rs\",\n",
-                "  \"version\": \"0.8.1\",\n",
+                "  \"version\": \"0.8.4\",\n",
                 "  \"v08_mode\": \"{}\",\n",
                 "  \"struct_sizes\": {{\"FastL0Cell\":{},\"L0Slot\":{},\"L0BkSlot\":{},\"L1RopeSlot\":{},\"L1BitSlot\":{},\"L1BitAuxSlot\":{},\"BigLimbSlot\":{},\"ZEntrySlot\":{},\"BasePtSlot\":{},\"IOMsg\":{}}},\n",
                 "  \"suites\": [\n    {}\n  ],\n",

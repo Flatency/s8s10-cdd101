@@ -272,6 +272,11 @@ MODULES=(
   LeftSpineJumpNearLinearRangeTable
   Interface23ComplexitySandwichAndNonUFCrucible
   GlobalUnfilteredH7RankSeparation
+  ZeroCommWextAndAntiDeferral
+  OperationalDDMulSegSLPAndSiege
+  Interface2DirOracleAndCompWPBridge
+  CommDirComplexityAndPrecisionBarrier
+  UnboundedGlobalUnfilteredRankSeparation
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)
