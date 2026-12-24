@@ -277,6 +277,11 @@ MODULES=(
   Interface2DirOracleAndCompWPBridge
   CommDirComplexityAndPrecisionBarrier
   UnboundedGlobalUnfilteredRankSeparation
+  FullZeroCommOperationalDetLinearRAM
+  HierSegSLPAndDoubleLargeFFSiege
+  TopSignCompressedLCPHighway3
+  Below1SqueezeAndTopSignComplexity
+  SecondFullTraceAndHigherUnfilteredSep
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)
