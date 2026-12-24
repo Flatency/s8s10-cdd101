@@ -1,11 +1,22 @@
 #![forbid(unsafe_code)]
-//! Track 55F: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.8.5`)
+//! Track 57F: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.8.6`)
 //!
 //! Next-Generation Flagship Hardware-First Converged Flat-Slab Engine:
 //! - 100% Safe (`#![forbid(unsafe_code)]`), Zero-Dependency, Zero-Heap-Per-Node
 //! - Bit-for-bit preserved 10 GPU/ASIC POD struct widths (`FastL0Cell=32B`, `L0Slot=32B`,
 //!   `L0BkSlot=32B`, `L1RopeSlot=64B`, `L1BitSlot=64B`, `L1BitAuxSlot=64B`, `BigLimbSlot=64B`,
 //!   `ZEntrySlot=32B`, `BasePtSlot=8B`, `IOMsg=32B`) — `0` extra bytes!
+//! - `v0.8.6` Upgrades (`56A` + `56B` + `56C` + `56D` + `56F` + `57F`):
+//!   - Upgraded `src/det_lc.rs` to `56C`'s Full Multi-Level Iterative Cole-Vishkin `DetLC` Grammar
+//!     (`multi_det_lc_root_id`, `multi_det_lc_concat`, `multi_det_lc_split`, `multi_det_lc_lcp`,
+//!     strict `<= floor(log2 |s|) + 1` contraction levels, exact canonical root across arbitrarily
+//!     misaligned `CatTree`s, `O(log M)` boundary-reparse, `0` randomness, `0` hashing)!
+//!   - `56F`-inspired zero-atomic `era_release_rope_one` fast-skip (eliminating 3 `LOCK XCHG`s on
+//!     every zero-`BitSlp` rope free), Zero-IO 4T Fast Prologue in `run_mt_scoped` (eliminating
+//!     idle-worker spin contention on zero-IO `RangeTable_DAG` workloads such as `SqAltF0F1(5)` 4T
+//!     and `Comm4_Sq(2)` 4T), and single-pass left-spine zero-copy `RangeTable_DAG` + `RtHead` tuning!
+//!   - Full Sprint 56 Monster & Witness Suite (`SharedNestCant_UA_k1..k10`, `SharedNestSq_UA_k1..k10`,
+//!     `T_DUAL_TQBF`, `utG_hybrid`, `utG_mini`, `ctT2`, `ctArgLoop`) with 3-way exact oracle parity!
 //! - `v0.8.5` Upgrades (`54A` + `54C` + `55F`):
 //!   - Machine-proved (`54A` `theorem_opnet_dupAnn_same_origin`, Lean 4.24.0, 0 `sorry`) UNCONDITIONAL
 //!     `O(1)` `origin_a != origin_b => COMM` fast-reject (`orig_fast_comm`) executing in 1 CPU cycle

@@ -1,0 +1,55 @@
+# Sprint 57 综合报告（6 赛道独立零信任核验 & 突破 `40,000+` 总定理里程碑 & 旗舰 Rust `in4in_gpu_slab_rs v0.8.6`）
+
+> **仓库**: `Flatency/s8s10-cdd101`（Candidate 101，All Rights Reserved）  
+> **版本演进**: `v4.24`（`293` 模块 / `1,132,415` 行 / `38,860` 定理）$\longrightarrow$ **`v4.25`**（**`298 / 298` 模块 / `1,179,700` 行 / `32,847` 公开 + `7,337` 私有 = `40,184` 总定理**，全文件 `0` 禁用词、`0` 外部导入 —— **历史性突破 `40,000+` 总定理大关！** 本轮单次新增 **`+47,285` 行 / `+1,051` 公开 / `+273` 私有 = `+1,324` 条机证定理**）  
+> **独立零信任核验**: 全部 `5 / 5` Sprint 57 Lean `4.24.0` 独立模块在仓内冷编译 **`EXIT=0 | outLen=0`**、`#print axioms` 全量清洁（其中 `57B` 全 `212/212` 与 `57C` 全 `350/350` 定理 **100% 零 `Classical.choice`**，`57D`/`57E` 含 `8` 条零公理 `∅` 纯内核定理）、`0` 禁用词、`0` 外部导入；`57F` 旗舰零 `unsafe` Rust 引擎 `in4in_gpu_slab_rs v0.8.6` 实现 **`70 / 70 PASS`**、`0` 警告、`BetaQuery = 0`、`10/10` GPU/ASIC POD 位宽零变动、`21 / 23` AB+BA 胜过 `v0.8.5`（彻底挽回 `SqAltF0F1(5)` 1T `1.190×` / 4T `1.127×` 且保持 `pkB = 0`）。
+
+---
+
+## 一、Sprint 57 六赛道独立核验总表
+
+| 赛道 | 模块 / 引擎 | 行数 | 公开 / 私有 / 总定理 | 独立冷编译 (`4.24.0`) | 核心结论与认识论标注 |
+|---|---|---:|---:|---|---|
+| **57A** | [ZeroCommConverseAndSyncDRDupAnn.lean](../formalization/lean4/lean_pkg/ZeroCommConverseAndSyncDRDupAnn.lean) | `19,985` | `265 / 105 / 370` | `EXIT=0 \| outLen=0` | **`[机证]` 9/9 全规则 `Paired3Sheet` 闭合 + `FullMarkSeparation` 全 9 规则 + `0`-`COMM` 逆向三大闭环**：证明 `Paired3Sheet · o0` 蕴含 `SyncDRAcyclic`、对一切 `translateOpNet X ct` 成立并在全部 **`9 / 9` 核心 `OpNet` 规则（首次含第 9 条 `dup_ann`！）**上保持，推导出无条件单起源全-`u` `0`-`COMM` `Paired3Sheet` 与全 9 规则 `FullMarkSeparation`（含 `dup_comm` 低层复制永久标记不交与 `8/9` 非 `beta` 规则 `CompWaveSameTailAbove`）；机证 `0`-`COMM` 精确逆向二分及三大闭环（无条件全-`u` `beta`-free、全规则 `u ≤ 2`、以及任意 `u` 向 `BetaNoSelfLift` 的锐化归约）。**`[证伪]`** 7 个纯内核具体反例，包括**无权重拓扑不可能性定理**（`eraseWeights netTwinComm_plusApp = eraseWeights netSyncDRDupAnnBad_plusApp`，证明任何无权重谓词 `P : NoWeightNet → Prop` 均无法分离保环与破环 `dup_ann`！）。 |
+| **57B** | [CompClosedVsExplicitGrammarSeparation.lean](../formalization/lean4/lean_pkg/CompClosedVsExplicitGrammarSeparation.lean) | `6,138` | `212 / 0 / 212` | `EXIT=0 \| outLen=0` | **`[机证]`（全 `212/212` 定理 100% 零 `Classical.choice`！）构造性指数分离**：在全 7 构造子 `ExplicitSegGrammar` 与任意 `StringAttractor`（`LZ77`）上无条件证明 `distinctOddMant ≤ 2·size`、`d_L ≤ 12·L·size` 与 `|Γ| ≥ δ`；显式构造 `3k + 16` 节点复合封闭惰性 `vernierCantorDAG k`（任意 `x` 仅 `≤ 3k + 15` 步惰性求值），机证任何显式分段文法均须 `≥ 2^k`、无位移文法及 `LZ77` 须 `≥ 2^{k+1}`，并证出宽界 `RangeTable_DAG` 在 `CompDAG` 上的 `(2·S·W + Q)·(W + 2)` `PolyRAM` 定理。**`[实测]`** `SharedNestCant_UA_k1..k16` 上 **`W_ext = 5` 恒定、`rt_ops = 136k + 211` 严格线性、`k = 9` 较显式 `SharedSegSLP` 快 `91.8×`（`36.4 ms` vs `3,344.9 ms`）**，`58/58` 闭项 `0` 偏差（`k=16` 显式达 `1.7 × 10^{10}` 段仍 `65.4 ms` 完解）。 |
+| **57C** | [DynamicDetLCAndLohreyCompWP.lean](../formalization/lean4/lean_pkg/DynamicDetLCAndLohreyCompWP.lean) | `12,530` | `284 / 66 / 350` | `EXIT=0 \| outLen=0` | **`[机证]`（全 `350/350` 定理 100% 零 `Classical.choice`，零随机、零哈希！）从零机证 Lohrey 定理 `CompWP(F_2) ∈ P` 与全自洽 Highway #3**：完整形式化任意位宽 Cole–Vishkin 6-着色、单栈多层 `DetLC` 动态绳引擎（`detLCSingle`/`Concat`/`Prefix`/`Suffix`/`Split`/`LCP`，显式存储与 RAM 步数界）、4-视图自由群压缩归约 `reduceF2SLP` 与显式多项式时间界 `lohreyCompWPCost S ≤ C · (|S|+1)^{10}`，**直接实例化 `CompWP_F2_PolyOracle` 彻底移除 Highway #3 中最后一个外部复杂度假设**，机证 `TopSign(BetaFree) ⟺ DetPolyRAM(Full UTLC)` 完全自洽闭环！**`[实测]`** `200` 错位 `CatTree`（`1,200` 切分）、`17` 个高达 `2^{208}` 长度指数消去 SLP 与 `36/36` 真实闭 UTLC 项（`9,024` `PN`、最高 `2^{163}` `utNestLK4D5E1`）全 `0` 偏差。 |
+| **57D** | [GeneralRightmostLeAndMultiCommDSep.lean](../formalization/lean4/lean_pkg/GeneralRightmostLeAndMultiCommDSep.lean) | `2,659` | `116 / 16 / 132` | `EXIT=0 \| outLen=0` | **`[证伪]` + `[机证]`（`7` 条零公理 `∅` 纯内核定理！）双线定论**：(1) **推翻普适操作级 `RightmostLe (w_NB) (w_BF)`**——机证线反演翻转律，并以 `utRMGt_kret(k)`（`ast=16, st=10, 0-COMM`）与 `utRMGt_hop(k)`（`ast=16, st=10, 0-COMM`）两族无穷反例及 `7` 条零公理 `S8Net` 内核证书证实 `w_NB > w_BF`（`12,993` 闭组合子中发现 `890` 个反例）；**同步确立真正幸存的普适不变量 `RightmostLe (w_NB) id`**（在 `SingleLamExtExpr` 全机证且 `12,993` 闭项 **`0` 违例**，含 `pr6UWire` 精确因子分解）。(2) **修正 `56D` 真空前提并机证 100% 非真空多-`COMM` `FanStep` 塔精确传播定理**：`dup_comm`/`dup_app` 右复合精确 `+0` 偏移、`dup_lam` 形成半屏障或精确 `+1`，`54` 多-`COMM` 基准与 `3,600` 进化试验（纯多-`COMM` 巨兽 `max d_sep = 1`）零偏差验证。 |
+| **57E** | [CplH7jK1ExactRankAndGap2Audit.lean](../formalization/lean4/lean_pkg/CplH7jK1ExactRankAndGap2Audit.lean) | `5,973` | `174 / 86 / 260` | `EXIT=0 \| outLen=0` | **`[机证]`（含零公理 `∅` 定理）新世界纪录 + `X64` 布尔秩 `≥ 3` 阻断 + 第 8 族闭环**：(1) **新全时最小 30-cell 零 Church 世界纪录 `ZeroC_k4_d5_e1(1456)`**（仅 `30` cells / `36` AST / `0` Church 数，打破 `utNestLK4D5E1` 的 `32` cells / `39` AST！全轨迹 `992` 词精确机证 `r_K = 3 < 4 = r_+ = r_NFA`，仅需 `49` 自定义字母 NFA4！）；(2) **`Cpl_H7jK1_n4e1(1959)` `X64` 普适布尔秩 `≥ 3` 定理**：机证任意维认证 NFA 与非负表示在 `cplX64` 全部 `64` 位（含 `.pos 164`、`.pos 52`）均嵌入 `3×3` 上三角愚弄集且禁绝秩 `≤ 2`，数学击穿 `Full_1464` 盆地（`5` 个 CDCL LNS 邻域 `UNSAT`，全域 `r_NFA ∈ {4,5}` 如实保留 `[开放]`）；(3) 闭合第 8 族 `Cpl_n4e1_n5e1(1998)`（`1,248` 词）精确 `4 = r_+ = r_NFA`；(4) `[实测]` `22` 深度拓扑/调度 `ω = 4 < 5 = χ` 扫描 `0/22` 命中（`4` 族 `pre_K5` 均 4-可着色）。 |
+| **57F** | [engines/in4in_gpu_slab_rs/](../engines/in4in_gpu_slab_rs/Cargo.toml) + [in4in_gpu_slab_rs_v086_report.md](./in4in_gpu_slab_rs_v086_report.md) | Pure Rust `v0.8.6` | **`70 / 70 PASS`** | `0` unsafe / `0` warn | **`[已证]`/`[实测]`** 旗舰零 `unsafe` 引擎升级至 **`v0.8.6`**：`0` 外部依赖、`BetaQuery = 0`、`10/10` GPU/ASIC POD 位宽零变动（`RtHead = 8B`）、零泄漏、零运行时堆分配。落地 `56C` 完整多层迭代 `DetLC`（`multi_det_lc_{root_id,concat,split,lcp}`，`500/500` 错位 `CatTree` `0` 偏差、`FibWord(200)` `429.3×` 跳数压缩 / `25,799×` 提速）、零原子 `era_release_rope_one`、单遍左脊 `RangeTable_DAG`、4T 零-IO 快速序章与 1T 惰性 `L1Worker`。同会话 AB+BA 对比未改动 `v0.8.5` **`21 / 23` 全胜**：彻底挽回 **`SqAltF0F1(5)` 1T `1.190×` / 4T `1.127×`（且仍保持 `pkB = 0`！）**、`Comm4_Sq(2)` 4T `1.149×`、`Comm4_Sq(3)` 4T `1.124×`、`Comm4_Sq(4)` 4T `1.078×`、`tests` 1T `1.084×` / 4T `1.617×`（稳态 `1.082×`）；在击穿一切显式文法的 `SharedNestCant_UA_k10` 上仅 **`1.46 ms`、`0` `BitSlp`、`0/409` 三方审计偏差**，严格 `O(k)` 线性完解！ |
+| **合计** | **5 独立 Lean 模块 + Rust `v0.8.6`** | **`47,285`** | **`1,051 / 273 / 1,324`** | **`5 / 5 PASS (0 rawForb)`** | **累计突破 `298` 模块 / `1,179,700` 行 / `32,847` 公开 / `40,184` 总定理（40,000+ 里程碑！）** |
+
+---
+
+## 二、六赛道核心技术细节
+
+1. **57A（全 `9 / 9` 规则 `Paired3Sheet`、`FullMarkSeparation` 与 `0`-`COMM` 逆向三大闭环 + 无权重拓扑不可能性）**：
+   - **`[机证]` 攻克第 9 条 `dup_ann` 规则**：构造 3-片展开不变量 `Paired3Sheet · o0`（`BoxSep ∧ ThreeSheetAcyclic`），机证 `Paired3Sheet → SyncDRAcyclic`、全 `translateOpNet X ct` 初态成立、以及全部 **`9 / 9` 核心 `OpNet` 规则**（首次闭合带任意存活同源扇的 `dup_ann`！）保持，导出无条件单起源全-`u` `0`-`COMM` `Paired3Sheet` 定理；同时无条件机证全 9 规则 `FullMarkSeparation`、`dup_comm` 低层扇两副本永久标记不交，以及全 `8 / 9` 非 `beta` 规则（含 `dup_comm` 与 `dup_ann`）保持 `CompWaveSameTailAbove`。
+   - **`[机证]` `0`-`COMM` 逆向三大闭环 + `[证伪]` 7 个纯内核反例**：证出精确逆向二分与三大闭环（无条件全-`u` `beta`-free、全规则 `u ≤ 2`、及任意 `u` 向 `BetaNoSelfLift` 的锐化归约）；同时用 7 个纯内核反例精准标定边界，特别是 `theorem_no_weightFree_syncDR_dupAnn_separator` 证实**任何无权重谓词均无法分离保环与破环 `dup_ann`**。
+2. **57B（全零 `Classical.choice` 构造性指数分离：`CompDAG` 线性惰性求值 vs 一切显式分段文法 `Ω(2^k)`）**：
+   - **`[机证]`（全 `212/212` 定理零 `Classical.choice`）**：一举证明含全部 7 构造子的通用 `ExplicitSegGrammar` 与任意 `StringAttractor`/`LZ77` 均受奇尾数 `≤ 2·size`、位移不变 `L`-gram `d_L ≤ 12·L·size` 及 `|Γ| ≥ δ` 下界制约；以 `3k + 16` 节点 `vernierCantorDAG k` 机证 **`≤ 3k + 15` 步惰性求值 vs 任意显式文法 `≥ 2^k` / 无位移及 `LZ77` `≥ 2^{k+1}`** 的无条件指数分离，并证出宽界 `RangeTable_DAG` 在 `CompDAG` 上的 `(2·S·W + Q)·(W + 2)` `PolyRAM` 定理。
+   - **`[实测]` 压倒性 Outcome A**：在 `56B` 击穿所有显式文法的 `SharedNestCant_UA_k1..k16` 上，`RangeTable_DAG` 达成 **`W_ext = 5` 恒定、`rt_ops = 136k + 211` 严格线性、`k=9` 快 `91.8×`**，Highway #3 达 `99.31%` `O(1)` 与 `T3 = 2` 恒定，`58/58` 闭项 `0` 偏差。
+3. **57C（全零 `Classical.choice` 独立 Lean 从零机证 Lohrey 定理 `CompWP(F_2) ∈ P` 与完全自洽 Highway #3）**：
+   - **`[机证]`（全 `350/350` 定理零 `Classical.choice`、零随机、零哈希、零 Mathlib）**：构建完整单栈多层 `DetLC` 动态绳引擎（`concat`/`prefix`/`suffix`/`split`/`lcp` 全部带显式存储与 RAM 步数界），在其上通过 4-视图 `DetLCF2Rope` 实现自由群压缩字归约 `reduceF2SLP` 并机证显式多项式时间界 `lohreyCompWPCost S ≤ C · (|S|+1)^{10}`。
+   - **`[机证]` 消除最后外部假设**：直接以构造性实例 `lohreyCompWPF2Oracle` 满足 `CompWP_F2_PolyOracle`，将 Highway #3 主等价定理 `TopSign(BetaFree) ⟺ DetPolyRAM(Full UTLC)` 闭合为 100% 自洽纯内核定理。
+4. **57D（推翻普适 `RightmostLe (w_NB) (w_BF)`、确立 `RightmostLe (w_NB) id` 与 100% 非真空多-`COMM` `FanStep` 塔传播定理）**：
+   - **`[证伪]` + `[机证]`（`7` 条零公理 `∅` 证书）**：利用线反演翻转律构造两族无穷 `0`-`COMM` 闭 UTLC 反例 `utRMGt_kret(k)` 与 `utRMGt_hop(k)`（最小仅 `ast = 16, st = 10`，`12,993` 闭组合子中发现 `890` 例），彻底推翻 `SingleLamExpr` 之外的 `RightmostLe (w_NB) (w_BF)`；同时在 `SingleLamExtExpr` 上机证真正幸存的普适不变量 **`RightmostLe (w_NB) id`**（`12,993` 闭项 `0` 违例，排除一切全局扩张线如 `F_c⁻¹`）。
+   - **`[机证]` 修正 `56D` 真空前提并推广至多-`COMM`**：无条件机证 `dup_comm`/`dup_app` 右复合精确贡献 **`+0`** `dSepStack`、`dup_lam` 构成半屏障或精确 **`+1`**，导出 100% 非真空的任意交错 `FanStep` 塔精确传播二分定理。
+5. **57E（30-Cell 零 Church 新世界纪录 `ZeroC_k4_d5_e1`、`X64` 布尔秩 `≥ 3` 阻断与第 8 族 `Cpl_n4e1_n5e1`）**：
+   - **`[机证]` 新全时世界纪录**：`ZeroC_k4_d5_e1(1456)` 仅需 **`30` cells / `36` AST / `0` Church 数**（严格超越 `utNestLK4D5E1` 的 `32` cells / `39` AST），在 `992` 词全轨迹上精确机证 **`r_K = 3 < 4 = r_+ = r_NFA`**（`49` 自定义字母 NFA4 零误差）。
+   - **`[机证]` `X64` 普适布尔秩 `≥ 3` 阻断与第 8 族**：在 `Cpl_H7jK1_n4e1(1959)` 上机证任意认证 NFA 与非负表示在 `cplX64` 全部 `64` 位均禁绝布尔秩 `≤ 2`（数学击穿 `Full_1464` 盆地，`5` 组 CDCL LNS 邻域 `UNSAT`）；同时闭合第 8 族 `Cpl_n4e1_n5e1(1998)`（`1,248` 词）精确 `4 = r_+ = r_NFA`，将全局未过滤图谱扩展至 **9 族**。
+6. **57F（旗舰零 `unsafe` Rust `in4in_gpu_slab_rs v0.8.6`：`70 / 70 PASS`、`21 / 23` AB+BA 全胜、彻底挽回 `SqAlt(5)` 与线性粉碎 `SharedNestCant_UA`）**：
+   - 保持 `0` `unsafe`、`0` 警告、`0` 外部依赖、`BetaQuery = 0`、`10/10` GPU/ASIC POD 位宽零变动（`RtHead = 8B`）、零泄漏、零运行时堆分配；实现完整多层 `DetLC`、零原子 `era_release_rope_one`、单遍左脊 `RangeTable_DAG`、4T 零-IO 快速序章与 1T 惰性 `L1Worker`。详见 [docs/in4in_gpu_slab_rs_v086_report.md](./in4in_gpu_slab_rs_v086_report.md)。
+
+---
+
+## 三、Major `v5.0` 门槛评估与 Sprint 58 战略前沿
+
+> [!IMPORTANT]
+> **Major `v5.0` 判决：未触发（本次按 Minor 规则发布 `v4.25`：`298` 模块 / `1,179,700` 行 / `32,847` 公开 / `40,184` 总定理 —— 40,000+ 总定理里程碑 & 旗舰 Rust `in4in_gpu_slab_rs v0.8.6`）**。  
+> `57B` 彻底确立复合封闭惰性路线相对一切显式分段文法的构造性指数分离，`57C` 从零机证 `CompWP(F_2) ∈ P` 扫清 Highway #3 最后一个外部依赖，Boss 1 与 Boss 2 剩余纯数学硬核目标聚焦于以下 Sprint 58 战线：
+
+1. **Sprint 58A（多起源盒色 `FullExp` `SyncDRAcyclic` 全 9 规则闭环 & 任意 `u` `BetaNoSelfLift` 逆向闭环）**：基于 `57A` 无权重不可能性定理与 `0 / 17,740` 实测零违例的 `PerSheetLam-ActiveTwoCopy3`，构建盒色索引多起源展开以闭合任意多起源后-`COMM` `dup_ann`，并攻克 `beta` 规则下的 `CompWaveSameTailAbove` / `BetaNoSelfLift` 保持。
+2. **Sprint 58B / 58C（Boss 1 双活路终极门槛：`W_ext ≤ poly(n + u)` 与 `TopSign` 预言机前沿）**：攻关任意闭 UTLC 规约轨迹上 `RangeTable_DAG` 宽度 `W_ext ≤ poly(n + u)` 的普适上界（Highway #1），以及压缩 `BetaFreeOpNet` 前缀上判定 `w(1) > 1` 的多项式 `TopSign` 算法或精确下界壁垒（Highway #3）。
+3. **Sprint 58D（普适 `RightmostLe (w_NB) id` 操作级归纳 & 闭 UTLC 全局 `d_sep_stack = O(u)` 基底闭合）**：将 `57D` 新确立的正确不变量 `RightmostLe (w_NB) id` 从 `SingleLamExtExpr` 推向任意闭 UTLC `OpNet` 规约，并闭合多-`COMM` 塔底 `z_0` 与 `j = 0` 的 `d_0 = O(u)` 界。
+4. **Sprint 58E（终决 `Cpl_H7jK1_n4e1` `r_NFA ∈ {4, 5}` 与 `Cpl_n4e1_n5e1` `r_K ∈ {3, 4}` & 构造式 `ω = 4 < 5 = χ`）**：围绕 `X64` 布尔秩 `≥ 3` 约束发起全局对称破缺求解以敲定是否出现首个 gap-2 `3 < 5`，分类第 8 族 `r_K ∈ {3, 4}`，并探索显式 Mycielski-2 / `H_7 ∨ K_1` 交互网器件冲击 `ω = 4 < 5 = χ`。
+5. **Sprint 58F（RTX 4080 CUDA `in4in_cuda_v09`）**：将 `57F` 的单遍左脊 `RangeTable_DAG`、位-32 `DAG_RID_ZERO` 快拒与 `SharedNestCant_UA` 复合封闭回归移植到 `sm_89` CUDA 核上，同时保持 `engines/in4in_cuda_v03..v08/` 基线完整不动。

@@ -292,6 +292,11 @@ MODULES=(
   DualSemanticsPhantomQuotientAndDetLC
   DualSurvivingNBvsBFCrucible
   SideAAtlasAndOperationalAllM
+  ZeroCommConverseAndSyncDRDupAnn
+  CompClosedVsExplicitGrammarSeparation
+  DynamicDetLCAndLohreyCompWP
+  GeneralRightmostLeAndMultiCommDSep
+  CplH7jK1ExactRankAndGap2Audit
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)

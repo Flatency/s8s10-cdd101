@@ -1165,3 +1165,471 @@ pub fn make_t_topsign_qbf(
     debug_assert!(arena.is_closed(root));
     (root, depth, gate_count)
 }
+
+// =============================================================================
+// Sprint 56 Monster Suite & Witnesses (`56A` / `56B` / `56D`):
+// `SharedNestSq_UA(k)`, `SharedNestCant_UA(k)`, `utG_hybrid`, `utG_mini`,
+// `T_DUAL_TQBF(Phi)`, `ctT2`, `ctArgLoop`!
+// =============================================================================
+
+/// Sprint 56B Halting Exponential-Sharing Composition Witness `SharedNestSq_UA(k)` (`k >= 1`):
+/// `((λf0. ... ((λf_k. f_k ARG) (λz. (((f_{k-1} (f_{k-1} CORE)) ((λa b. b a) z)) I))) ...) UT_UA)`
+/// with `CORE = ((λa. a a) (λa. a (λb. a)))` and `ARG = KI_3 I`.
+pub fn make_shared_nest_sq_ua(arena: &mut TermArena, k: usize) -> TermId {
+    let empty = HashMap::new();
+    let id = db_id(arena);
+    let base = make_ut_ua(arena);
+    let core = parse_named(arena, "((λa. a a) (λa. a (λb. a)))", &empty).unwrap();
+    let arg = make_ki_depth(arena, 3, id);
+    let mut env = HashMap::new();
+    env.insert("I".into(), id);
+    env.insert("BASE".into(), base);
+    env.insert("CORE".into(), core);
+    env.insert("ARG".into(), arg);
+
+    let mut body = format!("f{} ARG", k);
+    for i in (0..k).rev() {
+        body = format!(
+            "((λf{ip1}. {body}) (λz. (((f{i} (f{i} CORE)) ((λa b. b a) z)) I)))",
+            ip1 = i + 1,
+            i = i,
+            body = body
+        );
+    }
+    let src = format!("((λf0. {}) BASE)", body);
+    let tm = parse_named(arena, &src, &env).unwrap();
+    debug_assert!(arena.is_closed(tm));
+    tm
+}
+
+/// Sprint 56B Halting Closed-UTLC Composition-Killer `SharedNestCant_UA(k)` (`k >= 1`):
+/// `((λf0. ... ((λf_k. f_k ARG) (λz. (((f_{k-1} (H (f_{k-1} CORE))) ((λa b. b a) z)) I))) ...) UT_UA)`
+/// with spacer `H = UT_UB`, `CORE = ((λa. a a) (λa. a (λb. a)))`, `ARG = KI_3 I`.
+/// Explicit `PAHomeo` has `1,060,093+` pieces & `delta = Omega(1.5^k)`!
+pub fn make_shared_nest_cant_ua(arena: &mut TermArena, k: usize) -> TermId {
+    let empty = HashMap::new();
+    let id = db_id(arena);
+    let base = make_ut_ua(arena);
+    let spacer = make_ut_ub(arena);
+    let core = parse_named(arena, "((λa. a a) (λa. a (λb. a)))", &empty).unwrap();
+    let arg = make_ki_depth(arena, 3, id);
+    let mut env = HashMap::new();
+    env.insert("I".into(), id);
+    env.insert("BASE".into(), base);
+    env.insert("H".into(), spacer);
+    env.insert("CORE".into(), core);
+    env.insert("ARG".into(), arg);
+
+    let mut body = format!("f{} ARG", k);
+    for i in (0..k).rev() {
+        body = format!(
+            "((λf{ip1}. {body}) (λz. (((f{i} (H (f{i} CORE))) ((λa b. b a) z)) I)))",
+            ip1 = i + 1,
+            i = i,
+            body = body
+        );
+    }
+    let src = format!("((λf0. {}) BASE)", body);
+    let tm = parse_named(arena, &src, &env).unwrap();
+    debug_assert!(arena.is_closed(tm));
+    tm
+}
+
+fn db_s_comb(arena: &mut TermArena) -> TermId {
+    // S_COMB = λx. x I
+    let v0 = arena.var(0);
+    let id = db_id(arena);
+    let ap = arena.app(v0, id);
+    arena.lam(ap)
+}
+
+fn db_w_wrap(arena: &mut TermArena, t: TermId) -> TermId {
+    // w_wrap(t) = (λ_. lift(t, 1)) I
+    let lt = db_lift(arena, t, 1);
+    let l = arena.lam(lt);
+    let id = db_id(arena);
+    arena.app(l, id)
+}
+
+fn db_c_comp(arena: &mut TermArena, f: TermId, g: TermId) -> TermId {
+    // c_comp(f, g) = λx. lift(g, 1) (lift(f, 1) x)
+    let lf = db_lift(arena, f, 1);
+    let lg = db_lift(arena, g, 1);
+    let v0 = arena.var(0);
+    let fx = arena.app(lf, v0);
+    let gfx = arena.app(lg, fx);
+    arena.lam(gfx)
+}
+
+fn db_u_pr6(arena: &mut TermArena, f: TermId) -> TermId {
+    // u_pr6(f) = λx. w_wrap(S_COMB) ((lift(f, 1) K) x)
+    let sc = db_s_comb(arena);
+    let ws = db_w_wrap(arena, sc);
+    let lf = db_lift(arena, f, 1);
+    let k = db_k(arena);
+    let fk = arena.app(lf, k);
+    let v0 = arena.var(0);
+    let fkx = arena.app(fk, v0);
+    let body = arena.app(ws, fkx);
+    arena.lam(body)
+}
+
+fn db_e_pr6(arena: &mut TermArena) -> TermId {
+    let fc1 = db_fc(arena);
+    let fc2 = db_fc(arena);
+    let cc = db_c_comp(arena, fc1, fc2);
+    db_u_pr6(arena, cc)
+}
+
+fn db_n0_pr6(arena: &mut TermArena) -> TermId {
+    let fc = db_fc(arena);
+    let l3 = db_l_pow(arena, 3, fc);
+    let u3 = db_u_pr6(arena, l3);
+    let e = db_e_pr6(arena);
+    db_c_comp(arena, u3, e)
+}
+
+fn db_n1_pr6(arena: &mut TermArena) -> TermId {
+    let fc = db_fc(arena);
+    let l4 = db_l_pow(arena, 4, fc);
+    let u4 = db_u_pr6(arena, l4);
+    let e = db_e_pr6(arena);
+    db_c_comp(arena, u4, e)
+}
+
+/// Sprint 56D Dual-Surviving Closed-UTLC Carrier `utG_hybrid = c_comp(UT_EXP_LAM, E_PR6)` (`0` COMM).
+pub fn make_ut_g_hybrid(arena: &mut TermArena) -> TermId {
+    let exp = db_ut_exp_lam(arena);
+    let e = db_e_pr6(arena);
+    let tm = db_c_comp(arena, exp, e);
+    debug_assert!(arena.is_closed(tm));
+    tm
+}
+
+/// Sprint 56D Minimal Dual-Surviving Closed-UTLC Carrier `utG_mini` (`ast = 36`, `0` COMM):
+/// `λx. (((λa b. a I) ((FC (FC K)) x)) I)`.
+pub fn make_ut_g_mini(arena: &mut TermArena) -> TermId {
+    let v1 = arena.var(1);
+    let id1 = db_id(arena);
+    let ap1 = arena.app(v1, id1);
+    let l1 = arena.lam(ap1);
+    let head = arena.lam(l1);
+
+    let fc1 = db_fc(arena);
+    let fc2 = db_fc(arena);
+    let k = db_k(arena);
+    let fck = arena.app(fc2, k);
+    let fcfck = arena.app(fc1, fck);
+    let v0 = arena.var(0);
+    let arg = arena.app(fcfck, v0);
+
+    let id2 = db_id(arena);
+    let ap_head = arena.app(head, arg);
+    let body = arena.app(ap_head, id2);
+    let tm = arena.lam(body);
+    debug_assert!(arena.is_closed(tm));
+    tm
+}
+
+/// Sprint 56D Simultaneous NB-∩-BF PSPACE-Complete 0-COMM Witness `T_DUAL_TQBF(Phi)`:
+/// compiles strict QBF `(prefix, matrix)` via PR #6 `Program::layered` with dual-surviving
+/// generators `{+1: L^6(FC), +2: L^7(FC), -1: C(N0_PR6, L^5(ExpLam)), -2: C(N1_PR6, L^6(ExpLam))}`
+/// wrapped in `app(lam(lams(d + 7, app(d + 7, I))), app(var(0), k_ret(d + 8, I)))`.
+/// Returns `(root, circuit_depth, gate_count)`.
+pub fn make_t_dual_tqbf(
+    arena: &mut TermArena,
+    prefix: &str,
+    matrix: &QbfMatrix,
+) -> (TermId, usize, usize) {
+    use std::collections::{BTreeSet, HashMap as StdMap};
+
+    enum Op {
+        Gen,
+        Mul(i32, i32),
+    }
+    struct Prog {
+        ops: Vec<Op>,
+        memo: StdMap<(i32, i32), i32>,
+    }
+    impl Prog {
+        fn new() -> Self {
+            Self {
+                ops: vec![Op::Gen, Op::Gen, Op::Gen],
+                memo: StdMap::new(),
+            }
+        }
+        fn mul2(&mut self, a: i32, b: i32) -> i32 {
+            if let Some(&id) = self.memo.get(&(a, b)) {
+                return id;
+            }
+            let id = self.ops.len() as i32;
+            self.ops.push(Op::Mul(a, b));
+            self.memo.insert((a, b), id);
+            id
+        }
+        fn mul(&mut self, items: &[i32]) -> i32 {
+            let mut acc = items[0];
+            for &b in &items[1..] {
+                acc = self.mul2(acc, b);
+            }
+            acc
+        }
+        fn conj(&mut self, a: i32, b: i32) -> i32 {
+            self.mul(&[-b, a, b])
+        }
+    }
+
+    let pref_bytes = prefix.as_bytes();
+    let n = pref_bytes.len();
+    let mut p = Prog::new();
+    let (c, c1) = (1i32, 2i32);
+    let c2 = p.conj(c1, c);
+    let c3 = p.conj(c2, c);
+    let b = p.mul(&[c1, c1, -c2, -c1]);
+    let d = p.mul(&[c1, c2, c2, -c3, -c2, -c1]);
+    let e = p.conj(d, b);
+    let ce_b = p.conj(e, b);
+    let g_reg = p.mul(&[ce_b, -e]);
+
+    let mut powers = vec![c];
+    for _ in 0..n {
+        let last = *powers.last().unwrap();
+        let nxt = p.mul2(last, last);
+        powers.push(nxt);
+    }
+    let repeat = |p: &mut Prog, mut u: i32, start: usize, end: usize| -> i32 {
+        for k in start..end {
+            let cu = p.conj(u, powers[k]);
+            u = p.mul2(u, cu);
+        }
+        u
+    };
+    let big_b = repeat(&mut p, b, 0, n);
+    let big_d = repeat(&mut p, d, 0, n);
+    let big_t = repeat(&mut p, g_reg, 0, n);
+    let mut variables = Vec::with_capacity(n);
+    for i in 0..n {
+        let r0 = repeat(&mut p, g_reg, 0, i);
+        let cj = p.conj(r0, powers[i]);
+        variables.push(repeat(&mut p, cj, i + 1, n));
+    }
+
+    fn negate(p: &mut Prog, big_t: i32, u: i32) -> i32 {
+        p.mul2(-u, big_t)
+    }
+    fn conjunction(p: &mut Prog, big_b: i32, big_d: i32, u: i32, v: i32) -> i32 {
+        let a = p.conj(u, big_d);
+        let mbd = p.mul2(-big_b, big_d);
+        let z = p.conj(v, mbd);
+        p.mul(&[-a, -z, a, z])
+    }
+    fn disjunction(p: &mut Prog, big_b: i32, big_d: i32, big_t: i32, u: i32, v: i32) -> i32 {
+        let nu = negate(p, big_t, u);
+        let nv = negate(p, big_t, v);
+        let c_uv = conjunction(p, big_b, big_d, nu, nv);
+        negate(p, big_t, c_uv)
+    }
+    fn eval_ast(
+        p: &mut Prog,
+        vars: &[i32],
+        big_b: i32,
+        big_d: i32,
+        big_t: i32,
+        m: &QbfMatrix,
+    ) -> i32 {
+        match m {
+            QbfMatrix::Bool(true) => big_t,
+            QbfMatrix::Bool(false) => p.mul2(-big_t, big_t),
+            QbfMatrix::Var(idx) => vars[*idx],
+            QbfMatrix::Not(sub) => {
+                let s = eval_ast(p, vars, big_b, big_d, big_t, sub);
+                negate(p, big_t, s)
+            }
+            QbfMatrix::And(l, r) => {
+                let x = eval_ast(p, vars, big_b, big_d, big_t, l);
+                let y = eval_ast(p, vars, big_b, big_d, big_t, r);
+                conjunction(p, big_b, big_d, x, y)
+            }
+            QbfMatrix::Or(l, r) => {
+                let x = eval_ast(p, vars, big_b, big_d, big_t, l);
+                let y = eval_ast(p, vars, big_b, big_d, big_t, r);
+                disjunction(p, big_b, big_d, big_t, x, y)
+            }
+        }
+    }
+
+    let mut u = eval_ast(&mut p, &variables, big_b, big_d, big_t, matrix);
+    for (i, &qb) in pref_bytes.iter().rev().enumerate() {
+        let shifted = p.conj(u, -powers[i]);
+        u = if qb == b'A' {
+            conjunction(&mut p, big_b, big_d, u, shifted)
+        } else {
+            disjunction(&mut p, big_b, big_d, big_t, u, shifted)
+        };
+    }
+    let h = p.mul(&[c1, c2, c3, -c1, -c1, -c]);
+    let mut out = negate(&mut p, big_t, u);
+    out = p.mul(&[out, out, -g_reg]);
+    let output = p.conj(out, h);
+
+    enum Gate {
+        Gen(i32),
+        Pass(usize),
+        Mul(usize, usize),
+    }
+    let ins = |p: &Prog, i: i32| -> (bool, i32, i32) {
+        match p.ops[i.unsigned_abs() as usize] {
+            Op::Gen => (true, i, 0),
+            Op::Mul(a, b) => {
+                if i > 0 {
+                    (false, a, b)
+                } else {
+                    (false, -b, -a)
+                }
+            }
+        }
+    };
+    let mut live: BTreeSet<i32> = BTreeSet::new();
+    live.insert(output);
+    for i in (3..p.ops.len() as i32).rev() {
+        for k in [i, -i] {
+            if live.contains(&k) {
+                let (is_gen, a, b) = ins(&p, k);
+                if !is_gen {
+                    live.insert(a);
+                    live.insert(b);
+                }
+            }
+        }
+    }
+    let mut live_sorted: Vec<i32> = live.into_iter().collect();
+    live_sorted.sort_by_key(|&x| (x.unsigned_abs(), x));
+    let mut gates: Vec<Gate> = Vec::new();
+    let mut gdepth: Vec<usize> = Vec::new();
+    let mut reg: StdMap<i32, usize> = StdMap::new();
+    let mut pad: StdMap<usize, usize> = StdMap::new();
+    let extend = |gates: &mut Vec<Gate>,
+                  gdepth: &mut Vec<usize>,
+                  pad: &mut StdMap<usize, usize>,
+                  mut idx: usize,
+                  target_d: usize|
+     -> usize {
+        while gdepth[idx] < target_d {
+            if let Some(&nxt) = pad.get(&idx) {
+                idx = nxt;
+            } else {
+                let nid = gates.len();
+                let nd = gdepth[idx] + 1;
+                gates.push(Gate::Pass(idx));
+                gdepth.push(nd);
+                pad.insert(idx, nid);
+                idx = nid;
+            }
+        }
+        idx
+    };
+    for i in live_sorted {
+        let (is_gen, a, b) = ins(&p, i);
+        if is_gen {
+            let nid = gates.len();
+            gates.push(Gate::Gen(a));
+            gdepth.push(0);
+            reg.insert(i, nid);
+        } else {
+            let ra = reg[&a];
+            let rb = reg[&b];
+            let d = gdepth[ra].max(gdepth[rb]);
+            let ea = extend(&mut gates, &mut gdepth, &mut pad, ra, d);
+            let eb = extend(&mut gates, &mut gdepth, &mut pad, rb, d);
+            let nid = gates.len();
+            gates.push(Gate::Mul(ea, eb));
+            gdepth.push(d + 1);
+            reg.insert(i, nid);
+        }
+    }
+    let depth = *gdepth.last().unwrap();
+    let gate_count = gates.len();
+
+    // Inner body: `app(lam(lams(d + 7, app(d + 7, I))), app(var(0), k_ret(d + 8, I)))`
+    let r = depth + 7;
+    let s = depth + 8;
+    let vr = arena.var(r as u32);
+    let id1 = db_id(arena);
+    let ap_r = arena.app(vr, id1);
+    let lam_r = db_lams(arena, r, ap_r);
+    let outer_lam = arena.lam(lam_r);
+    let id2 = db_id(arena);
+    let kr = db_k_ret(arena, s, id2);
+    let v0_top = arena.var(0);
+    let call_top = arena.app(v0_top, kr);
+    let mut body = arena.app(outer_lam, call_top);
+
+    for i in (0..gates.len()).rev() {
+        let t = match gates[i] {
+            Gate::Gen(g_signed) => match g_signed {
+                1 => {
+                    let fc = db_fc(arena);
+                    db_l_pow(arena, 6, fc)
+                }
+                2 => {
+                    let fc = db_fc(arena);
+                    db_l_pow(arena, 7, fc)
+                }
+                -1 => {
+                    let n0 = db_n0_pr6(arena);
+                    let ex = db_ut_exp_lam(arena);
+                    let l5 = db_l_pow(arena, 5, ex);
+                    db_c_comp(arena, n0, l5)
+                }
+                -2 => {
+                    let n1 = db_n1_pr6(arena);
+                    let ex = db_ut_exp_lam(arena);
+                    let l6 = db_l_pow(arena, 6, ex);
+                    db_c_comp(arena, n1, l6)
+                }
+                other => panic!("unexpected QBF generator {}", other),
+            },
+            Gate::Pass(j_idx) => {
+                let v = arena.var((i - j_idx) as u32);
+                let v0 = arena.var(0);
+                let ap = arena.app(v, v0);
+                arena.lam(ap)
+            }
+            Gate::Mul(j0, j1) => {
+                let mut cur = arena.var(0);
+                let v0 = arena.var((i - j0) as u32);
+                cur = arena.app(v0, cur);
+                let v1 = arena.var((i - j1) as u32);
+                cur = arena.app(v1, cur);
+                arena.lam(cur)
+            }
+        };
+        let lam_body = arena.lam(body);
+        body = arena.app(lam_body, t);
+    }
+    debug_assert!(arena.is_closed(body));
+    (body, depth, gate_count)
+}
+
+/// Sprint 56A DR-Acyclic & Box-Pairing `0`-COMM Witness `ctT2`:
+/// `(λf. f (f I)) (λx. (λy. y) x)`.
+pub fn make_ct_t2(arena: &mut TermArena) -> TermId {
+    let empty = HashMap::new();
+    let tm = parse_named(arena, "(λf. f (f (λx. x))) (λx. (λy. y) x)", &empty).unwrap();
+    debug_assert!(arena.is_closed(tm));
+    tm
+}
+
+/// Sprint 56A DR-Acyclic & Box-Pairing `0`-COMM Witness `ctArgLoop`:
+/// `(λf. f (λy0. f I y0) I) (λk a. (λy. k y) a)`.
+pub fn make_ct_arg_loop(arena: &mut TermArena) -> TermId {
+    let empty = HashMap::new();
+    let tm = parse_named(
+        arena,
+        "(λf. f (λy0. f (λx. x) y0) (λx. x)) (λk a. (λy. k y) a)",
+        &empty,
+    )
+    .unwrap();
+    debug_assert!(arena.is_closed(tm));
+    tm
+}

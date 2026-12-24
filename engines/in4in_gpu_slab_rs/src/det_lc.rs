@@ -1,13 +1,16 @@
-//! Track 54C / 55F (`in4in_gpu_slab_rs v0.8.5`):
-//! **100%-Deterministic, Zero-Randomness, Zero-Hashing `TurboDetLC` Canonical Signature Tree**
+//! Track 54C / 55F / 56C / 57F (`in4in_gpu_slab_rs v0.8.6`):
+//! **100%-Deterministic, Zero-Randomness, Zero-Hashing Multi-Level Iterative `DetLC` / `TurboDetLC`**
 //! (4-Round Cole-Vishkin 6-Coloring Local-Minima Locally-Consistent Parsing, radius `L=1, R=5`).
 //!
-//! Mathematical & Algorithmic Properties:
+//! Mathematical & Algorithmic Properties (`54C` + `56C` Lean-Verified Multi-Level Grammar):
 //! - `#![forbid(unsafe_code)]`, `0` external crate dependencies, `0` randomness, `0` modular hashing!
 //! - Interning uses deterministic ordered `BTreeMap`s (zero hash collisions, zero PRNG seeds).
 //! - Arbitrary-precision 1024-bit `FlatLen` lengths (exact up to `> 10^{308}`, effortlessly handling
 //!   `FibWord(200)` = `42` decimal digits and even `FibWord(1000)` = `209` decimal digits!).
-//! - **Exact Canonicality**: `flatten(u) == flatten(v) <==> u == v` in `O(1)` integer comparison!
+//! - **Exact Multi-Level Canonicality (`56C`)**: `flatten(u) == flatten(v) <==> u == v` in `O(1)` integer
+//!   comparison across arbitrarily misaligned `CatTree`s, with `<= floor(log2 |s|) + 1` contraction levels!
+//! - **Full Dynamic `O(log M)` Boundary-Reparse API**: `multi_det_lc_root_id`, `multi_det_lc_concat`,
+//!   `multi_det_lc_split`, and `multi_det_lc_lcp`!
 //! - **Exact `O(H)` Compressed `LCP`**: top-down canonical-ID skip resolves misaligned `CAT` ropes
 //!   (such as Sturmian `FibWord(200)`: `lcp(F_200, F_198 · F_199) = |F_200| - 2`) in `~769` hops
 //!   vs `326,177` hops for naive binary-search `JumpRope` (`> 400x` hop crush!).
@@ -147,11 +150,249 @@ fn partition_lmin_window(
         }
     }
     cuts.push(end);
+    // Sprint 56C Lean `localMinBlocks` theorem: handle the unique empty-cut length-12 mountain
+    // so every block length satisfies `1 <= |blk| <= 11` and strict `<= floor(log2 |s|) + 1` levels!
+    if !has_left_ctx && !has_right_ctx && cuts.len() == 2 && m == 12 {
+        cuts.clear();
+        cuts.push(start);
+        cuts.push(start + 6);
+        cuts.push(end);
+    }
     let mut out = Vec::with_capacity(cuts.len() - 1);
     for k in 0..(cuts.len() - 1) {
         out.push((cuts[k], cuts[k + 1]));
     }
     out
+}
+
+// =============================================================================
+// 1B. Sprint 56C `CatTree` & Exact Lean-Mirrored `ExactMultiLevelDetLC`
+// =============================================================================
+
+/// Arbitrarily nested run/concatenation tree (`56C` `CatTree`) for canonical root-ID tests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CatTree {
+    Empty,
+    Run { sym: u32, cnt: FlatLen },
+    Cat(Box<CatTree>, Box<CatTree>),
+}
+
+impl CatTree {
+    #[inline]
+    pub fn run(sym: u32, cnt: FlatLen) -> Self {
+        if cnt.is_zero() {
+            Self::Empty
+        } else {
+            Self::Run { sym, cnt }
+        }
+    }
+
+    #[inline]
+    pub fn run_u64(sym: u32, cnt: u64) -> Self {
+        if cnt == 0 {
+            Self::Empty
+        } else {
+            Self::Run {
+                sym,
+                cnt: FlatLen::from_u64(cnt),
+            }
+        }
+    }
+
+    #[inline]
+    pub fn cat(l: Self, r: Self) -> Self {
+        match (&l, &r) {
+            (Self::Empty, _) => r,
+            (_, Self::Empty) => l,
+            _ => Self::Cat(Box::new(l), Box::new(r)),
+        }
+    }
+
+    /// Flatten small `CatTree` into an explicit symbol vector (iterative, stack-safe).
+    pub fn flatten(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut stk = vec![self];
+        while let Some(node) = stk.pop() {
+            match node {
+                Self::Empty => {}
+                Self::Run { sym, cnt } => {
+                    let n = cnt.as_u64() as usize;
+                    for _ in 0..n {
+                        out.push(*sym);
+                    }
+                }
+                Self::Cat(l, r) => {
+                    stk.push(r);
+                    stk.push(l);
+                }
+            }
+        }
+        out
+    }
+
+    /// Build a deterministically misaligned `CatTree` (`style`: `0`=left-skewed, `1`=right-skewed, `2`=balanced/random).
+    pub fn build_misaligned(seq: &[u32], style: u8, rng_state: &mut u64) -> Self {
+        let n = seq.len();
+        if n == 0 {
+            return Self::Empty;
+        }
+        if n == 1 {
+            return Self::run_u64(seq[0], 1);
+        }
+        let next_u64 = |st: &mut u64| -> u64 {
+            *st = st
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *st
+        };
+        if seq.iter().all(|&x| x == seq[0]) && (next_u64(rng_state) & 1) == 0 {
+            return Self::run_u64(seq[0], n as u64);
+        }
+        let mid = match style {
+            0 => {
+                let k = (next_u64(rng_state) % (5.min(n - 1) as u64) + 1) as usize;
+                n.saturating_sub(k).max(1)
+            }
+            1 => (next_u64(rng_state) % (5.min(n - 1) as u64) + 1) as usize,
+            _ => (next_u64(rng_state) % ((n - 1) as u64) + 1) as usize,
+        };
+        let l = Self::build_misaligned(&seq[..mid], style, rng_state);
+        let r = Self::build_misaligned(&seq[mid..], style, rng_state);
+        Self::cat(l, r)
+    }
+}
+
+/// Summary returned by `ExactMultiLevelDetLC::multi_parse` (direct mirror of Lean `multiDetLC`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultiDetLcParse {
+    pub root_key: Option<(u32, u32)>,
+    pub levels: u32,
+    pub min_blk_len: usize,
+    pub max_blk_len: usize,
+}
+
+/// Exact mirror of Sprint 56C Lean's `multiDetLC`:
+/// iterates `rleCondense -> cv6Color -> localMinBlocks` to a single canonical root ID `(root_id, levels)`
+/// with ZERO randomness, ZERO hashing, strict `2 * |next| <= |cur|` halving, and `levels <= floor(log2 |s|) + 1`.
+pub struct ExactMultiLevelDetLC {
+    run_intern: BTreeMap<(u32, usize), u32>,
+    blk_intern: BTreeMap<Vec<u32>, u32>,
+    next_run_id: u32,
+    next_blk_id: u32,
+}
+
+impl Default for ExactMultiLevelDetLC {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ExactMultiLevelDetLC {
+    pub fn new() -> Self {
+        Self {
+            run_intern: BTreeMap::new(),
+            blk_intern: BTreeMap::new(),
+            next_run_id: 0,
+            next_blk_id: 0,
+        }
+    }
+
+    fn encode_run(&mut self, sym: u32, cnt: usize) -> u32 {
+        let key = (sym, cnt);
+        if let Some(&id) = self.run_intern.get(&key) {
+            return id;
+        }
+        let id = 2 * self.next_run_id;
+        self.next_run_id += 1;
+        self.run_intern.insert(key, id);
+        id
+    }
+
+    fn encode_blk(&mut self, blk: Vec<u32>) -> u32 {
+        if let Some(&id) = self.blk_intern.get(&blk) {
+            return id;
+        }
+        let id = 2 * self.next_blk_id + 1;
+        self.next_blk_id += 1;
+        self.blk_intern.insert(blk, id);
+        id
+    }
+
+    fn rle_ids(&mut self, seq: &[u32]) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        let n = seq.len();
+        while i < n {
+            let s = seq[i];
+            let mut j = i + 1;
+            while j < n && seq[j] == s {
+                j += 1;
+            }
+            out.push(self.encode_run(s, j - i));
+            i = j;
+        }
+        out
+    }
+
+    pub fn step_once(&mut self, seq: &[u32]) -> (Vec<u32>, Vec<usize>) {
+        let rle = self.rle_ids(seq);
+        if rle.len() < 2 {
+            let bl = if rle.is_empty() { Vec::new() } else { vec![1] };
+            return (rle, bl);
+        }
+        let blocks = partition_lmin_window(&rle, 0, rle.len(), false, false);
+        let mut nxt = Vec::with_capacity(blocks.len());
+        let mut blens = Vec::with_capacity(blocks.len());
+        for (s, e) in blocks {
+            blens.push(e - s);
+            nxt.push(self.encode_blk(rle[s..e].to_vec()));
+        }
+        (nxt, blens)
+    }
+
+    pub fn multi_parse(&mut self, seq: &[u32]) -> MultiDetLcParse {
+        if seq.is_empty() {
+            return MultiDetLcParse {
+                root_key: None,
+                levels: 0,
+                min_blk_len: 0,
+                max_blk_len: 0,
+            };
+        }
+        let mut cur = seq.to_vec();
+        let mut levels = 0u32;
+        let mut min_bl = usize::MAX;
+        let mut max_bl = 0usize;
+        while cur.len() > 1 {
+            let cur_len = cur.len();
+            let (nxt, blens) = self.step_once(&cur);
+            debug_assert!(
+                2 * nxt.len() <= cur_len,
+                "56C halving invariant violated: {} vs {}",
+                nxt.len(),
+                cur_len
+            );
+            for bl in blens {
+                if bl < min_bl {
+                    min_bl = bl;
+                }
+                if bl > max_bl {
+                    max_bl = bl;
+                }
+            }
+            cur = nxt;
+            levels += 1;
+        }
+        if min_bl == usize::MAX {
+            min_bl = 0;
+        }
+        MultiDetLcParse {
+            root_key: Some((cur[0], levels)),
+            levels,
+            min_blk_len: min_bl,
+            max_blk_len: max_bl,
+        }
+    }
 }
 
 // =============================================================================
@@ -227,6 +468,19 @@ impl TurboDetLC {
     #[inline(always)]
     pub fn level(&self, u: u32) -> i32 {
         self.level[u as usize]
+    }
+
+    /// Number of multi-level `DetLC` contraction rounds for node `u` (`<= floor(log2 |s|) + 1`).
+    /// Each contraction round (`rleCondense -> cv6Color -> localMinBlocks`) corresponds to 2 tree
+    /// levels (`RUN` at `2k-1`, `BLK` at `2k`), so `block_levels(u) = (level(u) + 1) / 2` for `u > 0`.
+    #[inline(always)]
+    pub fn block_levels(&self, u: u32) -> u32 {
+        if u == 0 {
+            0
+        } else {
+            let lv = self.level[u as usize].max(0) as u32;
+            (lv + 1) / 2
+        }
     }
 
     #[inline(always)]
@@ -567,27 +821,17 @@ impl TurboDetLC {
         popped
     }
 
-    /// Deterministic locally-consistent canonical concatenation `concat(u, v)`.
-    /// Satisfies `concat(from_seq_scratch(A), from_seq_scratch(B)) == from_seq_scratch(A ++ B)` identically!
-    pub fn concat(&mut self, u: u32, v: u32) -> u32 {
-        if u == 0 {
-            return v;
-        }
-        if v == 0 {
-            return u;
-        }
-        let key = (u, v);
-        if let Some(&hit) = self.concat_memo.get(&key) {
-            return hit;
-        }
-        let lu = self.level[u as usize] as usize;
-        let lv = self.level[v as usize] as usize;
-        let mut cur_top = lu.max(lv);
-        let mut l_by: Vec<Vec<u32>> = vec![Vec::new(); cur_top + 6];
-        let mut r_by: Vec<Vec<u32>> = vec![Vec::new(); cur_top + 6];
-        l_by[lu].push(u);
-        r_by[lv].push(v);
-
+    /// Core `O(log M)` bottom-up locally-consistent boundary-reparse engine shared by `concat` & `split`.
+    ///
+    /// - `l_by[lv]` holds left-to-right nodes at level `lv` (rightmost on top of Vec).
+    /// - `r_by[lv]` holds right-to-left nodes at level `lv` (leftmost on top of Vec).
+    /// Returns the unique canonical `TurboDetLC` root ID of `flatten(l_by) ++ flatten(r_by)`.
+    fn assemble_canonical_forest(
+        &mut self,
+        mut l_by: Vec<Vec<u32>>,
+        mut r_by: Vec<Vec<u32>>,
+        mut cur_top: usize,
+    ) -> u32 {
         let mut lvl = 1usize;
         let mut mid: Vec<u32> = Vec::new();
 
@@ -618,9 +862,7 @@ impl TurboDetLC {
                 let has_l = (lvl..=cur_top).any(|k| !l_by[k].is_empty());
                 let has_r = (lvl..=cur_top).any(|k| !r_by[k].is_empty());
                 if !has_l && !has_r && merged.len() <= 1 {
-                    let res = merged.first().copied().unwrap_or(0);
-                    self.concat_memo.insert(key, res);
-                    return res;
+                    return merged.first().copied().unwrap_or(0);
                 }
 
                 let l_lvl = core::mem::take(&mut l_by[lvl]);
@@ -659,9 +901,7 @@ impl TurboDetLC {
                 let has_l2 = ((lvl + 1)..=cur_top).any(|k| !l_by[k].is_empty());
                 let has_r2 = ((lvl + 1)..=cur_top).any(|k| !r_by[k].is_empty());
                 if !has_l2 && !has_r2 && clean_runs.len() == 1 {
-                    let res = clean_runs[0];
-                    self.concat_memo.insert(key, res);
-                    return res;
+                    return clean_runs[0];
                 }
 
                 let ctx_l = if has_l2 {
@@ -697,9 +937,7 @@ impl TurboDetLC {
                 let has_l = (lvl..=cur_top).any(|k| !l_by[k].is_empty());
                 let has_r = (lvl..=cur_top).any(|k| !r_by[k].is_empty());
                 if !has_l && !has_r && mid.len() == 1 {
-                    let res = mid[0];
-                    self.concat_memo.insert(key, res);
-                    return res;
+                    return mid[0];
                 }
                 let l_even = core::mem::take(&mut l_by[lvl]);
                 let mut r_even = core::mem::take(&mut r_by[lvl]);
@@ -734,6 +972,178 @@ impl TurboDetLC {
                 }
             }
         }
+    }
+
+    /// Deterministic locally-consistent canonical concatenation `concat(u, v)` (`O(log M)` boundary-reparse).
+    /// Satisfies `concat(from_seq_scratch(A), from_seq_scratch(B)) == from_seq_scratch(A ++ B)` identically!
+    pub fn concat(&mut self, u: u32, v: u32) -> u32 {
+        if u == 0 {
+            return v;
+        }
+        if v == 0 {
+            return u;
+        }
+        let key = (u, v);
+        if let Some(&hit) = self.concat_memo.get(&key) {
+            return hit;
+        }
+        let lu = self.level[u as usize] as usize;
+        let lv = self.level[v as usize] as usize;
+        let cur_top = lu.max(lv);
+        let mut l_by: Vec<Vec<u32>> = vec![Vec::new(); cur_top + 6];
+        let mut r_by: Vec<Vec<u32>> = vec![Vec::new(); cur_top + 6];
+        l_by[lu].push(u);
+        r_by[lv].push(v);
+
+        let res = self.assemble_canonical_forest(l_by, r_by, cur_top);
+        self.concat_memo.insert(key, res);
+        res
+    }
+
+    /// Deterministic `O(log M)` canonical split `split(u, pos) -> (left_root, right_root)`!
+    ///
+    /// Satisfies `left_root == from_seq_scratch(s[..pos])`, `right_root == from_seq_scratch(s[pos..])`,
+    /// and `concat(left_root, right_root) == u` identically with ZERO flattening and arbitrary 1024-bit `pos`!
+    pub fn split(&mut self, u: u32, pos: FlatLen) -> (u32, u32) {
+        if u == 0 || pos.is_zero() {
+            return (0, u);
+        }
+        let total_len = self.length[u as usize];
+        if pos >= total_len {
+            return (u, 0);
+        }
+        let top = self.level[u as usize] as usize;
+        let mut left_by: Vec<Vec<u32>> = vec![Vec::new(); top + 6];
+        let mut right_by: Vec<Vec<u32>> = vec![Vec::new(); top + 6];
+
+        let mut cur = u;
+        let mut rem = pos;
+        while cur != 0 && !rem.is_zero() {
+            let ci = cur as usize;
+            let lv = self.level[ci] as usize;
+            if self.kind[ci] == DETLC_KIND_RUN {
+                let c = self.a[ci];
+                let cnt = self.b[ci];
+                let clen = self.length[c as usize];
+                let (q, r) = rem.div_rem(&clen);
+                if !q.is_zero() {
+                    let lrun = self.mk_run_lvl(lv as i32, c, q);
+                    left_by[lv].push(lrun);
+                }
+                if r.is_zero() {
+                    let right_cnt = cnt.sub_ref(&q);
+                    if !right_cnt.is_zero() {
+                        let rrun = self.mk_run_lvl(lv as i32, c, right_cnt);
+                        right_by[lv].push(rrun);
+                    }
+                    break;
+                } else {
+                    let used = q.add_ref(&FlatLen::ONE);
+                    let right_cnt = cnt.sub_ref(&used);
+                    if !right_cnt.is_zero() {
+                        let rrun = self.mk_run_lvl(lv as i32, c, right_cnt);
+                        right_by[lv].push(rrun);
+                    }
+                    cur = c;
+                    rem = r;
+                }
+            } else {
+                // `DETLC_KIND_BLK`: find straddling child; siblings go to `lv - 1`
+                let children = self.ch[ci].clone();
+                let mut acc = FlatLen::ZERO;
+                let mut found_idx = children.len();
+                for (idx, &child) in children.iter().enumerate() {
+                    let clen = self.length[child as usize];
+                    let nxt = acc.add_ref(&clen);
+                    if rem <= nxt {
+                        found_idx = idx;
+                        rem = rem.sub_ref(&acc);
+                        break;
+                    }
+                    acc = nxt;
+                }
+                debug_assert!(found_idx < children.len());
+                for &c_left in &children[..found_idx] {
+                    left_by[lv - 1].push(c_left);
+                }
+                let mid_child = children[found_idx];
+                if rem == self.length[mid_child as usize] {
+                    left_by[lv - 1].push(mid_child);
+                    for &c_right in children[(found_idx + 1)..].iter().rev() {
+                        right_by[lv - 1].push(c_right);
+                    }
+                    break;
+                } else {
+                    for &c_right in children[(found_idx + 1)..].iter().rev() {
+                        right_by[lv - 1].push(c_right);
+                    }
+                    cur = mid_child;
+                }
+            }
+        }
+
+        let empty_r: Vec<Vec<u32>> = vec![Vec::new(); top + 6];
+        let left_root = self.assemble_canonical_forest(left_by, empty_r, top);
+        let empty_l: Vec<Vec<u32>> = vec![Vec::new(); top + 6];
+        let right_root = self.assemble_canonical_forest(empty_l, right_by, top);
+        (left_root, right_root)
+    }
+
+    /// Build the unique canonical multi-level `DetLC` root directly from an arbitrary `CatTree`
+    /// without flattening (iterative post-order traversal using `O(log M)` `concat`).
+    pub fn from_cat_tree(&mut self, tree: &CatTree) -> u32 {
+        enum Frame<'a> {
+            Visit(&'a CatTree),
+            Combine,
+        }
+        let mut stk = vec![Frame::Visit(tree)];
+        let mut vals: Vec<u32> = Vec::new();
+        while let Some(fr) = stk.pop() {
+            match fr {
+                Frame::Visit(CatTree::Empty) => vals.push(0),
+                Frame::Visit(CatTree::Run { sym, cnt }) => {
+                    let id = self.mk_run(*sym, *cnt);
+                    vals.push(id);
+                }
+                Frame::Visit(CatTree::Cat(l, r)) => {
+                    stk.push(Frame::Combine);
+                    stk.push(Frame::Visit(r));
+                    stk.push(Frame::Visit(l));
+                }
+                Frame::Combine => {
+                    let rv = vals.pop().unwrap();
+                    let lv = vals.pop().unwrap();
+                    let c = self.concat(lv, rv);
+                    vals.push(c);
+                }
+            }
+        }
+        vals.pop().unwrap_or(0)
+    }
+
+    /// Sprint 56C Multi-Level `DetLC` API: canonical `(root_id, block_levels)` of an arbitrary `CatTree`.
+    #[inline]
+    pub fn multi_det_lc_root_id(&mut self, tree: &CatTree) -> (u32, u32) {
+        let root = self.from_cat_tree(tree);
+        (root, self.block_levels(root))
+    }
+
+    /// Sprint 56C Multi-Level `DetLC` API: `O(log M)` canonical concatenation.
+    #[inline]
+    pub fn multi_det_lc_concat(&mut self, u: u32, v: u32) -> u32 {
+        self.concat(u, v)
+    }
+
+    /// Sprint 56C Multi-Level `DetLC` API: `O(log M)` canonical split at arbitrary 1024-bit `pos`.
+    #[inline]
+    pub fn multi_det_lc_split(&mut self, u: u32, pos: FlatLen) -> (u32, u32) {
+        self.split(u, pos)
+    }
+
+    /// Sprint 56C Multi-Level `DetLC` API: exact deterministic `O(H)` compressed `LCP`.
+    #[inline]
+    pub fn multi_det_lc_lcp(&mut self, u: u32, v: u32) -> (FlatLen, u64) {
+        self.lcp_with_hops(u, v)
     }
 
     /// Deterministic `O(H)` exponentiation `u^k` via repeated squaring on `concat`.
@@ -1014,6 +1424,34 @@ impl TurboDetLC {
         }
         out
     }
+}
+
+// =============================================================================
+// 2B. Top-Level Sprint 56C Multi-Level `DetLC` Free-Function API
+// =============================================================================
+
+/// Compute canonical `(root_id, block_levels)` of an arbitrary `CatTree` (`<= floor(log2 |s|) + 1` levels).
+#[inline]
+pub fn multi_det_lc_root_id(td: &mut TurboDetLC, tree: &CatTree) -> (u32, u32) {
+    td.multi_det_lc_root_id(tree)
+}
+
+/// Deterministic `O(log M)` canonical concatenation of two multi-level `DetLC` roots.
+#[inline]
+pub fn multi_det_lc_concat(td: &mut TurboDetLC, u: u32, v: u32) -> u32 {
+    td.multi_det_lc_concat(u, v)
+}
+
+/// Deterministic `O(log M)` canonical split of a multi-level `DetLC` root at 1024-bit offset `pos`.
+#[inline]
+pub fn multi_det_lc_split(td: &mut TurboDetLC, u: u32, pos: FlatLen) -> (u32, u32) {
+    td.multi_det_lc_split(u, pos)
+}
+
+/// Exact deterministic `O(H)` compressed `LCP` `(lcp_len, hops)` of two multi-level `DetLC` roots.
+#[inline]
+pub fn multi_det_lc_lcp(td: &mut TurboDetLC, u: u32, v: u32) -> (FlatLen, u64) {
+    td.multi_det_lc_lcp(u, v)
 }
 
 // =============================================================================

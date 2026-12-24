@@ -699,6 +699,8 @@ pub type V083Config = V08Config;
 pub type V084Config = V08Config;
 /// Alias for `v0.8.5` flagship configuration preset clarity (`54A` Unconditional O(1) Origin Fast-Reject + `54C` TurboDetLC).
 pub type V085Config = V08Config;
+/// Alias for `v0.8.6` flagship configuration preset clarity (`56C` Full Multi-Level Iterative DetLC + `56F` Zero-Atomic ERA + Zero-IO 4T Prologue + Single-Pass RangeTable_DAG).
+pub type V086Config = V08Config;
 
 impl V08Config {
     pub const fn v07_baseline() -> Self {
@@ -861,6 +863,18 @@ impl V08Config {
     /// Proved-sound `v0.8.5` + `SL_2(F_65521)` same-origin COMM kills (for `Omega(200k)` workloads).
     pub const fn v085_sound_sl2() -> Self {
         Self::v084_sound_sl2()
+    }
+
+    /// Flagship `v0.8.6` 100% proved-sound preset (`56C` Full Multi-Level Iterative `DetLC` +
+    /// `56F` Zero-Atomic `era_release_rope_one` + Single-Pass `RangeTable_DAG` + Zero-IO 4T Prologue;
+    /// `BetaQuery = 0`, `0` `unsafe`, ZERO unproved heuristics!).
+    pub const fn v086_sound() -> Self {
+        Self::v085_sound()
+    }
+
+    /// Proved-sound `v0.8.6` + `SL_2(F_65521)` same-origin COMM kills (for `Omega(200k)` workloads).
+    pub const fn v086_sound_sl2() -> Self {
+        Self::v085_sound_sl2()
     }
 
     pub const fn v08_sound_uncond() -> Self {
@@ -5709,6 +5723,10 @@ impl IN4INHwMachine {
         Self::new_v08(cfg, v085)
     }
 
+    pub fn new_v086(cfg: SlabConfig, v086: V086Config) -> Self {
+        Self::new_v08(cfg, v086)
+    }
+
     pub fn set_v08_config(&mut self, v08: V08Config) {
         self.l0.v08 = v08;
         self.l0.ensure_rank_gramcut_allocated();
@@ -5732,6 +5750,10 @@ impl IN4INHwMachine {
 
     pub fn set_v085_config(&mut self, v085: V085Config) {
         self.set_v08_config(v085);
+    }
+
+    pub fn set_v086_config(&mut self, v086: V086Config) {
+        self.set_v08_config(v086);
     }
 
     pub fn v08_config(&self) -> V08Config {
@@ -6205,10 +6227,14 @@ impl IN4INHwMachine {
 
     fn run_1t_loop(&mut self, warp_width: usize, max_commits: u64, max_wall_s: f64, t0: Instant) {
         let mut tick = 0u64;
-        let mut worker = L1Worker::new(&self.shared.store, self.l0.era_cap);
-        if max_wall_s > 0.0 {
-            worker.deadline = Some(t0 + Duration::from_secs_f64(max_wall_s));
-        }
+        // v0.8.6 lazy L1Worker allocation: ZERO 1..4MB FlatEraRing/LcpScratch zero-fill overhead
+        // on zero-IO workloads resolved 100% by L0 + orig_fast_comm + Cut64 + RangeTable_DAG!
+        let mut worker: Option<L1Worker<'_>> = None;
+        let deadline = if max_wall_s > 0.0 {
+            Some(t0 + Duration::from_secs_f64(max_wall_s))
+        } else {
+            None
+        };
 
         while (self.l0.has_active_l0()
             || !self.l0.ready_waits.is_empty()
@@ -6225,7 +6251,12 @@ impl IN4INHwMachine {
                 self.l0.step_wait_wake(&self.shared, wid, code);
             } else if self.l0.in_flight_queries >= 64 {
                 if let Some(msg) = self.shared.req_ring.try_pop() {
-                    let code = Self::eval_io_msg(&mut worker, msg);
+                    let w = worker.get_or_insert_with(|| {
+                        let mut nw = L1Worker::new(&self.shared.store, self.l0.era_cap);
+                        nw.deadline = deadline;
+                        nw
+                    });
+                    let code = Self::eval_io_msg(w, msg);
                     self.l0.in_flight_queries -= 1;
                     self.l0.ready_waits.push_back((msg.wait_slot, code));
                 }
@@ -6240,7 +6271,12 @@ impl IN4INHwMachine {
                     self.l0.step_wavefront_l0(&self.shared, warp_width, max_commits);
                 }
             } else if let Some(msg) = self.shared.req_ring.try_pop() {
-                let code = Self::eval_io_msg(&mut worker, msg);
+                let w = worker.get_or_insert_with(|| {
+                    let mut nw = L1Worker::new(&self.shared.store, self.l0.era_cap);
+                    nw.deadline = deadline;
+                    nw
+                });
+                let code = Self::eval_io_msg(w, msg);
                 self.l0.in_flight_queries -= 1;
                 self.l0.ready_waits.push_back((msg.wait_slot, code));
             }
@@ -6264,8 +6300,10 @@ impl IN4INHwMachine {
                 _ => {}
             }
         }
-        worker.drain_era();
-        self.l0.l1_stats.merge_from(&worker.stats);
+        if let Some(mut w) = worker {
+            w.drain_era();
+            self.l0.l1_stats.merge_from(&w.stats);
+        }
     }
 
     fn run_mt_scoped(
@@ -6276,23 +6314,71 @@ impl IN4INHwMachine {
         max_wall_s: f64,
         t0: Instant,
     ) {
+        let shared = &self.shared;
+        let l0 = &mut self.l0;
+
+        // v0.8.6 Zero-IO Fast Prologue: run Thread 0 directly BEFORE allocating worker ERA rings
+        // or spawning 32 MiB-stack worker threads while `l0.in_flight_queries == 0`!
+        // Completely eliminates thread-spawn and busy-spin turbo contention on zero-IO workloads
+        // (`SqAltF0F1(5)` 4T, `Comm4_Sq(2)` 4T, `SharedNestCant_UA`) while seamlessly escalating
+        // to full multi-core L1 worker pool on the very first `in_flight_queries > 0`!
+        let mut tick = 0u64;
+        while (l0.has_active_l0() || !l0.ready_waits.is_empty())
+            && l0.in_flight_queries == 0
+            && l0.stats.u_commits < max_commits
+        {
+            if max_wall_s > 0.0
+                && (tick & 1023) == 0
+                && t0.elapsed().as_secs_f64() >= max_wall_s
+            {
+                l0.stats.timed_out = true;
+                return;
+            }
+            tick += 1;
+
+            if !l0.ready_waits.is_empty() {
+                let (wid, code) = if l0.use_lifo {
+                    l0.ready_waits.pop_back().unwrap()
+                } else {
+                    l0.ready_waits.pop_front().unwrap()
+                };
+                l0.step_wait_wake(shared, wid, code);
+            } else if l0.has_active_l0() {
+                if warp_width == 1 {
+                    let (p, n) = l0.pop_active_l0().unwrap();
+                    l0.stats.wavefronts += 1;
+                    l0.stats.total_warp_lanes_fired += 1;
+                    l0.stats.max_warp_lanes_fired = 1;
+                    l0.step_pair_l0(shared, p, n, 0);
+                } else {
+                    l0.step_wavefront_l0(shared, warp_width, max_commits);
+                }
+            }
+
+            if !l0.era.is_empty() && (l0.era.len() >= 8 || !l0.has_active_l0()) {
+                l0.drain_era(shared);
+            }
+        }
+        if (!l0.has_active_l0() && l0.ready_waits.is_empty() && l0.in_flight_queries == 0)
+            || l0.stats.u_commits >= max_commits
+        {
+            return;
+        }
+
         let num_workers = num_threads - 1;
         let shutdown = AtomicBool::new(false);
-        let era_cap = self.l0.era_cap;
+        let era_cap = l0.era_cap;
         let deadline = if max_wall_s > 0.0 {
             Some(t0 + Duration::from_secs_f64(max_wall_s))
         } else {
             None
         };
 
-        // Preallocate per-worker ERA rings BEFORE timed execution
+        // Preallocate per-worker ERA rings once first L1 IO message is actually dispatched
         let mut worker_eras: Vec<FlatEraRing> = (0..num_workers)
             .map(|_| FlatEraRing::new(era_cap))
             .collect();
         let assist_era = FlatEraRing::new(era_cap);
-
-        let shared = &self.shared;
-        let l0 = &mut self.l0;
 
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(num_workers);
@@ -7356,6 +7442,13 @@ impl ConvergedHwConfig {
     pub fn v085_sound() -> Self {
         Self {
             v08: V085Config::v085_sound(),
+            ..Self::default()
+        }
+    }
+
+    pub fn v086_sound() -> Self {
+        Self {
+            v08: V086Config::v086_sound(),
             ..Self::default()
         }
     }

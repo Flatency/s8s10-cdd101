@@ -1244,18 +1244,28 @@ impl L1SlabStore {
         if right >= 3 {
             era.push_rope(right);
         }
-        let sc = s.shortcut_idx.swap(0, Ordering::AcqRel);
-        if sc >= 2 {
-            era.push_rope(sc - 2);
+        // v0.8.6 (56F): zero-atomic fast-skip when unset (100% of zero-BitSlp RangeTable_DAG ropes!).
+        // Safe because `rc.fetch_sub(1, AcqRel)` == 1 established happens-before with every former holder.
+        if s.shortcut_idx.load(Ordering::Relaxed) != 0 {
+            let sc = s.shortcut_idx.swap(0, Ordering::AcqRel);
+            if sc >= 2 {
+                era.push_rope(sc - 2);
+            }
         }
-        let bp = s.base_pt_idx.swap(0, Ordering::AcqRel);
-        if bp >= 2 {
-            let bp_idx = bp - 2;
-            let b = self.base_pts.slots[bp_idx as usize].bit_idx.load(Ordering::Relaxed);
-            era.push_bit(b);
-            self.base_pts.free(bp_idx);
+        if s.base_pt_idx.load(Ordering::Relaxed) != 0 {
+            let bp = s.base_pt_idx.swap(0, Ordering::AcqRel);
+            if bp >= 2 {
+                let bp_idx = bp - 2;
+                let b = self.base_pts.slots[bp_idx as usize].bit_idx.load(Ordering::Relaxed);
+                era.push_bit(b);
+                self.base_pts.free(bp_idx);
+            }
         }
-        let mut zcur = s.memo_head.swap(0, Ordering::AcqRel);
+        let mut zcur = if s.memo_head.load(Ordering::Relaxed) != 0 {
+            s.memo_head.swap(0, Ordering::AcqRel)
+        } else {
+            0
+        };
         while zcur != 0 {
             let zs = &self.zentries.slots[zcur as usize];
             let zkey = zs.s_in_rev.load(Ordering::Relaxed);
