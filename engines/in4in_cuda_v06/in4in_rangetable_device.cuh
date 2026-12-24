@@ -1,0 +1,3553 @@
+// =============================================================================
+// Candidate 101 (`s8s10-cdd101`) -- Sprint 52 Track 52F
+// `in4in_rangetable_device.cuh`: Stackless Fixed-Slab CUDA Device + Host
+//                                `RankWordDAG` (`max_ts + 1` + 64-bit `RwAff`
+//                                `O(1)` `top_aff`/`z_aff` Affine Shifts) &
+//                                Proved-Sound Compressed `RangeTable_DAG`
+//                                (`DagRopeSlot=64B`, 118-bit exact lengths,
+//                                 `EvalZero` + `zero_eval_memo`, `O(H)` height-
+//                                 matched spine splice, 61-bit Mersenne rolling
+//                                 hash + zero-collision `slice_eq`, independent
+//                                 `O(1)` `rt_table_epoch` flush) (v0.6)
+//
+// Mathematical Soundness Grounding (100% Machine-Checked Lean 4.24.0):
+//   - Track 50C (`CompressedRangeTableDAG.lean`, 160 theorems, 0 external imports):
+//     `evalRope_cat_of_valid`, `flattenRope_ropeDropPrefix`, `ropeCharAt_eq_flatten`,
+//     `ropeCanonicalCmp_eq_cmpStack`, `theorem_compTopAffRec_exact`,
+//     `theorem_compZAffRec_exact`, `theorem_compRope_range_compose_exact`,
+//     `theorem_compressed_rangetable_zero_maxp_blowup`,
+//     `theorem_disjoint_compRangeTable_wrange_eq_wext`,
+//     `theorem_rangetable_dag_near_linear_of_const_wext`.
+//   - Track 48C (`CanonicalQuotientGramCut.lean`):
+//     `theorem_top_affine_shift_exact`, `theorem_zero_run_affine_shift_exact`.
+//   - Track 47C (`LocalRankSoundnessAndGramCut.lean`):
+//     `theorem_maxTs_beta_high_ray_exact`, `theorem_maxTs_ln_high_ray_exact`,
+//     `onlineRankReuse_preserves_all_PN_trichotomies`.
+//
+// GPU Engineering Invariants:
+//   - 0 bytes added to ANY of the 11 existing GPU POD structs!
+//   - Power-of-2 fixed-slab POD structs (`static_assert` verified!):
+//     `RwNodeSlot=16B`, `RwAffSlot=32B` (64-bit `AFF_LIMIT=10^18`), `DagRopeSlot=64B`,
+//     `RtHeadSlot=8B`, `RtRecSlot=32B`, `DagEqMemoSlot=64B`, `ZeroEvalSlot=16B`,
+//     `GcEpochSlot=8B`, `GcK1MemoSlot=32B`, `GcWordOrdSlot=16B`,
+//     `L0RwSlot=8B`, `L0BkRwSlot=32B`.
+//   - ZERO dynamic device `malloc`, ZERO recursion (100% iterative fixed-depth stacks
+//     in VRAM `RtDagScratch`), ZERO `__uint128_t` (MSVC + CUDA clean), strict O(1)
+//     epoch resets, SM 8.9 CTA-scoped sync + L1-cached (`__ldca`) loads!
+// =============================================================================
+#pragma once
+
+#include <cstring>
+#include "in4in_biglimb.cuh"
+
+namespace in4in {
+
+// =============================================================================
+// SM 8.9 (Ada) CTA-Scoped Synchronization & L1-Cached (`__ldca`) Load Helpers
+// =============================================================================
+
+__host__ __device__ __forceinline__ void gc_fence_cta() {
+#ifdef __CUDA_ARCH__
+    __threadfence_block();
+#endif
+}
+
+__host__ __device__ __forceinline__ uint32_t gc_ld_rlx_cta_u32(const uint32_t* p) {
+#ifdef __CUDA_ARCH__
+    uint32_t v;
+    asm volatile("ld.relaxed.cta.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+#else
+    return *p;
+#endif
+}
+
+__host__ __device__ __forceinline__ void gc_st_rel_cta_u32(uint32_t* p, uint32_t v) {
+#ifdef __CUDA_ARCH__
+    asm volatile("st.release.cta.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+#else
+    *p = v;
+#endif
+}
+
+__host__ __device__ __forceinline__ uint32_t gc_cas_cta_u32(uint32_t* p, uint32_t cmp, uint32_t val) {
+#ifdef __CUDA_ARCH__
+    return atomicCAS_block(p, cmp, val);
+#else
+    uint32_t old = *p;
+    if (old == cmp) *p = val;
+    return old;
+#endif
+}
+
+__host__ __device__ __forceinline__ uint32_t gc_exch_cta_u32(uint32_t* p, uint32_t val) {
+#ifdef __CUDA_ARCH__
+    return atomicExch_block(p, val);
+#else
+    uint32_t old = *p;
+    *p = val;
+    return old;
+#endif
+}
+
+__host__ __device__ __forceinline__ uint64_t gc_ld_acq_cta_u64(const uint64_t* p) {
+#ifdef __CUDA_ARCH__
+    unsigned long long v;
+    asm volatile("ld.acquire.cta.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+    return static_cast<uint64_t>(v);
+#else
+    return *p;
+#endif
+}
+
+__host__ __device__ __forceinline__ void gc_st_rel_cta_u64(uint64_t* p, uint64_t v) {
+#ifdef __CUDA_ARCH__
+    unsigned long long vv = static_cast<unsigned long long>(v);
+    asm volatile("st.release.cta.u64 [%0], %1;" :: "l"(p), "l"(vv) : "memory");
+#else
+    *p = v;
+#endif
+}
+
+__host__ __device__ __forceinline__ uint16_t gc_ld_ca_u16(const uint16_t* p) {
+#ifdef __CUDA_ARCH__
+    return __ldca(p);
+#else
+    return *p;
+#endif
+}
+
+__host__ __device__ __forceinline__ uint32_t gc_ld_ca_u32(const uint32_t* p) {
+#ifdef __CUDA_ARCH__
+    return __ldca(p);
+#else
+    return *p;
+#endif
+}
+
+__host__ __device__ __forceinline__ uint64_t gc_ld_ca_u64(const uint64_t* p) {
+#ifdef __CUDA_ARCH__
+    return static_cast<uint64_t>(__ldca(reinterpret_cast<const unsigned long long*>(p)));
+#else
+    return *p;
+#endif
+}
+
+template <typename T>
+__host__ __device__ __forceinline__ T gc_ld_ca_8(const T* p) {
+#ifdef __CUDA_ARCH__
+    unsigned long long v = __ldca(reinterpret_cast<const unsigned long long*>(p));
+    T out;
+    memcpy(&out, &v, 8);
+    return out;
+#else
+    return *p;
+#endif
+}
+
+template <typename T>
+__host__ __device__ __forceinline__ T gc_ld_ca_16(const T* p) {
+#ifdef __CUDA_ARCH__
+    uint4 v = __ldca(reinterpret_cast<const uint4*>(p));
+    T out;
+    memcpy(&out, &v, 16);
+    return out;
+#else
+    return *p;
+#endif
+}
+
+template <typename T>
+__host__ __device__ __forceinline__ T gc_ld_ca_32(const T* p) {
+#ifdef __CUDA_ARCH__
+    const uint4* q = reinterpret_cast<const uint4*>(p);
+    uint4 v0 = __ldca(q);
+    uint4 v1 = __ldca(q + 1);
+    T out;
+    memcpy(reinterpret_cast<char*>(&out),      &v0, 16);
+    memcpy(reinterpret_cast<char*>(&out) + 16, &v1, 16);
+    return out;
+#else
+    return *p;
+#endif
+}
+
+template <typename T>
+__host__ __device__ __forceinline__ T gc_ld_ca_64(const T* p) {
+#ifdef __CUDA_ARCH__
+    const uint4* q = reinterpret_cast<const uint4*>(p);
+    uint4 v0 = __ldca(q);
+    uint4 v1 = __ldca(q + 1);
+    uint4 v2 = __ldca(q + 2);
+    uint4 v3 = __ldca(q + 3);
+    T out;
+    memcpy(reinterpret_cast<char*>(&out),      &v0, 16);
+    memcpy(reinterpret_cast<char*>(&out) + 16, &v1, 16);
+    memcpy(reinterpret_cast<char*>(&out) + 32, &v2, 16);
+    memcpy(reinterpret_cast<char*>(&out) + 48, &v3, 16);
+    return out;
+#else
+    return *p;
+#endif
+}
+
+// =============================================================================
+// 61-Bit Mersenne Rolling-Hash Precomputed Constant Tables (B1 = 1315423911, P1 = 2^61 - 1)
+// Device: __constant__ (L1 constant cache, 1-cycle broadcast); Host: static constexpr.
+// =============================================================================
+
+#define RT_POW_B1_INIT { \
+    0x000000004e67c6a7ULL, 0x1803671f3888c0f1ULL, 0x1087e0e078733855ULL, 0x1713af43637b8d9eULL, \
+    0x1f0b47ea571cc9d0ULL, 0x0c34c3f8401a8a79ULL, 0x103dd268b27ffe73ULL, 0x0cf5f11ea82a6b72ULL, \
+    0x14295dd74ae53b44ULL, 0x187e32850ddfeb58ULL, 0x00b8a8a88809c739ULL, 0x0c8ed87338152721ULL, \
+    0x06dbba81021bbf4eULL, 0x0ae4e15086fe7fe7ULL, 0x0640db2b24a2f200ULL, 0x1f405d69e42a6628ULL, \
+    0x06e1a040d0379265ULL, 0x0f269f655b2ae5abULL, 0x198b8d726c50986dULL, 0x12465aa9a3667c6bULL, \
+    0x160aed6a2297bb7bULL, 0x1440b1c493baae24ULL, 0x0eb9bc3f8148934bULL, 0x18859ab347c03d1dULL, \
+    0x176522ad99dd1df6ULL, 0x168084c564db5c03ULL, 0x0f0d8b2ea2e9e322ULL, 0x04ea1d9571665ec4ULL, \
+    0x03ef78f6d0922e5eULL, 0x16570240a2c766beULL, 0x158be0067c0fd56fULL, 0x0d6b9263187941ffULL, \
+    0x1631ad975c511ebbULL, 0x038002344a300166ULL, 0x0367f3baeea353aaULL, 0x03c7362f0e55d44cULL, \
+    0x107bb63a12376f72ULL, 0x14ea03d419d880f7ULL, 0x0d6e97833e85d093ULL, 0x1a3d50baad287e31ULL, \
+    0x0fb3d8d5d443df9dULL, 0x158e15ace40385adULL, 0x00313bf3e83606fdULL, 0x1d46261f8e36a6daULL, \
+    0x17c58c70d1f3c009ULL, 0x190484f29667a862ULL, 0x149c1cf2359cde64ULL, 0x0f9ac70e49cf6da3ULL, \
+    0x0e2363ab9780d576ULL, 0x1162caa4be5b0889ULL, 0x1ffc8cdfac40b357ULL, 0x1607b5079de45cb5ULL, \
+    0x0c078416f287d752ULL, 0x062c5218f6c43485ULL, 0x0f35946c063e8082ULL, 0x02884fd433922ff4ULL, \
+    0x118ee557cc995ef3ULL, 0x1cd8642709f9b1eeULL, 0x091a0f1ff296c980ULL, 0x0299f881541f59b2ULL, \
+    0x1fffffffb1983958ULL, 0x1803671f3888c0f1ULL, 0x1087e0e078733855ULL, 0x1713af43637b8d9eULL  \
+}
+
+#define RT_SMALL_POW_B1_INIT { \
+    0x0000000000000001ULL, 0x000000004e67c6a7ULL, 0x1803671f3888c0f1ULL, 0x0cc3d4e6f03d6e99ULL, \
+    0x1087e0e078733855ULL, 0x1f94e11d696f4d90ULL, 0x0930ef263fea48eaULL, 0x17c0b0dd9ee5a223ULL, \
+    0x1713af43637b8d9eULL, 0x13d21fc3cc3e67e4ULL, 0x02a65975f65c928bULL, 0x133bec64a6262c9fULL, \
+    0x0c0b891e7e838636ULL, 0x1d65028dd2d77f5bULL, 0x0a2bd91976b70031ULL, 0x07eed71e1629e36cULL, \
+    0x1f0b47ea571cc9d0ULL, 0x0fcefb51f69eb302ULL, 0x1d85eb9b68841b41ULL, 0x1bf632ac68bf3a06ULL, \
+    0x1414d01aac8c4776ULL, 0x0dd68d11f475bce2ULL, 0x12c724b585badbc7ULL, 0x1a1514fdfff497dbULL, \
+    0x082ba75739076aceULL, 0x1f5fd488c158e781ULL, 0x03d44c0fa3d3206dULL, 0x1086f4bc750b599bULL, \
+    0x0ccff6559190e3a5ULL, 0x02f79710025d93feULL, 0x16836403e1f91e42ULL, 0x1b7b11c296a10f83ULL, \
+    0x0c34c3f8401a8a79ULL, 0x0267b9650b011e39ULL, 0x0c0fdc1597ee6de0ULL, 0x038c0c011832b382ULL, \
+    0x0b74dc85dde883dcULL, 0x1f4485afca402d4eULL, 0x1e7319badde64e67ULL, 0x0cc7c41419ed1d6aULL, \
+    0x1bf522878f648c6cULL, 0x07d9b393fb275134ULL, 0x16f8a158d69c4c1aULL, 0x051def03a5904920ULL, \
+    0x044d50c3d2180296ULL, 0x03b3fcaf688e1c48ULL, 0x1c47df16789edd35ULL, 0x0438d844fa573240ULL, \
+    0x0061b90381d78816ULL, 0x16d150e4dca43a3cULL, 0x0e6b97c4e23899b4ULL, 0x0cb68c022c8e8231ULL, \
+    0x19d25ce2b88603baULL, 0x1f8305ac7168ca25ULL, 0x17cba1f5efcd0b50ULL, 0x1e1ed3da2cffc720ULL, \
+    0x1474fbb6568a7879ULL, 0x07ba3d4d1650aa04ULL, 0x1cb82acda4a90575ULL, 0x0e27b92c42ec18bbULL, \
+    0x1254e42953107f14ULL, 0x01c83f8f5802bd3cULL, 0x0a479356f7a7bcaeULL, 0x18192141518c76d8ULL, \
+    0x103dd268b27ffe73ULL \
+}
+
+#define RT_ZERO_H1_INIT { \
+    0x0000000000000000ULL, 0x0000000000000001ULL, 0x000000004e67c6a8ULL, 0x1803671f86f08799ULL, \
+    0x04c73c06772df633ULL, 0x154f1ce6efa12e88ULL, 0x14e3fe0459107c19ULL, 0x1e14ed2a98fac503ULL, \
+    0x15d59e0837e06727ULL, 0x0ce94d4b9b5bf4c6ULL, 0x00bb6d0f679a5cabULL, 0x0361c6855df6ef36ULL, \
+    0x169db2ea041d1bd5ULL, 0x02a93c0882a0a20cULL, 0x000e3e9655782168ULL, 0x0a3a17afcc2f2199ULL, \
+    0x1228eecde2590505ULL, 0x113436b83975ced6ULL, 0x0103320a301481d9ULL, 0x1e891da598989d1aULL, \
+    0x1a7f50520157d721ULL, 0x0e94206cade41e98ULL, 0x1c6aad7ea259db7aULL, 0x0f31d2342814b742ULL, \
+    0x0946e73228094f1eULL, 0x11728e896110b9ecULL, 0x10d263122269a16eULL, 0x14a6af21c63cc1dbULL, \
+    0x052da3de3b481b77ULL, 0x11fd9a33ccd8ff1cULL, 0x14f53143cf36931aULL, 0x0b789547b12fb15dULL, \
+    0x06f3a70a47d0c0e1ULL, 0x13286b0287eb4b5aULL, 0x1590246792ec6993ULL, 0x01a0007d2adad774ULL, \
+    0x052c0c7e430d8af6ULL, 0x10a0e90420f60ed2ULL, 0x0fe56eb3eb363c21ULL, 0x0e58886ec91c8a89ULL, \
+    0x1b204c82e309a7f3ULL, 0x17156f0a726e3460ULL, 0x1eef229e6d958594ULL, 0x15e7c3f74431d1afULL, \
+    0x1b05b2fae9c21acfULL, 0x1f5303bebbda1d65ULL, 0x0307006e246839aeULL, 0x1f4edf849d0716e3ULL, \
+    0x0387b7c9975e4924ULL, 0x03e970cd1935d13aULL, 0x1abac1b1f5da0b76ULL, 0x09265976d812a52bULL, \
+    0x15dce57904a1275cULL, 0x0faf425bbd272b17ULL, 0x0f3248082e8ff53dULL, 0x06fde9fe1e5d008eULL, \
+    0x051cbdd84b5cc7afULL, 0x1991b98ea1e74028ULL, 0x014bf6dbb837ea2dULL, 0x1e0421a95ce0efa2ULL, \
+    0x0c2bdad59fcd085eULL, 0x1e80befef2dd8772ULL, 0x0048fe8e4ae044afULL, 0x0a9091e54288015dULL, \
+    0x02a9b32694147836ULL \
+}
+
+#define RT_ZERO_POW2_H1_INIT { \
+    0x0000000000000001ULL, 0x000000004e67c6a8ULL, 0x04c73c06772df633ULL, 0x15d59e0837e06727ULL, \
+    0x1228eecde2590505ULL, 0x06f3a70a47d0c0e1ULL, 0x02a9b32694147836ULL, 0x00e446a7c0f893f2ULL, \
+    0x0d9b423296c0867eULL, 0x013c5b7eee031010ULL, 0x052d6ca4456683fdULL, 0x023dbc65e5230d4cULL, \
+    0x05624320807aa66fULL, 0x05ad6180ece7c8f2ULL, 0x0fedfaee1a73fed4ULL, 0x0a202ee57bfe9b21ULL, \
+    0x10d834fb4a2e2bd6ULL, 0x0844e3f5fa16c2a8ULL, 0x1330bb0a89fb682cULL, 0x090a312fb5ea3a5fULL, \
+    0x13400505f6f52712ULL, 0x0ea371cecba0e731ULL, 0x14b4facebf07abd0ULL, 0x020f2ad308b82430ULL, \
+    0x0db710a02567327dULL, 0x14e7cb198fd92fc4ULL, 0x132164ebcd075486ULL, 0x0c6dd45bb9965254ULL, \
+    0x1c777d04ce339c38ULL, 0x17b063c4374fc220ULL, 0x09c08b1835bc2e1fULL, 0x1f947c4ea8845b36ULL, \
+    0x1b0ae3e72a31a7a7ULL, 0x0750dd3a8e6f739eULL, 0x01e4ba3a81b0747bULL, 0x0b71f73c39323a0cULL, \
+    0x114a18d103c31b30ULL, 0x14b779e733506bdcULL, 0x0246ea8bd7e0c654ULL, 0x128e86e1daab48f9ULL, \
+    0x1e169dd3e189786eULL, 0x055690d771ee933fULL, 0x07fecdb1fd943a53ULL, 0x000fdf994cad197fULL, \
+    0x01f756549f68f64cULL, 0x1f70132c1cc635a0ULL, 0x1aa144f605a053e1ULL, 0x0d81c914928846bcULL, \
+    0x094c19152d87f637ULL, 0x19598cd6d1e891cbULL, 0x0b5745e2254600c8ULL, 0x1e0f9af1d495dd88ULL, \
+    0x02ac7d60467abd97ULL, 0x180e2a1d9f2adda8ULL, 0x0221ae7db0b4ea87ULL, 0x1eef8466bca7b0aaULL, \
+    0x19db14f788d164f7ULL, 0x04269d55c0614a35ULL, 0x1b4594b0b0de979dULL, 0x0f130be87e5a8f0cULL, \
+    0x01ad995117b593c3ULL, 0x000000004e67c6a8ULL, 0x04c73c06772df633ULL, 0x15d59e0837e06727ULL  \
+}
+
+#ifdef __CUDACC__
+__device__ __constant__ uint64_t C_RT_POW_B1[64]       = RT_POW_B1_INIT;
+__device__ __constant__ uint64_t C_RT_SMALL_POW_B1[65] = RT_SMALL_POW_B1_INIT;
+__device__ __constant__ uint64_t C_RT_ZERO_H1[65]      = RT_ZERO_H1_INIT;
+__device__ __constant__ uint64_t C_RT_ZERO_POW2_H1[64] = RT_ZERO_POW2_H1_INIT;
+#endif
+
+static constexpr uint64_t H_RT_POW_B1[64]       = RT_POW_B1_INIT;
+static constexpr uint64_t H_RT_SMALL_POW_B1[65] = RT_SMALL_POW_B1_INIT;
+static constexpr uint64_t H_RT_ZERO_H1[65]      = RT_ZERO_H1_INIT;
+static constexpr uint64_t H_RT_ZERO_POW2_H1[64] = RT_ZERO_POW2_H1_INIT;
+
+__host__ __device__ __forceinline__ void rt_run_geom_and_pow_p1(
+    uint64_t cnt, uint64_t& out_g, uint64_t& out_p
+) {
+    if (cnt <= 64ULL) {
+        uint32_t i = static_cast<uint32_t>(cnt);
+#ifdef __CUDA_ARCH__
+        out_g = C_RT_ZERO_H1[i];
+        out_p = C_RT_SMALL_POW_B1[i];
+#else
+        out_g = H_RT_ZERO_H1[i];
+        out_p = H_RT_SMALL_POW_B1[i];
+#endif
+        return;
+    }
+    uint64_t g = 0ULL;
+    uint64_t p = 1ULL;
+    uint64_t w = cnt;
+    while (w != 0ULL) {
+        uint32_t bi = ctz64_portable(w);
+#ifdef __CUDA_ARCH__
+        uint64_t pb = C_RT_POW_B1[bi];
+        uint64_t zb = C_RT_ZERO_POW2_H1[bi];
+#else
+        uint64_t pb = H_RT_POW_B1[bi];
+        uint64_t zb = H_RT_ZERO_POW2_H1[bi];
+#endif
+        g = add_mod_p1(mul_mod_p1(g, pb), zb);
+        p = mul_mod_p1(p, pb);
+        w &= (w - 1ULL);
+    }
+    out_g = g;
+    out_p = p;
+}
+
+// =============================================================================
+// Constants & Portable 118-Bit Unsigned Arithmetic (`RtU128`, ZERO `__uint128_t`)
+// =============================================================================
+
+static constexpr int32_t  RW_ID      = 0;
+static constexpr int32_t  RW_X1      = 1;
+static constexpr int32_t  RW_SHIFT1  = -1;
+static constexpr int32_t  RW_UNKNOWN = (-2147483647 - 1);
+
+static constexpr int64_t  RT_AFF_OVF_I64 = (-9223372036854775807LL - 1LL);
+static constexpr int64_t  RT_AFF_LIMIT   = 1000000000000000000LL; // 10^18 (exact for RC2^40!)
+
+static constexpr uint8_t  RW_KIND_ID   = 0u;
+static constexpr uint8_t  RW_KIND_ATOM = 1u;
+static constexpr uint8_t  RW_KIND_POW1 = 2u;
+static constexpr uint8_t  RW_KIND_CAT  = 3u;
+
+static constexpr uint32_t DAG_SYM_INF        = 0xFFFFFFFFu;
+static constexpr uint32_t DAG_RID_EMPTY      = 0u;
+static constexpr uint32_t DAG_RID_ZERO       = 1u; // RUN(0, 1) = [0]
+
+static constexpr uint8_t  DAG_ROPE_EMPTY     = 0u;
+static constexpr uint8_t  DAG_ROPE_RUN       = 1u;
+static constexpr uint8_t  DAG_ROPE_CAT       = 2u;
+
+static constexpr uint64_t DAG_Z_LUT_MAX      = 128ULL;
+static constexpr uint32_t DAG_ROPE_BASE_LEN  = static_cast<uint32_t>(DAG_Z_LUT_MAX) + 1u;
+static constexpr uint32_t DAG_SYM_LUT_LEN    = 128u;
+
+static constexpr uint32_t DAG_HASH_MAX_PROBE = 16u;
+static constexpr uint8_t  DAG_MAX_ROPE_HEIGHT = 220u;
+static constexpr uint64_t DAG_LEN_HI_MASK    = (1ULL << 54) - 1ULL;
+static constexpr uint32_t DAG_MAX_CHAIN_LEN  = 64u;
+static constexpr uint32_t RT_MAX_SOFT_CLEARS = 2u;
+
+static constexpr uint64_t GC_DEFAULT_BUDGET   = 65536ULL;
+static constexpr uint32_t GC_MAX_BUDGET_FAILS = 3u;
+
+static constexpr uint32_t RT_EVAL_STK_CAP = 16384u;
+static constexpr uint32_t RT_EQ_STK_CAP   = 4096u;
+static constexpr uint32_t RT_CMP_STK_CAP  = 4096u;
+static constexpr uint32_t RT_K1_STK_CAP   = 4096u;
+static constexpr uint32_t RT_SPINE_CAP    = 256u;
+
+static constexpr int8_t GC_ORD_LESS    = -1;
+static constexpr int8_t GC_ORD_EQUAL   = 0;
+static constexpr int8_t GC_ORD_GREATER = 1;
+static constexpr int8_t GC_ORD_UNKNOWN = 127;
+
+static constexpr int32_t RT_ERR_OK        = 0;
+static constexpr int32_t RT_ERR_OVERFLOW  = 1;
+static constexpr int32_t RT_ERR_BUDGET    = 2;
+static constexpr int32_t RT_ERR_POOL_FULL = 3;
+
+struct __align__(16) RtU128 {
+    uint64_t lo;
+    uint64_t hi;
+
+    __host__ __device__ __forceinline__ static RtU128 zero() { return RtU128{0ULL, 0ULL}; }
+    __host__ __device__ __forceinline__ static RtU128 from_u64(uint64_t v) { return RtU128{v, 0ULL}; }
+    __host__ __device__ __forceinline__ bool is_zero() const { return (lo | hi) == 0ULL; }
+    __host__ __device__ __forceinline__ bool fits_u64() const { return hi == 0ULL; }
+    __host__ __device__ __forceinline__ bool operator==(const RtU128& o) const { return lo == o.lo && hi == o.hi; }
+    __host__ __device__ __forceinline__ bool operator!=(const RtU128& o) const { return lo != o.lo || hi != o.hi; }
+    __host__ __device__ __forceinline__ bool operator<(const RtU128& o) const {
+        return (hi != o.hi) ? (hi < o.hi) : (lo < o.lo);
+    }
+    __host__ __device__ __forceinline__ bool operator<=(const RtU128& o) const {
+        return (hi != o.hi) ? (hi < o.hi) : (lo <= o.lo);
+    }
+    __host__ __device__ __forceinline__ bool operator>(const RtU128& o) const {
+        return (hi != o.hi) ? (hi > o.hi) : (lo > o.lo);
+    }
+    __host__ __device__ __forceinline__ bool operator>=(const RtU128& o) const {
+        return (hi != o.hi) ? (hi > o.hi) : (lo >= o.lo);
+    }
+    __host__ __device__ __forceinline__ static int8_t cmp(const RtU128& a, const RtU128& b) {
+        if (a.hi != b.hi) return (a.hi < b.hi) ? GC_ORD_LESS : GC_ORD_GREATER;
+        if (a.lo != b.lo) return (a.lo < b.lo) ? GC_ORD_LESS : GC_ORD_GREATER;
+        return GC_ORD_EQUAL;
+    }
+    __host__ __device__ __forceinline__ static RtU128 add(const RtU128& a, const RtU128& b) {
+        uint64_t s_lo = a.lo + b.lo;
+        uint64_t c = (s_lo < a.lo) ? 1ULL : 0ULL;
+        return RtU128{s_lo, a.hi + b.hi + c};
+    }
+    __host__ __device__ __forceinline__ static bool add_checked_118(const RtU128& a, const RtU128& b, RtU128& out) {
+        uint64_t s_lo = a.lo + b.lo;
+        uint64_t c = (s_lo < a.lo) ? 1ULL : 0ULL;
+        uint64_t s_hi = a.hi + b.hi + c;
+        if (s_hi < a.hi || s_hi > DAG_LEN_HI_MASK) return false;
+        out = RtU128{s_lo, s_hi};
+        return true;
+    }
+    __host__ __device__ __forceinline__ static RtU128 sub(const RtU128& a, const RtU128& b) {
+        uint64_t d_lo = a.lo - b.lo;
+        uint64_t br = (a.lo < b.lo) ? 1ULL : 0ULL;
+        return RtU128{d_lo, a.hi - b.hi - br};
+    }
+};
+static_assert(sizeof(RtU128) == 16, "RtU128 must be 16B");
+
+// Exact signed/unsigned safe helpers (ZERO i128, ZERO UB!)
+__host__ __device__ __forceinline__ int32_t rw_inv(int32_t w) {
+    return (w == RW_UNKNOWN) ? RW_UNKNOWN : -w;
+}
+
+__host__ __device__ __forceinline__ uint32_t rw_abs_u32(int32_t w) {
+    return (w < 0) ? static_cast<uint32_t>(-static_cast<int64_t>(w)) : static_cast<uint32_t>(w);
+}
+
+__host__ __device__ __forceinline__ bool gc_chk_add_u64(uint64_t a, uint64_t b, uint64_t& out) {
+    uint64_t s = a + b;
+    if (s < a) return false;
+    out = s;
+    return true;
+}
+
+__host__ __device__ __forceinline__ bool gc_chk_add_i64(int64_t a, int64_t b, int64_t& out) {
+    if ((b > 0LL && a > (9223372036854775807LL - b)) ||
+        (b < 0LL && a < ((-9223372036854775807LL - 1LL) - b))) {
+        return false;
+    }
+    out = a + b;
+    return true;
+}
+
+// Exact check: (base as i128) + (p as i128) >= 1
+__host__ __device__ __forceinline__ bool rt_u64_add_i64_ge1(uint64_t base, int64_t p) {
+    if (p >= 0LL) return (base >= 1ULL) || (p >= 1LL);
+    uint64_t ap = static_cast<uint64_t>(-(p + 1LL)) + 1ULL;
+    return base > ap;
+}
+
+// Exact checked computation of out = (base as i128) + (delta as i128) in [1, UINT64_MAX]
+__host__ __device__ __forceinline__ bool rt_u64_add_i64_pos(uint64_t base, int64_t delta, uint64_t& out) {
+    if (delta >= 0LL) {
+        uint64_t d = static_cast<uint64_t>(delta);
+        uint64_t s = base + d;
+        if (s < base || s == 0ULL) return false;
+        out = s;
+        return true;
+    } else {
+        uint64_t ad = static_cast<uint64_t>(-(delta + 1LL)) + 1ULL;
+        if (base <= ad) return false;
+        out = base - ad;
+        return true;
+    }
+}
+
+__host__ __device__ __forceinline__ int8_t gc_cmp_u32(uint32_t a, uint32_t b) {
+    return (a < b) ? GC_ORD_LESS : ((a > b) ? GC_ORD_GREATER : GC_ORD_EQUAL);
+}
+
+// =============================================================================
+// Power-of-2 Fixed-Slab POD Structs (`static_assert` Enforced!)
+// =============================================================================
+
+struct __align__(16) RwNodeSlot {
+    uint8_t  kind;
+    uint8_t  _pad;
+    uint16_t w_len;
+    uint32_t max_idx;
+    uint64_t uv_or_exp;
+
+    __host__ __device__ __forceinline__ static uint64_t pack_cat(int32_t u, int32_t v) {
+        return static_cast<uint64_t>(static_cast<uint32_t>(u)) |
+               (static_cast<uint64_t>(static_cast<uint32_t>(v)) << 32);
+    }
+    __host__ __device__ __forceinline__ uint32_t atom_e() const { return static_cast<uint32_t>(uv_or_exp); }
+    __host__ __device__ __forceinline__ uint64_t exp() const { return uv_or_exp; }
+    __host__ __device__ __forceinline__ int32_t  u() const { return static_cast<int32_t>(static_cast<uint32_t>(uv_or_exp)); }
+    __host__ __device__ __forceinline__ int32_t  v() const { return static_cast<int32_t>(static_cast<uint32_t>(uv_or_exp >> 32)); }
+
+    __host__ __device__ __forceinline__ bool as_pow1_signed(bool neg, int64_t& out) const {
+        int64_t k = 0;
+        if (kind == RW_KIND_ATOM && atom_e() == 1u) {
+            k = 1LL;
+        } else if (kind == RW_KIND_POW1) {
+            if (uv_or_exp <= 9223372036854775807ULL) {
+                k = static_cast<int64_t>(uv_or_exp);
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        out = neg ? -k : k;
+        return true;
+    }
+};
+
+// Upgraded 32-byte 64-bit `48C`/`51F` invertible affine shift metadata (`±10^{18}`, exact for `RC2^40`!)
+struct __align__(16) RwAffSlot {
+    int64_t top_delta;
+    int64_t top_min;
+    int64_t z_delta;
+    int64_t z_min;
+
+    __host__ __device__ __forceinline__ static void aff_comp(
+        int64_t du, int64_t pu, int64_t dv, int64_t pv, int64_t& out_d, int64_t& out_p
+    ) {
+        if (pu == RT_AFF_OVF_I64 || pv == RT_AFF_OVF_I64) {
+            out_d = RT_AFF_OVF_I64; out_p = RT_AFF_OVF_I64; return;
+        }
+        // Invariant: |du|, |pu|, |dv|, |pv| <= 10^18 => sum <= 2*10^18 < INT64_MAX (zero overflow!)
+        int64_t d  = du + dv;
+        int64_t p2 = du + pv;
+        int64_t p  = (pu <= p2) ? pu : p2;
+        if (d >= -RT_AFF_LIMIT && d <= RT_AFF_LIMIT && p >= -RT_AFF_LIMIT && p <= RT_AFF_LIMIT) {
+            out_d = d;
+            out_p = p;
+        } else {
+            out_d = RT_AFF_OVF_I64; out_p = RT_AFF_OVF_I64;
+        }
+    }
+
+    __host__ __device__ __forceinline__ static void aff_inv(
+        int64_t d, int64_t p, int64_t& out_d, int64_t& out_p
+    ) {
+        if (p == RT_AFF_OVF_I64) {
+            out_d = RT_AFF_OVF_I64; out_p = RT_AFF_OVF_I64; return;
+        }
+        int64_t id = -d;
+        int64_t ip = p - d;
+        if (id >= -RT_AFF_LIMIT && id <= RT_AFF_LIMIT && ip >= -RT_AFF_LIMIT && ip <= RT_AFF_LIMIT) {
+            out_d = id;
+            out_p = ip;
+        } else {
+            out_d = RT_AFF_OVF_I64; out_p = RT_AFF_OVF_I64;
+        }
+    }
+
+    __host__ __device__ __forceinline__ void top_aff_dir(bool neg, int64_t& d, int64_t& p) const {
+        if (neg) aff_inv(top_delta, top_min, d, p);
+        else { d = top_delta; p = top_min; }
+    }
+
+    __host__ __device__ __forceinline__ void z_aff_dir(bool neg, int64_t& d, int64_t& p) const {
+        if (neg) aff_inv(z_delta, z_min, d, p);
+        else { d = z_delta; p = z_min; }
+    }
+};
+
+// 64-byte persistent AVL-balanced RLE-normal `DagRope` slot (118-bit exact length + 61-bit Mersenne hash!)
+// Grouped into four 16-byte `uint4` hot chunks so `eval_at`/`rt_lookup`/`atomic_step` load only 16B-32B!
+struct __align__(16) DagRopeSlot {
+    uint64_t len_lo;    // @0   Chunk 0 (`DagRopeLenKH`): len(), height(), kind()
+    uint64_t len_hi_kh; // @8   bits 0..53: len_hi; bits 54..61: height (u8); bits 62..63: kind (u8)
+    uint64_t first_cnt; // @16  Chunk 1 (`DagRopeHead`):  first_cnt, first_sym, a (1x LDG.E.128!)
+    uint32_t first_sym; // @24  INF if EMPTY
+    uint32_t a;         // @28  RUN: sym; CAT: left_rid
+    uint64_t last_cnt;  // @32  Chunk 2 (`DagRopeEnd`):   last_cnt, last_sym, b
+    uint32_t last_sym;  // @40  INF if EMPTY
+    uint32_t b;         // @44  RUN: 0;   CAT: right_rid
+    uint64_t h1;        // @48  Chunk 3 (`DagRopeHash`):  61-bit Mersenne rolling hash & power
+    uint64_t p1;        // @56
+
+    __host__ __device__ __forceinline__ static void pack_len_hi_kh(
+        RtU128 ln, uint8_t height, uint8_t kind, uint64_t& out_lo, uint64_t& out_hi_kh
+    ) {
+        out_lo = ln.lo;
+        out_hi_kh = (ln.hi & DAG_LEN_HI_MASK) |
+                    (static_cast<uint64_t>(height) << 54) |
+                    ((static_cast<uint64_t>(kind) & 3ULL) << 62);
+    }
+    __host__ __device__ __forceinline__ RtU128  len() const { return RtU128{len_lo, len_hi_kh & DAG_LEN_HI_MASK}; }
+    __host__ __device__ __forceinline__ uint8_t height() const { return static_cast<uint8_t>((len_hi_kh >> 54) & 0xFFULL); }
+    __host__ __device__ __forceinline__ uint8_t kind() const { return static_cast<uint8_t>(len_hi_kh >> 62); }
+};
+
+struct __align__(16) DagRopeLenKH {
+    uint64_t len_lo;
+    uint64_t len_hi_kh;
+    __host__ __device__ __forceinline__ RtU128  len() const { return RtU128{len_lo, len_hi_kh & DAG_LEN_HI_MASK}; }
+    __host__ __device__ __forceinline__ uint8_t height() const { return static_cast<uint8_t>((len_hi_kh >> 54) & 0xFFULL); }
+    __host__ __device__ __forceinline__ uint8_t kind() const { return static_cast<uint8_t>(len_hi_kh >> 62); }
+};
+
+struct __align__(16) DagRopeHead {
+    uint64_t first_cnt;
+    uint32_t first_sym;
+    uint32_t a;
+};
+
+struct __align__(16) DagRopeEnd {
+    uint64_t last_cnt;
+    uint32_t last_sym;
+    uint32_t b;
+};
+
+struct __align__(16) DagRopeHash {
+    uint64_t h1;
+    uint64_t p1;
+};
+
+struct __align__(8) RtHeadSlot {
+    uint32_t epoch;
+    uint32_t head;
+};
+
+// Power-of-2 32-byte `RangeTable_DAG` record `(p, [lo, hi], q)` with 0-byte-growth inline fast-reject metadata!
+struct __align__(16) RtRecSlot {
+    uint32_t p;
+    uint32_t q;
+    uint32_t lo;
+    uint32_t hi;
+    uint32_t next;
+    uint32_t p_first;
+    uint32_t p_len32;   // exact len.lo if len.hi==0 && len.lo < 0xFFFFFFFFu, else 0xFFFFFFFFu
+    uint32_t p_fc_kind; // bit 31: (kind == DAG_ROPE_RUN), bits 0..30: min(first_cnt, 0x7FFFFFFFu)
+};
+
+struct RtRecVal {
+    uint32_t p;
+    uint32_t q;
+    uint32_t lo;
+    uint32_t hi;
+
+    __host__ __device__ __forceinline__ static RtRecVal id_all() {
+        return RtRecVal{DAG_RID_EMPTY, DAG_RID_EMPTY, 0u, DAG_SYM_INF};
+    }
+};
+
+struct __align__(16) DagEqMemoSlot {
+    uint32_t epoch;
+    uint32_t u;
+    uint32_t v;
+    uint32_t _pad;
+    RtU128   ou;
+    RtU128   ov;
+    RtU128   len;
+};
+
+struct __align__(16) ZeroEvalSlot {
+    uint32_t epoch;
+    int32_t  w;
+    uint32_t out_rid;
+    uint32_t _pad;
+};
+
+struct __align__(8) GcEpochSlot {
+    uint64_t raw; // bits 0..15 = epoch, 16..31 = fp16, 32..63 = val
+
+    __host__ __device__ __forceinline__ static uint64_t pack(uint16_t ep, uint16_t fp, uint32_t val) {
+        return static_cast<uint64_t>(ep) |
+               (static_cast<uint64_t>(fp) << 16) |
+               (static_cast<uint64_t>(val) << 32);
+    }
+    __host__ __device__ __forceinline__ static uint16_t unpack_ep(uint64_t r) { return static_cast<uint16_t>(r & 0xFFFFULL); }
+    __host__ __device__ __forceinline__ static uint16_t unpack_fp(uint64_t r) { return static_cast<uint16_t>((r >> 16) & 0xFFFFULL); }
+    __host__ __device__ __forceinline__ static uint32_t unpack_val(uint64_t r) { return static_cast<uint32_t>(r >> 32); }
+};
+
+struct __align__(16) GcK1MemoSlot {
+    uint32_t epoch;
+    int32_t  w;
+    uint32_t in_c;
+    uint32_t in_h;
+    uint32_t out_c;
+    uint32_t out_h;
+    uint64_t _pad;
+};
+
+struct __align__(16) GcWordOrdSlot {
+    uint32_t epoch;
+    uint32_t node_id;
+    int32_t  ord;
+    uint32_t _pad;
+};
+
+struct __align__(8) L0RwSlot {
+    int32_t rw[2];
+};
+
+struct __align__(16) L0BkRwSlot {
+    int32_t rw[8];
+};
+
+// Compile-Time Power-of-2 Fixed-Slab POD Width Assertions!
+static_assert(sizeof(RwNodeSlot)    == 16, "RwNodeSlot must be 16B");
+static_assert(sizeof(RwAffSlot)     == 32, "RwAffSlot must be 32B");
+static_assert(sizeof(DagRopeSlot)   == 64, "DagRopeSlot must be 64B");
+static_assert(sizeof(RtHeadSlot)    ==  8, "RtHeadSlot must be 8B");
+static_assert(sizeof(RtRecSlot)     == 32, "RtRecSlot must be 32B");
+static_assert(sizeof(DagEqMemoSlot) == 64, "DagEqMemoSlot must be 64B");
+static_assert(sizeof(ZeroEvalSlot)  == 16, "ZeroEvalSlot must be 16B");
+static_assert(sizeof(GcEpochSlot)   ==  8, "GcEpochSlot must be 8B");
+static_assert(sizeof(GcK1MemoSlot)  == 32, "GcK1MemoSlot must be 32B");
+static_assert(sizeof(GcWordOrdSlot) == 16, "GcWordOrdSlot must be 16B");
+static_assert(sizeof(L0RwSlot)      ==  8, "L0RwSlot must be 8B");
+static_assert(sizeof(L0BkRwSlot)    == 32, "L0BkRwSlot must be 32B");
+
+// =============================================================================
+// Stackless Iterative Frame Structs (Preallocated in VRAM Scratch!)
+// =============================================================================
+
+static constexpr uint8_t RTF_EVAL             = 0u;
+static constexpr uint8_t RTF_EVAL_ZERO        = 1u;
+static constexpr uint8_t RTF_SECOND           = 2u;
+static constexpr uint8_t RTF_SECOND_FROM_ZERO = 3u;
+static constexpr uint8_t RTF_MERGE            = 4u;
+static constexpr uint8_t RTF_STORE_ZERO       = 5u;
+
+struct __align__(16) RtEvalFrame {
+    uint8_t  kind;
+    uint8_t  _pad0[3];
+    int32_t  w;
+    uint32_t p_or_x;
+    uint32_t q;
+    uint32_t lo;
+    uint32_t hi;
+    uint32_t _pad1[2];
+};
+
+static constexpr uint8_t RTSF_CHECK   = 0u;
+static constexpr uint8_t RTSF_MARK_EQ = 1u;
+
+struct __align__(16) RtSliceFrame {
+    uint8_t  kind;
+    uint8_t  _pad0[3];
+    uint32_t u;
+    uint32_t v;
+    uint32_t _pad1;
+    RtU128   ou;
+    RtU128   ov;
+    RtU128   len;
+};
+
+struct __align__(8) RtJoinFrame {
+    uint8_t  side; // 0 = left sibling saved, 1 = right sibling saved
+    uint8_t  _pad[3];
+    uint32_t sibling;
+};
+
+static constexpr uint8_t K1FRAME_EVAL   = 0u;
+static constexpr uint8_t K1FRAME_SECOND = 1u;
+static constexpr uint8_t K1FRAME_STORE  = 2u;
+
+struct __align__(16) K1EvalFrame {
+    uint8_t  kind;
+    uint8_t  _pad[3];
+    int32_t  w;
+    uint32_t c;
+    uint32_t h;
+};
+
+static_assert(sizeof(RtEvalFrame)  == 32, "RtEvalFrame must be 32B");
+static_assert(sizeof(RtSliceFrame) == 64, "RtSliceFrame must be 64B");
+static_assert(sizeof(RtJoinFrame)  ==  8, "RtJoinFrame must be 8B");
+static_assert(sizeof(K1EvalFrame)  == 16, "K1EvalFrame must be 16B");
+
+static constexpr uint32_t RT_FAST_EVAL_CAP = 256u;
+
+// 14 KiB On-Chip `__shared__` Hot-Stack Overlay (SM 8.9 20-cycle SRAM, zero L2 traffic!)
+struct RtFastStacks {
+    RtEvalFrame eval_stk[RT_FAST_EVAL_CAP];
+    RtJoinFrame join_stk[RT_SPINE_CAP];
+    uint32_t    spine_buf[RT_SPINE_CAP];
+    uint32_t    drop_stk[RT_SPINE_CAP];
+    uint32_t    drop_pref_stk[RT_SPINE_CAP];
+    uint32_t    shift_spine[RT_SPINE_CAP];
+};
+
+struct RtDagScratch {
+    RtEvalFrame  eval_stk[RT_EVAL_STK_CAP];
+    RtSliceFrame eq_stk[RT_EQ_STK_CAP];
+    RtSliceFrame cmp_stk[RT_CMP_STK_CAP];
+    K1EvalFrame  k1_stk[RT_K1_STK_CAP];
+    RtJoinFrame  join_stk[RT_SPINE_CAP];
+    uint32_t     drop_stk[RT_SPINE_CAP];
+    uint32_t     drop_pref_stk[RT_SPINE_CAP];
+    uint32_t     spine_buf[RT_SPINE_CAP];
+    uint32_t     shift_spine[RT_SPINE_CAP];
+};
+
+struct RtDagCtrl {
+    uint32_t dag_lock;
+    uint32_t rt_lock;
+
+    uint32_t dag_len;
+    uint32_t dag_cap;
+    uint32_t dag_mask;
+
+    uint32_t rope_len;
+    uint32_t rope_cap;
+    uint32_t rope_mask;
+
+    uint32_t rt_heads_cap;
+    uint32_t rt_rec_len;
+    uint32_t rt_rec_cap;
+
+    uint32_t zero_eval_mask;
+    uint32_t eq_memo_mask;
+    uint32_t k1_memo_mask;
+    uint32_t word_ord_mask;
+
+    uint16_t dag_epoch;
+    uint16_t intern_epoch;
+    uint32_t rt_epoch;       // governs `zero_eval_memo` & `eq_memo`
+    uint32_t rt_table_epoch; // governs `rt_heads` ONLY (independent O(1) flush!)
+    uint32_t memo_epoch;     // governs `k1_memo` & `word_ord_cache`
+
+    uint32_t max_sym_used;
+    uint32_t rw_active;
+    uint32_t rw_tainted;
+    uint32_t dag_overflowed;
+    uint32_t saturated;
+    uint32_t rt_dag_enabled;
+    uint32_t budget_fails;
+    uint32_t soft_clears;
+
+    uint64_t total_ops;
+    uint64_t max_total_ops;
+
+    // L1-resident direct LUTs (0 hash probes for small symbols!)
+    uint32_t run1_lut[DAG_SYM_LUT_LEN];
+    uint32_t pair_0e_lut[DAG_SYM_LUT_LEN];
+    uint32_t pair_e0_lut[DAG_SYM_LUT_LEN];
+
+    // Telemetry counters
+    uint64_t diag_rt_hits;
+    uint64_t diag_rt_misses;
+    uint64_t diag_rt_inserts;
+    uint32_t diag_rt_max_w;
+    uint32_t diag_rt_max_h;
+    uint64_t diag_aff_top_hits;
+    uint64_t diag_aff_z_hits;
+    uint64_t diag_invisible_skips;
+    uint64_t diag_zero_memo_hits;
+    uint64_t diag_soft_clears;
+    uint64_t diag_table_flushes;
+    uint64_t diag_budget_hits;
+    uint64_t diag_pool_ovf;
+    uint64_t diag_stk_ovf;
+    uint64_t diag_trunc_ambig;
+    uint64_t diag_unknown_rw;
+    uint64_t diag_rope_hits;
+    uint64_t audit_checked;
+    uint64_t audit_mismatches;
+};
+
+// =============================================================================
+// Full Unified Device + Host `RtDagView` (`RankWordDAG` + `RangeTable_DAG`)
+// =============================================================================
+
+struct RtDagView {
+    RwNodeSlot*    dag_nodes;
+    RwAffSlot*     dag_affs;
+    uint64_t*      dag_intern;      // GcEpochSlot raw words (lock-free CTA reads)
+    DagRopeSlot*   ropes;
+    uint32_t*      canon_parent;
+    uint64_t*      rope_intern;
+    RtHeadSlot*    rt_heads;
+    RtRecSlot*     rt_recs;
+    ZeroEvalSlot*  zero_eval_memo;
+    DagEqMemoSlot* eq_memo;
+    GcK1MemoSlot*  k1_memo;
+    GcWordOrdSlot* word_ord_cache;
+    RtDagCtrl*     ctrl;
+    RtDagScratch*  scratch;
+    RtFastStacks*  fast; // Optional SM 8.9 `__shared__` fast-stack overlay (`nullptr` on host)
+
+    // -------------------------------------------------------------------------
+    // Base Constant Initialization (call once on allocation; read-only forever!)
+    // -------------------------------------------------------------------------
+    __host__ __device__ static void init_static_base_tables(
+        DagRopeSlot* ropes_p, uint32_t* canon_p
+    ) {
+        uint64_t elo = 0ULL, ehi = 0ULL;
+        DagRopeSlot::pack_len_hi_kh(RtU128::zero(), 0u, DAG_ROPE_EMPTY, elo, ehi);
+        ropes_p[DAG_RID_EMPTY] = DagRopeSlot{
+            elo, ehi, 0ULL, DAG_SYM_INF, 0u, 0ULL, DAG_SYM_INF, 0u, 0ULL, 1ULL
+        };
+        canon_p[DAG_RID_EMPTY] = DAG_RID_EMPTY;
+        for (uint64_t c = 1ULL; c <= DAG_Z_LUT_MAX; ++c) {
+            uint64_t g = 0ULL, p1 = 1ULL;
+            rt_run_geom_and_pow_p1(c, g, p1);
+            uint64_t lo = 0ULL, hi = 0ULL;
+            DagRopeSlot::pack_len_hi_kh(RtU128::from_u64(c), 1u, DAG_ROPE_RUN, lo, hi);
+            ropes_p[c] = DagRopeSlot{
+                lo, hi, c, 0u, 0u, c, 0u, 0u, g, p1
+            };
+            canon_p[c] = static_cast<uint32_t>(c);
+        }
+    }
+
+    __host__ __device__ static void init_dag_base_nodes(
+        RwNodeSlot* nodes_p, RwAffSlot* affs_p
+    ) {
+        nodes_p[0] = RwNodeSlot{RW_KIND_ID, 0u, 0u, 0u, 0ULL};
+        affs_p[0]  = RwAffSlot{0LL, 0LL, 0LL, 0LL};
+        nodes_p[1] = RwNodeSlot{RW_KIND_ATOM, 0u, 1u, 1u, 1ULL};
+        affs_p[1]  = RwAffSlot{1LL, 0LL, -1LL, -1LL};
+    }
+
+    __host__ __device__ __forceinline__ static uint64_t hash_dag_node(uint8_t kind, uint64_t uv_or_exp) {
+        return mix64((static_cast<uint64_t>(kind) << 56) ^ (uv_or_exp * 0x9e3779b97f4a7c15ULL));
+    }
+
+    __host__ __device__ __forceinline__ RwNodeSlot    ld_dag(uint32_t i) const { return gc_ld_ca_16(&dag_nodes[i]); }
+    __host__ __device__ __forceinline__ RwAffSlot     ld_aff(uint32_t i) const { return gc_ld_ca_32(&dag_affs[i]); }
+    __host__ __device__ __forceinline__ DagRopeSlot   ld_rope(uint32_t i) const { return gc_ld_ca_64(&ropes[i]); }
+    __host__ __device__ __forceinline__ DagRopeLenKH  ld_rope_lkh(uint32_t i) const {
+        return gc_ld_ca_16(reinterpret_cast<const DagRopeLenKH*>(&ropes[i].len_lo));
+    }
+    __host__ __device__ __forceinline__ DagRopeHead   ld_rope_head(uint32_t i) const {
+        return gc_ld_ca_16(reinterpret_cast<const DagRopeHead*>(&ropes[i].first_cnt));
+    }
+    __host__ __device__ __forceinline__ DagRopeEnd    ld_rope_end(uint32_t i) const {
+        return gc_ld_ca_16(reinterpret_cast<const DagRopeEnd*>(&ropes[i].last_cnt));
+    }
+    __host__ __device__ __forceinline__ DagRopeHash   ld_rope_hash(uint32_t i) const {
+        return gc_ld_ca_16(reinterpret_cast<const DagRopeHash*>(&ropes[i].h1));
+    }
+    __host__ __device__ __forceinline__ uint32_t      ld_rope_a(uint32_t i) const { return gc_ld_ca_u32(&ropes[i].a); }
+    __host__ __device__ __forceinline__ uint32_t      ld_rope_b(uint32_t i) const { return gc_ld_ca_u32(&ropes[i].b); }
+    __host__ __device__ __forceinline__ uint32_t      ld_rope_first_sym(uint32_t i) const { return gc_ld_ca_u32(&ropes[i].first_sym); }
+    __host__ __device__ __forceinline__ uint64_t      ld_rope_h1(uint32_t i) const { return gc_ld_ca_u64(&ropes[i].h1); }
+    __host__ __device__ __forceinline__ RtHeadSlot    ld_rthead(uint32_t i) const { return gc_ld_ca_8(&rt_heads[i]); }
+    __host__ __device__ __forceinline__ RtRecSlot     ld_rtrec(uint32_t i) const { return gc_ld_ca_32(&rt_recs[i]); }
+    __host__ __device__ __forceinline__ ZeroEvalSlot  ld_zmemo(uint32_t i) const { return gc_ld_ca_16(&zero_eval_memo[i]); }
+    __host__ __device__ __forceinline__ DagEqMemoSlot ld_eq(uint32_t i) const { return gc_ld_ca_64(&eq_memo[i]); }
+    __host__ __device__ __forceinline__ GcK1MemoSlot  ld_k1(uint32_t i) const { return gc_ld_ca_32(&k1_memo[i]); }
+
+    __host__ __device__ __forceinline__ void st_eframe(uint32_t i, const RtEvalFrame& fr) const {
+        if (fast != nullptr && i < RT_FAST_EVAL_CAP) fast->eval_stk[i] = fr;
+        else scratch->eval_stk[i] = fr;
+    }
+    __host__ __device__ __forceinline__ RtEvalFrame ld_eframe(uint32_t i) const {
+        if (fast != nullptr && i < RT_FAST_EVAL_CAP) return fast->eval_stk[i];
+        return gc_ld_ca_32(&scratch->eval_stk[i]);
+    }
+    __host__ __device__ __forceinline__ void patch_merge_frame(uint32_t i, const RtRecVal& r) const {
+        RtEvalFrame& mfr = (fast != nullptr && i < RT_FAST_EVAL_CAP) ? fast->eval_stk[i] : scratch->eval_stk[i];
+        if (mfr.kind == RTF_MERGE) {
+            mfr.p_or_x = r.p;
+            mfr.q      = r.q;
+            mfr.lo     = r.lo;
+            mfr.hi     = r.hi;
+        }
+    }
+    __host__ __device__ __forceinline__ void st_jframe(uint32_t i, RtJoinFrame fr) const {
+        if (fast != nullptr) fast->join_stk[i] = fr;
+        else scratch->join_stk[i] = fr;
+    }
+    __host__ __device__ __forceinline__ RtJoinFrame ld_jframe(uint32_t i) const {
+        if (fast != nullptr) return fast->join_stk[i];
+        return gc_ld_ca_8(&scratch->join_stk[i]);
+    }
+    __host__ __device__ __forceinline__ uint32_t* get_spine_buf() const { return (fast != nullptr) ? fast->spine_buf : scratch->spine_buf; }
+    __host__ __device__ __forceinline__ uint32_t* get_drop_stk() const { return (fast != nullptr) ? fast->drop_stk : scratch->drop_stk; }
+    __host__ __device__ __forceinline__ uint32_t* get_drop_pref_stk() const { return (fast != nullptr) ? fast->drop_pref_stk : scratch->drop_pref_stk; }
+    __host__ __device__ __forceinline__ uint32_t* get_shift_spine() const { return (fast != nullptr) ? fast->shift_spine : scratch->shift_spine; }
+    __host__ __device__ __forceinline__ uint32_t  ld_buf_u32(const uint32_t* p) const {
+        return (fast != nullptr) ? *p : gc_ld_ca_u32(p);
+    }
+    __host__ __device__ __forceinline__ RtSliceFrame  ld_eqframe(uint32_t i) const { return gc_ld_ca_64(&scratch->eq_stk[i]); }
+    __host__ __device__ __forceinline__ RtSliceFrame  ld_cmpframe(uint32_t i) const { return gc_ld_ca_64(&scratch->cmp_stk[i]); }
+    __host__ __device__ __forceinline__ K1EvalFrame   ld_k1frame(uint32_t i) const { return gc_ld_ca_16(&scratch->k1_stk[i]); }
+
+    // Re-seed `dag_intern` for nodes `1 .. dag_len` on GPU kernel entry (O(compiled_dag_len))
+    __host__ __device__ void seed_dag_intern_prefix() const {
+        if (ctrl == nullptr || dag_nodes == nullptr || dag_intern == nullptr) return;
+        uint16_t ep = ctrl->dag_epoch;
+        uint32_t mask = ctrl->dag_mask;
+        uint32_t n = ctrl->dag_len;
+        for (uint32_t idx = 1u; idx < n; ++idx) {
+            RwNodeSlot nd = ld_dag(idx);
+            uint64_t h = hash_dag_node(nd.kind, nd.uv_or_exp);
+            uint16_t fp = static_cast<uint16_t>(h >> 48);
+            uint32_t start = static_cast<uint32_t>(h) & mask;
+            for (uint32_t step = 0u; step < DAG_HASH_MAX_PROBE; ++step) {
+                uint32_t bi = (start + step) & mask;
+                if (GcEpochSlot::unpack_ep(dag_intern[bi]) != ep) {
+                    dag_intern[bi] = GcEpochSlot::pack(ep, fp, idx);
+                    break;
+                }
+            }
+        }
+        gc_fence_cta();
+    }
+
+    __host__ __device__ __forceinline__ bool is_rw_active() const {
+        return (ctrl != nullptr) && (gc_ld_rlx_cta_u32(&ctrl->rw_active) != 0u);
+    }
+
+    __host__ __device__ __forceinline__ void taint_rw() const {
+        if (ctrl == nullptr) return;
+        if (gc_exch_cta_u32(&ctrl->rw_tainted, 1u) == 0u) {
+            gc_st_rel_cta_u32(&ctrl->rw_active, 0u);
+        }
+    }
+
+    __host__ __device__ __forceinline__ void mark_saturated() const {
+        if (ctrl == nullptr) return;
+        gc_st_rel_cta_u32(&ctrl->saturated, 1u);
+        gc_st_rel_cta_u32(&ctrl->rw_active, 0u);
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. Lock-Free Read / Warp-Safe Canonical Write `RankWordDAG` (`max_ts + 1`)
+    //    with 64-Bit `RwAffSlot` (`±10^{18}`, exact for `RC2^40`!)
+    // -------------------------------------------------------------------------
+
+    __host__ __device__ IN4IN_NOINLINE int32_t dag_intern_or_alloc_leaf(
+        uint8_t kind, uint16_t w_len, uint32_t max_idx, uint64_t uv_or_exp, RwAffSlot aff
+    ) const {
+        if (ctrl == nullptr || dag_nodes == nullptr) return RW_UNKNOWN;
+        uint64_t h = hash_dag_node(kind, uv_or_exp);
+        uint16_t ep = ctrl->dag_epoch;
+        uint16_t fp = static_cast<uint16_t>(h >> 48);
+        uint32_t mask = ctrl->dag_mask;
+        uint32_t start = static_cast<uint32_t>(h) & mask;
+
+        for (uint32_t step = 0u; step < DAG_HASH_MAX_PROBE; ++step) {
+            uint32_t bi = (start + step) & mask;
+            uint64_t raw = gc_ld_acq_cta_u64(&dag_intern[bi]);
+            if (GcEpochSlot::unpack_ep(raw) != ep) break;
+            if (GcEpochSlot::unpack_fp(raw) != fp) continue;
+            uint32_t val = GcEpochSlot::unpack_val(raw);
+            RwNodeSlot n = ld_dag(val);
+            if (n.kind == kind && n.uv_or_exp == uv_or_exp) {
+                return static_cast<int32_t>(val);
+            }
+        }
+
+        int32_t out_id = RW_UNKNOWN;
+        bool done = false;
+#ifdef __CUDA_ARCH__
+        uint32_t ns = 32u;
+#endif
+        while (!done) {
+            if (gc_ld_rlx_cta_u32(&ctrl->dag_lock) == 0u &&
+                gc_cas_cta_u32(&ctrl->dag_lock, 0u, 1u) == 0u) {
+                gc_fence_cta();
+                uint32_t free_bi = NULL_IDX;
+                int32_t found = 0;
+                for (uint32_t step = 0u; step < DAG_HASH_MAX_PROBE; ++step) {
+                    uint32_t bi = (start + step) & mask;
+                    uint64_t raw = gc_ld_ca_u64(&dag_intern[bi]);
+                    if (GcEpochSlot::unpack_ep(raw) != ep) {
+                        free_bi = bi;
+                        break;
+                    }
+                    if (GcEpochSlot::unpack_fp(raw) != fp) continue;
+                    uint32_t val = GcEpochSlot::unpack_val(raw);
+                    RwNodeSlot n = ld_dag(val);
+                    if (n.kind == kind && n.uv_or_exp == uv_or_exp) {
+                        found = static_cast<int32_t>(val);
+                        break;
+                    }
+                }
+                if (found != 0) {
+                    out_id = found;
+                } else {
+                    uint32_t len = ctrl->dag_len;
+                    if (len >= ctrl->dag_cap || len >= 0x7FFFFFFFu) {
+                        ctrl->dag_overflowed = 1u;
+                        ctrl->saturated = 1u;
+                        gc_st_rel_cta_u32(&ctrl->rw_active, 0u);
+                        out_id = RW_UNKNOWN;
+                    } else {
+                        dag_nodes[len] = RwNodeSlot{kind, 0u, w_len, max_idx, uv_or_exp};
+                        dag_affs[len]  = aff;
+                        ctrl->dag_len  = len + 1u;
+                        if (max_idx > ctrl->max_sym_used) ctrl->max_sym_used = max_idx;
+                        gc_fence_cta();
+                        if (free_bi != NULL_IDX) {
+                            gc_st_rel_cta_u64(&dag_intern[free_bi], GcEpochSlot::pack(ep, fp, len));
+                        }
+                        out_id = static_cast<int32_t>(len);
+                    }
+                }
+                gc_fence_cta();
+                gc_st_rel_cta_u32(&ctrl->dag_lock, 0u);
+                done = true;
+            } else {
+#ifdef __CUDA_ARCH__
+                __nanosleep(ns);
+                if (ns < 512u) ns <<= 1;
+#endif
+            }
+        }
+        return out_id;
+    }
+
+    __host__ __device__ __forceinline__ uint32_t dag_max_idx(int32_t w) const {
+        if (w == RW_ID || w == RW_UNKNOWN) return 0u;
+        return ld_dag(rw_abs_u32(w)).max_idx;
+    }
+
+    __host__ __device__ __forceinline__ bool dag_as_pow1_signed(int32_t w, int64_t& out) const {
+        if (w == RW_ID) { out = 0LL; return true; }
+        if (w == RW_UNKNOWN) return false;
+        return ld_dag(rw_abs_u32(w)).as_pow1_signed(w < 0, out);
+    }
+
+    __host__ __device__ __forceinline__ int32_t dag_atom(uint32_t e) const {
+        if (e == 1u) return RW_X1;
+        if (e > 0x7FFFFFFFu) {
+            ctrl->dag_overflowed = 1u;
+            mark_saturated();
+            return RW_UNKNOWN;
+        }
+        return dag_intern_or_alloc_leaf(
+            RW_KIND_ATOM, 1u, e, static_cast<uint64_t>(e),
+            RwAffSlot{1LL, 0LL, -1LL, -1LL}
+        );
+    }
+
+    __host__ __device__ IN4IN_NOINLINE int32_t dag_pow1(int64_t k) const {
+        if (k == 0LL) return RW_ID;
+        if (k == 1LL) return RW_X1;
+        if (k == -1LL) return RW_SHIFT1;
+        if (k == (-9223372036854775807LL - 1LL)) {
+            ctrl->dag_overflowed = 1u;
+            mark_saturated();
+            return RW_UNKNOWN;
+        }
+        uint64_t ak = (k < 0LL) ? static_cast<uint64_t>(-k) : static_cast<uint64_t>(k);
+        RwAffSlot aff{};
+        if (ak <= static_cast<uint64_t>(RT_AFF_LIMIT)) {
+            int64_t ai = static_cast<int64_t>(ak);
+            aff = RwAffSlot{ai, 0LL, -ai, -ai};
+        } else {
+            aff = RwAffSlot{RT_AFF_OVF_I64, RT_AFF_OVF_I64, RT_AFF_OVF_I64, RT_AFF_OVF_I64};
+        }
+        uint16_t wl = (ak > 65535ULL) ? 65535u : static_cast<uint16_t>(ak);
+        int32_t wid = dag_intern_or_alloc_leaf(RW_KIND_POW1, wl, 1u, ak, aff);
+        if (wid == RW_UNKNOWN) return RW_UNKNOWN;
+        return (k < 0LL) ? -wid : wid;
+    }
+
+    __host__ __device__ __forceinline__ int32_t dag_shift(int32_t k) const {
+        return dag_pow1(-static_cast<int64_t>(k));
+    }
+
+    __host__ __device__ IN4IN_NOINLINE int32_t dag_cat_raw_loaded(
+        int32_t u, RwNodeSlot nu, int32_t v, RwNodeSlot nv
+    ) const {
+        if (ctrl == nullptr || dag_nodes == nullptr) return RW_UNKNOWN;
+        int32_t neg_v = -v;
+        int32_t neg_u = -u;
+        bool use_fwd = (u < neg_v) || (u == neg_v && v <= neg_u);
+        int32_t cu  = use_fwd ? u : neg_v;
+        int32_t cv  = use_fwd ? v : neg_u;
+        bool flip   = !use_fwd;
+        uint32_t mcu = use_fwd ? nu.max_idx : nv.max_idx;
+        uint32_t mcv = use_fwd ? nv.max_idx : nu.max_idx;
+
+        uint64_t packed = RwNodeSlot::pack_cat(cu, cv);
+        uint64_t h = hash_dag_node(RW_KIND_CAT, packed);
+        uint16_t ep = ctrl->dag_epoch;
+        uint16_t fp = static_cast<uint16_t>(h >> 48);
+        uint32_t mask = ctrl->dag_mask;
+        uint32_t start = static_cast<uint32_t>(h) & mask;
+
+        for (uint32_t step = 0u; step < DAG_HASH_MAX_PROBE; ++step) {
+            uint32_t bi = (start + step) & mask;
+            uint64_t raw = gc_ld_acq_cta_u64(&dag_intern[bi]);
+            if (GcEpochSlot::unpack_ep(raw) != ep) break;
+            if (GcEpochSlot::unpack_fp(raw) != fp) continue;
+            uint32_t val = GcEpochSlot::unpack_val(raw);
+            RwNodeSlot n = ld_dag(val);
+            if (n.kind == RW_KIND_CAT && n.uv_or_exp == packed) {
+                int32_t wid = static_cast<int32_t>(val);
+                return flip ? -wid : wid;
+            }
+        }
+
+        RwAffSlot acu = ld_aff(rw_abs_u32(cu));
+        RwAffSlot acv = ld_aff(rw_abs_u32(cv));
+        int64_t tdu = 0LL, tpu = 0LL, tdv = 0LL, tpv = 0LL, td = 0LL, tp = 0LL;
+        acu.top_aff_dir(cu < 0, tdu, tpu);
+        acv.top_aff_dir(cv < 0, tdv, tpv);
+        if (mcu > mcv) {
+            td = tdu; tp = tpu;
+        } else if (mcu < mcv) {
+            td = tdv; tp = tpv;
+        } else {
+            RwAffSlot::aff_comp(tdu, tpu, tdv, tpv, td, tp);
+        }
+        int64_t zdu = 0LL, zpu = 0LL, zdv = 0LL, zpv = 0LL, zd = 0LL, zp = 0LL;
+        acu.z_aff_dir(cu < 0, zdu, zpu);
+        acv.z_aff_dir(cv < 0, zdv, zpv);
+        RwAffSlot::aff_comp(zdu, zpu, zdv, zpv, zd, zp);
+
+        uint32_t mx = (mcu >= mcv) ? mcu : mcv;
+        uint32_t wl32 = static_cast<uint32_t>(nu.w_len) + static_cast<uint32_t>(nv.w_len);
+        uint16_t wl = (wl32 > 65535u) ? 65535u : static_cast<uint16_t>(wl32);
+
+        int32_t out_wid = RW_UNKNOWN;
+        bool done = false;
+#ifdef __CUDA_ARCH__
+        uint32_t ns = 32u;
+#endif
+        while (!done) {
+            if (gc_ld_rlx_cta_u32(&ctrl->dag_lock) == 0u &&
+                gc_cas_cta_u32(&ctrl->dag_lock, 0u, 1u) == 0u) {
+                gc_fence_cta();
+                uint32_t free_bi = NULL_IDX;
+                int32_t found = 0;
+                for (uint32_t step = 0u; step < DAG_HASH_MAX_PROBE; ++step) {
+                    uint32_t bi = (start + step) & mask;
+                    uint64_t raw = gc_ld_ca_u64(&dag_intern[bi]);
+                    if (GcEpochSlot::unpack_ep(raw) != ep) {
+                        free_bi = bi;
+                        break;
+                    }
+                    if (GcEpochSlot::unpack_fp(raw) != fp) continue;
+                    uint32_t val = GcEpochSlot::unpack_val(raw);
+                    RwNodeSlot n = ld_dag(val);
+                    if (n.kind == RW_KIND_CAT && n.uv_or_exp == packed) {
+                        found = static_cast<int32_t>(val);
+                        break;
+                    }
+                }
+                if (found != 0) {
+                    out_wid = flip ? -found : found;
+                } else {
+                    uint32_t len = ctrl->dag_len;
+                    if (len >= ctrl->dag_cap || len >= 0x7FFFFFFFu) {
+                        ctrl->dag_overflowed = 1u;
+                        ctrl->saturated = 1u;
+                        gc_st_rel_cta_u32(&ctrl->rw_active, 0u);
+                        out_wid = RW_UNKNOWN;
+                    } else {
+                        dag_nodes[len] = RwNodeSlot{RW_KIND_CAT, 0u, wl, mx, packed};
+                        dag_affs[len]  = RwAffSlot{td, tp, zd, zp};
+                        ctrl->dag_len  = len + 1u;
+                        if (mx > ctrl->max_sym_used) ctrl->max_sym_used = mx;
+                        gc_fence_cta();
+                        if (free_bi != NULL_IDX) {
+                            gc_st_rel_cta_u64(&dag_intern[free_bi], GcEpochSlot::pack(ep, fp, len));
+                        }
+                        int32_t wid = static_cast<int32_t>(len);
+                        out_wid = flip ? -wid : wid;
+                    }
+                }
+                gc_fence_cta();
+                gc_st_rel_cta_u32(&ctrl->dag_lock, 0u);
+                done = true;
+            } else {
+#ifdef __CUDA_ARCH__
+                __nanosleep(ns);
+                if (ns < 512u) ns <<= 1;
+#endif
+            }
+        }
+        return out_wid;
+    }
+
+    __host__ __device__ __forceinline__ int32_t dag_cat_raw(int32_t u, int32_t v) const {
+        if (u == RW_UNKNOWN || v == RW_UNKNOWN) return RW_UNKNOWN;
+        if (u == RW_ID) return v;
+        if (v == RW_ID) return u;
+        if (u == -v) return RW_ID;
+        RwNodeSlot nu = ld_dag(rw_abs_u32(u));
+        RwNodeSlot nv = ld_dag(rw_abs_u32(v));
+        return dag_cat_raw_loaded(u, nu, v, nv);
+    }
+
+    __host__ __device__ IN4IN_NOINLINE int32_t dag_cat(int32_t u, int32_t v) const {
+        if (u == RW_UNKNOWN || v == RW_UNKNOWN) return RW_UNKNOWN;
+        for (int iter = 0; iter < 16; ++iter) {
+            if (u == RW_ID) return v;
+            if (v == RW_ID) return u;
+            if (u == -v) return RW_ID;
+            RwNodeSlot nu = ld_dag(rw_abs_u32(u));
+            RwNodeSlot nv = ld_dag(rw_abs_u32(v));
+            int64_t ku = 0, kv = 0;
+            bool has_ku = nu.as_pow1_signed(u < 0, ku);
+            bool has_kv = nv.as_pow1_signed(v < 0, kv);
+            if (has_ku && has_kv) {
+                int64_t sum = 0;
+                if (gc_chk_add_i64(ku, kv, sum)) return dag_pow1(sum);
+                ctrl->dag_overflowed = 1u;
+                mark_saturated();
+                return RW_UNKNOWN;
+            }
+            bool su = (nu.kind == RW_KIND_CAT);
+            bool sv = (nv.kind == RW_KIND_CAT);
+            int32_t ul = 0, ur = 0, vl = 0, vr = 0;
+            if (su) {
+                if (u > 0) { ul = nu.u(); ur = nu.v(); }
+                else { ul = -nu.v(); ur = -nu.u(); }
+            }
+            if (sv) {
+                if (v > 0) { vl = nv.u(); vr = nv.v(); }
+                else { vl = -nv.v(); vr = -nv.u(); }
+            }
+            if (su && sv) {
+                if (ur == -vl) { u = ul; v = vr; continue; }
+                int64_t kur = 0, kvl = 0, sum = 0;
+                if (dag_as_pow1_signed(ur, kur) && dag_as_pow1_signed(vl, kvl) &&
+                    gc_chk_add_i64(kur, kvl, sum)) {
+                    if (sum == 0LL) { u = ul; v = vr; continue; }
+                    int32_t mid = dag_pow1(sum);
+                    if (mid == RW_UNKNOWN) return RW_UNKNOWN;
+                    u = dag_cat_raw(ul, mid);
+                    v = vr;
+                    if (u == RW_UNKNOWN) return RW_UNKNOWN;
+                    continue;
+                }
+                return dag_cat_raw_loaded(u, nu, v, nv);
+            } else if (su) {
+                if (ur == -v) return ul;
+                int64_t kur = 0, sum = 0;
+                if (has_kv && dag_as_pow1_signed(ur, kur) && gc_chk_add_i64(kur, kv, sum)) {
+                    int32_t merged = dag_pow1(sum);
+                    if (merged == RW_UNKNOWN) return RW_UNKNOWN;
+                    u = ul; v = merged; continue;
+                }
+                return dag_cat_raw_loaded(u, nu, v, nv);
+            } else if (sv) {
+                if (u == -vl) return vr;
+                int64_t kvl = 0, sum = 0;
+                if (has_ku && dag_as_pow1_signed(vl, kvl) && gc_chk_add_i64(ku, kvl, sum)) {
+                    int32_t merged = dag_pow1(sum);
+                    if (merged == RW_UNKNOWN) return RW_UNKNOWN;
+                    u = merged; v = vr; continue;
+                }
+                return dag_cat_raw_loaded(u, nu, v, nv);
+            } else {
+                return dag_cat_raw_loaded(u, nu, v, nv);
+            }
+        }
+        return dag_cat_raw(u, v);
+    }
+
+    __host__ __device__ IN4IN_NOINLINE int32_t dag_alloc_beta_bridge(int32_t w) const {
+        if (w == RW_UNKNOWN) return RW_UNKNOWN;
+        if (w == RW_ID) return RW_X1;
+        int64_t k = 0;
+        if (dag_as_pow1_signed(w, k) && k >= 0LL) {
+            int64_t kp1 = 0;
+            if (gc_chk_add_i64(k, 1LL, kp1)) return dag_pow1(kp1);
+            ctrl->dag_overflowed = 1u;
+            mark_saturated();
+            return RW_UNKNOWN;
+        }
+        uint32_t mx = dag_max_idx(w);
+        uint32_t base = (mx >= 1u) ? mx : 1u;
+        if (base >= 0x7FFFFFFFu) {
+            ctrl->dag_overflowed = 1u;
+            mark_saturated();
+            return RW_UNKNOWN;
+        }
+        int32_t a = dag_atom(base + 1u);
+        return dag_cat(a, w);
+    }
+
+    __host__ __device__ IN4IN_NOINLINE int32_t dag_alloc_ln_addr(int32_t u) const {
+        if (u == RW_UNKNOWN) return RW_UNKNOWN;
+        uint32_t mx = dag_max_idx(u);
+        uint32_t base = (mx >= 1u) ? mx : 1u;
+        if (base >= 0x7FFFFFFFu) {
+            ctrl->dag_overflowed = 1u;
+            mark_saturated();
+            return RW_UNKNOWN;
+        }
+        int32_t a = dag_atom(base + 1u);
+        if (a == RW_UNKNOWN) return RW_UNKNOWN;
+        return dag_cat(u, -a);
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. O(1) Independent Table Flush, Soft-Clear & Union-Find Canonicalization
+    //    (All functions in §2..§6 execute exclusively under `ctrl->rt_lock`!)
+    // -------------------------------------------------------------------------
+
+    __host__ __device__ IN4IN_NOINLINE void flush_rt_table_only() const {
+        if (ctrl->rt_table_epoch == 0xFFFFFFFFu) {
+            uint32_t cap = ctrl->rt_heads_cap;
+            for (uint32_t i = 0u; i < cap; ++i) rt_heads[i] = RtHeadSlot{0u, 0u};
+            ctrl->rt_table_epoch = 1u;
+        } else {
+            ctrl->rt_table_epoch += 1u;
+        }
+        ctrl->rt_rec_len = 0u;
+        ctrl->diag_table_flushes += 1ULL;
+    }
+
+    __host__ __device__ IN4IN_NOINLINE void soft_clear_pools() const {
+        if (ctrl->intern_epoch == 0xFFFFu) {
+            uint32_t n = ctrl->rope_mask + 1u;
+            for (uint32_t i = 0u; i < n; ++i) rope_intern[i] = 0ULL;
+            ctrl->intern_epoch = 1u;
+        } else {
+            ctrl->intern_epoch = static_cast<uint16_t>(ctrl->intern_epoch + 1u);
+        }
+        if (ctrl->rt_epoch == 0xFFFFFFFFu) {
+            uint32_t zn = ctrl->zero_eval_mask + 1u;
+            for (uint32_t i = 0u; i < zn; ++i) zero_eval_memo[i].epoch = 0u;
+            uint32_t en = ctrl->eq_memo_mask + 1u;
+            for (uint32_t i = 0u; i < en; ++i) eq_memo[i].epoch = 0u;
+            ctrl->rt_epoch = 1u;
+        } else {
+            ctrl->rt_epoch += 1u;
+        }
+        if (ctrl->rt_table_epoch == 0xFFFFFFFFu) {
+            uint32_t cap = ctrl->rt_heads_cap;
+            for (uint32_t i = 0u; i < cap; ++i) rt_heads[i] = RtHeadSlot{0u, 0u};
+            ctrl->rt_table_epoch = 1u;
+        } else {
+            ctrl->rt_table_epoch += 1u;
+        }
+        ctrl->rope_len = DAG_ROPE_BASE_LEN;
+        ctrl->rt_rec_len = 0u;
+        for (uint32_t i = 0u; i < DAG_SYM_LUT_LEN; ++i) {
+            ctrl->run1_lut[i]    = 0u;
+            ctrl->pair_0e_lut[i] = 0u;
+            ctrl->pair_e0_lut[i] = 0u;
+        }
+        ctrl->run1_lut[0] = DAG_RID_ZERO;
+        ctrl->diag_soft_clears += 1ULL;
+    }
+
+    __host__ __device__ __forceinline__ uint32_t find_canon(uint32_t u) const {
+        uint32_t p = gc_ld_ca_u32(&canon_parent[u]);
+        while (p != u) {
+            uint32_t gp = gc_ld_ca_u32(&canon_parent[p]);
+            canon_parent[u] = gp;
+            u = p;
+            p = gp;
+        }
+        return u;
+    }
+
+    __host__ __device__ __forceinline__ void union_canon(uint32_t u, uint32_t v) const {
+        uint32_t ru = find_canon(u);
+        uint32_t rv = find_canon(v);
+        if (ru == rv) return;
+        uint8_t hu = ld_rope_lkh(ru).height();
+        uint8_t hv = ld_rope_lkh(rv).height();
+        if (hu < hv || (hu == hv && ru < rv)) {
+            canon_parent[rv] = ru;
+        } else {
+            canon_parent[ru] = rv;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Persistent AVL-Balanced RLE-Normal `DagRope` Primitives (100% Iterative!)
+    // -------------------------------------------------------------------------
+
+    __host__ __device__ __forceinline__ static uint64_t hash_run(uint32_t sym, uint64_t cnt) {
+        uint64_t x = (static_cast<uint64_t>(DAG_ROPE_RUN) << 56) ^
+                     (static_cast<uint64_t>(sym) * 0x9e3779b97f4a7c15ULL) ^
+                     (cnt * 0xbf58476d1ce4e5b9ULL);
+        x ^= x >> 31;
+        x *= 0x94d049bb133111ebULL;
+        return x ^ (x >> 29);
+    }
+
+    __host__ __device__ __forceinline__ static uint64_t hash_cat(uint32_t l, uint32_t r) {
+        uint64_t x = (static_cast<uint64_t>(DAG_ROPE_CAT) << 56) ^
+                     (static_cast<uint64_t>(l) * 0x9e3779b97f4a7c15ULL) ^
+                     (static_cast<uint64_t>(r) * 0xbf58476d1ce4e5b9ULL);
+        x ^= x >> 31;
+        x *= 0x94d049bb133111ebULL;
+        return x ^ (x >> 29);
+    }
+
+    __host__ __device__ IN4IN_NOINLINE int32_t mk_run_slow(uint32_t sym, uint64_t cnt, uint32_t& out_id) const {
+        uint64_t h = hash_run(sym, cnt);
+        uint16_t ep = ctrl->intern_epoch;
+        uint16_t fp = static_cast<uint16_t>(h >> 48);
+        uint32_t mask = ctrl->rope_mask;
+        uint32_t start = static_cast<uint32_t>(h) & mask;
+        uint32_t free_bi = NULL_IDX;
+        for (uint32_t step = 0u; step < DAG_HASH_MAX_PROBE; ++step) {
+            uint32_t bi = (start + step) & mask;
+            uint64_t raw = gc_ld_ca_u64(&rope_intern[bi]);
+            if (GcEpochSlot::unpack_ep(raw) != ep) {
+                free_bi = bi;
+                break;
+            }
+            if (GcEpochSlot::unpack_fp(raw) != fp) continue;
+            uint32_t val = GcEpochSlot::unpack_val(raw);
+            DagRopeLenKH lkh = ld_rope_lkh(val);
+            if (lkh.kind() == DAG_ROPE_RUN) {
+                DagRopeHead hd = ld_rope_head(val);
+                if (hd.a == sym && hd.first_cnt == cnt) {
+                    out_id = val;
+                    return RT_ERR_OK;
+                }
+            }
+        }
+        uint32_t rlen = ctrl->rope_len;
+        if (rlen >= ctrl->rope_cap) {
+            ctrl->diag_pool_ovf += 1ULL;
+            return RT_ERR_POOL_FULL;
+        }
+        uint64_t g = 0ULL, p1 = 1ULL;
+        rt_run_geom_and_pow_p1(cnt, g, p1);
+        uint64_t h1 = mul_mod_p1(static_cast<uint64_t>(sym) + 1ULL, g);
+        uint64_t lo = 0ULL, hi = 0ULL;
+        DagRopeSlot::pack_len_hi_kh(RtU128::from_u64(cnt), 1u, DAG_ROPE_RUN, lo, hi);
+        ropes[rlen] = DagRopeSlot{lo, hi, cnt, sym, sym, cnt, sym, 0u, h1, p1};
+        canon_parent[rlen] = rlen;
+        ctrl->rope_len = rlen + 1u;
+        if (free_bi != NULL_IDX) {
+            rope_intern[free_bi] = GcEpochSlot::pack(ep, fp, rlen);
+        }
+        if (1u > ctrl->diag_rt_max_h) ctrl->diag_rt_max_h = 1u;
+        out_id = rlen;
+        return RT_ERR_OK;
+    }
+
+    __host__ __device__ __forceinline__ int32_t mk_run(uint32_t sym, uint64_t cnt, uint32_t& out_id) const {
+        if (cnt == 0ULL) { out_id = DAG_RID_EMPTY; return RT_ERR_OK; }
+        if (sym == 0u && cnt <= DAG_Z_LUT_MAX) { out_id = static_cast<uint32_t>(cnt); return RT_ERR_OK; }
+        if (cnt == 1ULL && sym < DAG_SYM_LUT_LEN) {
+            uint32_t c = ctrl->run1_lut[sym];
+            if (c != 0u) { out_id = c; return RT_ERR_OK; }
+            int32_t err = mk_run_slow(sym, 1ULL, out_id);
+            if (err == RT_ERR_OK) ctrl->run1_lut[sym] = out_id;
+            return err;
+        }
+        return mk_run_slow(sym, cnt, out_id);
+    }
+
+    __host__ __device__ IN4IN_NOINLINE int32_t mk_cat_raw(uint32_t l, uint32_t r, uint32_t& out_id) const {
+        uint64_t h = hash_cat(l, r);
+        uint16_t ep = ctrl->intern_epoch;
+        uint16_t fp = static_cast<uint16_t>(h >> 48);
+        uint32_t mask = ctrl->rope_mask;
+        uint32_t start = static_cast<uint32_t>(h) & mask;
+        uint32_t free_bi = NULL_IDX;
+        for (uint32_t step = 0u; step < DAG_HASH_MAX_PROBE; ++step) {
+            uint32_t bi = (start + step) & mask;
+            uint64_t raw = gc_ld_ca_u64(&rope_intern[bi]);
+            if (GcEpochSlot::unpack_ep(raw) != ep) {
+                free_bi = bi;
+                break;
+            }
+            if (GcEpochSlot::unpack_fp(raw) != fp) continue;
+            uint32_t val = GcEpochSlot::unpack_val(raw);
+            if (ld_rope_a(val) == l && ld_rope_b(val) == r && ld_rope_lkh(val).kind() == DAG_ROPE_CAT) {
+                out_id = val;
+                return RT_ERR_OK;
+            }
+        }
+        uint32_t rlen = ctrl->rope_len;
+        if (rlen >= ctrl->rope_cap) {
+            ctrl->diag_pool_ovf += 1ULL;
+            return RT_ERR_POOL_FULL;
+        }
+        DagRopeLenKH lkhl = ld_rope_lkh(l);
+        DagRopeLenKH lkhr = ld_rope_lkh(r);
+        RtU128 ln{};
+        if (!RtU128::add_checked_118(lkhl.len(), lkhr.len(), ln)) return RT_ERR_OVERFLOW;
+        uint8_t hl = lkhl.height();
+        uint8_t hr = lkhr.height();
+        uint8_t mh = (hl >= hr) ? hl : hr;
+        if (mh >= static_cast<uint8_t>(DAG_MAX_ROPE_HEIGHT - 1u)) return RT_ERR_OVERFLOW;
+        uint8_t ht = static_cast<uint8_t>(mh + 1u);
+        DagRopeHead hdl = ld_rope_head(l);
+        DagRopeEnd  edr = ld_rope_end(r);
+        DagRopeHash hsl = ld_rope_hash(l);
+        DagRopeHash hsr = ld_rope_hash(r);
+        uint64_t pr1 = hsr.p1;
+        uint64_t hv1 = add_mod_p1(mul_mod_p1(hsl.h1, pr1), hsr.h1);
+        uint64_t pw1 = mul_mod_p1(hsl.p1, pr1);
+        uint64_t lo = 0ULL, hi = 0ULL;
+        DagRopeSlot::pack_len_hi_kh(ln, ht, DAG_ROPE_CAT, lo, hi);
+        ropes[rlen] = DagRopeSlot{
+            lo, hi, hdl.first_cnt, hdl.first_sym, l, edr.last_cnt, edr.last_sym, r, hv1, pw1
+        };
+        canon_parent[rlen] = rlen;
+        ctrl->rope_len = rlen + 1u;
+        if (free_bi != NULL_IDX) {
+            rope_intern[free_bi] = GcEpochSlot::pack(ep, fp, rlen);
+        }
+        if (static_cast<uint32_t>(ht) > ctrl->diag_rt_max_h) ctrl->diag_rt_max_h = static_cast<uint32_t>(ht);
+        out_id = rlen;
+        return RT_ERR_OK;
+    }
+
+    __host__ __device__ __forceinline__ int32_t atom_ids(
+        uint32_t e, uint32_t& out_re, uint32_t& out_r0e, uint32_t& out_re0
+    ) const {
+        int32_t err = mk_run(e, 1ULL, out_re);
+        if (err != RT_ERR_OK) return err;
+        if (e < DAG_SYM_LUT_LEN) {
+            uint32_t r0e = ctrl->pair_0e_lut[e];
+            if (r0e == 0u) {
+                err = mk_cat_raw(DAG_RID_ZERO, out_re, r0e);
+                if (err != RT_ERR_OK) return err;
+                ctrl->pair_0e_lut[e] = r0e;
+            }
+            uint32_t re0 = ctrl->pair_e0_lut[e];
+            if (re0 == 0u) {
+                err = mk_cat_raw(out_re, DAG_RID_ZERO, re0);
+                if (err != RT_ERR_OK) return err;
+                ctrl->pair_e0_lut[e] = re0;
+            }
+            out_r0e = r0e;
+            out_re0 = re0;
+            return RT_ERR_OK;
+        }
+        err = mk_cat_raw(DAG_RID_ZERO, out_re, out_r0e);
+        if (err != RT_ERR_OK) return err;
+        return mk_cat_raw(out_re, DAG_RID_ZERO, out_re0);
+    }
+
+    __host__ __device__ __forceinline__ int32_t balance_inline(uint32_t l, uint32_t r, uint32_t& out_id) const {
+        uint8_t hl = ld_rope_lkh(l).height();
+        uint8_t hr = ld_rope_lkh(r).height();
+        if (hl > hr + 1u) {
+            uint32_t ll = ld_rope_a(l), lr = ld_rope_b(l);
+            if (ld_rope_lkh(ll).height() >= ld_rope_lkh(lr).height()) {
+                uint32_t nr2 = 0u;
+                int32_t err = mk_cat_raw(lr, r, nr2);
+                if (err != RT_ERR_OK) return err;
+                return mk_cat_raw(ll, nr2, out_id);
+            }
+            uint32_t lrl = ld_rope_a(lr), lrr = ld_rope_b(lr);
+            uint32_t c1 = 0u, c2 = 0u;
+            int32_t err = mk_cat_raw(ll, lrl, c1);
+            if (err != RT_ERR_OK) return err;
+            err = mk_cat_raw(lrr, r, c2);
+            if (err != RT_ERR_OK) return err;
+            return mk_cat_raw(c1, c2, out_id);
+        }
+        if (hr > hl + 1u) {
+            uint32_t rl = ld_rope_a(r), rr = ld_rope_b(r);
+            if (ld_rope_lkh(rr).height() >= ld_rope_lkh(rl).height()) {
+                uint32_t nl2 = 0u;
+                int32_t err = mk_cat_raw(l, rl, nl2);
+                if (err != RT_ERR_OK) return err;
+                return mk_cat_raw(nl2, rr, out_id);
+            }
+            uint32_t rll = ld_rope_a(rl), rlr = ld_rope_b(rl);
+            uint32_t c1 = 0u, c2 = 0u;
+            int32_t err = mk_cat_raw(l, rll, c1);
+            if (err != RT_ERR_OK) return err;
+            err = mk_cat_raw(rlr, rr, c2);
+            if (err != RT_ERR_OK) return err;
+            return mk_cat_raw(c1, c2, out_id);
+        }
+        return mk_cat_raw(l, r, out_id);
+    }
+
+    // 100% Iterative Stackless AVL `join_disjoint` (ZERO recursion!)
+    __host__ __device__ IN4IN_NOINLINE int32_t join_disjoint(uint32_t u, uint32_t v, uint32_t& out_id) const {
+        if (u == DAG_RID_EMPTY) { out_id = v; return RT_ERR_OK; }
+        if (v == DAG_RID_EMPTY) { out_id = u; return RT_ERR_OK; }
+        uint32_t sp = 0u;
+        while (true) {
+            uint8_t hu = ld_rope_lkh(u).height();
+            uint8_t hv = ld_rope_lkh(v).height();
+            if (hu > hv + 1u) {
+                if (sp >= RT_SPINE_CAP) return RT_ERR_OVERFLOW;
+                st_jframe(sp++, RtJoinFrame{0u, {0u, 0u, 0u}, ld_rope_a(u)});
+                u = ld_rope_b(u);
+            } else if (hv > hu + 1u) {
+                if (sp >= RT_SPINE_CAP) return RT_ERR_OVERFLOW;
+                st_jframe(sp++, RtJoinFrame{1u, {0u, 0u, 0u}, ld_rope_b(v)});
+                v = ld_rope_a(v);
+            } else {
+                break;
+            }
+        }
+        uint32_t acc = 0u;
+        int32_t err = mk_cat_raw(u, v, acc);
+        if (err != RT_ERR_OK) return err;
+        while (sp > 0u) {
+            RtJoinFrame fr = ld_jframe(--sp);
+            if (fr.side == 0u) err = balance_inline(fr.sibling, acc, acc);
+            else               err = balance_inline(acc, fr.sibling, acc);
+            if (err != RT_ERR_OK) return err;
+        }
+        out_id = acc;
+        return RT_ERR_OK;
+    }
+
+    __host__ __device__ __forceinline__ int32_t join_disjoint_fast(uint32_t u, uint32_t v, uint32_t& out_id) const {
+        if (u == DAG_RID_EMPTY) { out_id = v; return RT_ERR_OK; }
+        if (v == DAG_RID_EMPTY) { out_id = u; return RT_ERR_OK; }
+        uint8_t hu = ld_rope_lkh(u).height();
+        uint8_t hv = ld_rope_lkh(v).height();
+        if (hu <= hv + 1u && hv <= hu + 1u) {
+            return mk_cat_raw(u, v, out_id);
+        }
+        return join_disjoint(u, v, out_id);
+    }
+
+    // 100% Iterative Stackless `drop_left_run`
+    __host__ __device__ IN4IN_NOINLINE int32_t drop_left_run(uint32_t u, uint32_t& out_id) const {
+        if (u == DAG_RID_EMPTY) { out_id = DAG_RID_EMPTY; return RT_ERR_OK; }
+        uint32_t* dstk = get_drop_stk();
+        uint32_t sp = 0u;
+        while (ld_rope_lkh(u).kind() == DAG_ROPE_CAT) {
+            if (sp >= RT_SPINE_CAP) return RT_ERR_OVERFLOW;
+            dstk[sp++] = ld_rope_b(u);
+            u = ld_rope_a(u);
+        }
+        uint32_t acc = DAG_RID_EMPTY;
+        while (sp > 0u) {
+            uint32_t r = ld_buf_u32(&dstk[--sp]);
+            if (acc == DAG_RID_EMPTY) {
+                acc = r;
+            } else {
+                int32_t err = balance_inline(acc, r, acc);
+                if (err != RT_ERR_OK) return err;
+            }
+        }
+        out_id = acc;
+        return RT_ERR_OK;
+    }
+
+    // 100% Iterative Stackless `drop_right_run`
+    __host__ __device__ IN4IN_NOINLINE int32_t drop_right_run(uint32_t u, uint32_t& out_id) const {
+        if (u == DAG_RID_EMPTY) { out_id = DAG_RID_EMPTY; return RT_ERR_OK; }
+        uint32_t* dstk = get_drop_stk();
+        uint32_t sp = 0u;
+        while (ld_rope_lkh(u).kind() == DAG_ROPE_CAT) {
+            if (sp >= RT_SPINE_CAP) return RT_ERR_OVERFLOW;
+            dstk[sp++] = ld_rope_a(u);
+            u = ld_rope_b(u);
+        }
+        uint32_t acc = DAG_RID_EMPTY;
+        while (sp > 0u) {
+            uint32_t l = ld_buf_u32(&dstk[--sp]);
+            if (acc == DAG_RID_EMPTY) {
+                acc = l;
+            } else {
+                int32_t err = balance_inline(l, acc, acc);
+                if (err != RT_ERR_OK) return err;
+            }
+        }
+        out_id = acc;
+        return RT_ERR_OK;
+    }
+
+    __host__ __device__ IN4IN_NOINLINE int32_t shift_first_cnt(uint32_t u, int64_t delta, uint32_t& out_id) const {
+        if (delta == 0LL || u == DAG_RID_EMPTY) { out_id = u; return RT_ERR_OK; }
+        DagRopeLenKH lkh0 = ld_rope_lkh(u);
+        if (lkh0.kind() == DAG_ROPE_RUN) {
+            DagRopeHead hd0 = ld_rope_head(u);
+            uint64_t nc = 0ULL;
+            if (!rt_u64_add_i64_pos(hd0.first_cnt, delta, nc)) return RT_ERR_OVERFLOW;
+            return mk_run(hd0.a, nc, out_id);
+        }
+        uint32_t* ssp = get_shift_spine();
+        uint32_t slen = 0u;
+        uint32_t cur = u;
+        while (true) {
+            DagRopeLenKH lkh = ld_rope_lkh(cur);
+            if (lkh.kind() == DAG_ROPE_CAT) {
+                if (slen >= RT_SPINE_CAP) return RT_ERR_OVERFLOW;
+                ssp[slen++] = ld_rope_b(cur);
+                cur = ld_rope_a(cur);
+            } else {
+                DagRopeHead rn = ld_rope_head(cur);
+                uint64_t nc = 0ULL;
+                if (!rt_u64_add_i64_pos(rn.first_cnt, delta, nc)) return RT_ERR_OVERFLOW;
+                uint32_t acc = 0u;
+                int32_t err = mk_run(rn.a, nc, acc);
+                if (err != RT_ERR_OK) return err;
+                while (slen > 0u) {
+                    uint32_t r = ld_buf_u32(&ssp[--slen]);
+                    err = mk_cat_raw(acc, r, acc);
+                    if (err != RT_ERR_OK) return err;
+                }
+                out_id = acc;
+                return RT_ERR_OK;
+            }
+        }
+    }
+
+    __host__ __device__ IN4IN_NOINLINE int32_t shift_last_cnt(uint32_t u, int64_t delta, uint32_t& out_id) const {
+        if (delta == 0LL || u == DAG_RID_EMPTY) { out_id = u; return RT_ERR_OK; }
+        DagRopeLenKH lkh0 = ld_rope_lkh(u);
+        if (lkh0.kind() == DAG_ROPE_RUN) {
+            DagRopeHead hd0 = ld_rope_head(u);
+            uint64_t nc = 0ULL;
+            if (!rt_u64_add_i64_pos(hd0.first_cnt, delta, nc)) return RT_ERR_OVERFLOW;
+            return mk_run(hd0.a, nc, out_id);
+        }
+        uint32_t* ssp = get_shift_spine();
+        uint32_t slen = 0u;
+        uint32_t cur = u;
+        while (true) {
+            DagRopeLenKH lkh = ld_rope_lkh(cur);
+            if (lkh.kind() == DAG_ROPE_CAT) {
+                if (slen >= RT_SPINE_CAP) return RT_ERR_OVERFLOW;
+                ssp[slen++] = ld_rope_a(cur);
+                cur = ld_rope_b(cur);
+            } else {
+                DagRopeHead rn = ld_rope_head(cur);
+                uint64_t nc = 0ULL;
+                if (!rt_u64_add_i64_pos(rn.first_cnt, delta, nc)) return RT_ERR_OVERFLOW;
+                uint32_t acc = 0u;
+                int32_t err = mk_run(rn.a, nc, acc);
+                if (err != RT_ERR_OK) return err;
+                while (slen > 0u) {
+                    uint32_t l = ld_buf_u32(&ssp[--slen]);
+                    err = mk_cat_raw(l, acc, acc);
+                    if (err != RT_ERR_OK) return err;
+                }
+                out_id = acc;
+                return RT_ERR_OK;
+            }
+        }
+    }
+
+    __host__ __device__ IN4IN_NOINLINE int32_t concat(uint32_t u, uint32_t v, uint32_t& out_id) const {
+        if (u == DAG_RID_EMPTY) { out_id = v; return RT_ERR_OK; }
+        if (v == DAG_RID_EMPTY) { out_id = u; return RT_ERR_OK; }
+        u = find_canon(u);
+        v = find_canon(v);
+        DagRopeEnd  eu = ld_rope_end(u);
+        DagRopeHead hv = ld_rope_head(v);
+        if (eu.last_sym == hv.first_sym) {
+            uint32_t sym = eu.last_sym;
+            uint64_t cnt = 0ULL;
+            if (!gc_chk_add_u64(eu.last_cnt, hv.first_cnt, cnt)) return RT_ERR_OVERFLOW;
+            uint8_t ku = ld_rope_lkh(u).kind();
+            uint8_t kv = ld_rope_lkh(v).kind();
+            if (ku == DAG_ROPE_RUN && kv == DAG_ROPE_RUN) {
+                return mk_run(sym, cnt, out_id);
+            }
+            if (ku == DAG_ROPE_RUN) {
+                if (eu.last_cnt <= 9223372036854775807ULL) {
+                    return shift_first_cnt(v, static_cast<int64_t>(eu.last_cnt), out_id);
+                }
+            } else if (kv == DAG_ROPE_RUN && hv.first_cnt <= 9223372036854775807ULL) {
+                return shift_last_cnt(u, static_cast<int64_t>(hv.first_cnt), out_id);
+            }
+            uint32_t mid = 0u, u_rem = 0u, v_rem = 0u, lm = 0u;
+            int32_t err = mk_run(sym, cnt, mid);
+            if (err != RT_ERR_OK) return err;
+            err = drop_right_run(u, u_rem);
+            if (err != RT_ERR_OK) return err;
+            err = drop_left_run(v, v_rem);
+            if (err != RT_ERR_OK) return err;
+            err = join_disjoint_fast(u_rem, mid, lm);
+            if (err != RT_ERR_OK) return err;
+            return join_disjoint_fast(lm, v_rem, out_id);
+        }
+        return join_disjoint_fast(u, v, out_id);
+    }
+
+    // 100% Iterative Stackless `drop_prefix` (uses `drop_pref_stk`, disjoint from `spine_buf`!)
+    __host__ __device__ IN4IN_NOINLINE int32_t drop_prefix(uint32_t u, RtU128 k, uint32_t& out_id) const {
+        uint32_t* dpstk = get_drop_pref_stk();
+        uint32_t sp = 0u;
+        uint32_t acc = DAG_RID_EMPTY;
+        while (true) {
+            if (k.is_zero()) { acc = u; break; }
+            DagRopeLenKH lkh = ld_rope_lkh(u);
+            RtU128 ln = lkh.len();
+            if (k == ln) { acc = DAG_RID_EMPTY; break; }
+            DagRopeHead hd = ld_rope_head(u);
+            if (lkh.kind() == DAG_ROPE_RUN) {
+                RtU128 rem = RtU128::sub(ln, k);
+                if (!rem.fits_u64()) return RT_ERR_OVERFLOW;
+                int32_t err = mk_run(hd.a, rem.lo, acc);
+                if (err != RT_ERR_OK) return err;
+                break;
+            }
+            RtU128 fc = RtU128::from_u64(hd.first_cnt);
+            if (k < fc && k.hi == 0ULL && k.lo <= 9223372036854775807ULL) {
+                int32_t err = shift_first_cnt(u, -static_cast<int64_t>(k.lo), acc);
+                if (err != RT_ERR_OK) return err;
+                break;
+            }
+            if (k == fc) {
+                int32_t err = drop_left_run(u, acc);
+                if (err != RT_ERR_OK) return err;
+                break;
+            }
+            uint32_t l = hd.a;
+            uint32_t r = ld_rope_b(u);
+            RtU128 ll = ld_rope_lkh(l).len();
+            if (k == ll) { acc = r; break; }
+            if (k < ll) {
+                if (sp >= RT_SPINE_CAP) return RT_ERR_OVERFLOW;
+                dpstk[sp++] = r;
+                u = l;
+            } else {
+                k = RtU128::sub(k, ll);
+                u = r;
+            }
+        }
+        while (sp > 0u) {
+            uint32_t r = ld_buf_u32(&dpstk[--sp]);
+            int32_t err = join_disjoint_fast(acc, r, acc);
+            if (err != RT_ERR_OK) return err;
+        }
+        out_id = acc;
+        return RT_ERR_OK;
+    }
+
+    // Strictly O(H) height-matched spine splice (`concat(head, cur_rem ++ spine_buf[slen-1..0])`)
+    __host__ __device__ IN4IN_NOINLINE int32_t splice_head_and_spine(
+        uint32_t head, uint32_t cur_rem, uint32_t slen, uint32_t& out_id
+    ) const {
+        uint32_t* sbuf = get_spine_buf();
+        if (head == DAG_RID_EMPTY) {
+            uint32_t xs = cur_rem;
+            for (uint32_t i = slen; i > 0u; --i) {
+                int32_t err = join_disjoint_fast(xs, ld_buf_u32(&sbuf[i - 1u]), xs);
+                if (err != RT_ERR_OK) return err;
+            }
+            out_id = xs;
+            return RT_ERR_OK;
+        }
+        uint8_t h_head = ld_rope_lkh(head).height();
+        uint32_t xs = DAG_RID_EMPTY;
+        uint32_t next_i = slen;
+        if (cur_rem != DAG_RID_EMPTY) {
+            xs = cur_rem;
+        } else if (slen > 0u) {
+            next_i = slen - 1u;
+            xs = ld_buf_u32(&sbuf[next_i]);
+        } else {
+            out_id = head;
+            return RT_ERR_OK;
+        }
+        while (next_i > 0u && ld_rope_lkh(xs).height() < h_head) {
+            --next_i;
+            int32_t err = join_disjoint_fast(xs, ld_buf_u32(&sbuf[next_i]), xs);
+            if (err != RT_ERR_OK) return err;
+        }
+        uint32_t out = 0u;
+        int32_t err = concat(head, xs, out);
+        if (err != RT_ERR_OK) return err;
+        while (next_i > 0u) {
+            --next_i;
+            err = join_disjoint_fast(out, ld_buf_u32(&sbuf[next_i]), out);
+            if (err != RT_ERR_OK) return err;
+        }
+        out_id = out;
+        return RT_ERR_OK;
+    }
+
+    // Single-pass O(H) height-matched prefix replacement: exact `concat(head, drop_prefix(body, k))`
+    __host__ __device__ IN4IN_NOINLINE int32_t replace_prefix(
+        uint32_t body, RtU128 k, uint32_t head, uint32_t& out_id
+    ) const {
+        if (k.is_zero()) return concat(head, body, out_id);
+        if (head == DAG_RID_EMPTY) return drop_prefix(body, k, out_id);
+        body = find_canon(body);
+        head = find_canon(head);
+        DagRopeLenKH lkhb = ld_rope_lkh(body);
+        RtU128 blen = lkhb.len();
+        if (k == blen) { out_id = head; return RT_ERR_OK; }
+
+        DagRopeHead hdb = ld_rope_head(body);
+        DagRopeHead hdh = ld_rope_head(head);
+        if (k.hi == 0ULL && k.lo < hdb.first_cnt &&
+            ld_rope_lkh(head).kind() == DAG_ROPE_RUN && hdh.a == hdb.first_sym) {
+            if (hdh.first_cnt >= k.lo) {
+                uint64_t diff = hdh.first_cnt - k.lo;
+                if (diff <= 9223372036854775807ULL) {
+                    return shift_first_cnt(body, static_cast<int64_t>(diff), out_id);
+                }
+            } else {
+                uint64_t diff = k.lo - hdh.first_cnt;
+                if (diff <= 9223372036854775807ULL) {
+                    return shift_first_cnt(body, -static_cast<int64_t>(diff), out_id);
+                }
+            }
+        }
+        uint32_t* sbuf = get_spine_buf();
+        uint32_t cur = body;
+        uint32_t slen = 0u;
+        RtU128 cur_len = blen;
+        while (cur_len > k) {
+            DagRopeLenKH lkh = ld_rope_lkh(cur);
+            if (lkh.kind() != DAG_ROPE_CAT) break;
+            uint32_t l = ld_rope_a(cur);
+            RtU128 ll = ld_rope_lkh(l).len();
+            if (ll < k) break;
+            if (slen >= RT_SPINE_CAP) return RT_ERR_OVERFLOW;
+            sbuf[slen++] = ld_rope_b(cur);
+            cur = l;
+            cur_len = ll;
+        }
+        uint32_t cur_rem = DAG_RID_EMPTY;
+        if (cur_len != k) {
+            int32_t err = drop_prefix(cur, k, cur_rem);
+            if (err != RT_ERR_OK) return err;
+        }
+        return splice_head_and_spine(head, cur_rem, slen, out_id);
+    }
+
+    __host__ __device__ __forceinline__ uint32_t char_at(uint32_t u, RtU128 idx) const {
+        if (u == DAG_RID_EMPTY) return DAG_SYM_INF;
+        DagRopeLenKH lkh0 = ld_rope_lkh(u);
+        if (idx >= lkh0.len()) return DAG_SYM_INF;
+        uint32_t cur = u;
+        RtU128 rem = idx;
+        while (true) {
+            DagRopeLenKH lkh = ld_rope_lkh(cur);
+            uint32_t l = ld_rope_a(cur);
+            if (lkh.kind() != DAG_ROPE_CAT) return l;
+            RtU128 ll = ld_rope_lkh(l).len();
+            if (rem < ll) {
+                cur = l;
+            } else {
+                rem = RtU128::sub(rem, ll);
+                cur = ld_rope_b(cur);
+            }
+        }
+    }
+
+    __host__ __device__ IN4IN_NOINLINE uint64_t prefix_hash(uint32_t u, RtU128 k) const {
+        if (k.is_zero()) return 0ULL;
+        uint64_t acc1 = 0ULL;
+        uint32_t cur = u;
+        RtU128 rem = k;
+        while (!rem.is_zero()) {
+            DagRopeLenKH lkh = ld_rope_lkh(cur);
+            if (rem == lkh.len()) {
+                DagRopeHash hs = ld_rope_hash(cur);
+                acc1 = add_mod_p1(mul_mod_p1(acc1, hs.p1), hs.h1);
+                break;
+            }
+            uint32_t l = ld_rope_a(cur);
+            if (lkh.kind() == DAG_ROPE_RUN) {
+                uint64_t g = 0ULL, p1 = 1ULL;
+                rt_run_geom_and_pow_p1(rem.lo, g, p1);
+                uint64_t rh1 = mul_mod_p1(static_cast<uint64_t>(l) + 1ULL, g);
+                acc1 = add_mod_p1(mul_mod_p1(acc1, p1), rh1);
+                break;
+            }
+            DagRopeLenKH lkhl = ld_rope_lkh(l);
+            RtU128 ll = lkhl.len();
+            if (rem <= ll) {
+                cur = l;
+            } else {
+                DagRopeHash hsl = ld_rope_hash(l);
+                acc1 = add_mod_p1(mul_mod_p1(acc1, hsl.p1), hsl.h1);
+                rem = RtU128::sub(rem, ll);
+                cur = ld_rope_b(cur);
+            }
+        }
+        return acc1;
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Deterministic Zero-Collision `slice_eq` & Iterative `cmp_stacks`
+    // -------------------------------------------------------------------------
+
+    __host__ __device__ __forceinline__ static void eq_key(
+        uint32_t u, RtU128 ou, uint32_t v, RtU128 ov,
+        uint32_t& ox_u, RtU128& ox_ou, uint32_t& ox_v, RtU128& ox_ov
+    ) {
+        if (u < v || (u == v && ou <= ov)) {
+            ox_u = u; ox_ou = ou; ox_v = v; ox_ov = ov;
+        } else {
+            ox_u = v; ox_ou = ov; ox_v = u; ox_ov = ou;
+        }
+    }
+
+    __host__ __device__ __forceinline__ uint32_t eq_bucket(
+        uint32_t u, RtU128 ou, uint32_t v, RtU128 ov, RtU128 len
+    ) const {
+        uint64_t h = (static_cast<uint64_t>(u) * 0x9e3779b97f4a7c15ULL) ^
+                     (static_cast<uint64_t>(v) * 0xbf58476d1ce4e5b9ULL) ^
+                     rotl64(ou.lo, 13u) ^ rotl64(ou.hi, 7u) ^
+                     rotl64(ov.lo, 29u) ^ rotl64(ov.hi, 19u) ^
+                     (len.lo * 0x94d049bb133111ebULL);
+        h ^= h >> 31;
+        h *= 0x94d049bb133111ebULL;
+        return (static_cast<uint32_t>(h ^ (h >> 29)) & ~3u) & ctrl->eq_memo_mask;
+    }
+
+    __host__ __device__ __forceinline__ bool eq_memo_has(
+        uint32_t u, RtU128 ou, uint32_t v, RtU128 ov, RtU128 len
+    ) const {
+        if (eq_memo == nullptr) return false;
+        uint32_t x = 0u, y = 0u;
+        RtU128 ox{}, oy{};
+        eq_key(u, ou, v, ov, x, ox, y, oy);
+        uint32_t base = eq_bucket(x, ox, y, oy, len);
+        uint32_t ep = ctrl->rt_epoch;
+        for (uint32_t way = 0u; way < 4u; ++way) {
+            DagEqMemoSlot sl = ld_eq(base + way);
+            if (sl.epoch == ep && sl.u == x && sl.v == y && sl.ou == ox && sl.ov == oy && sl.len == len) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    __host__ __device__ __forceinline__ void eq_memo_put(
+        uint32_t u, RtU128 ou, uint32_t v, RtU128 ov, RtU128 len
+    ) const {
+        if (eq_memo == nullptr || (u == v && ou == ov)) return;
+        uint32_t x = 0u, y = 0u;
+        RtU128 ox{}, oy{};
+        eq_key(u, ou, v, ov, x, ox, y, oy);
+        uint32_t base = eq_bucket(x, ox, y, oy, len);
+        uint32_t ep = ctrl->rt_epoch;
+        for (uint32_t way = 0u; way < 4u; ++way) {
+            DagEqMemoSlot sl = ld_eq(base + way);
+            if (sl.epoch != ep || (sl.u == x && sl.v == y && sl.ou == ox && sl.ov == oy && sl.len == len)) {
+                eq_memo[base + way] = DagEqMemoSlot{ep, x, y, 0u, ox, oy, len};
+                return;
+            }
+        }
+        uint32_t vic = (x ^ ((y << 5) | (y >> 27)) ^ static_cast<uint32_t>(ox.lo)) & 3u;
+        eq_memo[base + vic] = DagEqMemoSlot{ep, x, y, 0u, ox, oy, len};
+    }
+
+    __host__ __device__ IN4IN_NOINLINE int32_t slice_eq(
+        uint32_t u0, RtU128 ou0, uint32_t v0, RtU128 ov0, RtU128 l0, bool& out_eq
+    ) const {
+        if (l0.is_zero() || (u0 == v0 && ou0 == ov0)) { out_eq = true; return RT_ERR_OK; }
+        RtSliceFrame* stk = scratch->eq_stk;
+        uint32_t sp = 0u;
+        stk[sp++] = RtSliceFrame{RTSF_CHECK, {0u, 0u, 0u}, u0, v0, 0u, ou0, ov0, l0};
+        uint32_t steps = 0u;
+        while (sp > 0u) {
+            RtSliceFrame fr = ld_eqframe(--sp);
+            if (fr.kind == RTSF_MARK_EQ) {
+                if (fr.ou.is_zero() && fr.ov.is_zero() &&
+                    fr.len == ld_rope_lkh(fr.u).len() &&
+                    fr.len == ld_rope_lkh(fr.v).len()) {
+                    union_canon(fr.u, fr.v);
+                } else {
+                    eq_memo_put(fr.u, fr.ou, fr.v, fr.ov, fr.len);
+                }
+                continue;
+            }
+            uint32_t u = fr.u, v = fr.v;
+            RtU128 ou = fr.ou, ov = fr.ov, len = fr.len;
+            if (len.is_zero()) continue;
+            while (true) {
+                DagRopeLenKH lkh = ld_rope_lkh(u);
+                if (lkh.kind() != DAG_ROPE_CAT) break;
+                uint32_t ua = ld_rope_a(u);
+                RtU128 lul = ld_rope_lkh(ua).len();
+                if (RtU128::add(ou, len) <= lul) {
+                    u = ua;
+                } else if (ou >= lul) {
+                    ou = RtU128::sub(ou, lul);
+                    u = ld_rope_b(u);
+                } else break;
+            }
+            while (true) {
+                DagRopeLenKH lkh = ld_rope_lkh(v);
+                if (lkh.kind() != DAG_ROPE_CAT) break;
+                uint32_t va = ld_rope_a(v);
+                RtU128 lvl = ld_rope_lkh(va).len();
+                if (RtU128::add(ov, len) <= lvl) {
+                    v = va;
+                } else if (ov >= lvl) {
+                    ov = RtU128::sub(ov, lvl);
+                    v = ld_rope_b(v);
+                } else break;
+            }
+            if (u == v && ou == ov) continue;
+            DagRopeLenKH lkhu = ld_rope_lkh(u);
+            DagRopeLenKH lkhv = ld_rope_lkh(v);
+            bool full_u = ou.is_zero() && (len == lkhu.len());
+            bool full_v = ov.is_zero() && (len == lkhv.len());
+            if (full_u) { uint32_t cu = find_canon(u); if (cu != u) { u = cu; lkhu = ld_rope_lkh(u); } }
+            if (full_v) { uint32_t cv = find_canon(v); if (cv != v) { v = cv; lkhv = ld_rope_lkh(v); } }
+            if (u == v && ou == ov) continue;
+            uint8_t ku = lkhu.kind(), kv = lkhv.kind();
+            if (ku == DAG_ROPE_RUN && kv == DAG_ROPE_RUN) {
+                if (ld_rope_a(u) != ld_rope_a(v)) { out_eq = false; return RT_ERR_OK; }
+                continue;
+            }
+            if (ku == DAG_ROPE_RUN || kv == DAG_ROPE_RUN) { out_eq = false; return RT_ERR_OK; }
+            if (full_u && full_v && ld_rope_h1(u) != ld_rope_h1(v)) { out_eq = false; return RT_ERR_OK; }
+            if (eq_memo_has(u, ou, v, ov, len)) continue;
+            if (++steps > 131072u) return RT_ERR_BUDGET;
+            if (sp + 3u > RT_EQ_STK_CAP) { ctrl->diag_stk_ovf += 1ULL; return RT_ERR_OVERFLOW; }
+            uint32_t ul = ld_rope_a(u), ur = ld_rope_b(u), vl = ld_rope_a(v), vr = ld_rope_b(v);
+            RtU128 lu = RtU128::sub(ld_rope_lkh(ul).len(), ou);
+            RtU128 lv = RtU128::sub(ld_rope_lkh(vl).len(), ov);
+            stk[sp++] = RtSliceFrame{RTSF_MARK_EQ, {0u, 0u, 0u}, u, v, 0u, ou, ov, len};
+            if (lu == lv) {
+                stk[sp++] = RtSliceFrame{RTSF_CHECK, {0u, 0u, 0u}, ur, vr, 0u, RtU128::zero(), RtU128::zero(), RtU128::sub(len, lu)};
+                stk[sp++] = RtSliceFrame{RTSF_CHECK, {0u, 0u, 0u}, ul, vl, 0u, ou, ov, lu};
+            } else if (lu < lv) {
+                stk[sp++] = RtSliceFrame{RTSF_CHECK, {0u, 0u, 0u}, ur, v, 0u, RtU128::zero(), RtU128::add(ov, lu), RtU128::sub(len, lu)};
+                stk[sp++] = RtSliceFrame{RTSF_CHECK, {0u, 0u, 0u}, ul, vl, 0u, ou, ov, lu};
+            } else {
+                stk[sp++] = RtSliceFrame{RTSF_CHECK, {0u, 0u, 0u}, u, vr, 0u, RtU128::add(ou, lv), RtU128::zero(), RtU128::sub(len, lv)};
+                stk[sp++] = RtSliceFrame{RTSF_CHECK, {0u, 0u, 0u}, ul, vl, 0u, ou, ov, lv};
+            }
+        }
+        out_eq = true;
+        return RT_ERR_OK;
+    }
+
+    __host__ __device__ __forceinline__ int32_t rope_eq(uint32_t u, uint32_t v, bool& out_eq) const {
+        uint32_t cu = find_canon(u);
+        uint32_t cv = find_canon(v);
+        if (cu == cv) { out_eq = true; return RT_ERR_OK; }
+        DagRopeLenKH lkhu = ld_rope_lkh(cu);
+        DagRopeLenKH lkhv = ld_rope_lkh(cv);
+        if (lkhu.len() != lkhv.len()) { out_eq = false; return RT_ERR_OK; }
+        DagRopeHead hdu = ld_rope_head(cu);
+        DagRopeHead hdv = ld_rope_head(cv);
+        if (hdu.first_sym != hdv.first_sym || hdu.first_cnt != hdv.first_cnt ||
+            ld_rope_h1(cu) != ld_rope_h1(cv)) {
+            out_eq = false;
+            return RT_ERR_OK;
+        }
+        return slice_eq(cu, RtU128::zero(), cv, RtU128::zero(), lkhu.len(), out_eq);
+    }
+
+    // 100% Iterative Stackless `cmp_slices_iter` (ZERO recursion!)
+    __host__ __device__ IN4IN_NOINLINE int32_t cmp_slices_iter(
+        uint32_t u0, RtU128 ou0, uint32_t v0, RtU128 ov0, RtU128 l0, int8_t& out_ord
+    ) const {
+        if (l0.is_zero() || (u0 == v0 && ou0 == ov0)) { out_ord = GC_ORD_EQUAL; return RT_ERR_OK; }
+        RtSliceFrame* stk = scratch->cmp_stk;
+        uint32_t sp = 0u;
+        stk[sp++] = RtSliceFrame{RTSF_CHECK, {0u, 0u, 0u}, u0, v0, 0u, ou0, ov0, l0};
+        uint32_t steps = 0u;
+        while (sp > 0u) {
+            RtSliceFrame fr = ld_cmpframe(--sp);
+            if (fr.kind == RTSF_MARK_EQ) {
+                if (fr.ou.is_zero() && fr.ov.is_zero() &&
+                    fr.len == ld_rope_lkh(fr.u).len() &&
+                    fr.len == ld_rope_lkh(fr.v).len()) {
+                    union_canon(fr.u, fr.v);
+                } else {
+                    eq_memo_put(fr.u, fr.ou, fr.v, fr.ov, fr.len);
+                }
+                continue;
+            }
+            uint32_t u = fr.u, v = fr.v;
+            RtU128 ou = fr.ou, ov = fr.ov, len = fr.len;
+            if (len.is_zero() || (u == v && ou == ov)) continue;
+            while (true) {
+                DagRopeLenKH lkh = ld_rope_lkh(u);
+                if (lkh.kind() != DAG_ROPE_CAT) break;
+                uint32_t ua = ld_rope_a(u);
+                RtU128 lul = ld_rope_lkh(ua).len();
+                if (RtU128::add(ou, len) <= lul) {
+                    u = ua;
+                } else if (ou >= lul) {
+                    ou = RtU128::sub(ou, lul);
+                    u = ld_rope_b(u);
+                } else break;
+            }
+            while (true) {
+                DagRopeLenKH lkh = ld_rope_lkh(v);
+                if (lkh.kind() != DAG_ROPE_CAT) break;
+                uint32_t va = ld_rope_a(v);
+                RtU128 lvl = ld_rope_lkh(va).len();
+                if (RtU128::add(ov, len) <= lvl) {
+                    v = va;
+                } else if (ov >= lvl) {
+                    ov = RtU128::sub(ov, lvl);
+                    v = ld_rope_b(v);
+                } else break;
+            }
+            if (u == v && ou == ov) continue;
+            DagRopeLenKH lkhu = ld_rope_lkh(u);
+            DagRopeLenKH lkhv = ld_rope_lkh(v);
+            if (ou.is_zero() && len == lkhu.len()) {
+                uint32_t cu = find_canon(u);
+                if (cu != u) { u = cu; lkhu = ld_rope_lkh(u); }
+            }
+            if (ov.is_zero() && len == lkhv.len()) {
+                uint32_t cv = find_canon(v);
+                if (cv != v) { v = cv; lkhv = ld_rope_lkh(v); }
+            }
+            if (u == v && ou == ov) continue;
+            DagRopeHead hdu = ld_rope_head(u);
+            DagRopeHead hdv = ld_rope_head(v);
+            if (ou.is_zero() && ov.is_zero() && hdu.first_sym != hdv.first_sym) {
+                out_ord = gc_cmp_u32(hdv.first_sym, hdu.first_sym);
+                return RT_ERR_OK;
+            }
+            uint8_t ku = lkhu.kind(), kv = lkhv.kind();
+            if (ku == DAG_ROPE_RUN && kv == DAG_ROPE_RUN) {
+                if (hdu.a != hdv.a) {
+                    out_ord = gc_cmp_u32(hdv.a, hdu.a);
+                    return RT_ERR_OK;
+                }
+                continue;
+            }
+            if ((ku == DAG_ROPE_CAT || kv == DAG_ROPE_CAT) && eq_memo_has(u, ou, v, ov, len)) {
+                continue;
+            }
+            if (++steps > 131072u) return RT_ERR_BUDGET;
+            if (sp + 3u > RT_CMP_STK_CAP) { ctrl->diag_stk_ovf += 1ULL; return RT_ERR_OVERFLOW; }
+            if (ku == DAG_ROPE_CAT && kv == DAG_ROPE_CAT) {
+                uint32_t ul = hdu.a, ur = ld_rope_b(u), vl = hdv.a, vr = ld_rope_b(v);
+                RtU128 lu = RtU128::sub(ld_rope_lkh(ul).len(), ou);
+                RtU128 lv = RtU128::sub(ld_rope_lkh(vl).len(), ov);
+                stk[sp++] = RtSliceFrame{RTSF_MARK_EQ, {0u, 0u, 0u}, u, v, 0u, ou, ov, len};
+                if (lu == lv) {
+                    stk[sp++] = RtSliceFrame{RTSF_CHECK, {0u, 0u, 0u}, ur, vr, 0u, RtU128::zero(), RtU128::zero(), RtU128::sub(len, lu)};
+                    stk[sp++] = RtSliceFrame{RTSF_CHECK, {0u, 0u, 0u}, ul, vl, 0u, ou, ov, lu};
+                } else if (lu < lv) {
+                    stk[sp++] = RtSliceFrame{RTSF_CHECK, {0u, 0u, 0u}, ur, v, 0u, RtU128::zero(), RtU128::add(ov, lu), RtU128::sub(len, lu)};
+                    stk[sp++] = RtSliceFrame{RTSF_CHECK, {0u, 0u, 0u}, ul, vl, 0u, ou, ov, lu};
+                } else {
+                    stk[sp++] = RtSliceFrame{RTSF_CHECK, {0u, 0u, 0u}, u, vr, 0u, RtU128::add(ou, lv), RtU128::zero(), RtU128::sub(len, lv)};
+                    stk[sp++] = RtSliceFrame{RTSF_CHECK, {0u, 0u, 0u}, ul, vl, 0u, ou, ov, lv};
+                }
+            } else if (ku == DAG_ROPE_CAT) {
+                uint32_t ul = hdu.a;
+                RtU128 lu = RtU128::sub(ld_rope_lkh(ul).len(), ou);
+                stk[sp++] = RtSliceFrame{RTSF_CHECK, {0u, 0u, 0u}, ld_rope_b(u), v, 0u, RtU128::zero(), RtU128::add(ov, lu), RtU128::sub(len, lu)};
+                stk[sp++] = RtSliceFrame{RTSF_CHECK, {0u, 0u, 0u}, ul, v, 0u, ou, ov, lu};
+            } else {
+                uint32_t vl = hdv.a;
+                RtU128 lv = RtU128::sub(ld_rope_lkh(vl).len(), ov);
+                stk[sp++] = RtSliceFrame{RTSF_CHECK, {0u, 0u, 0u}, u, ld_rope_b(v), 0u, RtU128::add(ou, lv), RtU128::zero(), RtU128::sub(len, lv)};
+                stk[sp++] = RtSliceFrame{RTSF_CHECK, {0u, 0u, 0u}, u, vl, 0u, ou, ov, lv};
+            }
+        }
+        out_ord = GC_ORD_EQUAL;
+        return RT_ERR_OK;
+    }
+
+    // Exact `ValidStack` comparator (`[1, 0] < [0] < [0, 0]`), 100% deterministic!
+    __host__ __device__ IN4IN_NOINLINE int32_t cmp_stacks(uint32_t u, uint32_t v, int8_t& out_ord) const {
+        u = find_canon(u);
+        v = find_canon(v);
+        if (u == v) { out_ord = GC_ORD_EQUAL; return RT_ERR_OK; }
+        if (u == DAG_RID_EMPTY) { out_ord = GC_ORD_LESS; return RT_ERR_OK; }
+        if (v == DAG_RID_EMPTY) { out_ord = GC_ORD_GREATER; return RT_ERR_OK; }
+        DagRopeHead hdu = ld_rope_head(u);
+        DagRopeHead hdv = ld_rope_head(v);
+        if (hdu.first_sym != hdv.first_sym) {
+            out_ord = gc_cmp_u32(hdv.first_sym, hdu.first_sym);
+            return RT_ERR_OK;
+        }
+        RtU128 lu = ld_rope_lkh(u).len();
+        RtU128 lv = ld_rope_lkh(v).len();
+        if (lu == lv && hdu.first_cnt == hdv.first_cnt && ld_rope_h1(u) == ld_rope_h1(v)) {
+            bool eq = false;
+            int32_t err = slice_eq(u, RtU128::zero(), v, RtU128::zero(), lu, eq);
+            if (err != RT_ERR_OK) return err;
+            if (eq) { out_ord = GC_ORD_EQUAL; return RT_ERR_OK; }
+        }
+        if (hdu.first_cnt != hdv.first_cnt) {
+            uint64_t l64 = (hdu.first_cnt < hdv.first_cnt) ? hdu.first_cnt : hdv.first_cnt;
+            RtU128 l = RtU128::from_u64(l64);
+            uint32_t su = char_at(u, l);
+            uint32_t sv = char_at(v, l);
+            if (su == DAG_SYM_INF) { out_ord = GC_ORD_LESS; return RT_ERR_OK; }
+            if (sv == DAG_SYM_INF) { out_ord = GC_ORD_GREATER; return RT_ERR_OK; }
+            out_ord = gc_cmp_u32(sv, su);
+            return RT_ERR_OK;
+        }
+        RtU128 min_l = (lu < lv) ? lu : lv;
+        int8_t o = GC_ORD_EQUAL;
+        int32_t err = cmp_slices_iter(u, RtU128::zero(), v, RtU128::zero(), min_l, o);
+        if (err != RT_ERR_OK) return err;
+        if (o != GC_ORD_EQUAL) { out_ord = o; return RT_ERR_OK; }
+        out_ord = RtU128::cmp(lu, lv);
+        return RT_ERR_OK;
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Direct `ZeroEval` Cache & Direct-Indexed `RangeTable` (`rt_heads`/`rt_recs`)
+    // -------------------------------------------------------------------------
+
+    __host__ __device__ __forceinline__ static uint32_t wid_slot(int32_t wid) {
+        return (rw_abs_u32(wid) << 1) | ((wid < 0) ? 1u : 0u);
+    }
+
+    __host__ __device__ __forceinline__ uint32_t zero_memo_bucket(int32_t w) const {
+        uint64_t x = static_cast<uint64_t>(static_cast<uint32_t>(w)) * 0x9e3779b97f4a7c15ULL;
+        x ^= x >> 31;
+        x *= 0x94d049bb133111ebULL;
+        return (static_cast<uint32_t>(x ^ (x >> 29)) & ~3u) & ctrl->zero_eval_mask;
+    }
+
+    __host__ __device__ __forceinline__ bool zero_memo_get(int32_t w, uint32_t& out_rid) const {
+        if (zero_eval_memo == nullptr) return false;
+        uint32_t base = zero_memo_bucket(w);
+        uint32_t ep = ctrl->rt_epoch;
+        for (uint32_t way = 0u; way < 4u; ++way) {
+            ZeroEvalSlot sl = ld_zmemo(base + way);
+            if (sl.epoch == ep && sl.w == w) {
+                out_rid = sl.out_rid;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    __host__ __device__ __forceinline__ void zero_memo_put(int32_t w, uint32_t out_rid) const {
+        if (zero_eval_memo == nullptr || w == RW_ID || w == RW_UNKNOWN || out_rid == DAG_RID_EMPTY) return;
+        uint32_t base = zero_memo_bucket(w);
+        uint32_t ep = ctrl->rt_epoch;
+        for (uint32_t way = 0u; way < 4u; ++way) {
+            ZeroEvalSlot sl = ld_zmemo(base + way);
+            if (sl.epoch != ep || sl.w == w) {
+                zero_eval_memo[base + way] = ZeroEvalSlot{ep, w, out_rid, 0u};
+                return;
+            }
+        }
+        uint32_t vic = static_cast<uint32_t>(w) & 3u;
+        zero_eval_memo[base + vic] = ZeroEvalSlot{ep, w, out_rid, 0u};
+    }
+
+    __host__ __device__ IN4IN_NOINLINE int32_t rt_lookup(
+        int32_t wid, uint32_t x, bool& out_hit, uint32_t& out_rid, RtRecVal& out_rec
+    ) const {
+        out_hit = false;
+        uint32_t slot = wid_slot(wid);
+        if (slot >= ctrl->rt_heads_cap) return RT_ERR_OK;
+        RtHeadSlot hd = ld_rthead(slot);
+        if (hd.epoch != ctrl->rt_table_epoch) return RT_ERR_OK;
+
+        x = find_canon(x);
+        DagRopeLenKH lkh_x = ld_rope_lkh(x);
+        DagRopeHead  hd_x  = ld_rope_head(x);
+        uint32_t xf = hd_x.first_sym;
+        RtU128 xlen = lkh_x.len();
+        uint64_t xfc = hd_x.first_cnt;
+        uint8_t x_kind = lkh_x.kind();
+        uint32_t x_a = hd_x.a;
+
+        uint32_t idx = hd.head;
+        while (idx != NULL_IDX) {
+            RtRecSlot rec = ld_rtrec(idx);
+            if (rec.p == DAG_RID_EMPTY) {
+                if (xf >= rec.lo && xf <= rec.hi) {
+                    uint32_t out = x;
+                    if (rec.q != DAG_RID_EMPTY) {
+                        int32_t err = concat(rec.q, x, out);
+                        if (err != RT_ERR_OK) return err;
+                    }
+                    out_hit = true;
+                    out_rid = out;
+                    out_rec = RtRecVal{rec.p, rec.q, rec.lo, rec.hi};
+                    return RT_ERR_OK;
+                }
+            } else if (rec.p_first == xf) {
+                // Zero-extra-load inline fast-reject using 8B packed metadata in `RtRecSlot`!
+                bool p_is_run = (rec.p_fc_kind & 0x80000000u) != 0u;
+                uint32_t p_fc31 = rec.p_fc_kind & 0x7FFFFFFFu;
+                if (rec.p_len32 != 0xFFFFFFFFu && xlen.hi == 0ULL && xlen.lo < static_cast<uint64_t>(rec.p_len32)) {
+                    idx = rec.next; continue;
+                }
+                if (p_fc31 != 0x7FFFFFFFu) {
+                    if (p_is_run) {
+                        if (xfc < static_cast<uint64_t>(p_fc31)) { idx = rec.next; continue; }
+                    } else {
+                        if (xfc != static_cast<uint64_t>(p_fc31)) { idx = rec.next; continue; }
+                    }
+                }
+                if (p_is_run) {
+                    RtU128 plen = (rec.p_len32 != 0xFFFFFFFFu)
+                        ? RtU128::from_u64(static_cast<uint64_t>(rec.p_len32))
+                        : ld_rope_lkh(rec.p).len();
+                    uint64_t p_fc = (p_fc31 != 0x7FFFFFFFu) ? static_cast<uint64_t>(p_fc31) : plen.lo;
+                    if (xlen >= plen && xfc >= p_fc) {
+                        if (xlen == plen) {
+                            if (rec.hi == DAG_SYM_INF) {
+                                out_hit = true;
+                                out_rid = rec.q;
+                                out_rec = RtRecVal{rec.p, rec.q, rec.lo, rec.hi};
+                                return RT_ERR_OK;
+                            }
+                        } else if (xfc > p_fc) {
+                            if (xf >= rec.lo && xf <= rec.hi) {
+                                uint32_t out = 0u;
+                                int32_t err = replace_prefix(x, plen, rec.q, out);
+                                if (err != RT_ERR_OK) return err;
+                                out_hit = true;
+                                out_rid = out;
+                                out_rec = RtRecVal{rec.p, rec.q, rec.lo, rec.hi};
+                                return RT_ERR_OK;
+                            }
+                        } else {
+                            if (x_kind == DAG_ROPE_CAT && x_a == rec.p) {
+                                uint32_t xs = ld_rope_b(x);
+                                uint32_t nxt = ld_rope_first_sym(xs);
+                                if (nxt >= rec.lo && nxt <= rec.hi) {
+                                    uint32_t out = xs;
+                                    if (rec.q != DAG_RID_EMPTY) {
+                                        int32_t err = concat(rec.q, xs, out);
+                                        if (err != RT_ERR_OK) return err;
+                                    }
+                                    out_hit = true;
+                                    out_rid = out;
+                                    out_rec = RtRecVal{rec.p, rec.q, rec.lo, rec.hi};
+                                    return RT_ERR_OK;
+                                }
+                            } else {
+                                uint32_t nxt = (rec.lo == 0u && rec.hi == DAG_SYM_INF) ? 0u : char_at(x, plen);
+                                if (nxt >= rec.lo && nxt <= rec.hi) {
+                                    uint32_t out = 0u;
+                                    int32_t err = replace_prefix(x, plen, rec.q, out);
+                                    if (err != RT_ERR_OK) return err;
+                                    out_hit = true;
+                                    out_rid = out;
+                                    out_rec = RtRecVal{rec.p, rec.q, rec.lo, rec.hi};
+                                    return RT_ERR_OK;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    RtU128 plen = (rec.p_len32 != 0xFFFFFFFFu)
+                        ? RtU128::from_u64(static_cast<uint64_t>(rec.p_len32))
+                        : ld_rope_lkh(rec.p).len();
+                    bool fc_ok = (p_fc31 != 0x7FFFFFFFu) || (xfc == ld_rope_head(rec.p).first_cnt);
+                    if (fc_ok && xlen >= plen) {
+                        if (xlen == plen) {
+                            if (rec.hi == DAG_SYM_INF) {
+                                uint32_t cp = find_canon(rec.p);
+                                bool eq = (x == cp);
+                                if (!eq && ld_rope_h1(x) == ld_rope_h1(rec.p)) {
+                                    int32_t err = slice_eq(x, RtU128::zero(), cp, RtU128::zero(), plen, eq);
+                                    if (err != RT_ERR_OK) return err;
+                                }
+                                if (eq) {
+                                    out_hit = true;
+                                    out_rid = rec.q;
+                                    out_rec = RtRecVal{rec.p, rec.q, rec.lo, rec.hi};
+                                    return RT_ERR_OK;
+                                }
+                            }
+                        } else {
+                            uint32_t* sbuf = get_spine_buf();
+                            uint32_t cur = x;
+                            uint32_t slen = 0u;
+                            RtU128 cur_len = xlen;
+                            while (cur_len > plen) {
+                                DagRopeLenKH lkh = ld_rope_lkh(cur);
+                                if (lkh.kind() != DAG_ROPE_CAT) break;
+                                uint32_t l = ld_rope_a(cur);
+                                RtU128 ll = ld_rope_lkh(l).len();
+                                if (ll < plen) break;
+                                if (slen >= RT_SPINE_CAP) return RT_ERR_OVERFLOW;
+                                sbuf[slen++] = ld_rope_b(cur);
+                                cur = l;
+                                cur_len = ll;
+                            }
+                            if (cur_len == plen) {
+                                uint32_t nxt = ld_rope_first_sym(ld_buf_u32(&sbuf[slen - 1u]));
+                                if (nxt >= rec.lo && nxt <= rec.hi) {
+                                    uint32_t c_cur = find_canon(cur);
+                                    uint32_t c_p   = find_canon(rec.p);
+                                    bool eq = (c_cur == c_p);
+                                    if (!eq && ld_rope_h1(c_cur) == ld_rope_h1(rec.p)) {
+                                        int32_t err = slice_eq(c_cur, RtU128::zero(), c_p, RtU128::zero(), plen, eq);
+                                        if (err != RT_ERR_OK) return err;
+                                    }
+                                    if (eq) {
+                                        uint32_t out = 0u;
+                                        int32_t err = splice_head_and_spine(rec.q, DAG_RID_EMPTY, slen, out);
+                                        if (err != RT_ERR_OK) return err;
+                                        out_hit = true;
+                                        out_rid = out;
+                                        out_rec = RtRecVal{rec.p, rec.q, rec.lo, rec.hi};
+                                        return RT_ERR_OK;
+                                    }
+                                }
+                            } else {
+                                bool nxt_ok = true;
+                                if (!(rec.lo == 0u && rec.hi == DAG_SYM_INF)) {
+                                    uint32_t nxt = char_at(cur, plen);
+                                    nxt_ok = (nxt >= rec.lo && nxt <= rec.hi);
+                                }
+                                if (nxt_ok && prefix_hash(cur, plen) == ld_rope_h1(rec.p)) {
+                                    uint32_t c_p = find_canon(rec.p);
+                                    bool eq = false;
+                                    int32_t err = slice_eq(cur, RtU128::zero(), c_p, RtU128::zero(), plen, eq);
+                                    if (err != RT_ERR_OK) return err;
+                                    if (eq) {
+                                        uint32_t cur_rem = 0u, out = 0u;
+                                        err = drop_prefix(cur, plen, cur_rem);
+                                        if (err != RT_ERR_OK) return err;
+                                        err = splice_head_and_spine(rec.q, cur_rem, slen, out);
+                                        if (err != RT_ERR_OK) return err;
+                                        out_hit = true;
+                                        out_rid = out;
+                                        out_rec = RtRecVal{rec.p, rec.q, rec.lo, rec.hi};
+                                        return RT_ERR_OK;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            idx = rec.next;
+        }
+        return RT_ERR_OK;
+    }
+
+    __host__ __device__ IN4IN_NOINLINE int32_t rt_insert(int32_t wid, RtRecVal rec) const {
+        uint32_t slot = wid_slot(wid);
+        if (slot >= ctrl->rt_heads_cap) return RT_ERR_OK;
+        rec.p = find_canon(rec.p);
+        rec.q = find_canon(rec.q);
+        uint32_t p_first = DAG_SYM_INF;
+        uint32_t p_len32 = 0u;
+        uint32_t p_fc_kind = 0u;
+        if (rec.p != DAG_RID_EMPTY) {
+            DagRopeLenKH plkh = ld_rope_lkh(rec.p);
+            DagRopeHead  phd  = ld_rope_head(rec.p);
+            p_first = phd.first_sym;
+            RtU128 plen = plkh.len();
+            p_len32 = (plen.hi == 0ULL && plen.lo < 0xFFFFFFFFULL)
+                ? static_cast<uint32_t>(plen.lo) : 0xFFFFFFFFu;
+            uint32_t fc31 = (phd.first_cnt < 0x7FFFFFFFULL)
+                ? static_cast<uint32_t>(phd.first_cnt) : 0x7FFFFFFFu;
+            p_fc_kind = ((plkh.kind() == DAG_ROPE_RUN) ? 0x80000000u : 0u) | fc31;
+        }
+        RtHeadSlot hd = ld_rthead(slot);
+        uint32_t tep = ctrl->rt_table_epoch;
+        uint32_t old_head = (hd.epoch == tep) ? hd.head : NULL_IDX;
+
+        uint32_t chain_len = 0u;
+        uint32_t cur = old_head;
+        while (cur != NULL_IDX) {
+            RtRecSlot ex = ld_rtrec(cur);
+            ++chain_len;
+            if (ex.p_first == p_first && ex.p_len32 == p_len32 && ex.p_fc_kind == p_fc_kind) {
+                bool touch = (static_cast<uint64_t>(rec.lo) <= static_cast<uint64_t>(ex.hi) + 1ULL) &&
+                             (static_cast<uint64_t>(ex.lo)  <= static_cast<uint64_t>(rec.hi) + 1ULL);
+                if (touch) {
+                    bool peq = (ex.p == rec.p);
+                    if (!peq) {
+                        int32_t err = rope_eq(ex.p, rec.p, peq);
+                        if (err != RT_ERR_OK) return err;
+                    }
+                    if (peq) {
+                        if (ex.lo <= rec.lo && rec.hi <= ex.hi) return RT_ERR_OK;
+                        bool qeq = (ex.q == rec.q);
+                        if (!qeq) {
+                            int32_t err = rope_eq(ex.q, rec.q, qeq);
+                            if (err != RT_ERR_OK) return err;
+                        }
+                        if (qeq) {
+                            rt_recs[cur].lo = (ex.lo < rec.lo) ? ex.lo : rec.lo;
+                            rt_recs[cur].hi = (ex.hi > rec.hi) ? ex.hi : rec.hi;
+                            return RT_ERR_OK;
+                        }
+                    }
+                }
+            }
+            cur = ex.next;
+        }
+        if (chain_len >= DAG_MAX_CHAIN_LEN) return RT_ERR_OK;
+        uint32_t rlen = ctrl->rt_rec_len;
+        if (rlen >= ctrl->rt_rec_cap) {
+            flush_rt_table_only();
+            tep = ctrl->rt_table_epoch;
+            rlen = 0u;
+            old_head = NULL_IDX;
+            chain_len = 0u;
+        }
+        rt_recs[rlen] = RtRecSlot{rec.p, rec.q, rec.lo, rec.hi, old_head, p_first, p_len32, p_fc_kind};
+        ctrl->rt_rec_len = rlen + 1u;
+        rt_heads[slot] = RtHeadSlot{tep, rlen};
+        ctrl->diag_rt_inserts += 1ULL;
+        uint32_t nw = chain_len + 1u;
+        if (nw > ctrl->diag_rt_max_w) ctrl->diag_rt_max_w = nw;
+        return RT_ERR_OK;
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Exact Compressed Atomic Step, `pow1` Step, & `RangeRec` Composition
+    // -------------------------------------------------------------------------
+
+    __host__ __device__ IN4IN_NOINLINE int32_t atomic_step(
+        uint32_t e, bool inv, uint32_t x, uint32_t& out_rid, RtRecVal& out_rec
+    ) const {
+        DagRopeHead rnx = ld_rope_head(x);
+        uint32_t s0 = rnx.first_sym;
+        if (s0 > e) {
+            out_rid = x;
+            out_rec = RtRecVal{DAG_RID_EMPTY, DAG_RID_EMPTY, e + 1u, DAG_SYM_INF};
+            return RT_ERR_OK;
+        }
+        if (!inv) {
+            if (s0 > 0u) {
+                uint32_t re = 0u;
+                int32_t err = mk_run(e, 1ULL, re);
+                if (err != RT_ERR_OK) return err;
+                err = concat(re, x, out_rid);
+                if (err != RT_ERR_OK) return err;
+                out_rec = RtRecVal{DAG_RID_EMPTY, re, 1u, e};
+                return RT_ERR_OK;
+            }
+            if (rnx.first_cnt > 1ULL) {
+                int32_t err = shift_first_cnt(x, -1LL, out_rid);
+                if (err != RT_ERR_OK) return err;
+                out_rec = RtRecVal{DAG_RID_ZERO, DAG_RID_EMPTY, 0u, e - 1u};
+                return RT_ERR_OK;
+            }
+            if (ld_rope_lkh(x).len() == RtU128::from_u64(1ULL)) {
+                uint32_t re = 0u, r0e = 0u, re0 = 0u;
+                int32_t err = atom_ids(e, re, r0e, re0);
+                if (err != RT_ERR_OK) return err;
+                out_rid = re0;
+                out_rec = RtRecVal{DAG_RID_ZERO, re0, e + 1u, DAG_SYM_INF};
+                return RT_ERR_OK;
+            }
+            uint32_t s1 = char_at(x, RtU128::from_u64(1ULL));
+            if (s1 < e) {
+                int32_t err = drop_left_run(x, out_rid);
+                if (err != RT_ERR_OK) return err;
+                out_rec = RtRecVal{DAG_RID_ZERO, DAG_RID_EMPTY, 0u, e - 1u};
+                return RT_ERR_OK;
+            }
+            uint32_t re = 0u, r0e = 0u, re0 = 0u;
+            int32_t err = atom_ids(e, re, r0e, re0);
+            if (err != RT_ERR_OK) return err;
+            if (s1 == e) {
+                err = replace_prefix(x, RtU128::from_u64(2ULL), re0, out_rid);
+                if (err != RT_ERR_OK) return err;
+                out_rec = RtRecVal{r0e, re0, 0u, DAG_SYM_INF};
+                return RT_ERR_OK;
+            }
+            err = replace_prefix(x, RtU128::from_u64(1ULL), re0, out_rid);
+            if (err != RT_ERR_OK) return err;
+            out_rec = RtRecVal{DAG_RID_ZERO, re0, e + 1u, DAG_SYM_INF};
+            return RT_ERR_OK;
+        } else {
+            if (s0 < e) {
+                int32_t err = concat(DAG_RID_ZERO, x, out_rid);
+                if (err != RT_ERR_OK) return err;
+                out_rec = RtRecVal{DAG_RID_EMPTY, DAG_RID_ZERO, 0u, e - 1u};
+                return RT_ERR_OK;
+            }
+            if (rnx.first_cnt > 1ULL) {
+                uint32_t re = 0u;
+                int32_t err = mk_run(e, 1ULL, re);
+                if (err != RT_ERR_OK) return err;
+                err = shift_first_cnt(x, -1LL, out_rid);
+                if (err != RT_ERR_OK) return err;
+                out_rec = RtRecVal{re, DAG_RID_EMPTY, 1u, e};
+                return RT_ERR_OK;
+            }
+            if (ld_rope_lkh(x).len() == RtU128::from_u64(1ULL)) {
+                uint32_t re = 0u;
+                int32_t err = mk_run(e, 1ULL, re);
+                if (err != RT_ERR_OK) return err;
+                out_rid = DAG_RID_EMPTY;
+                out_rec = RtRecVal{re, DAG_RID_EMPTY, 1u, e};
+                return RT_ERR_OK;
+            }
+            uint32_t s1 = char_at(x, RtU128::from_u64(1ULL));
+            if (s1 > 0u) {
+                uint32_t re = 0u;
+                int32_t err = mk_run(e, 1ULL, re);
+                if (err != RT_ERR_OK) return err;
+                err = drop_left_run(x, out_rid);
+                if (err != RT_ERR_OK) return err;
+                out_rec = RtRecVal{re, DAG_RID_EMPTY, 1u, e};
+                return RT_ERR_OK;
+            }
+            uint32_t re = 0u, r0e = 0u, re0 = 0u;
+            int32_t err = atom_ids(e, re, r0e, re0);
+            if (err != RT_ERR_OK) return err;
+            uint32_t s2 = char_at(x, RtU128::from_u64(2ULL));
+            if (s2 > e) {
+                err = drop_left_run(x, out_rid);
+                if (err != RT_ERR_OK) return err;
+                out_rec = RtRecVal{re0, DAG_RID_ZERO, e + 1u, DAG_SYM_INF};
+                return RT_ERR_OK;
+            }
+            err = replace_prefix(x, RtU128::from_u64(2ULL), r0e, out_rid);
+            if (err != RT_ERR_OK) return err;
+            out_rec = RtRecVal{re0, r0e, 0u, e};
+            return RT_ERR_OK;
+        }
+    }
+
+    __host__ __device__ IN4IN_NOINLINE int32_t pow1_step(
+        int64_t k, uint32_t x, uint32_t& out_rid, RtRecVal& out_rec
+    ) const {
+        DagRopeHead rnx = ld_rope_head(x);
+        uint32_t s0 = rnx.first_sym;
+        if (s0 > 1u) {
+            out_rid = x;
+            out_rec = RtRecVal{DAG_RID_EMPTY, DAG_RID_EMPTY, 2u, DAG_SYM_INF};
+            return RT_ERR_OK;
+        }
+        uint64_t c0 = rnx.first_cnt;
+        if (k > 0LL) {
+            uint64_t m = static_cast<uint64_t>(k);
+            if (s0 == 1u) {
+                uint32_t q = 0u;
+                int32_t err = mk_run(1u, m, q);
+                if (err != RT_ERR_OK) return err;
+                err = shift_first_cnt(x, k, out_rid);
+                if (err != RT_ERR_OK) return err;
+                out_rec = RtRecVal{DAG_RID_EMPTY, q, 1u, 1u};
+                return RT_ERR_OK;
+            }
+            if (c0 > m) {
+                uint64_t mp1 = 0ULL;
+                if (!gc_chk_add_u64(m, 1ULL, mp1)) return RT_ERR_OVERFLOW;
+                uint32_t p = 0u;
+                int32_t err = mk_run(0u, mp1, p);
+                if (err != RT_ERR_OK) return err;
+                err = shift_first_cnt(x, -k, out_rid);
+                if (err != RT_ERR_OK) return err;
+                out_rec = RtRecVal{p, DAG_RID_ZERO, 0u, DAG_SYM_INF};
+                return RT_ERR_OK;
+            }
+            uint64_t r = m - (c0 - 1ULL);
+            uint32_t s1 = char_at(x, RtU128::from_u64(c0));
+            uint32_t r1r = 0u, q = 0u;
+            int32_t err = mk_run(1u, r, r1r);
+            if (err != RT_ERR_OK) return err;
+            err = concat(r1r, DAG_RID_ZERO, q);
+            if (err != RT_ERR_OK) return err;
+            if (s1 > 1u) {
+                uint32_t p = 0u;
+                err = mk_run(0u, c0, p);
+                if (err != RT_ERR_OK) return err;
+                err = replace_prefix(x, RtU128::from_u64(c0), q, out_rid);
+                if (err != RT_ERR_OK) return err;
+                out_rec = RtRecVal{p, q, 2u, DAG_SYM_INF};
+                return RT_ERR_OK;
+            }
+            uint32_t r0c = 0u, r11 = 0u, p = 0u;
+            err = mk_run(0u, c0, r0c);
+            if (err != RT_ERR_OK) return err;
+            err = mk_run(1u, 1ULL, r11);
+            if (err != RT_ERR_OK) return err;
+            err = concat(r0c, r11, p);
+            if (err != RT_ERR_OK) return err;
+            err = replace_prefix(x, RtU128::add(RtU128::from_u64(c0), RtU128::from_u64(1ULL)), q, out_rid);
+            if (err != RT_ERR_OK) return err;
+            out_rec = RtRecVal{p, q, 0u, DAG_SYM_INF};
+            return RT_ERR_OK;
+        } else {
+            uint64_t m = static_cast<uint64_t>(-k);
+            if (s0 == 0u) {
+                uint32_t q = 0u;
+                int32_t err = mk_run(0u, m, q);
+                if (err != RT_ERR_OK) return err;
+                err = shift_first_cnt(x, static_cast<int64_t>(m), out_rid);
+                if (err != RT_ERR_OK) return err;
+                out_rec = RtRecVal{DAG_RID_EMPTY, q, 0u, 0u};
+                return RT_ERR_OK;
+            }
+            if (c0 > m) {
+                uint64_t mp1 = 0ULL;
+                if (!gc_chk_add_u64(m, 1ULL, mp1)) return RT_ERR_OVERFLOW;
+                uint32_t p = 0u, q = 0u;
+                int32_t err = mk_run(1u, mp1, p);
+                if (err != RT_ERR_OK) return err;
+                err = mk_run(1u, 1ULL, q);
+                if (err != RT_ERR_OK) return err;
+                err = shift_first_cnt(x, -static_cast<int64_t>(m), out_rid);
+                if (err != RT_ERR_OK) return err;
+                out_rec = RtRecVal{p, q, 0u, DAG_SYM_INF};
+                return RT_ERR_OK;
+            }
+            uint64_t r = m - (c0 - 1ULL);
+            RtU128 c0p1 = RtU128::add(RtU128::from_u64(c0), RtU128::from_u64(1ULL));
+            uint32_t s2 = char_at(x, c0p1);
+            uint32_t r1c = 0u, p = 0u;
+            int32_t err = mk_run(1u, c0, r1c);
+            if (err != RT_ERR_OK) return err;
+            err = concat(r1c, DAG_RID_ZERO, p);
+            if (err != RT_ERR_OK) return err;
+            if (s2 > 1u) {
+                uint32_t q = 0u;
+                err = mk_run(0u, r, q);
+                if (err != RT_ERR_OK) return err;
+                err = replace_prefix(x, c0p1, q, out_rid);
+                if (err != RT_ERR_OK) return err;
+                out_rec = RtRecVal{p, q, 2u, DAG_SYM_INF};
+                return RT_ERR_OK;
+            }
+            uint32_t r0r = 0u, r11 = 0u, q = 0u;
+            err = mk_run(0u, r, r0r);
+            if (err != RT_ERR_OK) return err;
+            err = mk_run(1u, 1ULL, r11);
+            if (err != RT_ERR_OK) return err;
+            err = concat(r0r, r11, q);
+            if (err != RT_ERR_OK) return err;
+            err = replace_prefix(x, c0p1, q, out_rid);
+            if (err != RT_ERR_OK) return err;
+            out_rec = RtRecVal{p, q, 0u, 1u};
+            return RT_ERR_OK;
+        }
+    }
+
+    __host__ __device__ __forceinline__ int32_t compose_rec(
+        RtRecVal r1, RtRecVal r2, RtRecVal& out_rec
+    ) const {
+        RtU128 lq1 = ld_rope_lkh(r1.q).len();
+        RtU128 lp2 = ld_rope_lkh(r2.p).len();
+        if (lq1 == lp2) {
+            uint32_t lo = (r1.lo > r2.lo) ? r1.lo : r2.lo;
+            uint32_t hi = (r1.hi < r2.hi) ? r1.hi : r2.hi;
+            out_rec = RtRecVal{r1.p, r2.q, lo, hi};
+            return RT_ERR_OK;
+        }
+        if (lq1 > lp2) {
+            uint32_t q = 0u;
+            int32_t err = replace_prefix(r1.q, lp2, r2.q, q);
+            if (err != RT_ERR_OK) return err;
+            out_rec = RtRecVal{r1.p, q, r1.lo, r1.hi};
+            return RT_ERR_OK;
+        }
+        uint32_t p = 0u;
+        int32_t err = replace_prefix(r2.p, lq1, r1.p, p);
+        if (err != RT_ERR_OK) return err;
+        out_rec = RtRecVal{p, r2.q, r2.lo, r2.hi};
+        return RT_ERR_OK;
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. Stackless Compressed `RangeTable_DAG` Evaluator (`eval_at`)
+    // -------------------------------------------------------------------------
+
+    __host__ __device__ IN4IN_NOINLINE int32_t eval_at(
+        int32_t wid, uint32_t in_rid, uint64_t work_budget, uint32_t& out_rid, uint64_t& out_ops
+    ) const {
+        if (wid == RW_ID) { out_rid = in_rid; out_ops = 0ULL; return RT_ERR_OK; }
+        if (wid == RW_UNKNOWN || ropes == nullptr) return RT_ERR_OVERFLOW;
+
+        // Direct leaf execution at entry (zero eval_stk / RangeTable overhead!)
+        RwNodeSlot nd0 = ld_dag(rw_abs_u32(wid));
+        if (nd0.kind == RW_KIND_ID) { out_rid = in_rid; out_ops = 0ULL; return RT_ERR_OK; }
+        if (nd0.kind == RW_KIND_ATOM) {
+            RtRecVal dummy{};
+            int32_t err = atomic_step(nd0.atom_e(), wid < 0, in_rid, out_rid, dummy);
+            out_ops = 1ULL;
+            return err;
+        }
+        if (nd0.kind == RW_KIND_POW1) {
+            if (nd0.exp() > 9223372036854775807ULL) return RT_ERR_OVERFLOW;
+            int64_t ks = static_cast<int64_t>(nd0.exp());
+            RtRecVal dummy{};
+            int32_t err = pow1_step((wid < 0) ? -ks : ks, in_rid, out_rid, dummy);
+            out_ops = 1ULL;
+            return err;
+        }
+        if (in_rid == DAG_RID_ZERO) {
+            uint32_t hit = 0u;
+            if (zero_memo_get(wid, hit)) {
+                ctrl->diag_zero_memo_hits += 1ULL;
+                out_rid = hit;
+                out_ops = 1ULL;
+                return RT_ERR_OK;
+            }
+        }
+
+        // Fast entry checks (16B `ld_rope_head` load, 0 stack overhead!)
+        {
+            DagRopeHead rnx0 = ld_rope_head(in_rid);
+            uint32_t mx0 = nd0.max_idx;
+            uint32_t s0 = rnx0.first_sym;
+            if (s0 > mx0) {
+                ctrl->diag_invisible_skips += 1ULL;
+                out_rid = in_rid;
+                out_ops = 0ULL;
+                return RT_ERR_OK;
+            }
+            if (s0 == mx0 && mx0 >= 1u) {
+                int64_t dm = 0LL, pm = 0LL;
+                ld_aff(rw_abs_u32(wid)).top_aff_dir(wid < 0, dm, pm);
+                if (pm != RT_AFF_OVF_I64 && rt_u64_add_i64_ge1(rnx0.first_cnt, pm)) {
+                    ctrl->diag_aff_top_hits += 1ULL;
+                    int32_t err = shift_first_cnt(in_rid, dm, out_rid);
+                    if (err != RT_ERR_OK) return err;
+                    if (in_rid == DAG_RID_ZERO) zero_memo_put(wid, out_rid);
+                    out_ops = 1ULL;
+                    return RT_ERR_OK;
+                }
+            } else if (s0 == 0u) {
+                int64_t d0 = 0LL, p0 = 0LL;
+                ld_aff(rw_abs_u32(wid)).z_aff_dir(wid < 0, d0, p0);
+                if (p0 != RT_AFF_OVF_I64 && rt_u64_add_i64_ge1(rnx0.first_cnt, p0)) {
+                    ctrl->diag_aff_z_hits += 1ULL;
+                    int32_t err = shift_first_cnt(in_rid, d0, out_rid);
+                    if (err != RT_ERR_OK) return err;
+                    if (in_rid == DAG_RID_ZERO) zero_memo_put(wid, out_rid);
+                    out_ops = 1ULL;
+                    return RT_ERR_OK;
+                }
+            }
+            bool hit = false;
+            uint32_t hout = 0u;
+            RtRecVal hrec{};
+            int32_t err = rt_lookup(wid, in_rid, hit, hout, hrec);
+            if (err != RT_ERR_OK) return err;
+            if (hit) {
+                ctrl->diag_rt_hits += 1ULL;
+                if (in_rid == DAG_RID_ZERO) zero_memo_put(wid, hout);
+                out_rid = hout;
+                out_ops = 1ULL;
+                return RT_ERR_OK;
+            }
+        }
+
+        uint32_t sp = 0u;
+        if (in_rid == DAG_RID_ZERO) {
+            st_eframe(sp++, RtEvalFrame{RTF_EVAL_ZERO, {0u, 0u, 0u}, wid, 0u, 0u, 0u, 0u, {0u, 0u}});
+        } else {
+            st_eframe(sp++, RtEvalFrame{RTF_EVAL, {0u, 0u, 0u}, wid, in_rid, 0u, 0u, 0u, {0u, 0u}});
+        }
+
+        uint32_t res_st = in_rid;
+        RtRecVal res_rec = RtRecVal::id_all();
+        uint64_t ops = 0ULL;
+
+        // Register-buffered telemetry (flushed ONCE on exit!)
+        uint64_t loc_rt_hits   = 0ULL;
+        uint64_t loc_rt_misses = 0ULL;
+        uint64_t loc_aff_top   = 0ULL;
+        uint64_t loc_aff_z     = 0ULL;
+        uint64_t loc_inv_skips = 0ULL;
+        uint64_t loc_zm_hits   = 0ULL;
+
+        auto flush_diags = [&]() {
+            if (loc_rt_hits   != 0ULL) ctrl->diag_rt_hits         += loc_rt_hits;
+            if (loc_rt_misses != 0ULL) ctrl->diag_rt_misses       += loc_rt_misses;
+            if (loc_aff_top   != 0ULL) ctrl->diag_aff_top_hits    += loc_aff_top;
+            if (loc_aff_z     != 0ULL) ctrl->diag_aff_z_hits      += loc_aff_z;
+            if (loc_inv_skips != 0ULL) ctrl->diag_invisible_skips += loc_inv_skips;
+            if (loc_zm_hits   != 0ULL) ctrl->diag_zero_memo_hits  += loc_zm_hits;
+        };
+
+        while (sp > 0u) {
+            RtEvalFrame fr = ld_eframe(--sp);
+            if (fr.kind == RTF_EVAL_ZERO) {
+                int32_t w = fr.w;
+                if (w == RW_ID) { res_st = DAG_RID_ZERO; continue; }
+                uint32_t zhit = 0u;
+                if (zero_memo_get(w, zhit)) {
+                    loc_zm_hits += 1ULL;
+                    res_st = zhit;
+                    continue;
+                }
+                bool inv = (w < 0);
+                uint32_t aid = rw_abs_u32(w);
+                RwNodeSlot nd = ld_dag(aid);
+                if (nd.kind == RW_KIND_ID) { res_st = DAG_RID_ZERO; continue; }
+                if (nd.kind == RW_KIND_ATOM) {
+                    if (++ops > work_budget) { ctrl->diag_budget_hits += 1ULL; flush_diags(); return RT_ERR_BUDGET; }
+                    RtRecVal dummy{};
+                    int32_t err = atomic_step(nd.atom_e(), inv, DAG_RID_ZERO, res_st, dummy);
+                    if (err != RT_ERR_OK) { flush_diags(); return err; }
+                    continue;
+                }
+                if (nd.kind == RW_KIND_POW1) {
+                    if (++ops > work_budget) { ctrl->diag_budget_hits += 1ULL; flush_diags(); return RT_ERR_BUDGET; }
+                    if (nd.exp() > 9223372036854775807ULL) { flush_diags(); return RT_ERR_OVERFLOW; }
+                    int64_t ks = static_cast<int64_t>(nd.exp());
+                    RtRecVal dummy{};
+                    int32_t err = pow1_step(inv ? -ks : ks, DAG_RID_ZERO, res_st, dummy);
+                    if (err != RT_ERR_OK) { flush_diags(); return err; }
+                    continue;
+                }
+                int64_t d0 = 0LL, p0 = 0LL;
+                ld_aff(aid).z_aff_dir(inv, d0, p0);
+                if (p0 != RT_AFF_OVF_I64 && rt_u64_add_i64_ge1(1ULL, p0)) {
+                    loc_aff_z += 1ULL;
+                    uint64_t nc = 0ULL;
+                    if (!rt_u64_add_i64_pos(1ULL, d0, nc)) { flush_diags(); return RT_ERR_OVERFLOW; }
+                    int32_t err = mk_run(0u, nc, res_st);
+                    if (err != RT_ERR_OK) { flush_diags(); return err; }
+                    zero_memo_put(w, res_st);
+                    continue;
+                }
+                bool rhit = false;
+                uint32_t rout = 0u;
+                RtRecVal hrec{};
+                int32_t err = rt_lookup(w, DAG_RID_ZERO, rhit, rout, hrec);
+                if (err != RT_ERR_OK) { flush_diags(); return err; }
+                if (rhit) {
+                    loc_rt_hits += 1ULL;
+                    zero_memo_put(w, rout);
+                    res_st = rout;
+                    continue;
+                }
+                loc_rt_misses += 1ULL;
+                if (++ops > work_budget) { ctrl->diag_budget_hits += 1ULL; flush_diags(); return RT_ERR_BUDGET; }
+                if (sp + 3u > RT_EVAL_STK_CAP) { ctrl->diag_stk_ovf += 1ULL; flush_diags(); return RT_ERR_OVERFLOW; }
+                int32_t u_dir = inv ? -nd.v() : nd.u();
+                int32_t v_dir = inv ? -nd.u() : nd.v();
+                st_eframe(sp++, RtEvalFrame{RTF_STORE_ZERO, {0u, 0u, 0u}, w, 0u, 0u, 0u, 0u, {0u, 0u}});
+                st_eframe(sp++, RtEvalFrame{RTF_SECOND_FROM_ZERO, {0u, 0u, 0u}, v_dir, 0u, 0u, 0u, 0u, {0u, 0u}});
+                st_eframe(sp++, RtEvalFrame{RTF_EVAL_ZERO, {0u, 0u, 0u}, u_dir, 0u, 0u, 0u, 0u, {0u, 0u}});
+            } else if (fr.kind == RTF_SECOND_FROM_ZERO) {
+                if (res_st == DAG_RID_ZERO) {
+                    st_eframe(sp++, RtEvalFrame{RTF_EVAL_ZERO, {0u, 0u, 0u}, fr.w, 0u, 0u, 0u, 0u, {0u, 0u}});
+                } else {
+                    st_eframe(sp++, RtEvalFrame{RTF_EVAL, {0u, 0u, 0u}, fr.w, res_st, 0u, 0u, 0u, {0u, 0u}});
+                }
+            } else if (fr.kind == RTF_STORE_ZERO) {
+                zero_memo_put(fr.w, res_st);
+            } else if (fr.kind == RTF_EVAL) {
+                int32_t w = fr.w;
+                uint32_t x = fr.p_or_x;
+                if (w == RW_ID) { res_st = x; res_rec = RtRecVal::id_all(); continue; }
+                bool inv = (w < 0);
+                uint32_t aid = rw_abs_u32(w);
+                RwNodeSlot nd = ld_dag(aid);
+                if (nd.kind == RW_KIND_ID) { res_st = x; res_rec = RtRecVal::id_all(); continue; }
+                if (nd.kind == RW_KIND_ATOM) {
+                    if (++ops > work_budget) { ctrl->diag_budget_hits += 1ULL; flush_diags(); return RT_ERR_BUDGET; }
+                    int32_t err = atomic_step(nd.atom_e(), inv, x, res_st, res_rec);
+                    if (err != RT_ERR_OK) { flush_diags(); return err; }
+                    continue;
+                }
+                if (nd.kind == RW_KIND_POW1) {
+                    if (++ops > work_budget) { ctrl->diag_budget_hits += 1ULL; flush_diags(); return RT_ERR_BUDGET; }
+                    if (nd.exp() > 9223372036854775807ULL) { flush_diags(); return RT_ERR_OVERFLOW; }
+                    int64_t ks = static_cast<int64_t>(nd.exp());
+                    int32_t err = pow1_step(inv ? -ks : ks, x, res_st, res_rec);
+                    if (err != RT_ERR_OK) { flush_diags(); return err; }
+                    continue;
+                }
+                DagRopeHead rnx = ld_rope_head(x);
+                uint32_t mx = nd.max_idx;
+                uint32_t sx = rnx.first_sym;
+                if (sx > mx) {
+                    loc_inv_skips += 1ULL;
+                    res_st = x;
+                    res_rec = RtRecVal{DAG_RID_EMPTY, DAG_RID_EMPTY, mx + 1u, DAG_SYM_INF};
+                    continue;
+                }
+                if (sx == mx && mx >= 1u) {
+                    int64_t dm = 0LL, pm = 0LL;
+                    ld_aff(aid).top_aff_dir(inv, dm, pm);
+                    if (pm != RT_AFF_OVF_I64 && rt_u64_add_i64_ge1(rnx.first_cnt, pm)) {
+                        loc_aff_top += 1ULL;
+                        int32_t err = shift_first_cnt(x, dm, res_st);
+                        if (err != RT_ERR_OK) { flush_diags(); return err; }
+                        if (pm == 0LL && dm >= 0LL) {
+                            uint32_t q = DAG_RID_EMPTY;
+                            if (dm > 0LL) {
+                                err = mk_run(mx, static_cast<uint64_t>(dm), q);
+                                if (err != RT_ERR_OK) { flush_diags(); return err; }
+                            }
+                            res_rec = RtRecVal{DAG_RID_EMPTY, q, mx, mx};
+                        } else {
+                            if (pm > 0LL) { flush_diags(); return RT_ERR_OVERFLOW; }
+                            uint64_t k = static_cast<uint64_t>(1LL - pm);
+                            uint64_t kd = 0ULL;
+                            if (!rt_u64_add_i64_pos(k, dm, kd)) { flush_diags(); return RT_ERR_OVERFLOW; }
+                            uint32_t p = 0u, q = 0u;
+                            err = mk_run(mx, k, p);
+                            if (err != RT_ERR_OK) { flush_diags(); return err; }
+                            err = mk_run(mx, kd, q);
+                            if (err != RT_ERR_OK) { flush_diags(); return err; }
+                            res_rec = RtRecVal{p, q, 0u, DAG_SYM_INF};
+                        }
+                        continue;
+                    }
+                } else if (sx == 0u) {
+                    int64_t d0 = 0LL, p0 = 0LL;
+                    ld_aff(aid).z_aff_dir(inv, d0, p0);
+                    if (p0 != RT_AFF_OVF_I64 && rt_u64_add_i64_ge1(rnx.first_cnt, p0)) {
+                        loc_aff_z += 1ULL;
+                        int32_t err = shift_first_cnt(x, d0, res_st);
+                        if (err != RT_ERR_OK) { flush_diags(); return err; }
+                        if (p0 == 0LL && d0 >= 0LL) {
+                            uint32_t q = DAG_RID_EMPTY;
+                            if (d0 > 0LL) {
+                                err = mk_run(0u, static_cast<uint64_t>(d0), q);
+                                if (err != RT_ERR_OK) { flush_diags(); return err; }
+                            }
+                            res_rec = RtRecVal{DAG_RID_EMPTY, q, 0u, 0u};
+                        } else {
+                            if (p0 > 0LL) { flush_diags(); return RT_ERR_OVERFLOW; }
+                            uint64_t k0 = static_cast<uint64_t>(1LL - p0);
+                            uint64_t k0d = 0ULL;
+                            if (!rt_u64_add_i64_pos(k0, d0, k0d)) { flush_diags(); return RT_ERR_OVERFLOW; }
+                            uint32_t p = 0u, q = 0u;
+                            err = mk_run(0u, k0, p);
+                            if (err != RT_ERR_OK) { flush_diags(); return err; }
+                            err = mk_run(0u, k0d, q);
+                            if (err != RT_ERR_OK) { flush_diags(); return err; }
+                            res_rec = RtRecVal{p, q, 0u, DAG_SYM_INF};
+                        }
+                        continue;
+                    }
+                }
+                bool rhit = false;
+                uint32_t rout = 0u;
+                RtRecVal hrec{};
+                int32_t err = rt_lookup(w, x, rhit, rout, hrec);
+                if (err != RT_ERR_OK) { flush_diags(); return err; }
+                if (rhit) {
+                    loc_rt_hits += 1ULL;
+                    res_st = rout;
+                    res_rec = hrec;
+                    continue;
+                }
+                loc_rt_misses += 1ULL;
+                if (++ops > work_budget) { ctrl->diag_budget_hits += 1ULL; flush_diags(); return RT_ERR_BUDGET; }
+                if (sp + 3u > RT_EVAL_STK_CAP) { ctrl->diag_stk_ovf += 1ULL; flush_diags(); return RT_ERR_OVERFLOW; }
+                int32_t u_dir = inv ? -nd.v() : nd.u();
+                int32_t v_dir = inv ? -nd.u() : nd.v();
+                st_eframe(sp++, RtEvalFrame{RTF_MERGE, {0u, 0u, 0u}, w, DAG_RID_EMPTY, DAG_RID_EMPTY, 0u, DAG_SYM_INF, {0u, 0u}});
+                st_eframe(sp++, RtEvalFrame{RTF_SECOND, {0u, 0u, 0u}, v_dir, 0u, 0u, 0u, 0u, {0u, 0u}});
+                st_eframe(sp++, RtEvalFrame{RTF_EVAL, {0u, 0u, 0u}, u_dir, x, 0u, 0u, 0u, {0u, 0u}});
+            } else if (fr.kind == RTF_SECOND) {
+                if (sp > 0u) patch_merge_frame(sp - 1u, res_rec);
+                st_eframe(sp++, RtEvalFrame{RTF_EVAL, {0u, 0u, 0u}, fr.w, res_st, 0u, 0u, 0u, {0u, 0u}});
+            } else if (fr.kind == RTF_MERGE) {
+                RtRecVal r1{fr.p_or_x, fr.q, fr.lo, fr.hi};
+                RtRecVal comp{};
+                int32_t err = compose_rec(r1, res_rec, comp);
+                if (err != RT_ERR_OK) { flush_diags(); return err; }
+                res_rec = comp;
+                err = rt_insert(fr.w, res_rec);
+                if (err != RT_ERR_OK) { flush_diags(); return err; }
+            }
+        }
+
+        flush_diags();
+        if (in_rid == DAG_RID_ZERO) zero_memo_put(wid, res_st);
+        out_rid = res_st;
+        out_ops = ops;
+        return RT_ERR_OK;
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. Fast `L1B k=1` Blind Cut Fallback (512-op budget)
+    // -------------------------------------------------------------------------
+
+    __host__ __device__ __forceinline__ static void step_k1_pos(uint32_t c, uint32_t h, uint32_t i, uint32_t& oc, uint32_t& oh) {
+        if (c >= 2u) { oc = c - 1u; oh = h; }
+        else if (c == 1u) { oc = 0u; oh = (h < i) ? h : i; }
+        else { oc = 0u; oh = (h > i) ? h : i; }
+    }
+
+    __host__ __device__ __forceinline__ static void step_k1_neg(uint32_t c, uint32_t h, uint32_t i, uint32_t& oc, uint32_t& oh) {
+        if (c >= 1u) { oc = (c == 0xFFFFFFFFu) ? 0xFFFFFFFFu : (c + 1u); oh = h; }
+        else if (h < i) { oc = 1u; oh = h; }
+        else { oc = 0u; oh = h; }
+    }
+
+    __host__ __device__ __forceinline__ static void step_k1_pow1(uint32_t c, uint32_t h, int64_t k, uint32_t& oc, uint32_t& oh) {
+        if (k == 0LL) { oc = c; oh = h; return; }
+        if (k < 0LL) {
+            if (c >= 1u) {
+                uint64_t ak = static_cast<uint64_t>(-k);
+                uint64_t s = static_cast<uint64_t>(c) + ak;
+                oc = (s > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<uint32_t>(s);
+                oh = h;
+            } else { oc = 0u; oh = h; }
+        } else {
+            uint64_t m64 = static_cast<uint64_t>(k);
+            uint32_t m = (m64 > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<uint32_t>(m64);
+            if (c > m) { oc = c - m; oh = h; }
+            else if (c >= 1u) { oc = 0u; oh = 1u; }
+            else { oc = 0u; oh = (h > 1u) ? h : 1u; }
+        }
+    }
+
+    __host__ __device__ IN4IN_NOINLINE int32_t eval_k1(
+        int32_t wid, uint64_t work_budget, uint32_t& out_c, uint32_t& out_h, uint64_t& out_ops
+    ) const {
+        if (wid == RW_ID) { out_c = 1u; out_h = 0xFFFFFFFFu; out_ops = 0ULL; return RT_ERR_OK; }
+        if (wid == RW_UNKNOWN || k1_memo == nullptr) return RT_ERR_OVERFLOW;
+        K1EvalFrame* kstk = scratch->k1_stk;
+        uint32_t sp = 0u;
+        kstk[sp++] = K1EvalFrame{K1FRAME_EVAL, {0u, 0u, 0u}, wid, 1u, 0xFFFFFFFFu};
+        uint32_t rc = 1u, rh = 0xFFFFFFFFu;
+        uint64_t ops = 0ULL;
+        uint32_t ep = ctrl->memo_epoch;
+        uint32_t kmask = ctrl->k1_memo_mask;
+
+        while (sp > 0u) {
+            K1EvalFrame fr = ld_k1frame(--sp);
+            if (fr.kind == K1FRAME_EVAL) {
+                int32_t w = fr.w;
+                uint32_t c = fr.c, h = fr.h;
+                if (w == RW_ID) { rc = c; rh = h; continue; }
+                RwNodeSlot node = ld_dag(rw_abs_u32(w));
+                if (c == 0u && h > node.max_idx) { rc = 0u; rh = h; continue; }
+                uint32_t bi = static_cast<uint32_t>(mix64(
+                    (static_cast<uint64_t>(static_cast<uint32_t>(w)) * 0x9e3779b97f4a7c15ULL) ^
+                    (static_cast<uint64_t>(c) << 32) ^ static_cast<uint64_t>(h)
+                )) & kmask;
+                GcK1MemoSlot sl = ld_k1(bi);
+                if (sl.epoch == ep && sl.w == w && sl.in_c == c && sl.in_h == h) {
+                    rc = sl.out_c; rh = sl.out_h; continue;
+                }
+                if (++ops > work_budget) return RT_ERR_BUDGET;
+                bool inv = (w < 0);
+                if (node.kind == RW_KIND_ATOM) {
+                    uint32_t oc = 0u, oh = 0u;
+                    if (inv) step_k1_neg(c, h, node.atom_e(), oc, oh);
+                    else     step_k1_pos(c, h, node.atom_e(), oc, oh);
+                    k1_memo[bi] = GcK1MemoSlot{ep, w, c, h, oc, oh, 0ULL};
+                    rc = oc; rh = oh;
+                } else if (node.kind == RW_KIND_POW1) {
+                    if (node.exp() > 9223372036854775807ULL) return RT_ERR_OVERFLOW;
+                    int64_t ks = static_cast<int64_t>(node.exp());
+                    uint32_t oc = 0u, oh = 0u;
+                    step_k1_pow1(c, h, inv ? -ks : ks, oc, oh);
+                    k1_memo[bi] = GcK1MemoSlot{ep, w, c, h, oc, oh, 0ULL};
+                    rc = oc; rh = oh;
+                } else if (node.kind == RW_KIND_CAT) {
+                    int32_t u = inv ? -node.v() : node.u();
+                    int32_t v = inv ? -node.u() : node.v();
+                    if (sp + 3u > RT_K1_STK_CAP) return RT_ERR_OVERFLOW;
+                    kstk[sp++] = K1EvalFrame{K1FRAME_STORE, {0u, 0u, 0u}, w, c, h};
+                    kstk[sp++] = K1EvalFrame{K1FRAME_SECOND, {0u, 0u, 0u}, v, 0u, 0u};
+                    kstk[sp++] = K1EvalFrame{K1FRAME_EVAL, {0u, 0u, 0u}, u, c, h};
+                } else {
+                    rc = c; rh = h;
+                }
+            } else if (fr.kind == K1FRAME_SECOND) {
+                kstk[sp++] = K1EvalFrame{K1FRAME_EVAL, {0u, 0u, 0u}, fr.w, rc, rh};
+            } else if (fr.kind == K1FRAME_STORE) {
+                uint32_t bi = static_cast<uint32_t>(mix64(
+                    (static_cast<uint64_t>(static_cast<uint32_t>(fr.w)) * 0x9e3779b97f4a7c15ULL) ^
+                    (static_cast<uint64_t>(fr.c) << 32) ^ static_cast<uint64_t>(fr.h)
+                )) & kmask;
+                k1_memo[bi] = GcK1MemoSlot{ep, fr.w, fr.c, fr.h, rc, rh, 0ULL};
+            }
+        }
+        out_c = rc; out_h = rh; out_ops = ops;
+        return RT_ERR_OK;
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. Flagship `v0.6` Proved-Sound `RangeTable_DAG` Pair Decider!
+    //    Must be called under `ctrl->rt_lock` (or single-threaded on host)!
+    // -------------------------------------------------------------------------
+    __host__ __device__ IN4IN_NOINLINE int8_t decide_pair_ord(
+        int32_t a_traj, int32_t w_ab, int32_t b_traj, bool verify_both_sides,
+        uint64_t& out_ops, uint32_t& out_g, int32_t& out_p_ja_rw_seed
+    ) const {
+        out_ops = 0ULL;
+        out_g = 0u;
+        out_p_ja_rw_seed = RW_UNKNOWN;
+
+        if (a_traj == RW_UNKNOWN || w_ab == RW_UNKNOWN || b_traj == RW_UNKNOWN || ctrl == nullptr) {
+            if (ctrl != nullptr) ctrl->diag_unknown_rw += 1ULL;
+            return GC_ORD_UNKNOWN;
+        }
+        if (w_ab == RW_ID && a_traj == b_traj) {
+            out_g = 1u;
+            return GC_ORD_EQUAL;
+        }
+        if (ctrl->saturated != 0u) return GC_ORD_UNKNOWN;
+
+        uint64_t total_ops = 0ULL;
+        bool has_ja = false;
+        uint32_t rid_ja = DAG_RID_EMPTY;
+
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            bool pool_full = false;
+            has_ja = false;
+            rid_ja = DAG_RID_EMPTY;
+            {
+                uint32_t rid_a = DAG_RID_EMPTY;
+                uint64_t op1 = 0ULL;
+                int32_t e1 = eval_at(a_traj, DAG_RID_ZERO, GC_DEFAULT_BUDGET, rid_a, op1);
+                if (e1 == RT_ERR_OK) {
+                    total_ops += op1;
+                    if (w_ab == RW_ID) {
+                        rid_ja = rid_a; has_ja = true;
+                    } else {
+                        uint64_t op2 = 0ULL;
+                        int32_t e2 = eval_at(w_ab, rid_a, GC_DEFAULT_BUDGET, rid_ja, op2);
+                        if (e2 == RT_ERR_OK) {
+                            total_ops += op2;
+                            has_ja = true;
+                        } else if (e2 == RT_ERR_POOL_FULL) {
+                            pool_full = true;
+                        } else if (e2 == RT_ERR_BUDGET) {
+                            total_ops += GC_DEFAULT_BUDGET;
+                            ctrl->budget_fails += 1u;
+                            if (ctrl->budget_fails >= GC_MAX_BUDGET_FAILS) mark_saturated();
+                        }
+                    }
+                } else if (e1 == RT_ERR_POOL_FULL) {
+                    pool_full = true;
+                } else if (e1 == RT_ERR_BUDGET) {
+                    total_ops += GC_DEFAULT_BUDGET;
+                    ctrl->budget_fails += 1u;
+                    if (ctrl->budget_fails >= GC_MAX_BUDGET_FAILS) mark_saturated();
+                }
+            }
+
+            if (pool_full) {
+                if (ctrl->soft_clears < RT_MAX_SOFT_CLEARS) {
+                    soft_clear_pools();
+                    ctrl->soft_clears += 1u;
+                    continue;
+                }
+                mark_saturated();
+                break;
+            }
+
+            bool has_b = false;
+            uint32_t rid_b = DAG_RID_EMPTY;
+            if (ctrl->saturated == 0u) {
+                uint64_t op3 = 0ULL;
+                int32_t e3 = eval_at(b_traj, DAG_RID_ZERO, GC_DEFAULT_BUDGET, rid_b, op3);
+                if (e3 == RT_ERR_OK) {
+                    total_ops += op3;
+                    has_b = true;
+                } else if (e3 == RT_ERR_POOL_FULL) {
+                    pool_full = true;
+                } else if (e3 == RT_ERR_BUDGET) {
+                    total_ops += GC_DEFAULT_BUDGET;
+                    ctrl->budget_fails += 1u;
+                    if (ctrl->budget_fails >= GC_MAX_BUDGET_FAILS) mark_saturated();
+                }
+            }
+
+            if (pool_full) {
+                if (ctrl->soft_clears < RT_MAX_SOFT_CLEARS) {
+                    soft_clear_pools();
+                    ctrl->soft_clears += 1u;
+                    continue;
+                }
+                mark_saturated();
+                break;
+            }
+
+            ctrl->total_ops += total_ops;
+            if (ctrl->max_total_ops > 0ULL && ctrl->total_ops >= ctrl->max_total_ops) {
+                mark_saturated();
+            }
+
+            if (has_ja && has_b) {
+                uint8_t h1 = ld_rope_lkh(rid_ja).height();
+                uint8_t h2 = ld_rope_lkh(rid_b).height();
+                uint32_t peak_h = (h1 >= h2) ? h1 : h2;
+                int8_t ord = GC_ORD_UNKNOWN;
+                int32_t cerr = cmp_stacks(rid_ja, rid_b, ord);
+                if (cerr == RT_ERR_OK && ord != GC_ORD_UNKNOWN) {
+                    if (verify_both_sides) {
+                        int8_t rev = GC_ORD_UNKNOWN;
+                        int32_t rerr = cmp_stacks(rid_b, rid_ja, rev);
+                        if (rerr != RT_ERR_OK || rev != -ord) {
+                            ctrl->audit_mismatches += 1ULL;
+                        }
+                    }
+                    ctrl->diag_rope_hits += 1ULL;
+                    if (ord != GC_ORD_EQUAL && rid_ja != DAG_RID_EMPTY) {
+                        int32_t p_ja_seed = dag_cat(a_traj, w_ab);
+                        out_p_ja_rw_seed = p_ja_seed;
+                        zero_memo_put(p_ja_seed, rid_ja);
+                    }
+                    out_ops = total_ops;
+                    out_g = (peak_h >= 1u) ? peak_h : 1u;
+                    return ord;
+                }
+            }
+            break;
+        }
+
+        // Fast L1B k=1 blind cut fallback (512-op budget)
+        ctrl->diag_trunc_ambig += 1ULL;
+        out_ops = total_ops;
+        if (ctrl->saturated != 0u) return GC_ORD_UNKNOWN;
+
+        int32_t t1 = dag_cat(a_traj, w_ab);
+        if (has_ja && rid_ja != DAG_RID_EMPTY) {
+            out_p_ja_rw_seed = t1;
+            zero_memo_put(t1, rid_ja);
+        }
+        int32_t z = dag_cat(t1, rw_inv(b_traj));
+        uint32_t cf = 0u, hf = 0u, cb = 0u, hb = 0u;
+        uint64_t opf = 0ULL, opb = 0ULL;
+        bool okf = (eval_k1(z, 512ULL, cf, hf, opf) == RT_ERR_OK);
+        bool okb = (eval_k1(rw_inv(z), 512ULL, cb, hb, opb) == RT_ERR_OK);
+        if (okf) {
+            total_ops += opf;
+            if (cf >= 2u || (cf == 1u && hf < 0xFFFFFFFFu)) {
+                out_ops = total_ops; out_g = 1u; return GC_ORD_GREATER;
+            }
+        }
+        if (okb) {
+            total_ops += opb;
+            if (cb >= 2u || (cb == 1u && hb < 0xFFFFFFFFu)) {
+                out_ops = total_ops; out_g = 1u; return GC_ORD_LESS;
+            }
+        }
+        if (okf && okb && cf >= 1u && cb >= 1u) {
+            out_ops = total_ops; out_g = 1u; return GC_ORD_EQUAL;
+        }
+        out_ops = total_ops;
+        return GC_ORD_UNKNOWN;
+    }
+
+    // -------------------------------------------------------------------------
+    // Warp-Safe Entry Point for `decide_pair_ord` from Parallel Phase-B Lanes!
+    // -------------------------------------------------------------------------
+    __host__ __device__ IN4IN_NOINLINE int8_t decide_pair_ord_locked(
+        int32_t a_traj, int32_t w_ab, int32_t b_traj, bool verify_both_sides,
+        uint64_t& out_ops, uint32_t& out_g, int32_t& out_p_ja_rw_seed
+    ) const {
+        if (ctrl == nullptr) {
+            out_ops = 0ULL; out_g = 0u; out_p_ja_rw_seed = RW_UNKNOWN;
+            return GC_ORD_UNKNOWN;
+        }
+        int8_t ord = GC_ORD_UNKNOWN;
+        bool done = false;
+#ifdef __CUDA_ARCH__
+        uint32_t ns = 128u;
+#endif
+        while (!done) {
+            if (gc_ld_rlx_cta_u32(&ctrl->rt_lock) == 0u &&
+                gc_cas_cta_u32(&ctrl->rt_lock, 0u, 1u) == 0u) {
+                gc_fence_cta();
+                ord = decide_pair_ord(a_traj, w_ab, b_traj, verify_both_sides,
+                                      out_ops, out_g, out_p_ja_rw_seed);
+                gc_fence_cta();
+                gc_st_rel_cta_u32(&ctrl->rt_lock, 0u);
+                done = true;
+            } else {
+#ifdef __CUDA_ARCH__
+                __nanosleep(ns);
+                if (ns < 4096u) ns <<= 1;
+#endif
+            }
+        }
+        return ord;
+    }
+};
+
+} // namespace in4in

@@ -267,6 +267,11 @@ MODULES=(
   UnconditionalHeightAVLRangeTableDAG
   Interface1PSPACEVsInterface23HighRay
   NonSharedC5InvolutionAndInducedJoin
+  BetaFreeContractionAndAntiDeferral
+  SymmetricSegSLPCompositionAndSiege
+  LeftSpineJumpNearLinearRangeTable
+  Interface23ComplexitySandwichAndNonUFCrucible
+  GlobalUnfilteredH7RankSeparation
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)
