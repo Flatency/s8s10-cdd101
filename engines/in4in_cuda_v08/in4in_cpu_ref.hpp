@@ -1,0 +1,1498 @@
+// =============================================================================
+// Candidate 101 (`s8s10-cdd101`) -- Sprint 47 Track 47F
+// `in4in_cpu_ref.hpp`: Lambda AST, BLC/Named Parsers, Canonical Benchmarks
+//                      (incl. DoubleConj_m, Min_B68F0_Lin, AltB68B0101_S1, Tower, RackTest),
+//                      S8S10 Compiler, Readback, Zero-Leak Audit & CPU Golden Ref (v0.4)
+// =============================================================================
+#pragma once
+
+#include "in4in_l0_kernel.cuh"
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <tuple>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace in4in {
+
+// =============================================================================
+// Lambda-Term Arena, BLC Parser/Serializer, Named Parser & Alpha-Eq
+// =============================================================================
+
+enum class TermKind : uint8_t { Var = 0, Lam = 1, App = 2 };
+
+struct TermNode {
+    TermKind kind;
+    uint32_t a; // var index, lam body, or app func
+    uint32_t b; // app arg
+};
+
+struct TermArena {
+    std::vector<TermNode> nodes;
+
+    uint32_t mk_var(uint32_t idx) {
+        uint32_t id = static_cast<uint32_t>(nodes.size());
+        nodes.push_back(TermNode{TermKind::Var, idx, 0u});
+        return id;
+    }
+    uint32_t mk_lam(uint32_t body) {
+        uint32_t id = static_cast<uint32_t>(nodes.size());
+        nodes.push_back(TermNode{TermKind::Lam, body, 0u});
+        return id;
+    }
+    uint32_t mk_app(uint32_t f, uint32_t a) {
+        uint32_t id = static_cast<uint32_t>(nodes.size());
+        nodes.push_back(TermNode{TermKind::App, f, a});
+        return id;
+    }
+    uint32_t mk_church(size_t n) {
+        uint32_t cur = mk_var(0u);
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t f = mk_var(1u);
+            cur = mk_app(f, cur);
+        }
+        return mk_lam(mk_lam(cur));
+    }
+
+    static bool parse_blc(const std::string& bits, TermArena& arena, uint32_t& root_out) {
+        arena.nodes.clear();
+        enum Frame { FParse, FLam, FApp };
+        std::vector<Frame> stk = {FParse};
+        std::vector<uint32_t> res;
+        size_t pos = 0, n = bits.size();
+        while (!stk.empty()) {
+            Frame f = stk.back();
+            stk.pop_back();
+            if (f == FParse) {
+                if (pos >= n) return false;
+                if (bits[pos] == '0') {
+                    if (pos + 1 >= n) return false;
+                    if (bits[pos + 1] == '0') {
+                        pos += 2;
+                        stk.push_back(FLam);
+                        stk.push_back(FParse);
+                    } else if (bits[pos + 1] == '1') {
+                        pos += 2;
+                        stk.push_back(FApp);
+                        stk.push_back(FParse);
+                        stk.push_back(FParse);
+                    } else return false;
+                } else if (bits[pos] == '1') {
+                    size_t st = pos;
+                    while (pos < n && bits[pos] == '1') ++pos;
+                    if (pos >= n || bits[pos] != '0') return false;
+                    uint32_t idx = static_cast<uint32_t>(pos - st - 1);
+                    ++pos;
+                    res.push_back(arena.mk_var(idx));
+                } else return false;
+            } else if (f == FLam) {
+                uint32_t body = res.back(); res.pop_back();
+                res.push_back(arena.mk_lam(body));
+            } else {
+                uint32_t arg = res.back(); res.pop_back();
+                uint32_t fn = res.back(); res.pop_back();
+                res.push_back(arena.mk_app(fn, arg));
+            }
+        }
+        if (pos != n || res.size() != 1) return false;
+        root_out = res.back();
+        return true;
+    }
+
+    std::string to_blc(uint32_t root) const {
+        std::string out;
+        std::vector<uint32_t> stk = {root};
+        while (!stk.empty()) {
+            uint32_t id = stk.back();
+            stk.pop_back();
+            const TermNode& nd = nodes[id];
+            if (nd.kind == TermKind::Var) {
+                out.append(static_cast<size_t>(nd.a) + 1, '1');
+                out.push_back('0');
+            } else if (nd.kind == TermKind::Lam) {
+                out.append("00");
+                stk.push_back(nd.a);
+            } else {
+                out.append("01");
+                stk.push_back(nd.b);
+                stk.push_back(nd.a);
+            }
+        }
+        return out;
+    }
+
+    static std::vector<std::string> tokenize_named(const std::string& src) {
+        std::vector<std::string> toks;
+        size_t i = 0, n = src.size();
+        while (i < n) {
+            unsigned char c = static_cast<unsigned char>(src[i]);
+            if (std::isspace(c)) {
+                ++i;
+            } else if (c == '(' || c == ')' || c == '.') {
+                toks.emplace_back(1, static_cast<char>(c));
+                ++i;
+            } else if (c == '\\') {
+                toks.emplace_back("\\");
+                ++i;
+            } else if (c == 0xCE && (i + 1 < n) && static_cast<unsigned char>(src[i + 1]) == 0xBB) {
+                // UTF-8 'λ'
+                toks.emplace_back("\\");
+                i += 2;
+            } else if (std::isalnum(c) || c == '_' || c == '\'') {
+                size_t st = i++;
+                while (i < n) {
+                    unsigned char d = static_cast<unsigned char>(src[i]);
+                    if (std::isalnum(d) || d == '_' || d == '\'') ++i;
+                    else break;
+                }
+                toks.push_back(src.substr(st, i - st));
+            } else {
+                ++i;
+            }
+        }
+        return toks;
+    }
+
+    struct NamedParser {
+        const std::vector<std::string>& toks;
+        size_t pos;
+        TermArena& arena;
+        const std::unordered_map<std::string, uint32_t>& macros;
+
+        bool has() const { return pos < toks.size(); }
+        const std::string& peek() const { return toks[pos]; }
+
+        uint32_t parse_expr(std::vector<std::string>& binders) {
+            if (has() && peek() == "\\") {
+                ++pos;
+                std::vector<std::string> vars;
+                while (has() && peek() != "." && peek() != "(" && peek() != ")" && peek() != "\\") {
+                    vars.push_back(toks[pos++]);
+                }
+                if (has() && peek() == ".") ++pos;
+                for (const auto& v : vars) binders.push_back(v);
+                uint32_t body = parse_expr(binders);
+                for (size_t i = 0; i < vars.size(); ++i) {
+                    binders.pop_back();
+                    body = arena.mk_lam(body);
+                }
+                return body;
+            }
+            return parse_app(binders);
+        }
+
+        uint32_t parse_app(std::vector<std::string>& binders) {
+            std::vector<uint32_t> items;
+            while (has() && peek() != ")") {
+                if (peek() == "\\") {
+                    items.push_back(parse_expr(binders));
+                    break;
+                }
+                items.push_back(parse_atom(binders));
+            }
+            uint32_t res = items[0];
+            for (size_t i = 1; i < items.size(); ++i) res = arena.mk_app(res, items[i]);
+            return res;
+        }
+
+        uint32_t parse_atom(std::vector<std::string>& binders) {
+            if (peek() == "(") {
+                ++pos;
+                uint32_t inner = parse_expr(binders);
+                if (has() && peek() == ")") ++pos;
+                return inner;
+            }
+            std::string name = toks[pos++];
+            for (int i = static_cast<int>(binders.size()) - 1; i >= 0; --i) {
+                if (binders[static_cast<size_t>(i)] == name) {
+                    return arena.mk_var(static_cast<uint32_t>(binders.size() - 1u - static_cast<size_t>(i)));
+                }
+            }
+            auto it = macros.find(name);
+            if (it != macros.end()) return it->second;
+            fprintf(stderr, "Unbound variable: %s\n", name.c_str());
+            exit(1);
+        }
+    };
+
+    uint32_t parse_named(const std::string& src, const std::unordered_map<std::string, uint32_t>& macros) {
+        auto toks = tokenize_named(src);
+        NamedParser p{toks, 0, *this, macros};
+        std::vector<std::string> binders;
+        return p.parse_expr(binders);
+    }
+};
+
+// =============================================================================
+// Canonical Non-EAL & `tests_eal` Benchmark Builders (Exact Match to benchmarks.rs)
+// =============================================================================
+
+struct EalTestCase {
+    std::string label;
+    std::string source_blc;
+    std::string normal_blc;
+};
+
+inline std::vector<EalTestCase> load_tests_eal_file(const std::string& path) {
+    std::vector<EalTestCase> out;
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) return out;
+    std::string line;
+    while (std::getline(ifs, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
+        if (line.empty()) continue;
+        size_t dash = line.rfind(" - ");
+        if (dash == std::string::npos) continue;
+        std::string normal = line.substr(dash + 3);
+        while (!normal.empty() && normal.front() == ' ') normal.erase(normal.begin());
+        std::string left = line.substr(0, dash);
+        while (!left.empty() && left.back() == ' ') left.pop_back();
+        size_t colon = left.rfind(':');
+        if (colon == std::string::npos) continue;
+        std::string label = left.substr(0, colon);
+        std::string src = left.substr(colon + 1);
+        while (!src.empty() && src.front() == ' ') src.erase(src.begin());
+        out.push_back(EalTestCase{label, src, normal});
+    }
+    return out;
+}
+
+inline uint32_t make_c2_c2(TermArena& arena) {
+    uint32_t c2a = arena.mk_church(2);
+    uint32_t c2b = arena.mk_church(2);
+    return arena.mk_app(c2a, c2b);
+}
+
+inline uint32_t make_dist_k(TermArena& arena, size_t k) {
+    std::unordered_map<std::string, uint32_t> empty;
+    std::string body = "((\\v2.\\v3.\\v4.v2 (v3 v4)) v0 v0 "
+        "((\\v2.v2 ((\\v3.v3 (\\v4.(\\v5.\\v6.v5 (\\v7.v5 (v7 v6))) v2 (v1 v4))) (v0 v2))) (v0 v1)))";
+    for (size_t i = 0; i < k; ++i) body = "(v0 " + body + ")";
+    std::string s = "(\\v0.\\v1." + body + ") (\\v0.\\v1.\\v2.v0 (v0 v1) (\\v3.v0 v2 v3)) (\\v0.\\v1.v0 v1) "
+                    "(\\v0.(\\v1.\\v2.v1 (v1 (v1 v2))) (v0 (v0 v0)) v0)";
+    return arena.parse_named(s, empty);
+}
+
+inline uint32_t make_rc2_not_c2g(TermArena& arena, size_t k) {
+    std::unordered_map<std::string, uint32_t> empty;
+    uint32_t c2 = arena.mk_church(2);
+    uint32_t not_lin = arena.parse_named("\\p x0 x1. p x1 x0", empty);
+    uint32_t p_mix = arena.parse_named("\\a b. a (b a)", empty);
+    uint32_t x_self = arena.parse_named("\\x. x x", empty);
+    uint32_t cur = not_lin;
+    for (size_t i = 0; i < k; ++i) {
+        cur = arena.mk_app(arena.mk_church(2), cur);
+    }
+    uint32_t a1 = arena.mk_app(cur, p_mix);
+    uint32_t a2 = arena.mk_app(c2, a1);
+    return arena.mk_app(a2, x_self);
+}
+
+inline uint32_t make_sq_alt_f0f1(TermArena& arena, size_t d) {
+    std::unordered_map<std::string, uint32_t> empty, env;
+    env["F0"]   = arena.parse_named("\\f x y. (\\g. g (g x) (\\z. g y z)) (\\a b. f a b)", empty);
+    env["F1"]   = arena.parse_named("\\f x y. (\\g. g (\\z. g x z) (g y)) (\\a b. f a b)", empty);
+    env["BASE"] = arena.parse_named("\\a b. a b", empty);
+    env["C2"]   = arena.mk_church(2);
+    std::string s = "h" + std::to_string(d) + " BASE C2 C2";
+    for (size_t i = d; i >= 1; --i) {
+        s = "(\\h" + std::to_string(i) + ". " + s + ") (\\f. h" + std::to_string(i - 1) +
+            " (F1 (h" + std::to_string(i - 1) + " f)))";
+    }
+    s = "(\\h0. " + s + ") F0";
+    return arena.parse_named(s, env);
+}
+
+inline uint32_t make_comm4_sq(TermArena& arena, size_t d) {
+    std::unordered_map<std::string, uint32_t> empty, env;
+    env["BASE2"] = arena.parse_named("\\a b. a b", empty);
+    env["C2"]    = arena.mk_church(2);
+    env["F0"]    = arena.parse_named("\\f x y. (\\g. g (g x) (\\z. g y z)) (\\a b. f a b)", empty);
+    env["F1"]    = arena.parse_named("\\f x y. (\\g. g (\\z. g x z) (g y)) (\\a b. f a b)", empty);
+    env["F2"]    = arena.parse_named("\\f x y. (\\g. g (g (\\z. x z)) (\\w. g y w)) (\\a b. f a b)", empty);
+    env["F3"]    = arena.parse_named("\\f x y. (\\g. g (\\z. g x z) (\\w. g (g y) w)) (\\a b. f a b)", empty);
+    std::string s = "h" + std::to_string(d) + " BASE2 C2 C2";
+    for (size_t i = d; i >= 1; --i) {
+        std::string p = std::to_string(i - 1);
+        s = "(\\h" + std::to_string(i) + ". " + s + ") (\\f. F0 (h" + p + " (F1 (h" + p +
+            " (F2 (h" + p + " (F3 (h" + p + " f))))))))";
+    }
+    s = "(\\h0. " + s + ") F0";
+    return arena.parse_named(s, env);
+}
+
+inline uint32_t make_fc_4step(TermArena& arena, size_t r) {
+    std::unordered_map<std::string, uint32_t> empty, env;
+    env["BASE"] = arena.parse_named("\\a b. a b", empty);
+    env["C2"]   = arena.mk_church(2);
+    std::string c2r_f = "f";
+    for (size_t i = 0; i < r; ++i) c2r_f = "(C2 " + c2r_f + ")";
+    env["FC"] = arena.parse_named("\\f x y. f (" + c2r_f + " x) (\\z. f y z)", env);
+    return arena.parse_named("FC (FC (FC (FC BASE))) C2 C2", env);
+}
+
+inline uint32_t make_omega(TermArena& arena) {
+    std::unordered_map<std::string, uint32_t> empty;
+    return arena.parse_named("(\\x. x x) (\\y. y y)", empty);
+}
+
+inline std::string make_bb_src(const std::string& bstr) {
+    std::string left = "(\\a. f a)";
+    std::string right = "((\\u. \\q. q) (\\r. r))";
+    for (char ch : bstr) {
+        left = "(I5 " + left + ")";
+        std::string gad = (ch == '0') ? "I4" : "I5";
+        right = "(" + gad + " " + right + ")";
+    }
+    return "(\\f. " + left + " " + right + ")";
+}
+
+inline std::string make_bb68_arg_src(const std::string& bstr, const std::string& payload) {
+    std::string left = "(\\a. f a)";
+    std::string right = "((\\u. " + payload + ") (\\r. r))";
+    for (char ch : bstr) {
+        left = "(I8 " + left + ")";
+        std::string gad = (ch == '0') ? "I6" : "I8";
+        right = "(" + gad + " " + right + ")";
+    }
+    return "(\\f. " + left + " " + right + ")";
+}
+
+inline std::unordered_map<std::string, uint32_t> build_double_conj_env(TermArena& arena) {
+    std::unordered_map<std::string, uint32_t> empty, env;
+    env["I"]     = arena.parse_named("\\z. z", empty);
+    env["C2"]    = arena.mk_church(2);
+    env["C3"]    = arena.mk_church(3);
+    env["BASE2"] = arena.parse_named("\\a b. a b", empty);
+    env["I4"]    = arena.parse_named("(\\tA tB. \\x. tA (tB x (\\u. u)) (\\v. v)) (\\x. (\\g a. g a) (\\y. x)) (\\x. (\\g a. (\\h. h a) g) (\\y. x))", empty);
+    env["I5"]    = arena.parse_named("(\\tA tB. \\x. tB (tA x (\\u. u)) (\\v. v)) (\\x. (\\g a. g a) (\\y. x)) (\\x. (\\g a. (\\h. h a) g) (\\y. x))", empty);
+    env["I6"]    = arena.parse_named("(\\t. \\x. t (t x (\\u. u)) (\\v. v)) (\\x. (\\g a. g a) (\\y. x))", empty);
+    env["I8"]    = arena.parse_named("(\\f. \\x. f (f x)) ((\\t. \\x. t x (\\u. u)) (\\x. (\\g a. g a) (\\y. x)))", empty);
+    env["F0"]    = arena.parse_named("\\f x y. (\\g. g (g x) (\\z. g y z)) (\\a b. f a b)", empty);
+    env["F1"]    = arena.parse_named("\\f x y. (\\g. g (\\z. g x z) (g y)) (\\a b. f a b)", empty);
+    env["F2"]    = arena.parse_named("\\f x y. (\\g. g (g (\\z. x z)) (\\w. g y w)) (\\a b. f a b)", empty);
+    env["F3"]    = arena.parse_named("\\f x y. (\\g. g (\\z. g x z) (\\w. g (g y) w)) (\\a b. f a b)", empty);
+    env["B01"]    = arena.parse_named(make_bb_src("01"), env);
+    env["B0101"]  = arena.parse_named(make_bb_src("0101"), env);
+    env["B68"]    = arena.parse_named(make_bb68_arg_src("0", "\\q. q"), env);
+    env["B68_01"] = arena.parse_named(make_bb68_arg_src("01", "\\q. q"), env);
+    env["BBASE2"] = arena.parse_named(make_bb68_arg_src("0", "BASE2") + " (\\z. z)", env);
+    return env;
+}
+
+inline uint32_t make_double_conj_m(TermArena& arena, size_t alt_m) {
+    auto env = build_double_conj_env(arena);
+    std::string body = "f";
+    for (size_t i = 0; i < alt_m; ++i) {
+        body = "A (B (" + body + "))";
+    }
+    std::string src = "(\\A B. (\\H. H (H BBASE2) C3 C2) (\\f. " + body +
+                      ")) (\\f. B68 (F0 (B0101 (F1 f)))) (\\f. B68_01 (F2 (B01 (F3 f))))";
+    return arena.parse_named(src, env);
+}
+
+inline uint32_t make_min_b68f0_lin(TermArena& arena, size_t k) {
+    auto env = build_double_conj_env(arena);
+    std::string body = "I";
+    for (size_t i = 0; i < k; ++i) {
+        body = "A (" + body + ")";
+    }
+    std::string src = "(\\A. (" + body + ") C3 C2) (\\f. B68 (F0 f))";
+    return arena.parse_named(src, env);
+}
+
+inline uint32_t make_alt_b68_b0101_s1(TermArena& arena, size_t m) {
+    std::unordered_map<std::string, uint32_t> empty;
+    auto env = build_double_conj_env(arena);
+    env["F0R"] = arena.parse_named("\\f x y. f (f x) (\\z. f y z)", empty);
+    std::string chain = "BASE2";
+    for (size_t i = 0; i < m; ++i) {
+        std::string op = ((i & 1u) == 0u) ? "B68" : "B0101";
+        chain = op + " (S (" + chain + "))";
+    }
+    std::string src = "(\\S. (" + chain + ") C2 C2) (C2 F0R)";
+    return arena.parse_named(src, env);
+}
+
+// Track 48E / 50C / 50D / 51F Hard Witnesses for E3 A/B & E5 On-GPU `RangeTable_DAG` Audit!
+inline uint32_t make_t_swap(TermArena& arena, size_t d) {
+    if (d < 2) d = 2;
+    std::string drv = "x";
+    for (size_t i = 1; i < d; ++i) {
+        drv = "(x " + drv + ")";
+    }
+    std::unordered_map<std::string, uint32_t> env;
+    env["C2"] = arena.mk_church(2);
+    std::string src = "(\\x. " + drv + ") (\\a b d. C2 (\\c. (d (b (a c))) (d c)) d)";
+    return arena.parse_named(src, env);
+}
+
+inline uint32_t make_nest_l_k3_d4(TermArena& arena) {
+    std::unordered_map<std::string, uint32_t> env;
+    env["C2"] = arena.mk_church(2);
+    std::string src = "(\\x. (((x x) x) x)) (\\a b d. C2 (\\c. (d (b (a c))) (d c)) d)";
+    return arena.parse_named(src, env);
+}
+
+inline uint32_t make_d_alt_s1(TermArena& arena, size_t m) {
+    std::unordered_map<std::string, uint32_t> empty;
+    uint32_t d_comb = arena.parse_named("\\x. x x", empty);
+    uint32_t alts1  = make_alt_b68_b0101_s1(arena, m);
+    return arena.mk_app(d_comb, alts1);
+}
+
+inline uint32_t make_ut_tower_b2sol_depth(TermArena& arena, size_t depth) {
+    std::unordered_map<std::string, uint32_t> empty;
+    uint32_t cur = arena.parse_named("\\a b. (\\x. (\\y. x) x) (\\c. b (a c))", empty);
+    size_t lim = (depth < 1) ? 1 : depth;
+    for (size_t i = 1; i < lim; ++i) {
+        uint32_t b2 = arena.parse_named("\\a b. (\\x. (\\y. x) x) (\\c. b (a c))", empty);
+        cur = arena.mk_app(b2, cur);
+    }
+    return cur;
+}
+
+inline uint32_t make_ut_tower_b2sol(TermArena& arena, size_t m) {
+    size_t mv = (m < 1) ? 1 : m;
+    return make_ut_tower_b2sol_depth(arena, 2 * mv + 2);
+}
+
+inline uint32_t make_ut_s284(TermArena& arena) {
+    std::unordered_map<std::string, uint32_t> empty;
+    return arena.parse_named("((((\\a. a a) (\\a. a (\\b. a))) ((\\a b. b a) (\\x. x))) (\\x. x))", empty);
+}
+
+inline uint32_t make_ut_ua(TermArena& arena) {
+    std::unordered_map<std::string, uint32_t> empty;
+    return arena.parse_named("\\z. ((((\\a. a a) (\\a. a (\\b. a))) ((\\a b. b a) z)) (\\x. x))", empty);
+}
+
+// Exact BLC Universal Self-Interpreter (`uni.blc`) + `towerify.py` encoding
+inline std::string make_tower_blc(const std::string& inner_blc, size_t height) {
+    static const char* UNI_BLC =
+        "0101000110100000000101011000000000011110000101111110011110000101110011110000001111000010110110111001111100001111100001011110100111010010110011100001101100001011111000011111000011100110111101111100111101110110000110010001101000011010";
+    static const char* CHURCH_TRUE  = "0000110";
+    static const char* CHURCH_FALSE = "000010";
+    static const char* LIST_NIL     = "000010";
+    static const char* CONS_PREFIX  = "00010110";
+
+    std::string cur = inner_blc;
+    for (size_t h = 0; h < height; ++h) {
+        std::string wrapped = "00" + cur;
+        std::string encoded;
+        encoded.reserve(wrapped.size() * 16 + 16);
+        for (char bit : wrapped) {
+            encoded += CONS_PREFIX;
+            encoded += (bit == '0') ? CHURCH_TRUE : CHURCH_FALSE;
+        }
+        encoded += LIST_NIL;
+        cur = std::string("01") + UNI_BLC + encoded;
+    }
+    return cur;
+}
+
+inline std::string flatlen_to_decimal(const FlatLen& v) {
+    if (v.is_zero()) return "0";
+    FlatLen cur = v;
+    std::vector<uint32_t> chunks;
+    while (!cur.is_zero()) {
+        FlatLen q{};
+        uint64_t rem = 0ULL;
+        cur.div_rem_u64(1000000000ULL, q, rem);
+        chunks.push_back(static_cast<uint32_t>(rem));
+        cur = q;
+    }
+    std::string out = std::to_string(chunks.back());
+    for (int i = static_cast<int>(chunks.size()) - 2; i >= 0; --i) {
+        char buf[16];
+        snprintf(buf, sizeof(buf), "%09u", chunks[static_cast<size_t>(i)]);
+        out += buf;
+    }
+    return out;
+}
+
+// =============================================================================
+// Host Memory Container for a Full `IN4IN-HW v0.7` Machine (CPU & GPU Mirror!)
+// =============================================================================
+
+struct MachineCaps {
+    uint32_t l0_cap;
+    uint32_t l0_bk_cap;
+    uint32_t active_cap;
+    uint32_t io_ring_cap;
+    uint32_t rope_cap;
+    uint32_t rope_memo_cap;
+    uint32_t zmemo_cap;
+    uint32_t cancel_cap;
+    uint32_t orbit_cap;
+    uint32_t base_pt_cap;
+    uint32_t zentry_cap;
+    uint32_t bit_cap;
+    uint32_t bit_memo_cap;
+    uint32_t big_limb_cap;
+    uint32_t trans_cap;
+    uint32_t jump_block_cap;
+    // v0.7 Fixed-Slab `RankWordDAG` + `RangeTable_DAG` + `DagJumpNode` capacities (all power-of-2 hash tables!)
+    uint32_t gc_rw_cap;
+    uint32_t rt_rope_cap;
+    uint32_t rt_ljump_cap;
+    uint32_t rt_rec_cap;
+    uint32_t rt_zero_memo_cap;
+    uint32_t rt_eq_cap;
+    uint32_t gc_k1_cap;
+    uint32_t gc_word_ord_cap;
+    uint64_t gc_max_total_ops;
+
+    static MachineCaps standard() {
+        return MachineCaps{
+            131072u,    // l0_cap (4096 superblocks)
+            65536u,     // l0_bk_cap
+            131072u,    // active_cap (pow2)
+            4096u,      // io_ring_cap (pow2)
+            524288u,    // rope_cap
+            1048576u,   // rope_memo_cap (pow2)
+            1048576u,   // zmemo_cap (pow2)
+            32768u,     // cancel_cap (pow2, 2-way flat seqlock)
+            65536u,     // orbit_cap (pow2, 2-way flat seqlock)
+            65536u,     // base_pt_cap
+            2097152u,   // zentry_cap
+            524288u,    // bit_cap
+            1048576u,   // bit_memo_cap (pow2)
+            131072u,    // big_limb_cap
+            131072u,    // trans_cap (pow2)
+            32768u,     // jump_block_cap (32K x 128B = 4 MiB for persistent JumpRope)
+            262144u,    // gc_rw_cap (`rt_heads` = 524,288 x 8B = 4 MiB, -50% vs v0.7!)
+            1048576u,   // rt_rope_cap (1M x 64B = 64 MiB; covers SqAlt5 688K with 0 soft-clears!)
+            DAG_LJUMP_CACHE_CAP, // rt_ljump_cap (4096 x 32B = 128 KiB L2-hot!)
+            524288u,    // rt_rec_cap (512K x 32B = 16 MiB; covers SqAlt5 104K with 0 flushes!)
+            131072u,    // rt_zero_memo_cap (pow2, 4-way)
+            65536u,     // rt_eq_cap (pow2, 4-way)
+            16384u,     // gc_k1_cap (pow2)
+            4096u,      // gc_word_ord_cap (pow2)
+            1200000ULL  // gc_max_total_ops
+        };
+    }
+
+    static MachineCaps compact() {
+        return MachineCaps{
+            32768u,     // l0_cap (1024 superblocks)
+            16384u,     // l0_bk_cap
+            32768u,     // active_cap
+            2048u,      // io_ring_cap
+            131072u,    // rope_cap
+            262144u,    // rope_memo_cap
+            262144u,    // zmemo_cap
+            4096u,      // cancel_cap
+            16384u,     // orbit_cap
+            16384u,     // base_pt_cap
+            262144u,    // zentry_cap
+            131072u,    // bit_cap
+            262144u,    // bit_memo_cap
+            32768u,     // big_limb_cap
+            32768u,     // trans_cap
+            8192u,      // jump_block_cap
+            32768u,     // gc_rw_cap (`rt_heads` = 65,536 x 8B = 512 KiB, -50% vs v0.7!)
+            131072u,    // rt_rope_cap
+            DAG_LJUMP_CACHE_CAP, // rt_ljump_cap (4096 x 32B = 128 KiB)
+            65536u,     // rt_rec_cap
+            16384u,     // rt_zero_memo_cap (pow2, 4-way)
+            8192u,      // rt_eq_cap (pow2, 4-way)
+            8192u,      // gc_k1_cap (pow2)
+            2048u,      // gc_word_ord_cap (pow2)
+            1200000ULL  // gc_max_total_ops
+        };
+    }
+};
+
+struct LeakAudit {
+    uint32_t l0_live;
+    uint32_t sb_live;
+    uint32_t bk_live;
+    uint32_t rope_live;
+    uint32_t bit_live;
+    uint32_t biglimb_live;
+    uint32_t zentry_live;
+    uint32_t basept_live;
+    uint32_t jumpblock_live;
+    bool all_zero() const {
+        return l0_live == 0u && sb_live == 0u && bk_live == 0u &&
+               rope_live == 0u && bit_live == 0u && biglimb_live == 0u &&
+               zentry_live == 0u && basept_live == 0u && jumpblock_live == 0u;
+    }
+};
+
+struct HostMachine {
+    MachineCaps caps;
+    std::vector<L0Slot>         l0_slots;
+    std::vector<L0BkSlot>       l0_bk;
+    std::vector<SuperblockMeta> sb_meta;
+    SuperblockPoolCtrl          sb_ctrl{};
+    std::vector<ActivePair>     active_ring;
+    L0NetCtrl                   ctrl{};
+    std::vector<GpuRingCell>    req_cells;
+    GpuRingCtrl                 req_rc{};
+    std::vector<GpuRingCell>    ack_cells;
+    GpuRingCtrl                 ack_rc{};
+
+    std::vector<L1RopeSlot>     ropes;
+    std::vector<uint64_t>       rope_uids;
+    SimpleSlabCtrl              rope_ctrl{};
+    L1ModeCtrl                  mode_ctrl{};
+    std::vector<uint64_t>       rope_memo;
+    std::vector<ZMemoSlot>      zmemo_slots;
+    std::vector<CancelSlot>     cancel_slots;
+    std::vector<OrbitSlot>      orbit_slots;
+    std::vector<BasePtSlot>     base_pts;
+    SimpleSlabCtrl              bp_ctrl{};
+    std::vector<ZEntrySlot>     zentries;
+    SimpleSlabCtrl              ze_ctrl{};
+
+    std::vector<L1BitSlot>           bits_hot;
+    std::vector<L1BitAuxSlot>        bits_aux;
+    std::vector<BigLimbSlot>         big_limbs;
+    BigLimbCtrl                      big_ctrl{};
+    std::vector<uint64_t>            bit_memo;
+    std::vector<TransSlot>           trans_slots;
+    BitCtrl                          bit_ctrl{};
+    std::vector<LeftSpineJumpHeader> spine_jumps;
+    std::vector<JumpBlockSlot>       jump_blocks;
+    JumpBlockCtrl                    jump_ctrl{};
+
+    // v0.8 Zero-POD Side Tables (`l0_origins` + `l0_rw`/`l0_bk_rw`) & Fixed-Slab `RangeTable_DAG`
+    std::vector<L0RwSlot>       l0_rw;
+    std::vector<L0BkRwSlot>     l0_bk_rw;
+    std::vector<uint32_t>       l0_origins;
+    std::vector<RwNodeSlot>     gc_dag_nodes;
+    std::vector<RwAffSlot>      gc_dag_affs;
+    std::vector<uint64_t>       gc_dag_intern;
+    std::vector<DagRopeSlot>    rt_ropes;
+    std::vector<uint32_t>       rt_canon_parent;
+    std::vector<uint64_t>       rt_rope_intern;
+    std::vector<DagJumpNode>    rt_ljump_cache;
+    std::vector<RtHeadSlot>     rt_heads;
+    std::vector<RtRecSlot>      rt_recs;
+    std::vector<ZeroEvalSlot>   rt_zero_memo;
+    std::vector<DagEqMemoSlot>  rt_eq_memo;
+    std::vector<GcK1MemoSlot>   gc_k1_memo;
+    std::vector<GcWordOrdSlot>  gc_word_ord;
+    RtDagCtrl                   gc_ctrl{};
+    RtDagView                   gc_view{};
+    std::unique_ptr<RtDagScratch> gc_scratch;
+    uint16_t                    host_dag_epoch = 0u;
+    uint16_t                    host_intern_epoch = 0u;
+    uint32_t                    host_rt_epoch = 0u;
+    uint32_t                    host_rt_table_epoch = 0u;
+    uint32_t                    host_memo_epoch = 0u;
+
+    std::unique_ptr<L1WorkerScratch> scratch;
+    L1Stats                     l1_stats{};
+    WarpArena                   host_arena{};
+
+    explicit HostMachine(MachineCaps c)
+        : caps(c), gc_scratch(new RtDagScratch()), scratch(new L1WorkerScratch()) {
+        l0_slots.resize(c.l0_cap);
+        l0_bk.resize(c.l0_bk_cap);
+        sb_meta.resize(c.l0_cap / SB_SLOTS);
+        active_ring.resize(c.active_cap);
+        req_cells.resize(c.io_ring_cap);
+        ack_cells.resize(c.io_ring_cap);
+
+        ropes.resize(c.rope_cap);
+        rope_uids.resize(c.rope_cap);
+        rope_memo.resize(c.rope_memo_cap);
+        zmemo_slots.resize(c.zmemo_cap);
+        cancel_slots.resize(c.cancel_cap);
+        orbit_slots.resize(c.orbit_cap);
+        base_pts.resize(c.base_pt_cap);
+        zentries.resize(c.zentry_cap);
+
+        bits_hot.resize(c.bit_cap);
+        bits_aux.resize(c.bit_cap);
+        big_limbs.resize(c.big_limb_cap);
+        bit_memo.resize(c.bit_memo_cap);
+        trans_slots.resize(c.trans_cap);
+        spine_jumps.resize(c.bit_cap);
+        jump_blocks.resize(c.jump_block_cap);
+
+        l0_rw.resize(c.l0_cap);
+        l0_bk_rw.resize(c.l0_bk_cap);
+        l0_origins.resize(c.l0_cap, 0u);
+        gc_dag_nodes.resize(c.gc_rw_cap);
+        gc_dag_affs.resize(c.gc_rw_cap);
+        gc_dag_intern.resize(c.gc_rw_cap * 2u, 0ULL);
+        rt_ropes.resize(c.rt_rope_cap);
+        rt_canon_parent.resize(c.rt_rope_cap, 0u);
+        rt_rope_intern.resize(c.rt_rope_cap * 2u, 0ULL);
+        rt_ljump_cache.resize(c.rt_ljump_cap);
+        rt_heads.resize(c.gc_rw_cap * 2u);
+        rt_recs.resize(c.rt_rec_cap);
+        rt_zero_memo.resize(c.rt_zero_memo_cap);
+        rt_eq_memo.resize(c.rt_eq_cap);
+        gc_k1_memo.resize(c.gc_k1_cap);
+        gc_word_ord.resize(c.gc_word_ord_cap);
+        RtDagView::init_static_base_tables(rt_ropes.data(), rt_canon_parent.data());
+
+        gc_view = RtDagView{
+            gc_dag_nodes.data(), gc_dag_affs.data(), gc_dag_intern.data(),
+            rt_ropes.data(), rt_canon_parent.data(), rt_rope_intern.data(),
+            rt_ljump_cache.data(),
+            rt_heads.data(), rt_recs.data(), rt_zero_memo.data(), rt_eq_memo.data(),
+            gc_k1_memo.data(), gc_word_ord.data(),
+            &gc_ctrl, gc_scratch.get(), nullptr
+        };
+        reset();
+    }
+
+    void reset(uint32_t lcp_mode = LCP_MODE_LAZY, uint32_t v04_flags = V08_MODE_SOUND) {
+        std::memset(l0_slots.data(), 0, l0_slots.size() * sizeof(L0Slot));
+        std::memset(l0_bk.data(), 0, l0_bk.size() * sizeof(L0BkSlot));
+        std::memset(l0_origins.data(), 0, l0_origins.size() * sizeof(uint32_t));
+        std::memset(sb_meta.data(), 0, sb_meta.size() * sizeof(SuperblockMeta));
+        sb_ctrl = SuperblockPoolCtrl{pack_aba64(0u, NULL_IDX), 0u, static_cast<uint32_t>(sb_meta.size()), 0u, 0u, 0u, 0u, 0u, 0u};
+        std::memset(active_ring.data(), 0, active_ring.size() * sizeof(ActivePair));
+        ctrl = L0NetCtrl{};
+        ctrl.root_mate = EP_UNLINKED;
+        ctrl.active_mask = caps.active_cap - 1u;
+        ctrl.bk_cap = caps.l0_bk_cap;
+        ctrl.bk_bump = 1u;
+        ctrl.next_orig_id = 1u;
+        ctrl.v04_flags = v04_flags;
+
+        for (uint32_t i = 0u; i < caps.io_ring_cap; ++i) {
+            req_cells[i] = GpuRingCell{i, 0u, 0u, IOMsg{}};
+            ack_cells[i] = GpuRingCell{i, 0u, 0u, IOMsg{}};
+        }
+        req_rc = GpuRingCtrl{0ULL, 0ULL, caps.io_ring_cap - 1u, 0u, 0u, 0u, 0u, 0u};
+        ack_rc = GpuRingCtrl{0ULL, 0ULL, caps.io_ring_cap - 1u, 0u, 0u, 0u, 0u, 0u};
+
+        std::memset(ropes.data(), 0, ropes.size() * sizeof(L1RopeSlot));
+        std::memset(rope_uids.data(), 0, rope_uids.size() * sizeof(uint64_t));
+        L1StoreView::init_constants(ropes.data(), rope_uids.data());
+        rope_ctrl = SimpleSlabCtrl{0ULL, 3u, caps.rope_cap, 0u, 0u, 0u, 0u};
+        mode_ctrl = L1ModeCtrl{3ULL, lcp_mode, 0u, 0u, 0u};
+        std::memset(rope_memo.data(), 0, rope_memo.size() * sizeof(uint64_t));
+        std::memset(zmemo_slots.data(), 0, zmemo_slots.size() * sizeof(ZMemoSlot));
+        std::memset(cancel_slots.data(), 0, cancel_slots.size() * sizeof(CancelSlot));
+        std::memset(orbit_slots.data(), 0, orbit_slots.size() * sizeof(OrbitSlot));
+        std::memset(base_pts.data(), 0, base_pts.size() * sizeof(BasePtSlot));
+        bp_ctrl = SimpleSlabCtrl{0ULL, 1u, caps.base_pt_cap, 0u, 0u, 0u, 0u};
+        std::memset(zentries.data(), 0, zentries.size() * sizeof(ZEntrySlot));
+        ze_ctrl = SimpleSlabCtrl{0ULL, 1u, caps.zentry_cap, 0u, 0u, 0u, 0u};
+
+        std::memset(bits_hot.data(), 0, bits_hot.size() * sizeof(L1BitSlot));
+        std::memset(bits_aux.data(), 0, bits_aux.size() * sizeof(L1BitAuxSlot));
+        BitSlabView::init_constants(bits_hot.data(), bits_aux.data());
+        std::memset(big_limbs.data(), 0, big_limbs.size() * sizeof(BigLimbSlot));
+        big_ctrl = BigLimbCtrl{0ULL, 1u, caps.big_limb_cap, 0u, 0u, 0u, 0u};
+        std::memset(bit_memo.data(), 0, bit_memo.size() * sizeof(uint64_t));
+        std::memset(trans_slots.data(), 0, trans_slots.size() * sizeof(TransSlot));
+        bit_ctrl = BitCtrl{0ULL, 3ULL, 3u, caps.bit_cap, 0u, 0u, 0u, 0u};
+        std::memset(spine_jumps.data(), 0, spine_jumps.size() * sizeof(LeftSpineJumpHeader));
+        jump_ctrl = JumpBlockCtrl{0ULL, 1u, caps.jump_block_cap, 0u, 0u, 0u, 0u, spine_jumps.data(), jump_blocks.data()};
+
+        // O(1) Epoch-Based Reset for `RankWordDAG` + `RangeTable_DAG` + `DagJumpNode`!
+        if (gc_ctrl.has_canon_unions != 0u) {
+            uint32_t lim = gc_ctrl.canon_dirty_max + 1u;
+            if (lim > caps.rt_rope_cap) lim = caps.rt_rope_cap;
+            std::memset(rt_canon_parent.data(), 0, lim * sizeof(uint32_t));
+        }
+        if (host_dag_epoch == 0xFFFFu) {
+            std::memset(gc_dag_intern.data(), 0, gc_dag_intern.size() * sizeof(uint64_t));
+            host_dag_epoch = 1u;
+        } else {
+            host_dag_epoch = static_cast<uint16_t>(host_dag_epoch + 1u);
+        }
+        if (host_intern_epoch == 0xFFFFu) {
+            std::memset(rt_rope_intern.data(), 0, rt_rope_intern.size() * sizeof(uint64_t));
+            host_intern_epoch = 1u;
+        } else {
+            host_intern_epoch = static_cast<uint16_t>(host_intern_epoch + 1u);
+        }
+        if (host_rt_epoch == 0xFFFFFFFFu) {
+            std::memset(rt_zero_memo.data(),   0, rt_zero_memo.size() * sizeof(ZeroEvalSlot));
+            std::memset(rt_eq_memo.data(),     0, rt_eq_memo.size() * sizeof(DagEqMemoSlot));
+            std::memset(rt_ljump_cache.data(), 0, rt_ljump_cache.size() * sizeof(DagJumpNode));
+            host_rt_epoch = 1u;
+        } else {
+            host_rt_epoch += 1u;
+        }
+        if (host_rt_table_epoch >= RT_EPOCH12_MASK) {
+            std::memset(rt_heads.data(), 0, rt_heads.size() * sizeof(RtHeadSlot));
+            host_rt_table_epoch = 1u;
+        } else {
+            host_rt_table_epoch += 1u;
+        }
+        if (host_memo_epoch == 0xFFFFFFFFu) {
+            std::memset(gc_k1_memo.data(),  0, gc_k1_memo.size() * sizeof(GcK1MemoSlot));
+            std::memset(gc_word_ord.data(), 0, gc_word_ord.size() * sizeof(GcWordOrdSlot));
+            host_memo_epoch = 1u;
+        } else {
+            host_memo_epoch += 1u;
+        }
+        gc_ctrl = RtDagCtrl{};
+        gc_ctrl.dag_len          = 2u;
+        gc_ctrl.dag_cap          = caps.gc_rw_cap;
+        gc_ctrl.dag_mask         = static_cast<uint32_t>(gc_dag_intern.size() - 1u);
+        gc_ctrl.rope_len         = DAG_ROPE_BASE_LEN;
+        gc_ctrl.rope_cap         = caps.rt_rope_cap;
+        gc_ctrl.rope_mask        = static_cast<uint32_t>(rt_rope_intern.size() - 1u);
+        gc_ctrl.ljump_mask       = caps.rt_ljump_cap - 1u;
+        gc_ctrl.ljump_len        = 0u;
+        gc_ctrl.has_canon_unions = 0u;
+        gc_ctrl.canon_dirty_max  = 0u;
+        gc_ctrl.rt_heads_cap   = static_cast<uint32_t>(rt_heads.size());
+        gc_ctrl.rt_rec_len     = 0u;
+        gc_ctrl.rt_rec_cap     = caps.rt_rec_cap;
+        gc_ctrl.zero_eval_mask = caps.rt_zero_memo_cap - 1u;
+        gc_ctrl.eq_memo_mask   = caps.rt_eq_cap - 1u;
+        gc_ctrl.k1_memo_mask   = caps.gc_k1_cap - 1u;
+        gc_ctrl.word_ord_mask  = caps.gc_word_ord_cap - 1u;
+        gc_ctrl.dag_epoch      = host_dag_epoch;
+        gc_ctrl.intern_epoch   = host_intern_epoch;
+        gc_ctrl.rt_epoch       = host_rt_epoch;
+        gc_ctrl.rt_table_epoch = host_rt_table_epoch;
+        gc_ctrl.memo_epoch     = host_memo_epoch;
+        gc_ctrl.max_sym_used   = 1u;
+        gc_ctrl.rw_active      = ((v04_flags & V05_FLAG_RANK_GRAMCUT) != 0u) ? 1u : 0u;
+        gc_ctrl.rt_dag_enabled = ((v04_flags & V06_FLAG_RANGETABLE_DAG) != 0u) ? 1u : 0u;
+        gc_ctrl.max_total_ops  = caps.gc_max_total_ops;
+        gc_ctrl.run1_lut[0]    = DAG_RID_ZERO;
+        RtDagView::init_dag_base_nodes(gc_dag_nodes.data(), gc_dag_affs.data());
+        gc_view.seed_dag_intern_prefix();
+
+        scratch->lcp.in_use = 0u;
+        l1_stats = L1Stats{};
+        host_arena = WarpArena::empty();
+    }
+
+    L0NetView view() {
+        BitSlabView bview{
+            bits_hot.data(), bits_aux.data(),
+            big_limbs.data(), &big_ctrl,
+            bit_memo.data(), caps.bit_memo_cap - 1u,
+            CtlTransView{trans_slots.data(), caps.trans_cap - 1u},
+            &bit_ctrl,
+            &jump_ctrl,
+            scratch->r64_stk, scratch->lrun_stk, scratch->sh_stk,
+            scratch->ver_stk, scratch->win_stk, scratch->sib_stk
+        };
+        L1StoreView l1view{
+            ropes.data(), rope_uids.data(), &rope_ctrl, &mode_ctrl,
+            rope_memo.data(), caps.rope_memo_cap - 1u,
+            CtlZMemoView{zmemo_slots.data(), caps.zmemo_cap - 1u},
+            CtlCancelView{cancel_slots.data(), caps.cancel_cap - 1u},
+            CtlOrbitView{orbit_slots.data(), caps.orbit_cap - 1u},
+            base_pts.data(), &bp_ctrl,
+            zentries.data(), &ze_ctrl,
+            bview,
+            &scratch->lcp
+        };
+        RtDagView* gcv = ((ctrl.v04_flags & V05_FLAG_RANK_GRAMCUT) != 0u) ? &gc_view : nullptr;
+        return L0NetView{
+            l0_slots.data(), l0_bk.data(),
+            sb_meta.data(), &sb_ctrl,
+            active_ring.data(), &ctrl,
+            req_cells.data(), &req_rc,
+            ack_cells.data(), &ack_rc,
+            l1view,
+            l0_rw.data(), l0_bk_rw.data(), l0_origins.data(), gcv
+        };
+    }
+
+    bool try_attach_acc_rw(L0NetView& v, uint32_t ep, uint32_t acc, int32_t acc_rw) {
+        if (!ep_is_port(ep)) return false;
+        uint32_t nid = ep_node(ep);
+        uint32_t s = ep_slot(ep);
+        if (s < 1u || s > 2u) return false;
+        L0Slot& sl = v.l0_slots[nid];
+        if (!tag_is_core(sl.tag())) return false;
+        if (sl.bk_handle == 0u) {
+            uint32_t w[8] = {0u, 0u, 0u, sl.aux, sl.aux2, 0u, 0u, 0u};
+            w[s] = acc;
+            int32_t old_traj_rw = (v.track_rw() && (sl.tag_flags & L0_FLAG_RW_NON_ID) != 0u) ? l0_rw[nid].rw[0] : RW_ID;
+            int32_t rws[8] = {RW_ID, RW_ID, RW_ID, old_traj_rw, RW_ID, RW_ID, RW_ID, RW_ID};
+            rws[s] = acc_rw;
+            bool bk_rw_nz = false;
+            sl.bk_handle = v.alloc_l0_bk_rw(w, rws, bk_rw_nz);
+            sl.aux = 0u;
+            sl.aux2 = 0u;
+            sl.tag_flags = (sl.tag_flags & ~L0_FLAG_RW_NON_ID) |
+                           L0_FLAG_NON_ID_BK |
+                           (bk_rw_nz ? L0_FLAG_BK_RW_NON_ID : 0u);
+            return true;
+        }
+        if (v.l0_bk[sl.bk_handle].w[s] == ROPE_ID) {
+            v.l0_bk[sl.bk_handle].w[s] = acc;
+            if (v.track_rw()) {
+                if ((sl.tag_flags & L0_FLAG_BK_RW_NON_ID) != 0u) {
+                    if (l0_bk_rw[sl.bk_handle].rw[s] != RW_ID) {
+                        v.taint_rw();
+                    } else {
+                        l0_bk_rw[sl.bk_handle].rw[s] = acc_rw;
+                    }
+                } else if (acc_rw != RW_ID) {
+                    for (uint32_t j = 0u; j < 8u; ++j) l0_bk_rw[sl.bk_handle].rw[j] = RW_ID;
+                    l0_bk_rw[sl.bk_handle].rw[s] = acc_rw;
+                    sl.tag_flags |= L0_FLAG_BK_RW_NON_ID;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    // Exact S8S10 Term Compiler with `RankWordDAG` shift propagation (matches `layer0.rs`)
+    uint32_t compile_term(const TermArena& arena, uint32_t root, bool all_lapp = false) {
+        L0NetView v = view();
+        FlatEraBuf era{scratch->era_ring, ERA_RING_MASK, 0u, 0u};
+
+        struct Joint {
+            bool is_v;
+            uint32_t id;
+            bool pol;
+            bool operator==(const Joint& o) const { return is_v == o.is_v && id == o.id && pol == o.pol; }
+            bool operator<(const Joint& o) const {
+                if (is_v != o.is_v) return is_v < o.is_v;
+                if (id != o.id) return id < o.id;
+                return pol < o.pol;
+            }
+        };
+
+        struct Edge {
+            Joint    to;
+            uint32_t w;
+            int32_t  w_rw;
+        };
+
+        std::map<Joint, std::vector<Edge>> adj;
+        uint32_t vid_counter = 0u;
+
+        auto vlink = [&](Joint a, Joint b, uint32_t w, int32_t w_rw) {
+            uint32_t w_rev = v.l1.mk_rev_move(v.l1.retain_rope(w), l1_stats, era);
+            adj[a].push_back(Edge{b, w, w_rw});
+            adj[b].push_back(Edge{a, w_rev, rw_inv(w_rw)});
+        };
+
+        struct EncRes {
+            Joint root_j;
+            std::map<uint32_t, std::pair<Joint, int32_t>> fvs;
+        };
+
+        std::function<EncRes(uint32_t)> enc = [&](uint32_t t) -> EncRes {
+            const TermNode& nd = arena.nodes[t];
+            if (nd.kind == TermKind::Var) {
+                Joint j1{true, ++vid_counter, false};
+                Joint j2{true, ++vid_counter, false};
+                vlink(j1, j2, ROPE_ID, RW_ID);
+                EncRes r{j1, {}};
+                r.fvs[nd.a] = {j2, 0};
+                return r;
+            }
+            if (nd.kind == TermKind::Lam) {
+                EncRes br = enc(nd.a);
+                uint32_t l = v.alloc_core(host_arena, TAG_LAM, 0u, 0u, 0u, 0u, 0u);
+                vlink(Joint{false, ep_port(l, 2u), false}, br.root_j, ROPE_ID, RW_ID);
+                auto it0 = br.fvs.find(0u);
+                if (it0 != br.fvs.end()) {
+                    int32_t cnt0 = it0->second.second;
+                    uint32_t w0 = (cnt0 <= 0) ? ROPE_ID : v.l1.mk_bshift(0, cnt0, false, l1_stats, era);
+                    int32_t w0_rw = (cnt0 <= 0 || !v.track_rw()) ? RW_ID : v.gc->dag_shift(cnt0);
+                    vlink(Joint{false, ep_port(l, 1u), true}, it0->second.first, w0, w0_rw);
+                } else {
+                    uint32_t e = v.alloc_core(host_arena, TAG_ERA_NEG, 0u, 0u, 0u, 0u, 0u);
+                    vlink(Joint{false, ep_port(l, 1u), true}, Joint{false, ep_port(e, 0u), false}, ROPE_ID, RW_ID);
+                }
+                EncRes out{Joint{false, ep_port(l, 0u), true}, {}};
+                for (const auto& kv : br.fvs) {
+                    if (kv.first > 0u) out.fvs[kv.first - 1u] = {kv.second.first, kv.second.second + 1};
+                }
+                return out;
+            }
+            EncRes fr = enc(nd.a);
+            EncRes ar = enc(nd.b);
+            bool active = !all_lapp;
+            uint32_t a = v.alloc_core(host_arena, active ? TAG_APP : TAG_LAPP, 0u, 0u, 0u, 0u, 0u);
+            vlink(Joint{false, ep_port(a, active ? 0u : 2u), false}, fr.root_j, ROPE_ID, RW_ID);
+            vlink(Joint{false, ep_port(a, 1u), false}, ar.root_j, ROPE_ID, RW_ID);
+            EncRes out{Joint{false, ep_port(a, active ? 2u : 0u), true}, {}};
+            for (const auto& kv : fr.fvs) {
+                if (ar.fvs.find(kv.first) == ar.fvs.end()) out.fvs[kv.first] = kv.second;
+            }
+            for (const auto& kv : ar.fvs) {
+                auto itf = fr.fvs.find(kv.first);
+                if (itf != fr.fvs.end()) {
+                    uint32_t oid = ctrl.next_orig_id;
+                    uint32_t nxt = oid + 1u;
+                    ctrl.next_orig_id = (nxt == 0u) ? 1u : nxt;
+                    uint32_t dp = v.alloc_core(host_arena, TAG_DUP_NEG, 0u, 0u, 0u, ROPE_ID, oid);
+                    int32_t fcnt = itf->second.second;
+                    int32_t acnt = kv.second.second;
+                    uint32_t wf = (fcnt <= 0) ? ROPE_ID : v.l1.mk_bshift(0, fcnt, false, l1_stats, era);
+                    int32_t wf_rw = (fcnt <= 0 || !v.track_rw()) ? RW_ID : v.gc->dag_shift(fcnt);
+                    uint32_t wa = (acnt <= 0) ? ROPE_ID : v.l1.mk_bshift(0, acnt, false, l1_stats, era);
+                    int32_t wa_rw = (acnt <= 0 || !v.track_rw()) ? RW_ID : v.gc->dag_shift(acnt);
+                    vlink(Joint{false, ep_port(dp, 1u), true}, itf->second.first, wf, wf_rw);
+                    vlink(Joint{false, ep_port(dp, 2u), true}, kv.second.first, wa, wa_rw);
+                    out.fvs[kv.first] = {Joint{false, ep_port(dp, 0u), false}, 0};
+                } else {
+                    out.fvs[kv.first] = kv.second;
+                }
+            }
+            return out;
+        };
+
+        EncRes rr = enc(root);
+        uint32_t rd = v.alloc_core(host_arena, TAG_NFRC_NEG, 0u, 0u, 0u, 0u, 0u);
+        vlink(Joint{false, EP_ROOT, false}, Joint{false, ep_port(rd, 1u), true}, ROPE_ID, RW_ID);
+        vlink(Joint{false, ep_port(rd, 0u), false}, rr.root_j, ROPE_ID, RW_ID);
+
+        std::unordered_set<uint32_t> visited_eps;
+        for (const auto& kv : adj) {
+            Joint j = kv.first;
+            if (j.is_v) continue;
+            uint32_t ep1 = j.id;
+            bool pol1 = j.pol;
+            if (visited_eps.count(ep1)) continue;
+            Joint prev = j;
+            Joint curr = kv.second[0].to;
+            uint32_t acc = v.l1.retain_rope(kv.second[0].w);
+            int32_t acc_rw = kv.second[0].w_rw;
+            while (curr.is_v) {
+                const auto& nbrs = adj[curr];
+                const Edge& pick = (nbrs[0].to == prev) ? nbrs[1] : nbrs[0];
+                Joint nxt = pick.to;
+                uint32_t ws = v.l1.retain_rope(pick.w);
+                acc = v.l1.mk_cat_move(acc, ws, l1_stats, era, scratch->cat_ops, scratch->cat_vals);
+                acc_rw = v.rw_cat(acc_rw, pick.w_rw);
+                prev = curr;
+                curr = nxt;
+            }
+            uint32_t ep2 = curr.id;
+            visited_eps.insert(ep1);
+            visited_eps.insert(ep2);
+            if (acc == ROPE_ID) {
+                v.check_rw_id_sync(acc, acc_rw);
+                v.link(ep1, ep2);
+            } else if (!try_attach_acc_rw(v, ep1, acc, acc_rw)) {
+                uint32_t rev_acc = v.l1.mk_rev_move(v.l1.retain_rope(acc), l1_stats, era);
+                int32_t rev_acc_rw = rw_inv(acc_rw);
+                if (try_attach_acc_rw(v, ep2, rev_acc, rev_acc_rw)) {
+                    era.push_rope(acc);
+                    v.link(ep1, ep2);
+                } else {
+                    era.push_rope(rev_acc);
+                    uint32_t m = v.alloc_mgr_rw(host_arena, pol1, acc, ROPE_ID, acc_rw, RW_ID);
+                    v.link(ep1, ep_port(m, 1u));
+                    v.link(ep_port(m, 0u), ep2);
+                }
+            } else {
+                v.link(ep1, ep2);
+            }
+        }
+        for (auto& kv : adj) {
+            for (auto& e : kv.second) era.push_rope(e.w);
+        }
+        v.l1.drain_era(era);
+        sb_retire_arena(host_arena, v.sb_meta, v.sb_ctrl);
+        return sb_ctrl.slot_live;
+    }
+
+    // Run full S8S10 reduction on CPU (Golden Reference using the exact shared `__host__ __device__` logic!)
+    void run_cpu_golden(uint64_t max_commits) {
+        L0NetView v = view();
+        FlatEraBuf era{scratch->era_ring, ERA_RING_MASK, 0u, 0u};
+        WarpArena cpu_arena = WarpArena::empty();
+        while (true) {
+            uint32_t avail = ctrl.active_tail - ctrl.active_head;
+            bool slab_low =
+                (sb_ctrl.sb_live + 16u >= sb_ctrl.sb_cap) ||
+                (ctrl.bk_live + 256u >= ctrl.bk_cap) ||
+                (rope_ctrl.live + 256u >= rope_ctrl.cap) ||
+                (bit_ctrl.live + 256u >= bit_ctrl.cap) ||
+                (ze_ctrl.live + 512u >= ze_ctrl.cap) ||
+                (avail + 256u >= ctrl.active_mask);
+            if (slab_low) {
+                ctrl.error_code = 0xDEAD0002u;
+                ctrl.halted = 0u;
+                break;
+            }
+            if ((avail == 0u && ctrl.in_flight == 0u) || ctrl.u_commits >= max_commits || ctrl.error_code != 0u) {
+                ctrl.halted = (avail == 0u && ctrl.in_flight == 0u && ctrl.error_code == 0u) ? 1u : 0u;
+                break;
+            }
+            if (avail > 0u) {
+                ActivePair pr = active_ring[(ctrl.active_head++) & ctrl.active_mask];
+                if (l0_slots[pr.pos_id].is_live() && l0_slots[pr.neg_id].is_live()) {
+                    v.step_pair(cpu_arena, pr.pos_id, pr.neg_id, 0u, l1_stats, era, scratch->cat_ops, scratch->cat_vals, scratch->eval_stk);
+                }
+                if (era.len() >= 1024u) v.l1.drain_era(era);
+            }
+            while (ctrl.in_flight > 0u) {
+                IOMsg req{};
+                if (v.ring_try_pop_single(req_cells.data(), &req_rc, req)) {
+                    bool ans = false;
+                    if (req.op_flags == IO_OP_BETA_REQ) {
+                        ans = v.l1.eval_query_beta(req.arg0_rope, l1_stats, era, scratch->eval_stk);
+                    } else if (req.op_flags == IO_OP_PAIR_REQ) {
+                        ans = v.l1.eval_query_pair_post_stab(req.arg0_rope, req.arg1_rope, l1_stats, era, scratch->eval_stk);
+                    }
+                    IOMsg ack{ans ? IO_OP_ACK_TRUE : IO_OP_ACK_FALSE, req.wait_slot, 0u, 0u, req.epoch_seq, 0u, 0u, 0u};
+                    v.ring_push_single(ack_cells.data(), &ack_rc, ack);
+                }
+                IOMsg ack{};
+                while (v.ring_try_pop_single(ack_cells.data(), &ack_rc, ack)) {
+                    ctrl.in_flight -= 1u;
+                    v.step_wait_wake(cpu_arena, ack.wait_slot, ack.op_flags == IO_OP_ACK_TRUE,
+                                     l1_stats, era, scratch->cat_ops, scratch->cat_vals);
+                    if (era.len() >= 1024u) v.l1.drain_era(era);
+                }
+            }
+        }
+        v.l1.drain_era(era);
+        sb_retire_arena(cpu_arena, v.sb_meta, v.sb_ctrl);
+    }
+
+    // Exact S8S10 Readback to BLC normal form (matches `layer0.rs::readback`)
+    bool readback_blc(std::string& out_blc, size_t fuel = 2000000) {
+        L0NetView v = view();
+        FlatEraBuf era{scratch->era_ring, ERA_RING_MASK, 0u, 0u};
+        TermArena out_arena;
+
+        struct BitCanon {
+            std::vector<uint32_t> reps;
+            std::map<std::tuple<uint64_t, uint64_t, uint64_t>, std::vector<uint32_t>> buckets;
+            BitCanon() {
+                reps.push_back(BIT_EMPTY);
+                buckets[{0ULL, 0ULL, 0ULL}].push_back(0u);
+            }
+            uint32_t intern(L0NetView& v, L1Stats& st, FlatEraBuf& era, uint32_t b) {
+                if (b == BIT_EMPTY) return 0u;
+                auto sig = std::make_tuple(v.l1.bits.length(b).hash64(), v.l1.bits.h1(b), v.l1.bits.h2(b));
+                auto it = buckets.find(sig);
+                if (it != buckets.end()) {
+                    for (uint32_t cid : it->second) {
+                        if (v.l1.bits.bit_eq_sync(reps[cid], b, st)) {
+                            era.push_bit(b);
+                            v.l1.drain_era(era);
+                            return cid;
+                        }
+                    }
+                }
+                uint32_t id = static_cast<uint32_t>(reps.size());
+                reps.push_back(b);
+                buckets[sig].push_back(id);
+                return id;
+            }
+            void release_all(L0NetView& v, FlatEraBuf& era) {
+                for (uint32_t b : reps) era.push_bit(b);
+                v.l1.drain_era(era);
+            }
+        };
+
+        using Key = std::pair<int32_t, uint32_t>;
+        using Ctx = std::vector<std::pair<Key, std::vector<uint32_t>>>;
+        using Env = std::vector<std::pair<uint32_t, Ctx>>;
+
+        BitCanon canon;
+        std::map<std::tuple<uint32_t, int32_t, uint32_t>, Key> rb_cache;
+
+        auto transport_ctx = [&](const Ctx& ctx, uint32_t w) -> Ctx {
+            if (ctx.empty() || w == ROPE_ID) return ctx;
+            Ctx out;
+            out.reserve(ctx.size());
+            for (const auto& kv : ctx) {
+                auto ck = std::make_tuple(w, kv.first.first, kv.first.second);
+                Key hit;
+                auto it = rb_cache.find(ck);
+                if (it != rb_cache.end()) {
+                    hit = it->second;
+                } else {
+                    int32_t s2 = 0; uint32_t b2 = BIT_EMPTY;
+                    v.l1.eval_point_sync(w, kv.first.first, canon.reps[kv.first.second], s2, b2, l1_stats, era, scratch->eval_stk);
+                    uint32_t bid2 = canon.intern(v, l1_stats, era, b2);
+                    hit = {s2, bid2};
+                    rb_cache[ck] = hit;
+                }
+                out.push_back({hit, kv.second});
+            }
+            std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            return out;
+        };
+
+        auto iv_key = [&](uint32_t traj) -> Key {
+            auto ck = std::make_tuple(traj, 0, 0u);
+            auto it = rb_cache.find(ck);
+            if (it != rb_cache.end()) return it->second;
+            int32_t s2 = 0; uint32_t b2 = BIT_EMPTY;
+            v.l1.eval_point_sync(traj, 0, BIT_EMPTY, s2, b2, l1_stats, era, scratch->eval_stk);
+            uint32_t bid2 = canon.intern(v, l1_stats, era, b2);
+            Key hit{s2, bid2};
+            rb_cache[ck] = hit;
+            return hit;
+        };
+
+        auto step_out_rope = [&](uint32_t ep) -> uint32_t {
+            if (!ep_is_port(ep)) return ROPE_ID;
+            uint32_t nid = ep_node(ep), s = ep_slot(ep);
+            const L0Slot& sl = l0_slots[nid];
+            if (!tag_is_core(sl.tag()) || sl.bk_handle == 0u) return ROPE_ID;
+            return v.l1.retain_rope(l0_bk[sl.bk_handle].w[s]);
+        };
+
+        auto get_mate = [&](uint32_t ep) -> uint32_t {
+            if (ep == EP_ROOT) return ctrl.root_mate;
+            if (ep_is_port(ep)) return l0_slots[ep_node(ep)].get_port(ep_slot(ep));
+            return EP_UNLINKED;
+        };
+
+        bool ok = true;
+        std::function<uint32_t(uint32_t, const Env&, Ctx, size_t)> go =
+            [&](uint32_t ep, const Env& env, Ctx ctx, size_t rem) -> uint32_t {
+            if (rem == 0 || !ok) { ok = false; return 0u; }
+            uint32_t w_out = step_out_rope(ep);
+            Ctx ctx1 = transport_ctx(ctx, w_out);
+            era.push_rope(w_out);
+            v.l1.drain_era(era);
+
+            uint32_t nxt = get_mate(ep);
+            while (ep_is_port(nxt)) {
+                uint32_t nid = ep_node(nxt), s_in = ep_slot(nxt);
+                const L0Slot& sl = l0_slots[nid];
+                if (tag_is_mgr(sl.tag())) {
+                    uint32_t fwd = v.l1.retain_rope(sl.aux);
+                    uint32_t bwd = v.l1.retain_rope(sl.aux2);
+                    if (s_in == 1u) {
+                        uint32_t wm = v.l1.mk_cat_move(bwd, fwd, l1_stats, era, scratch->cat_ops, scratch->cat_vals);
+                        ctx1 = transport_ctx(ctx1, wm);
+                        era.push_rope(wm);
+                        nxt = get_mate(ep_port(nid, 0u));
+                    } else {
+                        uint32_t rf = v.l1.mk_rev_move(fwd, l1_stats, era);
+                        uint32_t rb = v.l1.mk_rev_move(bwd, l1_stats, era);
+                        uint32_t wm = v.l1.mk_cat_move(rf, rb, l1_stats, era, scratch->cat_ops, scratch->cat_vals);
+                        ctx1 = transport_ctx(ctx1, wm);
+                        era.push_rope(wm);
+                        nxt = get_mate(ep_port(nid, 1u));
+                    }
+                    v.l1.drain_era(era);
+                } else break;
+            }
+            if (!ep_is_port(nxt)) { ok = false; return 0u; }
+            uint32_t nid = ep_node(nxt), s_num = ep_slot(nxt);
+            uint32_t w_out_in = step_out_rope(nxt);
+            uint32_t w_in = v.l1.mk_rev_move(w_out_in, l1_stats, era);
+            Ctx ctx2 = transport_ctx(ctx1, w_in);
+            era.push_rope(w_in);
+            v.l1.drain_era(era);
+
+            const L0Slot& sl = l0_slots[nid];
+            uint32_t tag = sl.tag();
+            uint32_t traj = ROPE_ID;
+            if (tag_is_dup(tag)) {
+                traj = v.l1.retain_rope((sl.bk_handle != 0u) ? l0_bk[sl.bk_handle].w[3] : sl.aux);
+            }
+
+            uint32_t res = 0u;
+            if (tag == TAG_NFRC_POS || tag == TAG_NFRC_NEG || tag == TAG_FRC) {
+                res = go(ep_port(nid, (s_num == 0u) ? 1u : 0u), env, ctx2, rem - 1);
+            } else if (tag == TAG_LAM && s_num == 0u) {
+                Ctx inner_ctx;
+                inner_ctx.reserve(ctx2.size());
+                for (const auto& kv : ctx2) inner_ctx.push_back({{kv.first.first + 1, kv.first.second}, kv.second});
+                Env nenv;
+                nenv.reserve(env.size() + 1);
+                nenv.push_back({nid, ctx2});
+                nenv.insert(nenv.end(), env.begin(), env.end());
+                uint32_t body = go(ep_port(nid, 2u), nenv, inner_ctx, rem - 1);
+                res = out_arena.mk_lam(body);
+            } else if (tag == TAG_LAM && s_num == 1u) {
+                Ctx outer_v;
+                for (const auto& kv : ctx2) {
+                    if (kv.first.first >= 1) outer_v.push_back({{kv.first.first - 1, kv.first.second}, kv.second});
+                }
+                int found = -1;
+                for (size_t i = 0; i < env.size(); ++i) {
+                    if (env[i].first == nid && env[i].second == outer_v) { found = static_cast<int>(i); break; }
+                }
+                if (found < 0) { ok = false; res = 0u; }
+                else res = out_arena.mk_var(static_cast<uint32_t>(found));
+            } else if (tag == TAG_APP && s_num == 2u) {
+                uint32_t f = go(ep_port(nid, 0u), env, ctx2, rem - 1);
+                uint32_t a = go(ep_port(nid, 1u), env, ctx2, rem - 1);
+                res = out_arena.mk_app(f, a);
+            } else if (tag == TAG_LAPP && s_num == 0u) {
+                uint32_t f = go(ep_port(nid, 2u), env, ctx2, rem - 1);
+                uint32_t a = go(ep_port(nid, 1u), env, ctx2, rem - 1);
+                res = out_arena.mk_app(f, a);
+            } else if (tag_is_dup(tag) && (s_num == 1u || s_num == 2u)) {
+                Key k = iv_key(traj);
+                Ctx nctx = ctx2;
+                bool found = false;
+                for (auto& kv : nctx) {
+                    if (kv.first == k) { kv.second.push_back(s_num); found = true; break; }
+                }
+                if (!found) {
+                    nctx.push_back({k, {s_num}});
+                    std::sort(nctx.begin(), nctx.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+                }
+                res = go(ep_port(nid, 0u), env, nctx, rem - 1);
+            } else if (tag_is_dup(tag) && s_num == 0u) {
+                Key k = iv_key(traj);
+                Ctx nctx = ctx2;
+                int pos = -1;
+                for (size_t i = 0; i < nctx.size(); ++i) {
+                    if (nctx[i].first == k) { pos = static_cast<int>(i); break; }
+                }
+                if (pos < 0 || nctx[static_cast<size_t>(pos)].second.empty()) {
+                    ok = false; res = 0u;
+                } else {
+                    uint32_t br = nctx[static_cast<size_t>(pos)].second.back();
+                    nctx[static_cast<size_t>(pos)].second.pop_back();
+                    if (nctx[static_cast<size_t>(pos)].second.empty()) nctx.erase(nctx.begin() + pos);
+                    res = go(ep_port(nid, br), env, nctx, rem - 1);
+                }
+            } else {
+                ok = false; res = 0u;
+            }
+            era.push_rope(traj);
+            v.l1.drain_era(era);
+            return res;
+        };
+
+        uint32_t root_id = go(EP_ROOT, {}, {}, fuel);
+        canon.release_all(v, era);
+        if (ok) out_blc = out_arena.to_blc(root_id);
+        return ok;
+    }
+
+    // Complete Teardown & Exact Zero-Leak Audit Across ALL 8 Slabs!
+    LeakAudit teardown_and_audit() {
+        L0NetView v = view();
+        FlatEraBuf era{scratch->era_ring, ERA_RING_MASK, 0u, 0u};
+
+        // Drain any remaining IO messages if halted by commit cap (e.g. Omega(100k))
+        IOMsg req{};
+        while (v.ring_try_pop_single(req_cells.data(), &req_rc, req)) {
+            if (req.op_flags == IO_OP_BETA_REQ) era.push_rope(req.arg0_rope);
+            else if (req.op_flags == IO_OP_PAIR_REQ) { era.push_rope(req.arg0_rope); era.push_rope(req.arg1_rope); }
+        }
+
+        // Release every live L0 slot and all ropes owned by it!
+        uint32_t max_slots = sb_ctrl.sb_bump * SB_SLOTS;
+        if (max_slots > caps.l0_cap) max_slots = caps.l0_cap;
+        for (uint32_t i = 0u; i < max_slots; ++i) {
+            L0Slot sl = l0_slots[i];
+            if (!sl.is_live()) continue;
+            uint32_t tag = sl.tag();
+            if (tag_is_mgr(tag)) {
+                era.push_rope(sl.aux);
+                era.push_rope(sl.aux2);
+            } else if (tag_is_wait(tag)) {
+                era.push_rope(sl.aux2);
+                if (sl.bk_handle != 0u) {
+                    const uint32_t* w = l0_bk[sl.bk_handle].w;
+                    era.push_rope(w[0]); era.push_rope(w[1]); era.push_rope(w[2]); era.push_rope(w[3]);
+                    era.push_rope(w[4]); era.push_rope(w[5]);
+                    v.free_l0_bk(sl.bk_handle);
+                }
+            } else {
+                if (sl.bk_handle != 0u) {
+                    const uint32_t* w = l0_bk[sl.bk_handle].w;
+                    era.push_rope(w[0]); era.push_rope(w[1]); era.push_rope(w[2]); era.push_rope(w[3]);
+                    v.free_l0_bk(sl.bk_handle);
+                } else if (tag_is_dup(tag)) {
+                    era.push_rope(sl.aux);
+                }
+            }
+            l0_slots[i].tag_flags = 0u;
+            l0_slots[i].bk_handle = 0u;
+            arena_free_slot(v.sb_meta, v.sb_ctrl, i);
+            if (era.len() >= 1024u) v.l1.drain_era(era);
+        }
+        v.l1.drain_era(era);
+        sb_retire_arena(host_arena, v.sb_meta, v.sb_ctrl);
+
+        return LeakAudit{
+            sb_ctrl.slot_live,
+            sb_ctrl.sb_live,
+            ctrl.bk_live,
+            rope_ctrl.live,
+            bit_ctrl.live,
+            big_ctrl.live,
+            ze_ctrl.live,
+            bp_ctrl.live,
+            jump_ctrl.live
+        };
+    }
+};
+
+// Pure-EAL readback for batched `tests_eal` GPU output (no managers/ropes, simple level-0 net!)
+inline bool readback_pure_eal_net(
+    const L0Slot* slots, uint32_t root_mate, std::string& out_blc, size_t fuel = 200000
+) {
+    TermArena arena;
+    using Env = std::vector<std::pair<uint32_t, std::vector<uint32_t>>>;
+    bool ok = true;
+
+    auto get_m = [&](uint32_t ep) -> uint32_t {
+        if (ep == EP_ROOT) return root_mate;
+        if (ep_is_port(ep)) return slots[ep_node(ep)].ports[ep_slot(ep)];
+        return EP_UNLINKED;
+    };
+
+    std::function<uint32_t(uint32_t, const Env&, std::vector<uint32_t>, size_t)> go =
+        [&](uint32_t ep, const Env& env, std::vector<uint32_t> dup_stk, size_t rem) -> uint32_t {
+        if (rem == 0 || !ok) { ok = false; return 0u; }
+        uint32_t nxt = get_m(ep);
+        if (!ep_is_port(nxt)) { ok = false; return 0u; }
+        uint32_t nid = ep_node(nxt), s_num = ep_slot(nxt);
+        uint32_t tag = slots[nid].tag();
+        if (tag == TAG_NFRC_POS || tag == TAG_NFRC_NEG || tag == TAG_FRC) {
+            return go(ep_port(nid, (s_num == 0u) ? 1u : 0u), env, dup_stk, rem - 1);
+        }
+        if (tag == TAG_LAM && s_num == 0u) {
+            Env nenv;
+            nenv.push_back({nid, dup_stk});
+            nenv.insert(nenv.end(), env.begin(), env.end());
+            uint32_t body = go(ep_port(nid, 2u), nenv, dup_stk, rem - 1);
+            return arena.mk_lam(body);
+        }
+        if (tag == TAG_LAM && s_num == 1u) {
+            for (size_t i = 0; i < env.size(); ++i) {
+                if (env[i].first == nid) return arena.mk_var(static_cast<uint32_t>(i));
+            }
+            ok = false; return 0u;
+        }
+        if (tag == TAG_APP && s_num == 2u) {
+            uint32_t f = go(ep_port(nid, 0u), env, dup_stk, rem - 1);
+            uint32_t a = go(ep_port(nid, 1u), env, dup_stk, rem - 1);
+            return arena.mk_app(f, a);
+        }
+        if (tag_is_dup(tag) && (s_num == 1u || s_num == 2u)) {
+            dup_stk.push_back(s_num);
+            return go(ep_port(nid, 0u), env, dup_stk, rem - 1);
+        }
+        if (tag_is_dup(tag) && s_num == 0u) {
+            if (dup_stk.empty()) { ok = false; return 0u; }
+            uint32_t br = dup_stk.back();
+            dup_stk.pop_back();
+            return go(ep_port(nid, br), env, dup_stk, rem - 1);
+        }
+        ok = false; return 0u;
+    };
+
+    uint32_t rid = go(EP_ROOT, {}, {}, fuel);
+    if (ok) out_blc = arena.to_blc(rid);
+    return ok;
+}
+
+} // namespace in4in
