@@ -282,6 +282,11 @@ MODULES=(
   TopSignCompressedLCPHighway3
   Below1SqueezeAndTopSignComplexity
   SecondFullTraceAndHigherUnfilteredSep
+  UnconditionalZeroCommDetLinearRAM
+  TwoTierStrahlerQuasiPolyAndSiege
+  DetColeVishkinLCPAndNativeTopSign
+  NativeBetaTopSignAndPNPrecision
+  ExactRK4AndParametricUnfilteredSep
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)

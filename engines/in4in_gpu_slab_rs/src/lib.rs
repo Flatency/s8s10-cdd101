@@ -1,11 +1,22 @@
 #![forbid(unsafe_code)]
-//! Track 53F: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.8.4`)
+//! Track 55F: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.8.5`)
 //!
 //! Next-Generation Flagship Hardware-First Converged Flat-Slab Engine:
 //! - 100% Safe (`#![forbid(unsafe_code)]`), Zero-Dependency, Zero-Heap-Per-Node
 //! - Bit-for-bit preserved 10 GPU/ASIC POD struct widths (`FastL0Cell=32B`, `L0Slot=32B`,
 //!   `L0BkSlot=32B`, `L1RopeSlot=64B`, `L1BitSlot=64B`, `L1BitAuxSlot=64B`, `BigLimbSlot=64B`,
 //!   `ZEntrySlot=32B`, `BasePtSlot=8B`, `IOMsg=32B`) — `0` extra bytes!
+//! - `v0.8.5` Upgrades (`54A` + `54C` + `55F`):
+//!   - Machine-proved (`54A` `theorem_opnet_dupAnn_same_origin`, Lean 4.24.0, 0 `sorry`) UNCONDITIONAL
+//!     `O(1)` `origin_a != origin_b => COMM` fast-reject (`orig_fast_comm`) executing in 1 CPU cycle
+//!     with ZERO Layer-1 dispatch, ZERO `RangeTable_DAG` lookup, and ZERO `BitSlp` allocation,
+//!     audited against exact 3-way `BitSlp` oracle (`0` mismatches)!
+//!   - Zero-randomness, zero-hashing `54C` `TurboDetLC` 4-round Cole-Vishkin 6-coloring (`L=1, R=5`)
+//!     local-minima canonical signature tree (`src/det_lc.rs`, `FlatLen` 1024-bit lengths) crushing
+//!     misaligned Sturmian `FibWord(200)` `lcp(F_n, F_{n-2}·F_{n-1})` by `> 400x` in safe Rust!
+//!   - 8-byte packed `RtHead` (`epoch:16 | head:24 | sym_mask:24`, cutting `rt_heads` RAM 50%),
+//!     zero-`LOCK XCHG` `BitSlabStore::era_release_one` fast-path for `left_depth < 2` bit nodes,
+//!     and `RW_FLAG_TOP_{POS,NEG}_AT1` zero-load affine pre-filters (`RwNode == 16B`).
 //! - `v0.8.4` Upgrades (`52C` + `52F` + `53F`):
 //!   - Persistent Power-of-2 Left-Spine Binary-Lifting `JumpRope` in `BitSlabStore` (`O(log |D|)`
 //!     hops completely independent of unfolded length `M`: `7` hops on `FibWord(1000)` of length
@@ -33,6 +44,7 @@
 pub mod benchmarks;
 pub mod bigint;
 pub mod bits;
+pub mod det_lc;
 pub mod fast_layer0;
 pub mod layer0;
 pub mod layer1;

@@ -1,4 +1,4 @@
-//! CLI Benchmark & Hardware Telemetry Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.8.4`).
+//! CLI Benchmark & Hardware Telemetry Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.8.5`).
 
 use std::env;
 use std::fs;
@@ -13,6 +13,7 @@ use in4in_gpu_slab_rs::benchmarks::{
 };
 use in4in_gpu_slab_rs::bigint::FlatLen;
 use in4in_gpu_slab_rs::bits::{BitCtx, BitSlabStore, LocalL1Stats, PassIdx, BIT_ONE, BIT_ZERO};
+use in4in_gpu_slab_rs::det_lc::{detlc_lcp_bit_ropes, NaiveJumpCatRope, TurboDetLC};
 use in4in_gpu_slab_rs::layer0::{
     reduce_converged_hw, reduce_converged_hw_reusable, BetaFreeMode, ConvergedHwConfig,
     IN4INHwMachine, SchedPolicy, ScheduleMode, V08Config,
@@ -74,7 +75,11 @@ struct BenchRow {
     sched_dup_deferred_waves: u64,
     beta_queries: u64,
     beta_free_skips: u64,
+    dup_comm: u64,
     orig_comm_kills: u64,
+    orig_fast_comm: u64,
+    orig_comm_audited: u64,
+    orig_comm_audit_mismatches: u64,
     sl2_comm_kills: u64,
     cut64_ann_hits: u64,
     cut64_comm_hits: u64,
@@ -131,7 +136,7 @@ impl BenchRow {
                 "\"l0_eal_hit_rate_pct\":{:.2},\"l0_no_io_hit_rate_pct\":{:.2},",
                 "\"bytes_per_commit\":{:.2},\"io_msgs_sent\":{},\"io_worker_exec\":{},\"io_inline_fast\":{},",
                 "\"rep_mod_hits\":{},\"transport_cache_hits\":{},\"transport_fallbacks\":{},",
-                "\"shortcut_hits\":{},\"zmemo_hits\":{},\"pow_coalesces\":{},\"lcp_calls\":{},\"lcp_cancels\":{},\"conj_pow_folds\":{},\"suffix_strips\":{},\"lazy_lcp_triggers\":{},\"l0_bp_shortcut_hits\":{},\"orbit_memo_hits\":{},\"sym_canon_folds\":{},\"lead0_skips\":{},\"left_spine_jumps\":{},\"left_spine_hops_saved\":{},\"sh_inf_comm_kills\":{},\"dyad_beta_exits\":{},\"dyad_comm_exits\":{},\"inert_wrapper_strips\":{},\"core_jet_hits\":{},\"beta_dual_splits\":{},\"beta_lo_strips\":{},\"beta_thresh_hits\":{},\"local_id_fwd_hits\":{},\"local_id_fwd_installs\":{},\"sched_beta_before_dup\":{},\"sched_dup_deferred_waves\":{},\"beta_queries\":{},\"beta_free_skips\":{},\"orig_comm_kills\":{},\"sl2_comm_kills\":{},\"cut64_ann_hits\":{},\"cut64_comm_hits\":{},\"cut64_dir_hits\":{},\"l1a_key_ann_hits\":{},\"rw_id_ann_hits\":{},\"gramcut_ann_hits\":{},\"gramcut_comm_hits\":{},\"gramcut_dir_hits\":{},\"gramcut_ops\":{},\"gramcut_fallbacks\":{},\"gramcut_max_g\":{},\"gramcut_aff_top_hits\":{},\"gramcut_aff_z_hits\":{},\"gramcut_qcut_exact_hits\":{},\"gramcut_qcut_g_hits\":{},\"gramcut_rope_hits\":{},\"rt_dag_hits\":{},\"rt_dag_misses\":{},\"rt_dag_inserts\":{},\"rt_dag_max_w\":{},\"rt_dag_max_h\":{},\"rt_dag_soft_clears\":{},\"rt_dag_fast_rejects\":{},\"rt_dag_ljumps\":{},\"beta_xw_coalesced\":{},\"wait_pair_avoided\":{},\"rw_tainted\":{},\"max_bit_height\":{},",
+                "\"shortcut_hits\":{},\"zmemo_hits\":{},\"pow_coalesces\":{},\"lcp_calls\":{},\"lcp_cancels\":{},\"conj_pow_folds\":{},\"suffix_strips\":{},\"lazy_lcp_triggers\":{},\"l0_bp_shortcut_hits\":{},\"orbit_memo_hits\":{},\"sym_canon_folds\":{},\"lead0_skips\":{},\"left_spine_jumps\":{},\"left_spine_hops_saved\":{},\"sh_inf_comm_kills\":{},\"dyad_beta_exits\":{},\"dyad_comm_exits\":{},\"inert_wrapper_strips\":{},\"core_jet_hits\":{},\"beta_dual_splits\":{},\"beta_lo_strips\":{},\"beta_thresh_hits\":{},\"local_id_fwd_hits\":{},\"local_id_fwd_installs\":{},\"sched_beta_before_dup\":{},\"sched_dup_deferred_waves\":{},\"beta_queries\":{},\"beta_free_skips\":{},\"dup_comm\":{},\"orig_comm_kills\":{},\"orig_fast_comm\":{},\"orig_comm_audited\":{},\"orig_comm_audit_mismatches\":{},\"sl2_comm_kills\":{},\"cut64_ann_hits\":{},\"cut64_comm_hits\":{},\"cut64_dir_hits\":{},\"l1a_key_ann_hits\":{},\"rw_id_ann_hits\":{},\"gramcut_ann_hits\":{},\"gramcut_comm_hits\":{},\"gramcut_dir_hits\":{},\"gramcut_ops\":{},\"gramcut_fallbacks\":{},\"gramcut_max_g\":{},\"gramcut_aff_top_hits\":{},\"gramcut_aff_z_hits\":{},\"gramcut_qcut_exact_hits\":{},\"gramcut_qcut_g_hits\":{},\"gramcut_rope_hits\":{},\"rt_dag_hits\":{},\"rt_dag_misses\":{},\"rt_dag_inserts\":{},\"rt_dag_max_w\":{},\"rt_dag_max_h\":{},\"rt_dag_soft_clears\":{},\"rt_dag_fast_rejects\":{},\"rt_dag_ljumps\":{},\"beta_xw_coalesced\":{},\"wait_pair_avoided\":{},\"rw_tainted\":{},\"max_bit_height\":{},",
                 "\"peak_l0\":{},\"peak_l0_bk\":{},\"peak_ropes\":{},\"peak_bits\":{},",
                 "\"peak_big_limbs\":{},\"peak_base_pts\":{},\"peak_zentries\":{},",
                 "\"max_bit_len_bits\":{},\"max_bit_len_digits\":{},",
@@ -188,7 +193,11 @@ impl BenchRow {
             self.sched_dup_deferred_waves,
             self.beta_queries,
             self.beta_free_skips,
+            self.dup_comm,
             self.orig_comm_kills,
+            self.orig_fast_comm,
+            self.orig_comm_audited,
+            self.orig_comm_audit_mismatches,
             self.sl2_comm_kills,
             self.cut64_ann_hits,
             self.cut64_comm_hits,
@@ -328,7 +337,11 @@ fn run_one(
         sched_dup_deferred_waves: st.sched_dup_deferred_waves,
         beta_queries: st.beta_queries,
         beta_free_skips: st.beta_free_skips,
+        dup_comm: st.dup_comm,
         orig_comm_kills: l1.orig_comm_kills,
+        orig_fast_comm: l1.orig_fast_comm,
+        orig_comm_audited: l1.orig_comm_audited,
+        orig_comm_audit_mismatches: l1.orig_comm_audit_mismatches,
         sl2_comm_kills: l1.sl2_comm_kills,
         cut64_ann_hits: l1.cut64_ann_hits,
         cut64_comm_hits: l1.cut64_comm_hits,
@@ -393,7 +406,11 @@ struct SuiteRow {
     total_l1_steps: u64,
     total_beta_queries: u64,
     total_beta_free_skips: u64,
+    total_dup_comm: u64,
     total_orig_comm_kills: u64,
+    total_orig_fast_comm: u64,
+    total_orig_comm_audited: u64,
+    total_orig_comm_audit_mismatches: u64,
     total_sl2_comm_kills: u64,
     total_cut64_hits: u64,
     total_l1a_key_ann_hits: u64,
@@ -425,7 +442,7 @@ impl SuiteRow {
                 "\"mismatches\":{},\"timeouts\":{},\"leaks\":{},\"heap_growths\":{},",
                 "\"layer0_completed\":{},\"layer0_fallback\":{},\"cert_violations\":{},",
                 "\"total_u\":{},\"total_l1_steps\":{},\"total_beta_queries\":{},\"total_beta_free_skips\":{},",
-                "\"total_orig_comm_kills\":{},\"total_sl2_comm_kills\":{},\"total_cut64_hits\":{},\"total_l1a_key_ann_hits\":{},\"total_rw_id_ann_hits\":{},\"total_gramcut_hits\":{},\"total_gramcut_ops\":{},\"total_gramcut_fallbacks\":{},\"total_gramcut_aff_top_hits\":{},\"total_gramcut_aff_z_hits\":{},\"total_rt_dag_hits\":{},\"total_rt_dag_inserts\":{},\"max_rt_dag_w\":{},\"max_rt_dag_h\":{},\"total_rt_dag_soft_clears\":{},\"total_rt_dag_fast_rejects\":{},\"total_rt_dag_ljumps\":{},\"total_wait_pair_avoided\":{},",
+                "\"total_dup_comm\":{},\"total_orig_comm_kills\":{},\"total_orig_fast_comm\":{},\"total_orig_comm_audited\":{},\"total_orig_comm_audit_mismatches\":{},\"total_sl2_comm_kills\":{},\"total_cut64_hits\":{},\"total_l1a_key_ann_hits\":{},\"total_rw_id_ann_hits\":{},\"total_gramcut_hits\":{},\"total_gramcut_ops\":{},\"total_gramcut_fallbacks\":{},\"total_gramcut_aff_top_hits\":{},\"total_gramcut_aff_z_hits\":{},\"total_rt_dag_hits\":{},\"total_rt_dag_inserts\":{},\"max_rt_dag_w\":{},\"max_rt_dag_h\":{},\"total_rt_dag_soft_clears\":{},\"total_rt_dag_fast_rejects\":{},\"total_rt_dag_ljumps\":{},\"total_wait_pair_avoided\":{},",
                 "\"peak_ropes\":{},\"peak_bits\":{},\"wall_ms\":{:.4}",
                 "}}"
             ),
@@ -447,7 +464,11 @@ impl SuiteRow {
             self.total_l1_steps,
             self.total_beta_queries,
             self.total_beta_free_skips,
+            self.total_dup_comm,
             self.total_orig_comm_kills,
+            self.total_orig_fast_comm,
+            self.total_orig_comm_audited,
+            self.total_orig_comm_audit_mismatches,
             self.total_sl2_comm_kills,
             self.total_cut64_hits,
             self.total_l1a_key_ann_hits,
@@ -506,7 +527,11 @@ fn run_converged_suite(
     let mut tot_l1 = 0u64;
     let mut tot_bq = 0u64;
     let mut tot_bsk = 0u64;
+    let mut tot_dc = 0u64;
     let mut tot_ok = 0u64;
+    let mut tot_ofc = 0u64;
+    let mut tot_oca = 0u64;
+    let mut tot_ocm = 0u64;
     let mut tot_s2k = 0u64;
     let mut tot_c64 = 0u64;
     let mut tot_kan = 0u64;
@@ -549,7 +574,11 @@ fn run_converged_suite(
                     let mut ll1 = 0u64;
                     let mut lbq = 0u64;
                     let mut lbsk = 0u64;
+                    let mut ldc = 0u64;
                     let mut lok = 0u64;
+                    let mut lofc = 0u64;
+                    let mut loca = 0u64;
+                    let mut locm = 0u64;
                     let mut ls2k = 0u64;
                     let mut lc64 = 0u64;
                     let mut lkan = 0u64;
@@ -606,7 +635,11 @@ fn run_converged_suite(
                                 ll1 += res.l1_stats.l1_steps;
                                 lbq += res.stats.beta_queries;
                                 lbsk += res.stats.beta_free_skips;
+                                ldc += res.stats.dup_comm;
                                 lok += res.l1_stats.orig_comm_kills;
+                                lofc += res.l1_stats.orig_fast_comm;
+                                loca += res.l1_stats.orig_comm_audited;
+                                locm += res.l1_stats.orig_comm_audit_mismatches;
                                 ls2k += res.l1_stats.sl2_comm_kills;
                                 lc64 += res.l1_stats.cut64_ann_hits
                                     + res.l1_stats.cut64_comm_hits
@@ -700,9 +733,8 @@ fn run_converged_suite(
                         }
                     }
                     (
-                        lp, lp_eta, lh, lm, lt, ll, lhg, ll0, lfb, lc, lu, ll1, lbq, lbsk, lok,
-                        ls2k, lc64, lkan, lrwid, lgc, lgc_ops, lgc_fb, lgc_at, lgc_az, lrth, lrti,
-                        lrtw, lrth_max, lrtsc, lrtfr, lrtlj, lwp_av, lpr, lpb,
+                        (lp, lp_eta, lh, lm, lt, ll, lhg, ll0, lfb, lc, lu, ll1, lbq, lbsk, ldc, lok, lofc, loca, locm),
+                        (ls2k, lc64, lkan, lrwid, lgc, lgc_ops, lgc_fb, lgc_at, lgc_az, lrth, lrti, lrtw, lrth_max, lrtsc, lrtfr, lrtlj, lwp_av, lpr, lpb),
                     )
                 })
                 .expect("spawn suite worker");
@@ -710,9 +742,8 @@ fn run_converged_suite(
         }
         for h in handles {
             let (
-                lp, lp_eta, lh, lm, lt, ll, lhg, ll0, lfb, lc, lu, ll1, lbq, lbsk, lok, ls2k,
-                lc64, lkan, lrwid, lgc, lgc_ops, lgc_fb, lgc_at, lgc_az, lrth, lrti, lrtw,
-                lrth_max, lrtsc, lrtfr, lrtlj, lwp_av, lpr, lpb,
+                (lp, lp_eta, lh, lm, lt, ll, lhg, ll0, lfb, lc, lu, ll1, lbq, lbsk, ldc, lok, lofc, loca, locm),
+                (ls2k, lc64, lkan, lrwid, lgc, lgc_ops, lgc_fb, lgc_at, lgc_az, lrth, lrti, lrtw, lrth_max, lrtsc, lrtfr, lrtlj, lwp_av, lpr, lpb),
             ) = h.join().unwrap();
             passed += lp;
             passed_beta_eta += lp_eta;
@@ -728,7 +759,11 @@ fn run_converged_suite(
             tot_l1 += ll1;
             tot_bq += lbq;
             tot_bsk += lbsk;
+            tot_dc += ldc;
             tot_ok += lok;
+            tot_ofc += lofc;
+            tot_oca += loca;
+            tot_ocm += locm;
             tot_s2k += ls2k;
             tot_c64 += lc64;
             tot_kan += lkan;
@@ -778,7 +813,11 @@ fn run_converged_suite(
         total_l1_steps: tot_l1,
         total_beta_queries: tot_bq,
         total_beta_free_skips: tot_bsk,
+        total_dup_comm: tot_dc,
         total_orig_comm_kills: tot_ok,
+        total_orig_fast_comm: tot_ofc,
+        total_orig_comm_audited: tot_oca,
+        total_orig_comm_audit_mismatches: tot_ocm,
         total_sl2_comm_kills: tot_s2k,
         total_cut64_hits: tot_c64,
         total_l1a_key_ann_hits: tot_kan,
@@ -886,9 +925,19 @@ fn parse_v08_mode(s: &str) -> (&'static str, V08Config) {
         "v082-sound-sl2" => ("v082-sound-sl2", V08Config::v082_sound_sl2()),
         "v083-sound" | "v083" => ("v083-sound", V08Config::v083_sound()),
         "v083-sound-sl2" => ("v083-sound-sl2", V08Config::v083_sound_sl2()),
-        "sound" | "v084-sound" | "v084" | "fast" => ("v084-sound", V08Config::v084_sound()),
-        "sound-sl2" | "v084-sound-sl2" => ("v084-sound-sl2", V08Config::v084_sound_sl2()),
+        "v084-sound" | "v084" => ("v084-sound", V08Config::v084_sound()),
+        "v084-sound-sl2" => ("v084-sound-sl2", V08Config::v084_sound_sl2()),
+        "sound" | "v085-sound" | "v085" | "fast" => ("v085-sound", V08Config::v085_sound()),
+        "sound-sl2" | "v085-sound-sl2" => ("v085-sound-sl2", V08Config::v085_sound_sl2()),
         "sound-uncond" => ("sound-uncond", V08Config::v08_sound_uncond()),
+        "audit-v085" | "audit-orig" => (
+            "audit-v085",
+            V08Config {
+                audit_rank_gramcut: true,
+                audit_orig_comm: true,
+                ..V08Config::v085_sound()
+            },
+        ),
         "audit-gramcut" | "audit-v084" => (
             "audit-v084",
             V08Config {
@@ -936,7 +985,9 @@ fn run_cli() {
     let mut profile_ladders = false;
     let mut profile_v083 = false;
     let mut profile_v084 = false;
+    let mut profile_v085 = false;
     let mut bench_jumprope = false;
+    let mut bench_detlc = false;
     let mut audit_v08 = false;
     let mut suite_only: Option<String> = None;
     let mut threads_arg: usize = 4;
@@ -960,7 +1011,9 @@ fn run_cli() {
             "--profile-ladders" => profile_ladders = true,
             "--profile-v083" => profile_v083 = true,
             "--profile-v084" => profile_v084 = true,
+            "--profile-v085" => profile_v085 = true,
             "--bench-jumprope" => bench_jumprope = true,
+            "--bench-detlc" => bench_detlc = true,
             "--audit-v08" => audit_v08 = true,
             "--beta-free" => {
                 v08_mode_name = "beta-free";
@@ -1024,7 +1077,7 @@ fn run_cli() {
 
     let sz = struct_size_audit();
     println!(
-        "IN4IN-HW (in4in_gpu_slab_rs v0.8.4, lcp={:?}, sched={:?}, mode={}) Struct Sizes: FastL0Cell={}B, L0Slot={}B, L0BkSlot={}B, L1RopeSlot={}B, L1BitSlot={}B, L1BitAuxSlot={}B, BigLimbSlot={}B, ZEntrySlot={}B, BasePtSlot={}B, IOMsg={}B",
+        "IN4IN-HW (in4in_gpu_slab_rs v0.8.5, lcp={:?}, sched={:?}, mode={}) Struct Sizes: FastL0Cell={}B, L0Slot={}B, L0BkSlot={}B, L1RopeSlot={}B, L1BitSlot={}B, L1BitAuxSlot={}B, BigLimbSlot={}B, ZEntrySlot={}B, BasePtSlot={}B, IOMsg={}B",
         lcp_mode,
         sched_policy,
         v08_mode_name,
@@ -1077,11 +1130,147 @@ fn run_cli() {
         && !profile_ladders
         && !profile_v083
         && !profile_v084
+        && !profile_v085
         && !bench_jumprope
+        && !bench_detlc
         && !audit_v08
     {
-        println!("Usage: in4in_gpu_slab_rs --bench-all|--bench-ladders|--bench-sched|--bench-conv-ladders|--bench-titans|--profile-ladders|--profile-v083|--profile-v084|--bench-jumprope|--audit-v08 [--v08-mode baseline|v08-sound|v081-sound|v082-sound|v083-sound|v084-sound|sound|audit-v084] [--lcp-mode off|lazy|always] [--sched-policy fifo|lifo|demand-prio|beta-first] [--comm4-cap S] [--json-out results.json]");
+        println!("Usage: in4in_gpu_slab_rs --bench-all|--bench-ladders|--bench-sched|--bench-conv-ladders|--bench-titans|--profile-ladders|--profile-v083|--profile-v084|--profile-v085|--bench-jumprope|--bench-detlc|--audit-v08 [--v08-mode baseline|v08-sound|v081-sound|v082-sound|v083-sound|v084-sound|v085-sound|sound|audit-v085] [--lcp-mode off|lazy|always] [--sched-policy fifo|lifo|demand-prio|beta-first] [--comm4-cap S] [--json-out results.json]");
         println!("       in4in_gpu_slab_rs --suite tests_eal|tests|uni_tower2 [--v08-mode ...] [--threads 1|4] [--timeout S]");
+        return;
+    }
+
+    if bench_detlc {
+        // Track 54C / 55F Zero-Randomness `TurboDetLC` Cole-Vishkin 6-Coloring (`L=1, R=5`)
+        // Misaligned Sturmian `FibWord(10..200)` `lcp(F_n, F_{n-2}·F_{n-1})` Microbench!
+        let mut td = TurboDetLC::new();
+        let mut nj = NaiveJumpCatRope::new();
+        let mut fib_td: Vec<u32> = Vec::with_capacity(202);
+        let mut fib_nj: Vec<u32> = Vec::with_capacity(202);
+        let mut flens: Vec<FlatLen> = Vec::with_capacity(202);
+        fib_td.push(td.mk_run_u64(0, 1));
+        fib_td.push(td.mk_run_u64(1, 1));
+        fib_nj.push(nj.mk_run(0, FlatLen::ONE));
+        fib_nj.push(nj.mk_run(1, FlatLen::ONE));
+        flens.push(FlatLen::ONE);
+        flens.push(FlatLen::ONE);
+
+        // Also build matching BitSlabStore FibWord bit-ropes to benchmark `detlc_lcp_bit_ropes` escalation!
+        let bcfg = SlabConfig::default();
+        let bstore = BitSlabStore::new(
+            bcfg.bit_cap,
+            bcfg.big_limb_cap,
+            bcfg.bit_memo_cap,
+            bcfg.trans_cap,
+            bcfg.drop_cache_cap,
+        );
+        let mut bstats = LocalL1Stats::default();
+        let mut bera = FlatEraRing::new(bcfg.era_ring_cap);
+        let mut fib_bits: Vec<u32> = Vec::with_capacity(202);
+        {
+            let mut bctx = BitCtx {
+                store: &bstore,
+                stats: &mut bstats,
+                era: &mut bera,
+            };
+            fib_bits.push(bstore.retain(BIT_ZERO));
+            fib_bits.push(bstore.retain(BIT_ONE));
+            for n in 2..=200usize {
+                let p1 = fib_bits[n - 1];
+                let p2 = fib_bits[n - 2];
+                let nx = bctx.bit_cat_lazy(PassIdx::Share(p1), PassIdx::Share(p2));
+                fib_bits.push(nx);
+            }
+        }
+
+        let mut rows: Vec<String> = Vec::new();
+        for n in 2..=200usize {
+            let nt = td.concat(fib_td[n - 1], fib_td[n - 2]);
+            let nn = nj.concat(fib_nj[n - 1], fib_nj[n - 2]);
+            let nl = flens[n - 1].add_ref(&flens[n - 2]);
+            fib_td.push(nt);
+            fib_nj.push(nn);
+            flens.push(nl);
+
+            if matches!(n, 10 | 20 | 50 | 100 | 200) {
+                let expected_lcp = nl.sub_ref(&FlatLen::from_u64(2));
+                let gn_t = td.concat(fib_td[n - 2], fib_td[n - 1]);
+                let gn_n = nj.concat(fib_nj[n - 2], fib_nj[n - 1]);
+
+                let (lcp_t, h_t) = td.lcp_with_hops(fib_td[n], gn_t);
+                assert_eq!(lcp_t, expected_lcp, "TurboDetLC FibWord({}) lcp mismatch", n);
+
+                // Measure live cold-memo 52C naive JumpRope binary-search LCP!
+                nj.clear_eq_memo();
+                let t_n0 = Instant::now();
+                let (lcp_n, h_n) = nj.lcp_with_hops(fib_nj[n], gn_n);
+                let naive_us = t_n0.elapsed().as_secs_f64() * 1e6;
+                assert_eq!(lcp_n, expected_lcp, "NaiveJumpCatRope FibWord({}) lcp mismatch", n);
+
+                // Warm repeated wall-clock measurement for TurboDetLC (100 iters)
+                let iters = 100u32;
+                let t_d0 = Instant::now();
+                for _ in 0..iters {
+                    let (lt, _) = td.lcp_with_hops(fib_td[n], gn_t);
+                    assert_eq!(lt, expected_lcp);
+                }
+                let detlc_us = (t_d0.elapsed().as_secs_f64() * 1e6) / (iters as f64);
+
+                // BitSlabStore escalation check (`detlc_lcp_bit_ropes`)
+                let gn_bit = {
+                    let mut bctx = BitCtx {
+                        store: &bstore,
+                        stats: &mut bstats,
+                        era: &mut bera,
+                    };
+                    bctx.bit_cat_lazy(PassIdx::Share(fib_bits[n - 2]), PassIdx::Share(fib_bits[n - 1]))
+                };
+                let t_b0 = Instant::now();
+                let (lcp_b, h_b, b_nodes) = detlc_lcp_bit_ropes(&bstore, fib_bits[n], gn_bit);
+                let bit_esc_us = t_b0.elapsed().as_secs_f64() * 1e6;
+                assert_eq!(lcp_b, expected_lcp, "detlc_lcp_bit_ropes FibWord({}) mismatch", n);
+                bera.push_bit(gn_bit);
+                while let Some((tag, idx)) = bera.pop() {
+                    if tag == ERA_TAG_BIT {
+                        bstore.era_release_one(idx, &mut bera);
+                    }
+                }
+
+                let len_dec = nl.to_decimal_string();
+                let hop_crush = (h_n as f64) / (h_t.max(1) as f64);
+                let wall_speedup = naive_us / detlc_us.max(1e-6);
+                println!(
+                    "[detlc] FibWord({:3}) | len_bits={:3} len_digits={:2} detlc_lvl={:3} | lcp_hops: naive={:7} -> detlc={:4} ({:6.1}x CRUSH) | wall: naive={:9.2}us -> detlc={:6.2}us ({:7.1}x) | bit_esc: hops={:4} nodes={:4} {:7.2}us | exact=true",
+                    n, nl.bit_len(), len_dec.len(), td.level(fib_td[n]),
+                    h_n, h_t, hop_crush, naive_us, detlc_us, wall_speedup, h_b, b_nodes, bit_esc_us
+                );
+                rows.push(format!(
+                    "{{\"n\":{},\"len_bits\":{},\"len_digits\":{},\"detlc_level\":{},\"naive_lcp_hops\":{},\"detlc_lcp_hops\":{},\"hop_crush_x\":{:.2},\"naive_us\":{:.3},\"detlc_us\":{:.3},\"wall_speedup_x\":{:.2},\"bit_esc_hops\":{},\"bit_esc_nodes\":{},\"bit_esc_us\":{:.3},\"exact\":true}}",
+                    n, nl.bit_len(), len_dec.len(), td.level(fib_td[n]),
+                    h_n, h_t, hop_crush, naive_us, detlc_us, wall_speedup, h_b, b_nodes, bit_esc_us
+                ));
+            }
+        }
+        for &id in &fib_bits {
+            bera.push_bit(id);
+        }
+        while let Some((tag, idx)) = bera.pop() {
+            if tag == ERA_TAG_BIT {
+                bstore.era_release_one(idx, &mut bera);
+            }
+        }
+        let leak_free = bstore.live.load(Ordering::Relaxed) == 0
+            && bstore.big_limbs.live.load(Ordering::Relaxed) == 0
+            && bstore.jump_blocks_live() == 0;
+        println!("[detlc] BitSlabStore teardown: leak_free={}", leak_free);
+        if let Some(out_p) = json_out {
+            let payload = format!(
+                "{{\"suite\":\"turbodetlc_fibword\",\"zero_randomness\":true,\"zero_hashing\":true,\"leak_free\":{},\"rows\":[\n  {}\n]}}\n",
+                leak_free,
+                rows.join(",\n  ")
+            );
+            fs::write(&out_p, payload).expect("write detlc json");
+        }
         return;
     }
 
@@ -1537,12 +1726,19 @@ fn run_cli() {
         return;
     }
 
-    if profile_v084 {
+    if profile_v084 || profile_v085 {
         let mut out_rows: Vec<BenchRow> = Vec::new();
+        let tag = if profile_v085 { "v085" } else { "v084" };
         let mut prof4 = |name: &str, a: &TermArena, r: TermId, cfg: SlabConfig, smode: ScheduleMode, spol: SchedPolicy, max_wall_s: f64| {
             let b = run_one(name, a, r, cfg, smode, spol, lcp_mode, v08_cfg, 5_000_000, max_wall_s);
+            let ofc_pct = if b.dup_comm > 0 {
+                100.0 * (b.orig_fast_comm as f64) / (b.dup_comm as f64)
+            } else {
+                0.0
+            };
             println!(
-                "[v084 {:10}] {:18} {:10} wall={:7.2}ms u={:7} l1={:9} | bQ={} gc=({:5}/{:4}) op={:7} rt=(H:{:6} I:{:6} fR:{:7} lJ:{:6} W:{:2} D:{:3} sc:{}) fb={:2} | pkB={:6} pkZ={:7} zA={} leak={} halt={}",
+                "[{} {:10}] {:18} {:13} wall={:7.2}ms u={:7} l1={:9} | bQ={} oFC={:5}/{:5}({:5.1}%) gc=({:5}/{:4}) op={:7} rt=(H:{:6} I:{:6} fR:{:7} W:{:2} D:{:3} sc:{}) fb={:2} | pkB={:6} pkZ={:7} zA={} leak={} halt={}",
+                tag,
                 v08_mode_name,
                 b.name,
                 b.mode,
@@ -1550,13 +1746,15 @@ fn run_cli() {
                 b.u_commits,
                 b.l1_steps,
                 b.beta_queries,
+                b.orig_fast_comm,
+                b.dup_comm,
+                ofc_pct,
                 b.gramcut_ann_hits,
                 b.gramcut_comm_hits,
                 b.gramcut_ops,
                 b.rt_dag_hits,
                 b.rt_dag_inserts,
                 b.rt_dag_fast_rejects,
-                b.rt_dag_ljumps,
                 b.rt_dag_max_w,
                 b.rt_dag_max_h,
                 b.rt_dag_soft_clears,
@@ -1621,11 +1819,11 @@ fn run_cli() {
         if let Some(out_p) = json_out {
             let bj: Vec<String> = out_rows.iter().map(|b| b.to_json()).collect();
             let payload = format!(
-                "{{\"engine\":\"in4in_gpu_slab_rs\",\"version\":\"0.8.4\",\"v08_mode\":\"{}\",\"benchmarks\":[\n  {}\n]}}\n",
+                "{{\"engine\":\"in4in_gpu_slab_rs\",\"version\":\"0.8.5\",\"v08_mode\":\"{}\",\"benchmarks\":[\n  {}\n]}}\n",
                 v08_mode_name,
                 bj.join(",\n  ")
             );
-            fs::write(&out_p, payload).expect("write profile_v084 json");
+            fs::write(&out_p, payload).expect("write profile json");
         }
         return;
     }
@@ -2272,7 +2470,7 @@ fn run_cli() {
             concat!(
                 "{{\n",
                 "  \"engine\": \"in4in_gpu_slab_rs\",\n",
-                "  \"version\": \"0.8.4\",\n",
+                "  \"version\": \"0.8.5\",\n",
                 "  \"v08_mode\": \"{}\",\n",
                 "  \"struct_sizes\": {{\"FastL0Cell\":{},\"L0Slot\":{},\"L0BkSlot\":{},\"L1RopeSlot\":{},\"L1BitSlot\":{},\"L1BitAuxSlot\":{},\"BigLimbSlot\":{},\"ZEntrySlot\":{},\"BasePtSlot\":{},\"IOMsg\":{}}},\n",
                 "  \"suites\": [\n    {}\n  ],\n",

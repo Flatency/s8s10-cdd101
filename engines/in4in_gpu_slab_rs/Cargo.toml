@@ -1,8 +1,8 @@
 [package]
 name = "in4in_gpu_slab_rs"
-version = "0.8.4"
+version = "0.8.5"
 edition = "2021"
-description = "Track 53F: Flagship Pure-Rust Flat-Slab Engine IN4IN-HW v0.8.4 (52C Persistent JumpRope Left-Spine Binary-Lifting + 52F 8B Zero-Load Fast-Reject RtRecSlot + Zero-Load RwNode Affine Pre-Filter + Proved-Sound RangeTable_DAG + BetaQuery=0)"
+description = "Track 55F: Flagship Pure-Rust Flat-Slab Engine IN4IN-HW v0.8.5 (54A Unconditional O(1) Origin Fast-Reject + 54C Zero-Randomness TurboDetLC Cole-Vishkin 6-Coloring + 8B Packed RtHead + Zero-Lock-XCHG SpineJumps + BetaQuery=0)"
 
 [dependencies]
 

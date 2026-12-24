@@ -679,8 +679,11 @@ pub struct V08Config {
     pub rangetable_dag_fast: bool,
     /// Diagnostic audit: cross-check EVERY `RankWord` / `GramCut` verdict against exact `BitSlp`!
     pub audit_rank_gramcut: bool,
+    /// Diagnostic audit (`54A`): cross-check EVERY `oa != ob => COMM` (`orig_fast_comm`) verdict
+    /// against exact 3-way `BitSlp` oracle AND assert `oa == ob` on EVERY `dup_ann`!
+    pub audit_orig_comm: bool,
     /// Experimental L1A key-equality ANN oracle (`orig_a == orig_b && mat_a == mat_b => ANN`;
-    /// OFF in proved-sound `v0.8.0`/`v0.8.1`/`v0.8.2`/`v0.8.3` defaults; toggleable for empirical ablation!).
+    /// OFF in proved-sound `v0.8.0`/`v0.8.1`/`v0.8.2`/`v0.8.3`/`v0.8.4`/`v0.8.5` defaults; toggleable for empirical ablation!).
     pub exp_l1a_key_ann: bool,
     /// Diagnostic audit: when `exp_l1a_key_ann` fires in `DemandWalk`, cross-check against exact L1!
     pub audit_exp_l1a: bool,
@@ -694,6 +697,8 @@ pub type V082Config = V08Config;
 pub type V083Config = V08Config;
 /// Alias for `v0.8.4` flagship configuration preset clarity (`52C` JumpRope + `52F` 8B Zero-Load RtRecSlot).
 pub type V084Config = V08Config;
+/// Alias for `v0.8.5` flagship configuration preset clarity (`54A` Unconditional O(1) Origin Fast-Reject + `54C` TurboDetLC).
+pub type V085Config = V08Config;
 
 impl V08Config {
     pub const fn v07_baseline() -> Self {
@@ -706,6 +711,7 @@ impl V08Config {
             gramcut_q_fast: false,
             rangetable_dag_fast: false,
             audit_rank_gramcut: false,
+            audit_orig_comm: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
         }
@@ -722,6 +728,7 @@ impl V08Config {
             gramcut_q_fast: false,
             rangetable_dag_fast: false,
             audit_rank_gramcut: false,
+            audit_orig_comm: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
         }
@@ -738,6 +745,7 @@ impl V08Config {
             gramcut_q_fast: false,
             rangetable_dag_fast: false,
             audit_rank_gramcut: false,
+            audit_orig_comm: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
         }
@@ -754,6 +762,7 @@ impl V08Config {
             gramcut_q_fast: false,
             rangetable_dag_fast: false,
             audit_rank_gramcut: false,
+            audit_orig_comm: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
         }
@@ -770,6 +779,7 @@ impl V08Config {
             gramcut_q_fast: true,
             rangetable_dag_fast: false,
             audit_rank_gramcut: false,
+            audit_orig_comm: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
         }
@@ -786,6 +796,7 @@ impl V08Config {
             gramcut_q_fast: true,
             rangetable_dag_fast: false,
             audit_rank_gramcut: false,
+            audit_orig_comm: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
         }
@@ -805,6 +816,7 @@ impl V08Config {
             gramcut_q_fast: true,
             rangetable_dag_fast: true,
             audit_rank_gramcut: false,
+            audit_orig_comm: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
         }
@@ -821,6 +833,7 @@ impl V08Config {
             gramcut_q_fast: true,
             rangetable_dag_fast: true,
             audit_rank_gramcut: false,
+            audit_orig_comm: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
         }
@@ -838,6 +851,18 @@ impl V08Config {
         Self::v083_sound_sl2()
     }
 
+    /// Flagship `v0.8.5` 100% proved-sound preset (`54A` Machine-Proved Unconditional `O(1)`
+    /// `oa != ob => COMM` Zero-BitSlp Origin Fast-Reject + `54C` Zero-Randomness `TurboDetLC` +
+    /// 8B Packed `RtHead` + Zero-`LOCK XCHG` `SpineJumps`; `BetaQuery = 0`, ZERO unproved heuristics!).
+    pub const fn v085_sound() -> Self {
+        Self::v084_sound()
+    }
+
+    /// Proved-sound `v0.8.5` + `SL_2(F_65521)` same-origin COMM kills (for `Omega(200k)` workloads).
+    pub const fn v085_sound_sl2() -> Self {
+        Self::v084_sound_sl2()
+    }
+
     pub const fn v08_sound_uncond() -> Self {
         Self {
             beta_free: BetaFreeMode::Unconditional,
@@ -848,6 +873,7 @@ impl V08Config {
             gramcut_q_fast: false,
             rangetable_dag_fast: false,
             audit_rank_gramcut: false,
+            audit_orig_comm: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
         }
@@ -863,6 +889,7 @@ impl V08Config {
             gramcut_q_fast: false,
             rangetable_dag_fast: false,
             audit_rank_gramcut: false,
+            audit_orig_comm: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
         }
@@ -878,6 +905,7 @@ impl V08Config {
             gramcut_q_fast: false,
             rangetable_dag_fast: false,
             audit_rank_gramcut: false,
+            audit_orig_comm: false,
             exp_l1a_key_ann: true,
             audit_exp_l1a: false,
         }
@@ -1023,6 +1051,8 @@ pub struct L1SharedHost {
 pub struct L0CoreState {
     pub era: FlatEraRing,
     pub lcp_scratch: LcpScratch,
+    audit_era: Option<FlatEraRing>,
+    audit_lcp: Option<LcpScratch>,
     pub l1_stats: LocalL1Stats,
     pub l0_slots: Vec<L0Slot>,
     l0_free_head: u32,
@@ -1084,6 +1114,8 @@ impl L0CoreState {
         Self {
             era: FlatEraRing::new(cfg.era_ring_cap),
             lcp_scratch: LcpScratch::new(lcp_cap),
+            audit_era: None,
+            audit_lcp: None,
             l1_stats: LocalL1Stats::default(),
             l0_slots: vec![L0Slot::default(); l0_cap],
             l0_free_head: u32::MAX,
@@ -1182,9 +1214,26 @@ impl L0CoreState {
             && !self.rank_gramcut.is_saturated();
     }
 
+    /// `v0.8.5`: when `RangeTable_DAG` (`rangetable_dag_fast`) is active and `SL_2` keys aren't
+    /// required, skip eager `BitSlp` `base_pt` propagation in L0 so `orig_fast_comm` + `Cut64` +
+    /// `RangeTable_DAG` resolve pairs with ZERO `BitSlp` allocations, while preserving legacy
+    /// `v0.7.0`..`v0.8.2` telemetry bit-for-bit!
+    #[inline(always)]
+    fn skip_eager_bp_in_rt_dag(&self) -> bool {
+        self.rw_active && self.v08.rangetable_dag_fast && !self.v08.tracks_sl2()
+    }
+
     /// Preallocates parallel `RankWord` side-tables & `RankGramCutEngine` BEFORE `run()` starts
     /// so `zero_heap_alloc_during_run == true` holds strictly with `0` extra POD bytes!
     fn ensure_rank_gramcut_allocated(&mut self) {
+        if self.v08.audit_orig_comm || self.v08.audit_rank_gramcut {
+            if self.audit_era.is_none() {
+                self.audit_era = Some(FlatEraRing::new(65_536));
+            }
+            if self.audit_lcp.is_none() {
+                self.audit_lcp = Some(LcpScratch::new(1024));
+            }
+        }
         if !self.v08.rank_gramcut_fast {
             self.rw_active = false;
             return;
@@ -1653,7 +1702,8 @@ impl L0CoreState {
                 Some(v) => v,
                 None => {
                     let v = self.next_orig_id;
-                    self.next_orig_id = self.next_orig_id.wrapping_add(1);
+                    let nxt = self.next_orig_id.wrapping_add(1);
+                    self.next_orig_id = if nxt == 0 { 1 } else { nxt };
                     v
                 }
             }
@@ -1686,7 +1736,7 @@ impl L0CoreState {
             }
         }
         let (bk_handle, bk_rw_non_id) = if has_acc || need_bk_for_key {
-            let bp_val = if tag.is_dup() && own_traj >= 3 {
+            let bp_val = if tag.is_dup() && own_traj >= 3 && !self.skip_eager_bp_in_rt_dag() {
                 let v = shared.store.ropes[own_traj as usize]
                     .base_pt_idx
                     .load(Ordering::Acquire);
@@ -2816,6 +2866,16 @@ impl L0CoreState {
             }
             SlotTag::WaitPair => {
                 if ans {
+                    if self.v08.audit_orig_comm {
+                        self.l1_stats.orig_comm_audited += 1;
+                        if orig_a != 0 && orig_b != 0 && orig_a != orig_b {
+                            self.l1_stats.orig_comm_audit_mismatches += 1;
+                            panic!(
+                                "54A WAIT_PAIR DUP_ANN SAME-ORIGIN VIOLATION! u={} orig=({},{})",
+                                self.stats.u_commits, orig_a, orig_b
+                            );
+                        }
+                    }
                     self.stats.dup_ann += 1;
                     if orig_a != 0 && orig_a == orig_b {
                         self.stats.pair_same_orig_ann += 1;
@@ -3307,7 +3367,8 @@ impl L0CoreState {
                         Some(v) => Some(v),
                         None => {
                             let fresh = self.next_orig_id;
-                            self.next_orig_id = self.next_orig_id.wrapping_add(1);
+                            let nxt = self.next_orig_id.wrapping_add(1);
+                            self.next_orig_id = if nxt == 0 { 1 } else { nxt };
                             ormp[ormp_len] = (oid, fresh);
                             ormp_len += 1;
                             Some(fresh)
@@ -3621,6 +3682,16 @@ impl L0CoreState {
         w_ab_rw: i32,
         born: &mut u64,
     ) {
+        if self.v08.audit_orig_comm {
+            self.l1_stats.orig_comm_audited += 1;
+            if a_orig != 0 && b_orig != 0 && a_orig != b_orig {
+                self.l1_stats.orig_comm_audit_mismatches += 1;
+                panic!(
+                    "54A DUP_ANN SAME-ORIGIN INVARIANT VIOLATION! u={} orig=({},{}) dup_lapp={}",
+                    self.stats.u_commits, a_orig, b_orig, self.stats.dup_lapp
+                );
+            }
+        }
         self.stats.dup_ann += 1;
         if a_orig != 0 && a_orig == b_orig {
             self.stats.pair_same_orig_ann += 1;
@@ -3707,15 +3778,28 @@ impl L0CoreState {
         } else {
             (SL2_UNKNOWN, SL2_UNKNOWN, SL2_UNKNOWN, SL2_UNKNOWN)
         };
+        let skip_eager_bp = self.skip_eager_bp_in_rt_dag()
+            || (!self.v08.tracks_sl2()
+                && self.v08.rangetable_dag_fast
+                && count_bp_shortcuts
+                && pre_opt_ja.is_none());
         let opt_ja = if pre_opt_ja.is_some() {
             pre_opt_ja
-        } else if let Some((sa, ba, _)) = shared.store.get_base_pt_cached(a_traj, a_bp) {
-            self.ctx(shared).try_apply_o1(w_ab, false, sa, ba)
+        } else if !skip_eager_bp {
+            if let Some((sa, ba, _)) = shared.store.get_base_pt_cached(a_traj, a_bp) {
+                self.ctx(shared).try_apply_o1(w_ab, false, sa, ba)
+            } else {
+                None
+            }
         } else {
             None
         };
-        let opt_jb = if let Some((sb, bb, _)) = shared.store.get_base_pt_cached(b_traj, b_bp) {
-            self.ctx(shared).try_apply_o1(w_ab, true, sb, bb)
+        let opt_jb = if !skip_eager_bp {
+            if let Some((sb, bb, _)) = shared.store.get_base_pt_cached(b_traj, b_bp) {
+                self.ctx(shared).try_apply_o1(w_ab, true, sb, bb)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -3774,8 +3858,9 @@ impl L0CoreState {
         buf.patch(ep_port(c1, 2), ep_port(f1, 2));
     }
 
-    /// Exact `BitSlp` 3-way trichotomy oracle used ONLY when `v08.audit_rank_gramcut == true`.
-    /// Consumes no caller ropes and leaves zero leaked slab entries.
+    /// Exact `BitSlp` 3-way trichotomy oracle used ONLY when `v08.audit_rank_gramcut` or `v08.audit_orig_comm` is true.
+    /// Reuses preallocated `audit_era` & `audit_lcp` (zero per-call heap allocations!),
+    /// consumes no caller ropes, and leaves zero leaked slab entries.
     fn audit_exact_pair_ord(
         &mut self,
         shared: &L1SharedHost,
@@ -3787,9 +3872,27 @@ impl L0CoreState {
             .ctx(shared)
             .mk_cat(PassIdx::Share(a_traj), PassIdx::Share(w_ab), 0);
         let pb_q = shared.store.retain_rope(b_traj);
-        let mut tmp = L1Worker::new(&shared.store, 65_536);
+        let era = self
+            .audit_era
+            .take()
+            .unwrap_or_else(|| FlatEraRing::new(65_536));
+        let mut lcp_scratch = self
+            .audit_lcp
+            .take()
+            .unwrap_or_else(|| LcpScratch::new(1024));
+        lcp_scratch.reset();
+        let mut tmp = L1Worker {
+            store: &shared.store,
+            stats: LocalL1Stats::default(),
+            era,
+            lcp_scratch,
+            deadline: None,
+            timed_out: false,
+        };
         let ord = tmp.eval_query_pair_post_stab_ord(p_ja, pb_q);
         tmp.drain_era();
+        self.audit_era = Some(tmp.era);
+        self.audit_lcp = Some(tmp.lcp_scratch);
         ord
     }
 
@@ -4429,10 +4532,24 @@ impl L0CoreState {
                                     (0, None)
                                 };
                                 if ord != 0 || !self.v08.exp_l1a_key_ann {
+                                    if is_orig_kill && self.v08.audit_orig_comm {
+                                        let exact_ord = self.audit_exact_pair_ord(
+                                            shared, a_traj, w_ab, b_traj,
+                                        );
+                                        self.l1_stats.orig_comm_audited += 1;
+                                        if exact_ord == 0 {
+                                            self.l1_stats.orig_comm_audit_mismatches += 1;
+                                            panic!(
+                                                "54A ORIGIN FAST-REJECT AUDIT MISMATCH! u={} orig=({},{}) exact_ord=0 dup_lapp={}",
+                                                self.stats.u_commits, a_orig, b_orig, self.stats.dup_lapp
+                                            );
+                                        }
+                                    }
                                     is_commit = true;
                                     fast_comm_committed = true;
                                     if is_orig_kill {
                                         self.l1_stats.orig_comm_kills += 1;
+                                        self.l1_stats.orig_fast_comm += 1;
                                     } else if is_sl2_kill {
                                         self.l1_stats.sl2_comm_kills += 1;
                                     } else {
@@ -4487,7 +4604,13 @@ impl L0CoreState {
                                     self.end_contract(&buf);
                                 } else {
                                     // 3. Breakthrough 1: O(1) L0BkSlot `base_pt_idx` shortcut resolves pair queries inline!
-                                    let opt_pt_b = shared.store.get_base_pt_cached(b_traj, b_bp);
+                                    //    v0.8.5: When `RangeTable_DAG` is active & `!tracks_sl2()`, skip eager BitSlp base_pt lookup
+                                    //    so Cut64 + RangeTable_DAG resolve pairs with ZERO BitSlp allocations!
+                                    let opt_pt_b = if !self.skip_eager_bp_in_rt_dag() {
+                                        shared.store.get_base_pt_cached(b_traj, b_bp)
+                                    } else {
+                                        None
+                                    };
                                     let mut opt_ja_owned = if opt_pt_b.is_some() {
                                         if let Some((sa, ba, _)) =
                                             shared.store.get_base_pt_cached(a_traj, a_bp)
@@ -4800,10 +4923,12 @@ impl L0CoreState {
                         if pure_eal_inputs {
                             self.stats.l0_eal_fast_hits += 1;
                         }
-                        let opt_new_pt = if let Some((sa, ba, _)) =
-                            shared.store.get_base_pt_cached(a_traj, a_bp)
-                        {
-                            self.ctx(shared).try_apply_o1(w_ab, false, sa, ba)
+                        let opt_new_pt = if !self.skip_eager_bp_in_rt_dag() {
+                            if let Some((sa, ba, _)) = shared.store.get_base_pt_cached(a_traj, a_bp) {
+                                self.ctx(shared).try_apply_o1(w_ab, false, sa, ba)
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         };
@@ -4856,10 +4981,12 @@ impl L0CoreState {
                         if pure_eal_inputs {
                             self.stats.l0_eal_fast_hits += 1;
                         }
-                        let opt_new_pt = if let Some((sb, bb, _)) =
-                            shared.store.get_base_pt_cached(b_traj, b_bp)
-                        {
-                            self.ctx(shared).try_apply_o1(w_ab, true, sb, bb)
+                        let opt_new_pt = if !self.skip_eager_bp_in_rt_dag() {
+                            if let Some((sb, bb, _)) = shared.store.get_base_pt_cached(b_traj, b_bp) {
+                                self.ctx(shared).try_apply_o1(w_ab, true, sb, bb)
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         };
@@ -4919,10 +5046,12 @@ impl L0CoreState {
                         if pure_eal_inputs {
                             self.stats.l0_eal_fast_hits += 1;
                         }
-                        let opt_new_pt = if let Some((sb, bb, _)) =
-                            shared.store.get_base_pt_cached(b_traj, b_bp)
-                        {
-                            self.ctx(shared).try_apply_o1(w_ab, true, sb, bb)
+                        let opt_new_pt = if !self.skip_eager_bp_in_rt_dag() {
+                            if let Some((sb, bb, _)) = shared.store.get_base_pt_cached(b_traj, b_bp) {
+                                self.ctx(shared).try_apply_o1(w_ab, true, sb, bb)
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         };
@@ -5576,6 +5705,10 @@ impl IN4INHwMachine {
         Self::new_v08(cfg, v084)
     }
 
+    pub fn new_v085(cfg: SlabConfig, v085: V085Config) -> Self {
+        Self::new_v08(cfg, v085)
+    }
+
     pub fn set_v08_config(&mut self, v08: V08Config) {
         self.l0.v08 = v08;
         self.l0.ensure_rank_gramcut_allocated();
@@ -5595,6 +5728,10 @@ impl IN4INHwMachine {
 
     pub fn set_v084_config(&mut self, v084: V084Config) {
         self.set_v08_config(v084);
+    }
+
+    pub fn set_v085_config(&mut self, v085: V085Config) {
+        self.set_v08_config(v085);
     }
 
     pub fn v08_config(&self) -> V08Config {
@@ -7212,6 +7349,13 @@ impl ConvergedHwConfig {
     pub fn v084_sound() -> Self {
         Self {
             v08: V084Config::v084_sound(),
+            ..Self::default()
+        }
+    }
+
+    pub fn v085_sound() -> Self {
+        Self {
+            v08: V085Config::v085_sound(),
             ..Self::default()
         }
     }

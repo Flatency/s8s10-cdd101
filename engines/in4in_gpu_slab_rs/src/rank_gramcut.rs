@@ -110,6 +110,8 @@ pub(crate) const RW_FLAG_Z_POS_OK: u8 = 1 << 2;
 pub(crate) const RW_FLAG_Z_NEG_OK: u8 = 1 << 3;
 pub(crate) const RW_FLAG_Z_POS_AT1: u8 = 1 << 4;
 pub(crate) const RW_FLAG_Z_NEG_AT1: u8 = 1 << 5;
+pub(crate) const RW_FLAG_TOP_POS_AT1: u8 = 1 << 6;
+pub(crate) const RW_FLAG_TOP_NEG_AT1: u8 = 1 << 7;
 
 /// Compact 16-byte `RankWordDAG` hot node (`4` nodes per 64B cache line!) so L0 `rw_cat`
 /// lookups stay L1/L2-hot while `aff_flags` & `w_len` ride for free!
@@ -190,9 +192,15 @@ impl RwAff {
         let mut f = 0u8;
         if self.top_min != AFF_OVF_I64 {
             f |= RW_FLAG_TOP_POS_OK;
+            if self.top_min >= 0 {
+                f |= RW_FLAG_TOP_POS_AT1;
+            }
             let (_, ip) = aff_inv(self.top_delta, self.top_min);
             if ip != AFF_OVF_I64 {
                 f |= RW_FLAG_TOP_NEG_OK;
+                if ip >= 0 {
+                    f |= RW_FLAG_TOP_NEG_AT1;
+                }
             }
         }
         if self.z_min != AFF_OVF_I64 {

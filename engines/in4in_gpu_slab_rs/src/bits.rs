@@ -253,6 +253,9 @@ pub struct LocalL1Stats {
     pub cut64_comm_hits: u64,
     pub cut64_dir_hits: u64,
     pub orig_comm_kills: u64,
+    pub orig_fast_comm: u64,
+    pub orig_comm_audited: u64,
+    pub orig_comm_audit_mismatches: u64,
     pub sl2_comm_kills: u64,
     pub l1a_key_ann_hits: u64,
     pub rw_id_ann_hits: u64,
@@ -362,6 +365,9 @@ impl LocalL1Stats {
         self.cut64_comm_hits += other.cut64_comm_hits;
         self.cut64_dir_hits += other.cut64_dir_hits;
         self.orig_comm_kills += other.orig_comm_kills;
+        self.orig_fast_comm += other.orig_fast_comm;
+        self.orig_comm_audited += other.orig_comm_audited;
+        self.orig_comm_audit_mismatches += other.orig_comm_audit_mismatches;
         self.sl2_comm_kills += other.sl2_comm_kills;
         self.l1a_key_ann_hits += other.l1a_key_ann_hits;
         self.rw_id_ann_hits += other.rw_id_ann_hits;
@@ -781,27 +787,31 @@ impl BitSlabStore {
             let hash = self.compute_slot_hash(idx);
             self.memo.clear_bucket(bucket, hash, idx);
         }
-        let jst = self.spine_jumps[idx as usize]
-            .state_levels
-            .swap(0, Ordering::AcqRel);
-        if (jst & 0xFF) == 3 {
-            let levels = ((jst >> 8) & 0xFF) as usize;
-            let bidx = self.spine_jumps[idx as usize]
-                .block_idx
-                .swap(0, Ordering::Relaxed);
-            if bidx != 0 {
-                let blk = &self.jump_blocks.blocks[bidx as usize];
-                for lv in 0..levels.min(BL_MAX_LEVELS) {
-                    let raw = blk.entries[lv].load(Ordering::Relaxed);
-                    let rs = (raw >> 32) as u32;
-                    if rs >= 3 {
-                        era.push_bit(rs);
+        let kf = slot.kind_flags.load(Ordering::Relaxed);
+        let bm = aux.big_mask.load(Ordering::Relaxed);
+        // v0.8.5: `install_binary_lift_iter` ONLY touches `spine_jumps[idx]` when
+        // `kind.is_internal() && left_depth >= 2` — skip `LOCK XCHG` & cache-line write on 99.9% of frees!
+        if BitKind::from_u32(kf).is_internal() && (bm >> 16) >= 2 {
+            let jh = &self.spine_jumps[idx as usize];
+            if (jh.state_levels.load(Ordering::Relaxed) & 0xFF) != 0 {
+                let jst = jh.state_levels.swap(0, Ordering::AcqRel);
+                if (jst & 0xFF) == 3 {
+                    let levels = ((jst >> 8) & 0xFF) as usize;
+                    let bidx = jh.block_idx.swap(0, Ordering::Relaxed);
+                    if bidx != 0 {
+                        let blk = &self.jump_blocks.blocks[bidx as usize];
+                        for lv in 0..levels.min(BL_MAX_LEVELS) {
+                            let raw = blk.entries[lv].load(Ordering::Relaxed);
+                            let rs = (raw >> 32) as u32;
+                            if rs >= 3 {
+                                era.push_bit(rs);
+                            }
+                        }
+                        self.jump_blocks.free_raw(bidx);
                     }
                 }
-                self.jump_blocks.free_raw(bidx);
             }
         }
-        let kf = slot.kind_flags.load(Ordering::Relaxed);
         let left = slot.left_idx.load(Ordering::Relaxed);
         let right = slot.right_idx.load(Ordering::Relaxed);
         if left >= 3 {
@@ -818,7 +828,6 @@ impl BitSlabStore {
             self.big_limbs
                 .release(slot.val_or_cnt.load(Ordering::Relaxed) as u32);
         }
-        let bm = aux.big_mask.load(Ordering::Relaxed);
         if (bm & 1) != 0 {
             self.big_limbs.release(aux.lz.load(Ordering::Relaxed) as u32);
         }
@@ -1434,12 +1443,8 @@ impl<'a> BitCtx<'a> {
         aux.memo_bucket.store(MEMO_UNINTERNED, Ordering::Relaxed);
         let uid = self.store.next_uid.fetch_add(1, Ordering::Relaxed);
         aux.uid.store(uid, Ordering::Relaxed);
-        self.store.spine_jumps[idx as usize]
-            .state_levels
-            .store(0, Ordering::Relaxed);
-        self.store.spine_jumps[idx as usize]
-            .block_idx
-            .store(0, Ordering::Relaxed);
+        // v0.8.5: `spine_jumps` starts zeroed and is ALWAYS cleared to 0 before `free_raw`
+        // whenever `(state_levels & 0xFF) != 0` — zero cold cache-line writes on allocation!
 
         // Publish slot with Release before exposing via CTL_MEMO!
         slot.rc.store(1, Ordering::Release);

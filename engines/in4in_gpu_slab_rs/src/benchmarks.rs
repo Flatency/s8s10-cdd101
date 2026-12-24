@@ -626,3 +626,542 @@ pub fn make_tm_ua_ub(arena: &mut TermArena, n: usize, ki: usize) -> TermId {
     debug_assert!(arena.is_closed(cur));
     cur
 }
+
+// =============================================================================
+// Sprint 53D / 54A / 54B / 54D Closed-UTLC Witness Constructors (`v0.8.5`)
+// =============================================================================
+
+fn db_lams(arena: &mut TermArena, count: usize, mut body: TermId) -> TermId {
+    for _ in 0..count {
+        body = arena.lam(body);
+    }
+    body
+}
+
+fn db_lift_rec(arena: &mut TermArena, tid: TermId, d: u32, cutoff: u32) -> TermId {
+    match arena.get(tid) {
+        crate::term::TermNode::Var(i) => {
+            if i >= cutoff {
+                arena.var(i + d)
+            } else {
+                tid
+            }
+        }
+        crate::term::TermNode::Lam(b) => {
+            let nb = db_lift_rec(arena, b, d, cutoff + 1);
+            arena.lam(nb)
+        }
+        crate::term::TermNode::App(f, a) => {
+            let nf = db_lift_rec(arena, f, d, cutoff);
+            let na = db_lift_rec(arena, a, d, cutoff);
+            arena.app(nf, na)
+        }
+    }
+}
+
+fn db_lift(arena: &mut TermArena, tid: TermId, d: u32) -> TermId {
+    if d == 0 {
+        return tid;
+    }
+    db_lift_rec(arena, tid, d, 0)
+}
+
+fn db_id(arena: &mut TermArena) -> TermId {
+    let v0 = arena.var(0);
+    arena.lam(v0)
+}
+
+fn db_d(arena: &mut TermArena) -> TermId {
+    let v0 = arena.var(0);
+    let vv = arena.app(v0, v0);
+    arena.lam(vv)
+}
+
+fn db_k(arena: &mut TermArena) -> TermId {
+    let v1 = arena.var(1);
+    let l1 = arena.lam(v1);
+    arena.lam(l1)
+}
+
+fn db_kdup(arena: &mut TermArena) -> TermId {
+    // λx. (λy. x) x
+    let v1 = arena.var(1);
+    let inner = arena.lam(v1);
+    let v0 = arena.var(0);
+    let ap = arena.app(inner, v0);
+    arena.lam(ap)
+}
+
+fn db_fc(arena: &mut TermArena) -> TermId {
+    // FC = λx. (λy. y I) (λz. x)
+    let id = db_id(arena);
+    let v0 = arena.var(0);
+    let left_ap = arena.app(v0, id);
+    let left = arena.lam(left_ap);
+    let v1 = arena.var(1);
+    let right = arena.lam(v1);
+    let body = arena.app(left, right);
+    arena.lam(body)
+}
+
+fn db_ut_exp_lam(arena: &mut TermArena) -> TermId {
+    // UT_EXP_LAM = λx. K x I
+    let k = db_k(arena);
+    let v0 = arena.var(0);
+    let id = db_id(arena);
+    let kx = arena.app(k, v0);
+    let kxi = arena.app(kx, id);
+    arena.lam(kxi)
+}
+
+fn db_l_pow(arena: &mut TermArena, k: usize, mut u: TermId) -> TermId {
+    for _ in 0..k {
+        let lu = db_lift(arena, u, 1);
+        let v0 = arena.var(0);
+        let ap = arena.app(lu, v0);
+        u = arena.lam(ap);
+    }
+    u
+}
+
+fn db_k_ret(arena: &mut TermArena, s: usize, mut e: TermId) -> TermId {
+    for _ in 0..s {
+        let le = db_lift(arena, e, 1);
+        let lam_le = arena.lam(le);
+        let id = db_id(arena);
+        e = arena.app(lam_le, id);
+    }
+    e
+}
+
+fn db_let_sq<F: FnOnce(&mut TermArena, u32) -> TermId>(
+    arena: &mut TermArena,
+    base: TermId,
+    k: usize,
+    use_fn: F,
+) -> TermId {
+    let mut body = use_fn(arena, 0);
+    for _ in 0..k {
+        let lam_body = arena.lam(body);
+        let v1 = arena.var(1);
+        let v0 = arena.var(0);
+        let f0 = arena.app(v1, v0);
+        let ff0 = arena.app(v1, f0);
+        let sq = arena.lam(ff0);
+        body = arena.app(lam_body, sq);
+    }
+    let lam_outer = arena.lam(body);
+    let tm = arena.app(lam_outer, base);
+    debug_assert!(arena.is_closed(tm));
+    tm
+}
+
+/// Sprint 53D / 54C `T_BF(k)`: `let f_0 = λx. K x I; f_{i+1} = λx. f_i (f_i x) in D (f_k D)`.
+/// Divergent closed-UTLC exponential-squeeze stress witness for `54A` / `54C` bounded audit!
+pub fn make_t_bf(arena: &mut TermArena, k: usize) -> TermId {
+    let base = db_ut_exp_lam(arena);
+    db_let_sq(arena, base, k, |a, f_idx| {
+        let d1 = db_d(a);
+        let d2 = db_d(a);
+        let vf = a.var(f_idx);
+        let fd = a.app(vf, d2);
+        a.app(d1, fd)
+    })
+}
+
+/// Sprint 53D / 54C `T_NB(k)`: `let f_0 = F_c; f_{i+1} = λx. f_i (f_i x) in (f_k D) D`.
+/// Divergent closed-UTLC exponential-squeeze stress witness for `54A` / `54C` bounded audit!
+pub fn make_t_nb(arena: &mut TermArena, k: usize) -> TermId {
+    let base = db_fc(arena);
+    db_let_sq(arena, base, k, |a, f_idx| {
+        let d1 = db_d(a);
+        let d2 = db_d(a);
+        let vf = a.var(f_idx);
+        let fd = a.app(vf, d1);
+        a.app(fd, d2)
+    })
+}
+
+/// Sprint 54D `TM11_Lams(m)`: `KDUP (left right)` where `left = λa. a (λb. a (λc. b (λ^m. var(m))))`
+/// and `right = λa. a (λb. a (λc. b c))` (`m >= 1`).
+pub fn make_tm11_lams(arena: &mut TermArena, m: usize) -> TermId {
+    let m = m.max(1);
+    let vm = arena.var(m as u32);
+    let lm = db_lams(arena, m, vm);
+    let v1_a = arena.var(1);
+    let c_body = arena.app(v1_a, lm);
+    let c_lam = arena.lam(c_body);
+    let v1_b = arena.var(1);
+    let b_body = arena.app(v1_b, c_lam);
+    let b_lam = arena.lam(b_body);
+    let v0_a = arena.var(0);
+    let a_body = arena.app(v0_a, b_lam);
+    let left = arena.lam(a_body);
+
+    let v0_r = arena.var(0);
+    let v1_r1 = arena.var(1);
+    let rc_body = arena.app(v1_r1, v0_r);
+    let rc_lam = arena.lam(rc_body);
+    let v1_r2 = arena.var(1);
+    let rb_body = arena.app(v1_r2, rc_lam);
+    let rb_lam = arena.lam(rb_body);
+    let v0_r2 = arena.var(0);
+    let ra_body = arena.app(v0_r2, rb_lam);
+    let right = arena.lam(ra_body);
+
+    let lr = arena.app(left, right);
+    let kd = db_kdup(arena);
+    let tm = arena.app(kd, lr);
+    debug_assert!(arena.is_closed(tm));
+    tm
+}
+
+/// Sprint 54D Halting 0-COMM Witness `W_FC_Below1(k)`:
+/// `let f_0 = F_c; f_{i+1} = λx. f_i (f_i x) in (λz. λ^r. (var(r) I)) (f_k (k_ret(s, I)))`
+/// (`s = r = k + 1`), producing exact `w^{-1}(1) = 1 - 2^{-(2^k + 1)}` with `0` COMMs!
+pub fn make_w_fc_below1(arena: &mut TermArena, k: usize) -> TermId {
+    let s = k + 1;
+    let r = k + 1;
+    let base = db_fc(arena);
+    db_let_sq(arena, base, k, |a, f_idx| {
+        let vr = a.var(r as u32);
+        let id1 = db_id(a);
+        let ap_r = a.app(vr, id1);
+        let lam_r = db_lams(a, r, ap_r);
+        let outer_lam = a.lam(lam_r);
+        let id2 = db_id(a);
+        let kr = db_k_ret(a, s, id2);
+        let vf = a.var(f_idx);
+        let f_kr = a.app(vf, kr);
+        a.app(outer_lam, f_kr)
+    })
+}
+
+/// Sprint 54B Halting Two-Large-`[F, F]` Collision Siege Witness `DistinctG6(m)` (`1 <= m <= 18`):
+/// `dg6[0] (dg6[1] (... (dg6[m-1] (KI_3 I))))`, where each `dg6[i]` wraps a distinct 6-bit
+/// `(utUA, utUB)` sequence around alternating `core_ua` / `core_ub`!
+pub fn make_distinct_g6(arena: &mut TermArena, m: usize) -> TermId {
+    let empty = HashMap::new();
+    let core_ua = parse_named(arena, "((λa. a a) (λa. a (λb. a)))", &empty).unwrap();
+    let core_ub = parse_named(
+        arena,
+        "((λa. a a) (λa. a (λb. (λc. c c) (λc. a))))",
+        &empty,
+    )
+    .unwrap();
+    let mut pats6: Vec<[u8; 6]> = Vec::new();
+    for v in 0u32..64 {
+        let pc = v.count_ones();
+        if (2..=4).contains(&pc) {
+            let mut pat = [0u8; 6];
+            for i in 0..6 {
+                pat[i] = ((v >> i) & 1) as u8;
+            }
+            pats6.push(pat);
+        }
+    }
+    let count = m.clamp(1, pats6.len());
+    let mut gadgets: Vec<TermId> = Vec::with_capacity(count);
+    for (idx, pat) in pats6.iter().take(count).enumerate() {
+        let mut bc = if idx % 2 == 0 { core_ua } else { core_ub };
+        for &bit in pat.iter().rev() {
+            let f = if bit == 0 {
+                make_ut_ua(arena)
+            } else {
+                make_ut_ub(arena)
+            };
+            bc = arena.app(f, bc);
+        }
+        let mut env = HashMap::new();
+        env.insert("BC".into(), bc);
+        let g = parse_named(arena, "λz. ((BC ((λa b. b a) z)) (λx. x))", &env).unwrap();
+        gadgets.push(g);
+    }
+    let id = db_id(arena);
+    let mut cur = make_ki_depth(arena, 3, id);
+    for &g in gadgets.iter().rev() {
+        cur = arena.app(g, cur);
+    }
+    debug_assert!(arena.is_closed(cur));
+    cur
+}
+
+/// Quantified Boolean Formula (QBF) matrix AST for Sprint 54D `T_TopSign(Phi)`.
+/// `Var(0)` is the innermost quantified variable (`prefix` last char), matching PR #6 `reduction.py`.
+#[derive(Clone, Debug)]
+pub enum QbfMatrix {
+    Bool(bool),
+    Var(usize),
+    Not(Box<QbfMatrix>),
+    And(Box<QbfMatrix>, Box<QbfMatrix>),
+    Or(Box<QbfMatrix>, Box<QbfMatrix>),
+}
+
+/// Sprint 54D Halting 0-COMM PSPACE-Complete Single-Wire TopSign Witness `T_TopSign(Phi)`:
+/// compiles strict QBF `(prefix, matrix)` via PR #6 `Program::layered` + `bf_gen_{pos,neg}`
+/// (`L_pow(5 + idx, FC / UT_EXP_LAM)`) wrapped in `(λz. λ^{s-1}. var(s-1) I) (fo (k_ret(s, I)))`
+/// (`s = depth + 7`). Returns `(root, circuit_depth, gate_count)`.
+pub fn make_t_topsign_qbf(
+    arena: &mut TermArena,
+    prefix: &str,
+    matrix: &QbfMatrix,
+) -> (TermId, usize, usize) {
+    use std::collections::{BTreeSet, HashMap as StdMap};
+
+    enum Op {
+        Gen,
+        Mul(i32, i32),
+    }
+    struct Prog {
+        ops: Vec<Op>, // index 0 unused; 1 = c, 2 = c1
+        memo: StdMap<(i32, i32), i32>,
+    }
+    impl Prog {
+        fn new() -> Self {
+            Self {
+                ops: vec![Op::Gen, Op::Gen, Op::Gen],
+                memo: StdMap::new(),
+            }
+        }
+        fn mul2(&mut self, a: i32, b: i32) -> i32 {
+            if let Some(&id) = self.memo.get(&(a, b)) {
+                return id;
+            }
+            let id = self.ops.len() as i32;
+            self.ops.push(Op::Mul(a, b));
+            self.memo.insert((a, b), id);
+            id
+        }
+        fn mul(&mut self, items: &[i32]) -> i32 {
+            let mut acc = items[0];
+            for &b in &items[1..] {
+                acc = self.mul2(acc, b);
+            }
+            acc
+        }
+        fn conj(&mut self, a: i32, b: i32) -> i32 {
+            self.mul(&[-b, a, b])
+        }
+    }
+
+    let pref_bytes = prefix.as_bytes();
+    let n = pref_bytes.len();
+    let mut p = Prog::new();
+    let (c, c1) = (1i32, 2i32);
+    let c2 = p.conj(c1, c);
+    let c3 = p.conj(c2, c);
+    let b = p.mul(&[c1, c1, -c2, -c1]);
+    let d = p.mul(&[c1, c2, c2, -c3, -c2, -c1]);
+    let e = p.conj(d, b);
+    let ce_b = p.conj(e, b);
+    let g_reg = p.mul(&[ce_b, -e]);
+
+    let mut powers = vec![c];
+    for _ in 0..n {
+        let last = *powers.last().unwrap();
+        let nxt = p.mul2(last, last);
+        powers.push(nxt);
+    }
+    let repeat = |p: &mut Prog, mut u: i32, start: usize, end: usize| -> i32 {
+        for k in start..end {
+            let cu = p.conj(u, powers[k]);
+            u = p.mul2(u, cu);
+        }
+        u
+    };
+    let big_b = repeat(&mut p, b, 0, n);
+    let big_d = repeat(&mut p, d, 0, n);
+    let big_t = repeat(&mut p, g_reg, 0, n);
+    let mut variables = Vec::with_capacity(n);
+    for i in 0..n {
+        let r0 = repeat(&mut p, g_reg, 0, i);
+        let cj = p.conj(r0, powers[i]);
+        variables.push(repeat(&mut p, cj, i + 1, n));
+    }
+
+    fn negate(p: &mut Prog, big_t: i32, u: i32) -> i32 {
+        p.mul2(-u, big_t)
+    }
+    fn conjunction(p: &mut Prog, big_b: i32, big_d: i32, u: i32, v: i32) -> i32 {
+        let a = p.conj(u, big_d);
+        let mbd = p.mul2(-big_b, big_d);
+        let z = p.conj(v, mbd);
+        p.mul(&[-a, -z, a, z])
+    }
+    fn disjunction(p: &mut Prog, big_b: i32, big_d: i32, big_t: i32, u: i32, v: i32) -> i32 {
+        let nu = negate(p, big_t, u);
+        let nv = negate(p, big_t, v);
+        let c_uv = conjunction(p, big_b, big_d, nu, nv);
+        negate(p, big_t, c_uv)
+    }
+    fn eval_ast(
+        p: &mut Prog,
+        vars: &[i32],
+        big_b: i32,
+        big_d: i32,
+        big_t: i32,
+        m: &QbfMatrix,
+    ) -> i32 {
+        match m {
+            QbfMatrix::Bool(true) => big_t,
+            QbfMatrix::Bool(false) => p.mul2(-big_t, big_t),
+            QbfMatrix::Var(idx) => vars[*idx],
+            QbfMatrix::Not(sub) => {
+                let s = eval_ast(p, vars, big_b, big_d, big_t, sub);
+                negate(p, big_t, s)
+            }
+            QbfMatrix::And(l, r) => {
+                let x = eval_ast(p, vars, big_b, big_d, big_t, l);
+                let y = eval_ast(p, vars, big_b, big_d, big_t, r);
+                conjunction(p, big_b, big_d, x, y)
+            }
+            QbfMatrix::Or(l, r) => {
+                let x = eval_ast(p, vars, big_b, big_d, big_t, l);
+                let y = eval_ast(p, vars, big_b, big_d, big_t, r);
+                disjunction(p, big_b, big_d, big_t, x, y)
+            }
+        }
+    }
+
+    let mut u = eval_ast(&mut p, &variables, big_b, big_d, big_t, matrix);
+    for (i, &qb) in pref_bytes.iter().rev().enumerate() {
+        let shifted = p.conj(u, -powers[i]);
+        u = if qb == b'A' {
+            conjunction(&mut p, big_b, big_d, u, shifted)
+        } else {
+            disjunction(&mut p, big_b, big_d, big_t, u, shifted)
+        };
+    }
+    let h = p.mul(&[c1, c2, c3, -c1, -c1, -c]);
+    let mut out = negate(&mut p, big_t, u);
+    // Strict mode: turn id/G into G^{-1}/G
+    out = p.mul(&[out, out, -g_reg]);
+    let output = p.conj(out, h);
+
+    // `Program::layered(output)`
+    enum Gate {
+        Gen(i32),
+        Pass(usize),
+        Mul(usize, usize),
+    }
+    let ins = |p: &Prog, i: i32| -> (bool, i32, i32) {
+        match p.ops[i.unsigned_abs() as usize] {
+            Op::Gen => (true, i, 0),
+            Op::Mul(a, b) => {
+                if i > 0 {
+                    (false, a, b)
+                } else {
+                    (false, -b, -a)
+                }
+            }
+        }
+    };
+    let mut live: BTreeSet<i32> = BTreeSet::new();
+    live.insert(output);
+    for i in (3..p.ops.len() as i32).rev() {
+        for k in [i, -i] {
+            if live.contains(&k) {
+                let (is_gen, a, b) = ins(&p, k);
+                if !is_gen {
+                    live.insert(a);
+                    live.insert(b);
+                }
+            }
+        }
+    }
+    let mut live_sorted: Vec<i32> = live.into_iter().collect();
+    live_sorted.sort_by_key(|&x| (x.unsigned_abs(), x));
+    let mut gates: Vec<Gate> = Vec::new();
+    let mut gdepth: Vec<usize> = Vec::new();
+    let mut reg: StdMap<i32, usize> = StdMap::new();
+    let mut pad: StdMap<usize, usize> = StdMap::new();
+    let extend = |gates: &mut Vec<Gate>,
+                  gdepth: &mut Vec<usize>,
+                  pad: &mut StdMap<usize, usize>,
+                  mut idx: usize,
+                  target_d: usize|
+     -> usize {
+        while gdepth[idx] < target_d {
+            if let Some(&nxt) = pad.get(&idx) {
+                idx = nxt;
+            } else {
+                let nid = gates.len();
+                let nd = gdepth[idx] + 1;
+                gates.push(Gate::Pass(idx));
+                gdepth.push(nd);
+                pad.insert(idx, nid);
+                idx = nid;
+            }
+        }
+        idx
+    };
+    for i in live_sorted {
+        let (is_gen, a, b) = ins(&p, i);
+        if is_gen {
+            let nid = gates.len();
+            gates.push(Gate::Gen(a));
+            gdepth.push(0);
+            reg.insert(i, nid);
+        } else {
+            let ra = reg[&a];
+            let rb = reg[&b];
+            let d = gdepth[ra].max(gdepth[rb]);
+            let ea = extend(&mut gates, &mut gdepth, &mut pad, ra, d);
+            let eb = extend(&mut gates, &mut gdepth, &mut pad, rb, d);
+            let nid = gates.len();
+            gates.push(Gate::Mul(ea, eb));
+            gdepth.push(d + 1);
+            reg.insert(i, nid);
+        }
+    }
+    let depth = *gdepth.last().unwrap();
+    let gate_count = gates.len();
+
+    // Compile layered gates into closed UTLC `fo` (`make_bf_tqbf_fo`)
+    let mut fo = arena.var(0);
+    for i in (0..gates.len()).rev() {
+        let t = match gates[i] {
+            Gate::Gen(g_signed) => {
+                let idx = (g_signed.unsigned_abs() as usize) - 1;
+                let base = if g_signed > 0 {
+                    db_fc(arena)
+                } else {
+                    db_ut_exp_lam(arena)
+                };
+                db_l_pow(arena, 5 + idx, base)
+            }
+            Gate::Pass(j_idx) => {
+                let v = arena.var((i - j_idx) as u32);
+                let v0 = arena.var(0);
+                let ap = arena.app(v, v0);
+                arena.lam(ap)
+            }
+            Gate::Mul(j0, j1) => {
+                let mut cur = arena.var(0);
+                let v0 = arena.var((i - j0) as u32);
+                cur = arena.app(v0, cur);
+                let v1 = arena.var((i - j1) as u32);
+                cur = arena.app(v1, cur);
+                arena.lam(cur)
+            }
+        };
+        let lam_fo = arena.lam(fo);
+        fo = arena.app(lam_fo, t);
+    }
+    debug_assert!(arena.is_closed(fo));
+
+    // Wrap in `T_TopSign(Phi) = (λz. λ^r. (var(r) I)) (fo (k_ret(s, I)))`, s = depth + 7, r = s - 1
+    let s = depth + 7;
+    let r = s - 1;
+    let vr = arena.var(r as u32);
+    let id1 = db_id(arena);
+    let ap_r = arena.app(vr, id1);
+    let lam_r = db_lams(arena, r, ap_r);
+    let outer_lam = arena.lam(lam_r);
+    let id2 = db_id(arena);
+    let kr = db_k_ret(arena, s, id2);
+    let fo_kr = arena.app(fo, kr);
+    let root = arena.app(outer_lam, fo_kr);
+    debug_assert!(arena.is_closed(root));
+    (root, depth, gate_count)
+}
