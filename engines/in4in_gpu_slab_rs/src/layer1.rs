@@ -2155,33 +2155,139 @@ impl L1SlabStore {
         self.eval_cut64_stackless(rope, rev, c, budget)
     }
 
-    /// `v0.8.1` (`47F` `L1B`) + `v0.8.7` (`58F` adaptive depth-gate inside `eval_cut64_stackless`)
-    /// zero-allocation 3-way `Cut64` comparison of `(a_traj · w_ab)(1)` vs `b_traj(1)` BEFORE allocating `p_ja = mk_cat(a_traj, w_ab)`!
+    /// `v0.8.9` (`62F` / `61C`) `O(1)` dual `lift_peel` helper: detects `r(1) = 1 + q(1)`
+    /// (`ROPE_X0` or `Cat(ROPE_X0, Lift(1, q))`).
+    #[inline(always)]
+    fn peel_l1_x0_lift1(&self, r: u32) -> Option<u32> {
+        if r == ROPE_X0 {
+            return Some(ROPE_ID);
+        }
+        if r >= 3 && self.kind(r) == RopeKind::Cat && self.left(r) == ROPE_X0 {
+            let rr = self.right(r);
+            if rr >= 3 && self.kind(rr) == RopeKind::Lift && self.m_or_d(rr) == 1 {
+                return Some(self.left(rr));
+            }
+        }
+        None
+    }
+
+    /// Out-of-line `v0.8.9` (`62F` / `61C`) dual `lift_peel` & right-suffix bijection cancellation
+    /// for `Cut64` (keeps `cut64_apply_two_decide` hot path tiny with zero extra register pressure!).
+    /// Returns `(direct_ord, did_peel)` so `cut64_apply_two_decide` NEVER re-runs `Cut64` if `!did_peel`!
+    #[inline(never)]
+    fn peel_cut64_pair(
+        &self,
+        a_traj: &mut u32,
+        w_ab: &mut u32,
+        b_traj: &mut u32,
+    ) -> (Option<core::cmp::Ordering>, bool) {
+        use core::cmp::Ordering;
+        let mut peeled = false;
+        if *w_ab != ROPE_ID {
+            if *a_traj == ROPE_ID || self.lo(*a_traj) >= 1 {
+                *a_traj = *w_ab;
+                *w_ab = ROPE_ID;
+                peeled = true;
+            } else if *b_traj == *w_ab {
+                *b_traj = ROPE_ID;
+                *w_ab = ROPE_ID;
+                peeled = true;
+            } else if *b_traj >= 3
+                && self.kind(*b_traj) == RopeKind::Cat
+                && self.right(*b_traj) == *w_ab
+            {
+                *b_traj = self.left(*b_traj);
+                *w_ab = ROPE_ID;
+                peeled = true;
+            }
+        }
+        if *w_ab == ROPE_ID {
+            for _ in 0..8 {
+                if *a_traj == *b_traj {
+                    return (Some(Ordering::Equal), true);
+                }
+                let a_fix1 = *a_traj == ROPE_ID || self.lo(*a_traj) >= 1;
+                let b_fix1 = *b_traj == ROPE_ID || self.lo(*b_traj) >= 1;
+                if a_fix1 && b_fix1 {
+                    return (Some(Ordering::Equal), true);
+                }
+                if *a_traj >= 3
+                    && *b_traj >= 3
+                    && self.kind(*a_traj) == RopeKind::Cat
+                    && self.kind(*b_traj) == RopeKind::Cat
+                    && self.right(*a_traj) == self.right(*b_traj)
+                {
+                    *a_traj = self.left(*a_traj);
+                    *b_traj = self.left(*b_traj);
+                    peeled = true;
+                    continue;
+                }
+                let qa = self.peel_l1_x0_lift1(*a_traj);
+                let qb = self.peel_l1_x0_lift1(*b_traj);
+                match (qa, qb) {
+                    (Some(na), Some(nb)) => {
+                        *a_traj = na;
+                        *b_traj = nb;
+                        peeled = true;
+                        continue;
+                    }
+                    (Some(_), None) if b_fix1 => return (Some(Ordering::Greater), true),
+                    (None, Some(_)) if a_fix1 => return (Some(Ordering::Less), true),
+                    _ => break,
+                }
+            }
+        }
+        (None, peeled)
+    }
+
+    /// `v0.8.1` (`47F` `L1B`) + `v0.8.7` (`58F` depth-gate) + `v0.8.9` (`62F` zero-cost fallback
+    /// dual `lift_peel`, right-suffix cancellation, and `lo >= 1` fast-exits):
+    /// zero-allocation 3-way `Cut64` comparison of `(a_traj · w_ab)(1)` vs `b_traj(1)` BEFORE allocating `p_ja`!
     #[inline]
     pub fn cut64_apply_two_decide(
         &self,
-        a_traj: u32,
-        w_ab: u32,
-        b_traj: u32,
+        mut a_traj: u32,
+        mut w_ab: u32,
+        mut b_traj: u32,
         budget_each: u32,
     ) -> Option<core::cmp::Ordering> {
+        if w_ab == ROPE_ID && a_traj == b_traj {
+            return Some(core::cmp::Ordering::Equal);
+        }
         let mut b1 = budget_each;
-        let ca0 = if a_traj == ROPE_ID {
-            Cut64::ONE
-        } else {
-            self.eval_cut64_stackless(a_traj, false, Cut64::ONE, &mut b1)?
-        };
+        if let Some(ca0) = self.eval_cut64_stackless(a_traj, false, Cut64::ONE, &mut b1) {
+            let ca_opt = if w_ab == ROPE_ID {
+                Some(ca0)
+            } else {
+                self.eval_cut64_stackless(w_ab, false, ca0, &mut b1)
+            };
+            if let Some(ca) = ca_opt {
+                let mut b2 = budget_each;
+                if let Some(cb) = self.eval_cut64_stackless(b_traj, false, Cut64::ONE, &mut b2) {
+                    if let Some(ord) = ca.cmp_disjoint(&cb) {
+                        return Some(ord);
+                    }
+                }
+            }
+        }
+        // Zero-cost rescue path ONLY when direct `Cut64` failed or intervals overlapped:
+        // apply `62F` dual `lift_peel` & right-suffix bijection cancellation and retry ONLY if peeled!
+        let (pord, peeled) = self.peel_cut64_pair(&mut a_traj, &mut w_ab, &mut b_traj);
+        if pord.is_some() {
+            return pord;
+        }
+        if !peeled {
+            return None;
+        }
+        let mut b1 = budget_each;
+        let ca0 = self.eval_cut64_stackless(a_traj, false, Cut64::ONE, &mut b1)?;
         let ca = if w_ab == ROPE_ID {
             ca0
         } else {
             self.eval_cut64_stackless(w_ab, false, ca0, &mut b1)?
         };
         let mut b2 = budget_each;
-        let cb = if b_traj == ROPE_ID {
-            Cut64::ONE
-        } else {
-            self.eval_cut64_stackless(b_traj, false, Cut64::ONE, &mut b2)?
-        };
+        let cb = self.eval_cut64_stackless(b_traj, false, Cut64::ONE, &mut b2)?;
         ca.cmp_disjoint(&cb)
     }
 
@@ -2193,24 +2299,32 @@ impl L1SlabStore {
         p_b: u32,
         budget_each: u32,
     ) -> Option<core::cmp::Ordering> {
-        let mut b1 = budget_each;
-        let ca = if p_ja == ROPE_ID {
-            Cut64::ONE
-        } else {
-            self.eval_cut64_stackless(p_ja, false, Cut64::ONE, &mut b1)?
-        };
-        let mut b2 = budget_each;
-        let cb = if p_b == ROPE_ID {
-            Cut64::ONE
-        } else {
-            self.eval_cut64_stackless(p_b, false, Cut64::ONE, &mut b2)?
-        };
-        ca.cmp_disjoint(&cb)
+        self.cut64_apply_two_decide(p_ja, ROPE_ID, p_b, budget_each)
     }
 
-    /// `v0.8.0`/`v0.8.1` (`L1B`) zero-allocation 3-way `Cut64` comparison of `w_loop(1)` vs `1`.
+    /// `v0.8.0`/`v0.8.1` (`L1B`) + `v0.8.9` (`62F`/`61C` `theorem_dual_lift_peel_topSign`)
+    /// zero-allocation 3-way `Cut64` comparison of `w_loop(1)` vs `1`, peeling outer `lo >= 1`
+    /// (`lift`) factors from BOTH left (`(lift(v);u)(1) = u(1)`) and right (`TopSign(u;lift(v)) = TopSign(u)`)!
     #[inline]
-    pub fn cut64_loop_decide(&self, w_loop: u32, budget: u32) -> Option<core::cmp::Ordering> {
+    pub fn cut64_loop_decide(&self, mut w_loop: u32, budget: u32) -> Option<core::cmp::Ordering> {
+        for _ in 0..8 {
+            if w_loop == ROPE_ID || self.lo(w_loop) >= 1 {
+                return Some(core::cmp::Ordering::Equal);
+            }
+            if w_loop >= 3 && self.kind(w_loop) == RopeKind::Cat {
+                let wl = self.left(w_loop);
+                let wr = self.right(w_loop);
+                if wl == ROPE_ID || self.lo(wl) >= 1 {
+                    w_loop = wr;
+                    continue;
+                }
+                if wr == ROPE_ID || self.lo(wr) >= 1 {
+                    w_loop = wl;
+                    continue;
+                }
+            }
+            break;
+        }
         let mut b = budget;
         let cw = self.eval_cut64_stackless(w_loop, false, Cut64::ONE, &mut b)?;
         cw.cmp_one()

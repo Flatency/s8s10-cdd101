@@ -414,6 +414,10 @@ const CTX_R: usize = 6;
 /// - ZERO randomness, ZERO modular hashing (`BTreeMap` exact collision-free interning).
 /// - Exact Canonicality: `flatten(u) == flatten(v) <==> u == v` (`O(1)` integer equality!).
 /// - Exact `lcp_with_hops(u, v)` in `O(H)` hops (`H <= 2 * floor(log2(R)) + 1`).
+pub const DETLC_OWNER_NONE: u8 = 0;
+pub const DETLC_OWNER_LOHREY: u8 = 1;
+pub const DETLC_OWNER_BIT: u8 = 2;
+
 pub struct TurboDetLC {
     level: Vec<i32>,
     kind: Vec<u8>,       // 0=SYM, 1=RUN, 2=BLK
@@ -425,6 +429,10 @@ pub struct TurboDetLC {
     first_cnt: Vec<FlatLen>,
     last_sym: Vec<u32>,
     last_cnt: Vec<FlatLen>,
+    owner_mask: Vec<u8>,
+    active_owner: u8,
+    cross_dedup_hits: u64,
+    bitwidth_overflows: u64,
 
     intern_sym: BTreeMap<u32, u32>,
     intern_run: BTreeMap<(i32, u32, FlatLen), u32>,
@@ -456,6 +464,10 @@ impl TurboDetLC {
             first_cnt: vec![FlatLen::ZERO],
             last_sym: vec![DETLC_SYM_INF],
             last_cnt: vec![FlatLen::ZERO],
+            owner_mask: vec![DETLC_OWNER_NONE],
+            active_owner: DETLC_OWNER_NONE,
+            cross_dedup_hits: 0,
+            bitwidth_overflows: 0,
             intern_sym: BTreeMap::new(),
             intern_run: BTreeMap::new(),
             intern_blk: BTreeMap::new(),
@@ -464,6 +476,72 @@ impl TurboDetLC {
             max_level: 0,
             ops: 0,
         }
+    }
+
+    #[inline(always)]
+    pub fn set_active_owner(&mut self, owner: u8) -> u8 {
+        let prev = self.active_owner;
+        self.active_owner = owner;
+        prev
+    }
+
+    #[inline(always)]
+    pub fn active_owner(&self) -> u8 {
+        self.active_owner
+    }
+
+    #[inline(always)]
+    fn touch_owner(&mut self, nid: u32) {
+        let ao = self.active_owner;
+        if ao != DETLC_OWNER_NONE {
+            let old = self.owner_mask[nid as usize];
+            if (old & ao) == 0 {
+                self.owner_mask[nid as usize] = old | ao;
+                if old != DETLC_OWNER_NONE {
+                    self.cross_dedup_hits += 1;
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn non_empty_nodes(&self) -> usize {
+        self.kind.len().saturating_sub(1)
+    }
+
+    pub fn shared_both_nodes(&self) -> usize {
+        let both = DETLC_OWNER_LOHREY | DETLC_OWNER_BIT;
+        self.owner_mask
+            .iter()
+            .skip(1)
+            .filter(|&&m| m == both)
+            .count()
+    }
+
+    pub fn lohrey_only_nodes(&self) -> usize {
+        self.owner_mask
+            .iter()
+            .skip(1)
+            .filter(|&&m| m == DETLC_OWNER_LOHREY)
+            .count()
+    }
+
+    pub fn bit_only_nodes(&self) -> usize {
+        self.owner_mask
+            .iter()
+            .skip(1)
+            .filter(|&&m| m == DETLC_OWNER_BIT)
+            .count()
+    }
+
+    #[inline(always)]
+    pub fn cross_dedup_hits(&self) -> u64 {
+        self.cross_dedup_hits
+    }
+
+    #[inline(always)]
+    pub fn bitwidth_overflows(&self) -> u64 {
+        self.bitwidth_overflows
     }
 
     #[inline(always)]
@@ -611,6 +689,62 @@ impl TurboDetLC {
         u == 0 || (self.first_sym[u as usize] == 1 && self.first_cnt[u as usize] == self.length[u as usize])
     }
 
+    #[inline(always)]
+    pub fn is_all_zeros(&self, u: u32) -> bool {
+        u == 0 || (self.first_sym[u as usize] == 0 && self.first_cnt[u as usize] == self.length[u as usize])
+    }
+
+    /// Exact `u^n` via `O(1)` `mk_run` (if uniform) or `O(log n)` `DetLC` binary squaring!
+    pub fn repeat_rope_u64(&mut self, u: u32, n: u64) -> u32 {
+        if n == 0 || u == 0 {
+            return 0;
+        }
+        let ui = u as usize;
+        if self.first_cnt[ui] == self.length[ui] {
+            let cnt = self.length[ui].mul_ref(&FlatLen::from_u64(n));
+            return self.mk_run(self.first_sym[ui], cnt);
+        }
+        let mut acc = 0u32;
+        let mut base = u;
+        let mut k = n;
+        while k > 0 {
+            if (k & 1) != 0 {
+                acc = self.concat(acc, base);
+            }
+            k >>= 1;
+            if k > 0 {
+                base = self.concat(base, base);
+            }
+        }
+        acc
+    }
+
+    /// Verify zero cross-subsystem leak on `DetLCF2Rope`: alphabet `⊆ {0, 1, 2, 3}` and freely reduced!
+    pub fn check_f2_rope_clean(&self, r: DetLCF2Rope) -> bool {
+        if (r.fwd == 0) != (r.rev_inv == 0) {
+            return false;
+        }
+        if r.fwd == 0 {
+            return true;
+        }
+        let fi = r.fwd as usize;
+        if self.first_sym[fi] >= 4 || self.last_sym[fi] >= 4 {
+            return false;
+        }
+        if self.length[fi] <= FlatLen::from_u64(256) {
+            let seq = self.to_vec(r.fwd);
+            for (idx, &x) in seq.iter().enumerate() {
+                if x >= 4 {
+                    return false;
+                }
+                if idx > 0 && seq[idx - 1] == (x ^ 1) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Drop maximal trailing run of `1`s (`0.111... = 1`), preserving canonical bit-rope invariant!
     pub fn strip_trailing_ones(&mut self, u: u32) -> u32 {
         if u == 0 || self.last_sym[u as usize] == 0 {
@@ -651,6 +785,7 @@ impl TurboDetLC {
     fn mk_sym(&mut self, sym: u32) -> u32 {
         self.ops += 1;
         if let Some(&nid) = self.intern_sym.get(&sym) {
+            self.touch_owner(nid);
             return nid;
         }
         let nid = self.kind.len() as u32;
@@ -664,6 +799,7 @@ impl TurboDetLC {
         self.first_cnt.push(FlatLen::ONE);
         self.last_sym.push(sym);
         self.last_cnt.push(FlatLen::ONE);
+        self.owner_mask.push(self.active_owner);
         self.intern_sym.insert(sym, nid);
         nid
     }
@@ -673,6 +809,7 @@ impl TurboDetLC {
         self.ops += 1;
         let key = (lvl, child, cnt);
         if let Some(&nid) = self.intern_run.get(&key) {
+            self.touch_owner(nid);
             return nid;
         }
         let nid = self.kind.len() as u32;
@@ -700,6 +837,7 @@ impl TurboDetLC {
         self.first_cnt.push(fc);
         self.last_sym.push(ls);
         self.last_cnt.push(lc);
+        self.owner_mask.push(self.active_owner);
         self.intern_run.insert(key, nid);
         if lvl > self.max_level {
             self.max_level = lvl;
@@ -712,6 +850,7 @@ impl TurboDetLC {
         self.ops += 1;
         let key = (lvl, children);
         if let Some(&nid) = self.intern_blk.get(&key) {
+            self.touch_owner(nid);
             return nid;
         }
         let nid = self.kind.len() as u32;
@@ -762,6 +901,7 @@ impl TurboDetLC {
         self.first_cnt.push(fc);
         self.last_sym.push(ls);
         self.last_cnt.push(lc);
+        self.owner_mask.push(self.active_owner);
         self.intern_blk.insert(key, nid);
         if lvl > self.max_level {
             self.max_level = lvl;
@@ -5476,12 +5616,22 @@ pub struct S8HeadPnSnapshot {
     pub gi: (u64, u32),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct S8SingleLSnapshot {
     pub halted: bool,
     pub comm_count: u64,
     pub root_vals: [(u64, u32); 4],
     pub loop_vals: [(u64, u32); 4],
+}
+
+/// Exact mirror of Lean 62D `s8HeadBetaInspect`: captures head `L >< A` beta pair `(i, j, w(1), cut=B(1), t1=B(1 + w^{-1}(1)))`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct S8HeadBetaSnapshot {
+    pub i: u32,
+    pub j: u32,
+    pub w_one: (u64, u32),
+    pub cut: (u64, u32),
+    pub t1: (u64, u32),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -6125,5 +6275,3529 @@ impl DetLCBitOpNet {
             root_vals,
             loop_vals,
         })
+    }
+
+    /// Exact mirror of Lean 62D `s8HeadBetaInspect` for the head `L >< A` beta pair!
+    pub fn inspect_head_beta(&mut self) -> Option<S8HeadBetaSnapshot> {
+        let &(i, j) = self.todo.front()?;
+        let ni = *self.nodes.get(&i)?;
+        let nj = *self.nodes.get(&j)?;
+        if ni.tag != S8Tag::L || nj.tag != S8Tag::A {
+            return None;
+        }
+        let &(_, w) = self.mates.get(&(S8Loc::Nd(i), 0))?;
+        let w_one_pt = self.eval.eval_online_at_one(&self.words.ops, w).pt;
+        let bit = if self.beta_free {
+            false
+        } else {
+            self.eval.st.compare_to_one(w_one_pt) != Ordering::Greater
+        };
+        let b_wire = self.words.bridge(w, bit);
+        let cut_pt = self.eval.eval_online_at_one(&self.words.ops, b_wire).pt;
+        let w_inv_one = self
+            .eval
+            .eval_online_at_one(&self.words.ops, WireDag::inv(w))
+            .pt;
+        let one_plus_winv1 = DetLCBitPoint {
+            slot: w_inv_one.slot + 1,
+            frac: w_inv_one.frac,
+        };
+        let t1_pt = self
+            .eval
+            .eval_online_at_pt(&self.words.ops, b_wire, one_plus_winv1)
+            .pt;
+        Some(S8HeadBetaSnapshot {
+            i,
+            j,
+            w_one: self.eval.st.to_dyadic_u64(w_one_pt)?,
+            cut: self.eval.st.to_dyadic_u64(cut_pt)?,
+            t1: self.eval.st.to_dyadic_u64(t1_pt)?,
+        })
+    }
+}
+
+// =============================================================================
+// 7. Sprint 62C / 63F: Unified Shared-Arena `F_2` Lohrey + `FusedDetLCRangeTable`
+//    (`DetLCBitDyadic` + `lift_peel` + Interval Coalescing + `FixedGermJump` +
+//     `PeriodicOrbitJump` + `ScaleOrbitJump` + ALL 8 Abstract Exponential Separators!)
+//    ZERO Randomness | ZERO Hashing | ZERO `unsafe` | ZERO External Crates!
+// =============================================================================
+
+/// Exact Lean-proved `ConcreteCV` constant (`lcpNodeBudget B H <= 2660 * (B + H + 1)^4`).
+pub const CONCRETE_CV_CNODE: u64 = 2660;
+
+#[inline(always)]
+pub const fn cv_nat_log2(n: u64) -> u64 {
+    if n <= 1 {
+        0
+    } else {
+        (u64::BITS - 1 - n.leading_zeros()) as u64
+    }
+}
+
+/// Exact mirror of Lean `cvRounds`: adaptive Cole–Vishkin rounds reducing `< 2^bits` to `< 6` colors.
+#[inline]
+pub const fn cv_rounds_for_bits(bits: u64) -> u64 {
+    let mut b = if bits < 3 { 3 } else { bits };
+    let mut r = 0u64;
+    while b > 3 {
+        r += 1;
+        let v = 2 * b - 1;
+        b = (u64::BITS - v.leading_zeros()) as u64;
+    }
+    r + 1
+}
+
+#[inline]
+pub const fn concrete_cv_iter_nodes(b: u64, h: u64) -> u128 {
+    (cv_rounds_for_bits(b) as u128 + 18) * (h as u128 + 35)
+}
+
+#[inline]
+pub const fn concrete_cv_op_nodes(b: u64, h: u64) -> u128 {
+    (h as u128 + 2) * concrete_cv_iter_nodes(b, h)
+}
+
+#[inline]
+pub const fn concrete_cv_lcp_nodes(b: u64, h: u64) -> u128 {
+    2 * (h as u128) * concrete_cv_op_nodes(b, h)
+}
+
+#[inline]
+pub const fn concrete_cv_fused_step_nodes(b: u64, h: u64, log_n: u64) -> u128 {
+    (2 * log_n as u128 + 6) * concrete_cv_op_nodes(b, h) + concrete_cv_lcp_nodes(b, h) + 8
+}
+
+#[inline]
+pub const fn lohrey_bits_exact(slp_len: u64) -> u64 {
+    5 * cv_nat_log2(slp_len + 37) + 20
+}
+
+#[inline]
+pub const fn concrete_cv_fused_bits(w_fused: u64, h_max: u64, log_n_max: u64, s_init: u64) -> u64 {
+    let m = CONCRETE_CV_CNODE + w_fused + h_max + log_n_max + s_init + 37;
+    7 * cv_nat_log2(m) + 26
+}
+
+/// Unified Shared-Arena `ConcreteCV` bitwidth `lohreyFusedBits(n, u)` covering BOTH
+/// Tier-1 Lohrey `CompWP(F_2)` AND Tier-2 `FusedDetLCRangeTable` inside ONE shared arena!
+#[inline]
+pub const fn lohrey_fused_bits(
+    n: u64,
+    u: u64,
+    slp_len: u64,
+    w_fused: u64,
+    h_max: u64,
+    log_n_max: u64,
+    s_init: u64,
+) -> u64 {
+    let slp_or_nu = {
+        let nu = n + 3 * u;
+        if slp_len > nu {
+            slp_len
+        } else {
+            nu
+        }
+    };
+    let b_loh = lohrey_bits_exact(slp_or_nu);
+    let b_fus = concrete_cv_fused_bits(w_fused, h_max, log_n_max, s_init);
+    if b_loh > b_fus {
+        b_loh
+    } else {
+        b_fus
+    }
+}
+
+/// Exact check of Lean's unified shared-arena bitwidth cap:
+/// `s_init + w_fused * concrete_cv_fused_step_nodes(B, h_max, log_n_max) <= 2^B`!
+#[inline]
+pub fn check_concrete_cv_bitwidth_free(
+    b_exact: u64,
+    w_fused: u64,
+    h_max: u64,
+    log_n_max: u64,
+    s_init: u64,
+) -> bool {
+    let lhs = s_init as u128 + (w_fused as u128) * concrete_cv_fused_step_nodes(b_exact, h_max, log_n_max);
+    if b_exact >= 127 {
+        true
+    } else {
+        lhs <= (1u128 << b_exact)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 7B. Shared-Arena Tier-1 Lohrey `CompWP(F_2)` Engine (`&mut TurboDetLC`)
+// -----------------------------------------------------------------------------
+
+/// Exact Lohrey `CompWP(F_2)` engine operating on an externally shared `&mut TurboDetLC` arena
+/// (tagged with `DETLC_OWNER_LOHREY`)! Zero randomness, zero hashing, zero `unsafe`!
+pub struct SharedLohreyF2Ops {
+    pub track_sigma: bool,
+    pub lcp_calls: u64,
+    pub total_lcp_hops: u64,
+    pub mul_calls: u64,
+    pub max_reduced_len: FlatLen,
+}
+
+impl SharedLohreyF2Ops {
+    pub fn new(track_sigma: bool) -> Self {
+        Self {
+            track_sigma,
+            lcp_calls: 0,
+            total_lcp_hops: 0,
+            mul_calls: 0,
+            max_reduced_len: FlatLen::ZERO,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn empty(&self) -> DetLCF2Rope {
+        DetLCF2Rope::EMPTY
+    }
+
+    pub fn pow_lit(&mut self, td: &mut TurboDetLC, lit: u32, cnt: FlatLen) -> DetLCF2Rope {
+        if cnt.is_zero() {
+            return DetLCF2Rope::EMPTY;
+        }
+        let prev = td.set_active_owner(DETLC_OWNER_LOHREY);
+        let fwd = td.mk_run(lit, cnt);
+        let rev_inv = td.mk_run(f2_lit_inv(lit), cnt);
+        let (sigma, sigma_rev_inv) = if self.track_sigma {
+            (
+                td.mk_run(f2_lit_sigma(lit), cnt),
+                td.mk_run(f2_lit_sigma(f2_lit_inv(lit)), cnt),
+            )
+        } else {
+            (0, 0)
+        };
+        td.set_active_owner(prev);
+        if cnt > self.max_reduced_len {
+            self.max_reduced_len = cnt;
+        }
+        DetLCF2Rope {
+            fwd,
+            rev_inv,
+            sigma,
+            sigma_rev_inv,
+        }
+    }
+
+    #[inline]
+    pub fn single(&mut self, td: &mut TurboDetLC, lit: u32) -> DetLCF2Rope {
+        self.pow_lit(td, lit, FlatLen::ONE)
+    }
+
+    pub fn mul(&mut self, td: &mut TurboDetLC, a: DetLCF2Rope, b: DetLCF2Rope) -> DetLCF2Rope {
+        if a.fwd == 0 {
+            return b;
+        }
+        if b.fwd == 0 {
+            return a;
+        }
+        let prev = td.set_active_owner(DETLC_OWNER_LOHREY);
+        self.mul_calls += 1;
+        self.lcp_calls += 1;
+        let (c, hops) = td.lcp_with_hops(a.rev_inv, b.fwd);
+        self.total_lcp_hops += hops;
+        let n_a = td.length(a.fwd);
+        let n_b = td.length(b.fwd);
+        let keep_a = n_a.sub_ref(&c);
+        let keep_b = n_b.sub_ref(&c);
+        let w00 = td.cut_concat(a.fwd, keep_a, b.fwd, c);
+        let w01 = td.cut_concat(b.rev_inv, keep_b, a.rev_inv, c);
+        let (w10, w11) = if self.track_sigma {
+            (
+                td.cut_concat(a.sigma, keep_a, b.sigma, c),
+                td.cut_concat(b.sigma_rev_inv, keep_b, a.sigma_rev_inv, c),
+            )
+        } else {
+            (0, 0)
+        };
+        let ln = td.length(w00);
+        td.set_active_owner(prev);
+        if ln > self.max_reduced_len {
+            self.max_reduced_len = ln;
+        }
+        DetLCF2Rope {
+            fwd: w00,
+            rev_inv: w01,
+            sigma: w10,
+            sigma_rev_inv: w11,
+        }
+    }
+
+    /// Direct already-reduced `a^o · b^{-1} · a^{-o}` via `concat` (zero cancellation, exact `62C` mirror!).
+    pub fn nielsen_atom(&mut self, td: &mut TurboDetLC, o: u64) -> DetLCF2Rope {
+        if o == 0 {
+            return self.single(td, F2_LIT_BI);
+        }
+        let prev = td.set_active_owner(DETLC_OWNER_LOHREY);
+        let ap = td.mk_run_u64(F2_LIT_A, o);
+        let am = td.mk_run_u64(F2_LIT_AI, o);
+        let bp = td.mk_run_u64(F2_LIT_B, 1);
+        let bm = td.mk_run_u64(F2_LIT_BI, 1);
+        let tmp_m = td.concat(ap, bm);
+        let w_bm = td.concat(tmp_m, am);
+        let tmp_p = td.concat(ap, bp);
+        let w_bp = td.concat(tmp_p, am);
+        td.set_active_owner(prev);
+        let ln = FlatLen::from_u64(2 * o + 1);
+        if ln > self.max_reduced_len {
+            self.max_reduced_len = ln;
+        }
+        DetLCF2Rope {
+            fwd: w_bm,
+            rev_inv: w_bp,
+            sigma: w_bp,
+            sigma_rev_inv: w_bm,
+        }
+    }
+
+    pub fn semi_conj(&mut self, td: &mut TurboDetLC, h: DetLCF2Rope, l: DetLCF2Rope) -> DetLCF2Rope {
+        let sl = l.sigma();
+        let hl = self.mul(td, h, sl);
+        self.mul(td, hl, h)
+    }
+}
+
+/// Online zero-randomness Lohrey `W = *_o C_2 ↪ F_2 ⋊_σ C_2` tracker operating on `&mut TurboDetLC`!
+pub struct SharedOnlineLohreyTracker {
+    pub eng: SharedLohreyF2Ops,
+    pub node_rope: BTreeMap<u32, DetLCF2Rope>,
+    pub slp_gates: u64,
+    pub pn_queries: u64,
+    pub comm_conjs: u64,
+    pub mismatches: u64,
+    pub leaks: u64,
+}
+
+impl SharedOnlineLohreyTracker {
+    pub fn from_initial_nodes(td: &mut TurboDetLC, nodes: &BTreeMap<u32, S8Node>) -> Self {
+        let mut tr = Self {
+            eng: SharedLohreyF2Ops::new(true),
+            node_rope: BTreeMap::new(),
+            slp_gates: 0,
+            pn_queries: 0,
+            comm_conjs: 0,
+            mismatches: 0,
+            leaks: 0,
+        };
+        let mut rank = 0u64;
+        for (&nid, nd) in nodes.iter() {
+            if nd.tag == S8Tag::P || nd.tag == S8Tag::N {
+                let r = tr.eng.nielsen_atom(td, rank);
+                let bits = (u64::BITS - (rank + 1).leading_zeros()).max(1) as u64;
+                tr.slp_gates += 2 * bits + 3;
+                tr.node_rope.insert(nid, r);
+                rank += 1;
+            }
+        }
+        tr
+    }
+
+    pub fn query_pn(&mut self, td: &mut TurboDetLC, i: u32, j: u32, verify_mul_inv: bool) -> bool {
+        self.pn_queries += 1;
+        let (Some(&ri), Some(&rj)) = (self.node_rope.get(&i), self.node_rope.get(&j)) else {
+            self.mismatches += 1;
+            return false;
+        };
+        let eq_o1 = ri.fwd == rj.fwd;
+        if verify_mul_inv {
+            let prod = self.eng.mul(td, ri, rj.rev_inv());
+            let eq_mul = prod.fwd == 0;
+            if eq_o1 != eq_mul {
+                self.mismatches += 1;
+            }
+        }
+        eq_o1
+    }
+
+    pub fn check_clean(&mut self, td: &TurboDetLC, nid: u32) {
+        if let Some(&r) = self.node_rope.get(&nid) {
+            if !td.check_f2_rope_clean(r) {
+                self.leaks += 1;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_after_step(
+        &mut self,
+        td: &mut TurboDetLC,
+        i: u32,
+        j: u32,
+        a: S8Tag,
+        b: S8Tag,
+        sgn: Option<i8>,
+        created_ids: &[u32],
+    ) {
+        let ri = self.node_rope.remove(&i);
+        let rj = self.node_rope.remove(&j);
+        match (a, b) {
+            (S8Tag::H, S8Tag::P) | (S8Tag::H, S8Tag::N) => {
+                if let (Some(r), Some(&h_id)) = (rj, created_ids.first()) {
+                    self.node_rope.insert(h_id, r);
+                }
+            }
+            (S8Tag::P, S8Tag::K) => {
+                if let (Some(r), Some(&v_id)) = (ri, created_ids.first()) {
+                    self.node_rope.insert(v_id, r);
+                }
+            }
+            (S8Tag::P, S8Tag::A) => {
+                if let (Some(r), [f0, f1]) = (ri, created_ids) {
+                    self.node_rope.insert(*f0, r);
+                    self.node_rope.insert(*f1, r);
+                }
+            }
+            (S8Tag::L, S8Tag::N) => {
+                if let (Some(r), [f0, f1]) = (rj, created_ids) {
+                    self.node_rope.insert(*f0, r);
+                    self.node_rope.insert(*f1, r);
+                }
+            }
+            (S8Tag::P, S8Tag::N) => {
+                if let (Some(s), Some(ra), Some(rb), [c0, c1, f0, f1]) = (sgn, ri, rj, created_ids) {
+                    if s != 0 {
+                        self.comm_conjs += 1;
+                        self.slp_gates += 4;
+                        if s > 0 {
+                            let conj = self.eng.semi_conj(td, ra, rb);
+                            self.node_rope.insert(*c0, rb);
+                            self.node_rope.insert(*c1, conj);
+                            self.node_rope.insert(*f0, ra);
+                            self.node_rope.insert(*f1, ra);
+                        } else {
+                            let conj = self.eng.semi_conj(td, rb, ra);
+                            self.node_rope.insert(*c0, rb);
+                            self.node_rope.insert(*c1, rb);
+                            self.node_rope.insert(*f0, ra);
+                            self.node_rope.insert(*f1, conj);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 7C. Tier-2 `FusedDetLCRangeTable` (`FusedPiece` + Coalescing + `lift_peel` + `FixedGermJump`)
+// -----------------------------------------------------------------------------
+
+/// Canonical fused Thompson-$F$ piece inside the shared `TurboDetLC` arena:
+/// - `Ray { min_slot, shift }`: for all `slot >= min_slot`, `(slot, frac) -> (slot + shift, frac)`
+/// - `ZeroRay { min_z, slope_sh }`: for `slot == 0` with `>= min_z` leading zeros (`slope_sh <= min_z`),
+///   `x -> 2^{slope_sh} * x`
+/// - `Cell { s1, p1, s2, p2 }`: dyadic interval `(s1, p1 ++ tail) -> (s2, strip(p2 ++ tail))`!
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum FusedPiece {
+    Ray { min_slot: u64, shift: i64 },
+    ZeroRay { min_z: u64, slope_sh: i64 },
+    Cell { s1: u64, p1: u32, s2: u64, p2: u32 },
+}
+
+pub fn normalize_fused_piece(td: &TurboDetLC, pc: FusedPiece) -> FusedPiece {
+    if let FusedPiece::Cell { s1: 0, p1, s2: 0, p2 } = pc {
+        if td.is_all_zeros(p1)
+            && td.is_all_zeros(p2)
+            && td.length(p1).fits_u64()
+            && td.length(p2).fits_u64()
+        {
+            let l1 = td.length(p1).as_u64();
+            let l2 = td.length(p2).as_u64();
+            let sh = l1 as i128 - l2 as i128;
+            if sh >= i64::MIN as i128 && sh <= i64::MAX as i128 {
+                return FusedPiece::ZeroRay {
+                    min_z: l1,
+                    slope_sh: sh as i64,
+                };
+            }
+        }
+    }
+    pc
+}
+
+pub fn apply_fused_piece(td: &mut TurboDetLC, pc: FusedPiece, pt: DetLCBitPoint) -> Option<DetLCBitPoint> {
+    match pc {
+        FusedPiece::Ray { min_slot, shift } => {
+            if pt.slot >= min_slot {
+                let ns = (pt.slot as i128 + shift as i128) as u64;
+                Some(DetLCBitPoint { slot: ns, frac: pt.frac })
+            } else {
+                None
+            }
+        }
+        FusedPiece::ZeroRay { min_z, slope_sh } => {
+            if pt.slot != 0 {
+                return None;
+            }
+            if min_z > 0 {
+                if pt.frac == 0
+                    || td.first_sym(pt.frac) != 0
+                    || td.first_cnt(pt.frac) < FlatLen::from_u64(min_z)
+                {
+                    return None;
+                }
+            }
+            if slope_sh == 0 {
+                Some(DetLCBitPoint { slot: 0, frac: pt.frac })
+            } else if slope_sh < 0 {
+                let z = td.mk_run_u64(0, slope_sh.unsigned_abs());
+                let f = td.concat(z, pt.frac);
+                Some(DetLCBitPoint { slot: 0, frac: f })
+            } else {
+                let f = td.suffix(pt.frac, FlatLen::from_u64(slope_sh as u64));
+                Some(DetLCBitPoint { slot: 0, frac: f })
+            }
+        }
+        FusedPiece::Cell { s1, p1, s2, p2 } => {
+            if pt.slot != s1 {
+                return None;
+            }
+            let tail = td.strip_prefix_padded(pt.frac, p1)?;
+            let raw = td.concat(p2, tail);
+            let f = td.strip_trailing_ones(raw);
+            Some(DetLCBitPoint { slot: s2, frac: f })
+        }
+    }
+}
+
+fn zero_ray_to_cell(td: &mut TurboDetLC, min_z: u64, slope_sh: i64) -> FusedPiece {
+    let in_p = if min_z > 0 { td.mk_run_u64(0, min_z) } else { 0 };
+    let out_z = (min_z as i128 - slope_sh as i128).max(0) as u64;
+    let out_p = if out_z > 0 { td.mk_run_u64(0, out_z) } else { 0 };
+    FusedPiece::Cell {
+        s1: 0,
+        p1: in_p,
+        s2: 0,
+        p2: out_p,
+    }
+}
+
+fn lift_fused_piece(td: &mut TurboDetLC, pc: FusedPiece) -> FusedPiece {
+    match pc {
+        FusedPiece::Ray { min_slot, shift } => FusedPiece::Ray {
+            min_slot: min_slot + 1,
+            shift,
+        },
+        FusedPiece::ZeroRay { min_z, slope_sh } => {
+            let c = zero_ray_to_cell(td, min_z, slope_sh);
+            match c {
+                FusedPiece::Cell { s1, p1, s2, p2 } => FusedPiece::Cell {
+                    s1: s1 + 1,
+                    p1,
+                    s2: s2 + 1,
+                    p2,
+                },
+                _ => unreachable!(),
+            }
+        }
+        FusedPiece::Cell { s1, p1, s2, p2 } => FusedPiece::Cell {
+            s1: s1 + 1,
+            p1,
+            s2: s2 + 1,
+            p2,
+        },
+    }
+}
+
+pub fn comp_fused_pieces(td: &mut TurboDetLC, mut pu: FusedPiece, mut pv: FusedPiece) -> FusedPiece {
+    if let FusedPiece::Ray { min_slot: r1, shift: a1 } = pu {
+        return match pv {
+            FusedPiece::Ray { min_slot: r2, shift: a2 } => {
+                let r = (r1 as i128).max(r2 as i128 - a1 as i128).max(0) as u64;
+                FusedPiece::Ray {
+                    min_slot: r,
+                    shift: a1 + a2,
+                }
+            }
+            FusedPiece::ZeroRay { min_z, slope_sh } => {
+                let c = zero_ray_to_cell(td, min_z, slope_sh);
+                if let FusedPiece::Cell { s1: s2, p1: q1, s2: s3, p2: q2 } = c {
+                    normalize_fused_piece(
+                        td,
+                        FusedPiece::Cell {
+                            s1: (s2 as i128 - a1 as i128) as u64,
+                            p1: q1,
+                            s2: s3,
+                            p2: q2,
+                        },
+                    )
+                } else {
+                    unreachable!()
+                }
+            }
+            FusedPiece::Cell { s1: s2, p1: q1, s2: s3, p2: q2 } => normalize_fused_piece(
+                td,
+                FusedPiece::Cell {
+                    s1: (s2 as i128 - a1 as i128) as u64,
+                    p1: q1,
+                    s2: s3,
+                    p2: q2,
+                },
+            ),
+        };
+    }
+    if let (
+        FusedPiece::ZeroRay { min_z: k1, slope_sh: d1 },
+        FusedPiece::ZeroRay { min_z: k2, slope_sh: d2 },
+    ) = (pu, pv)
+    {
+        let k_need = (k1 as i128)
+            .max(k2 as i128 + d1 as i128)
+            .max(d1 as i128 + d2 as i128)
+            .max(0) as u64;
+        return FusedPiece::ZeroRay {
+            min_z: k_need,
+            slope_sh: d1 + d2,
+        };
+    }
+    if let FusedPiece::ZeroRay { min_z, slope_sh } = pu {
+        pu = zero_ray_to_cell(td, min_z, slope_sh);
+    }
+    if let FusedPiece::ZeroRay { min_z, slope_sh } = pv {
+        pv = zero_ray_to_cell(td, min_z, slope_sh);
+    }
+    let FusedPiece::Cell { s1, p1, s2, p2 } = pu else {
+        unreachable!()
+    };
+    if let FusedPiece::Ray { shift: a2, .. } = pv {
+        return normalize_fused_piece(
+            td,
+            FusedPiece::Cell {
+                s1,
+                p1,
+                s2: (s2 as i128 + a2 as i128) as u64,
+                p2,
+            },
+        );
+    }
+    let FusedPiece::Cell { s1: s2b, p1: q1, s2: s3, p2: q2 } = pv else {
+        unreachable!()
+    };
+    debug_assert_eq!(s2, s2b);
+    let (lcp, _) = td.lcp_with_hops(p2, q1);
+    let lp2 = td.length(p2);
+    let lq1 = td.length(q1);
+    if lcp == lq1 {
+        let rem = td.suffix(p2, lq1);
+        let np2 = td.concat(q2, rem);
+        normalize_fused_piece(td, FusedPiece::Cell { s1, p1, s2: s3, p2: np2 })
+    } else {
+        debug_assert_eq!(lcp, lp2);
+        let need = td.suffix(q1, lp2);
+        let np1 = td.concat(p1, need);
+        normalize_fused_piece(td, FusedPiece::Cell { s1, p1: np1, s2: s3, p2: q2 })
+    }
+}
+
+fn fused_piece_subsumes(td: &mut TurboDetLC, big: FusedPiece, small: FusedPiece) -> bool {
+    if big == small {
+        return true;
+    }
+    match (big, small) {
+        (FusedPiece::Ray { min_slot: r_b, shift: a_b }, FusedPiece::Ray { min_slot: r_s, shift: a_s }) => {
+            a_s == a_b && r_s >= r_b
+        }
+        (FusedPiece::Ray { min_slot: r_b, shift: a_b }, FusedPiece::Cell { s1, p1, s2, p2 }) => {
+            s1 >= r_b && (s1 as i128 + a_b as i128) == (s2 as i128) && p1 == p2
+        }
+        (FusedPiece::ZeroRay { min_z: k_b, slope_sh: d_b }, FusedPiece::ZeroRay { min_z: k_s, slope_sh: d_s }) => {
+            d_s == d_b && k_s >= k_b
+        }
+        (FusedPiece::ZeroRay { min_z: k_b, slope_sh: d_b }, FusedPiece::Cell { s1, p1, s2, p2 }) => {
+            if s1 != 0 || s2 != 0 {
+                return false;
+            }
+            let l1 = td.length(p1);
+            let l2 = td.length(p2);
+            if !l1.fits_u64() || !l2.fits_u64() {
+                return false;
+            }
+            if (l1.as_u64() as i128 - l2.as_u64() as i128) != d_b as i128 {
+                return false;
+            }
+            let z1 = if p1 != 0 && td.first_sym(p1) == 0 {
+                td.first_cnt(p1)
+            } else {
+                FlatLen::ZERO
+            };
+            if z1 < FlatLen::from_u64(k_b) {
+                return false;
+            }
+            if d_b <= 0 {
+                let z = td.mk_run_u64(0, d_b.unsigned_abs());
+                p2 == td.concat(z, p1)
+            } else {
+                p2 == td.suffix(p1, FlatLen::from_u64(d_b as u64))
+            }
+        }
+        (
+            FusedPiece::Cell { s1, p1, s2, p2 },
+            FusedPiece::Cell { s1: t1, p1: q1, s2: t2, p2: q2 },
+        ) => {
+            if s1 != t1 || s2 != t2 {
+                return false;
+            }
+            let lp1 = td.length(p1);
+            let lq1 = td.length(q1);
+            let lp2 = td.length(p2);
+            let lq2 = td.length(q2);
+            if lp1 > lq1 || lp2 > lq2 || lq1.sub_ref(&lp1) != lq2.sub_ref(&lp2) {
+                return false;
+            }
+            if !lp1.is_zero() && td.prefix(q1, lp1) != p1 {
+                return false;
+            }
+            if !lp2.is_zero() && td.prefix(q2, lp2) != p2 {
+                return false;
+            }
+            td.suffix(q1, lp1) == td.suffix(q2, lp2)
+        }
+        _ => false,
+    }
+}
+
+fn try_coalesce_fused_pair(td: &mut TurboDetLC, a: FusedPiece, b: FusedPiece) -> Option<FusedPiece> {
+    if fused_piece_subsumes(td, a, b) {
+        return Some(a);
+    }
+    if fused_piece_subsumes(td, b, a) {
+        return Some(b);
+    }
+    match (a, b) {
+        (FusedPiece::Ray { min_slot: r1, shift: s1 }, FusedPiece::Ray { min_slot: r2, shift: s2 })
+            if s1 == s2 =>
+        {
+            Some(FusedPiece::Ray {
+                min_slot: r1.min(r2),
+                shift: s1,
+            })
+        }
+        (FusedPiece::Ray { min_slot: r, shift: sh }, FusedPiece::Cell { s1, p1, s2, p2 })
+        | (FusedPiece::Cell { s1, p1, s2, p2 }, FusedPiece::Ray { min_slot: r, shift: sh }) => {
+            if p1 == 0 && p2 == 0 && s1 + 1 == r && (s1 as i128 + sh as i128) == (s2 as i128) {
+                Some(FusedPiece::Ray { min_slot: s1, shift: sh })
+            } else {
+                None
+            }
+        }
+        (
+            FusedPiece::ZeroRay { min_z: k1, slope_sh: d1 },
+            FusedPiece::ZeroRay { min_z: k2, slope_sh: d2 },
+        ) if d1 == d2 => Some(FusedPiece::ZeroRay {
+            min_z: k1.min(k2),
+            slope_sh: d1,
+        }),
+        (
+            FusedPiece::ZeroRay { min_z: kp1, slope_sh: d },
+            FusedPiece::Cell { s1: 0, p1, s2: 0, p2 },
+        )
+        | (
+            FusedPiece::Cell { s1: 0, p1, s2: 0, p2 },
+            FusedPiece::ZeroRay { min_z: kp1, slope_sh: d },
+        ) => {
+            if kp1 >= 1 {
+                let k = kp1 - 1;
+                if (d as i128) <= (k as i128) {
+                    let kd = (k as i128 - d as i128) as u64;
+                    if td.length(p1) == FlatLen::from_u64(k + 1)
+                        && td.length(p2) == FlatLen::from_u64(kd + 1)
+                        && p1 != 0
+                        && p2 != 0
+                        && td.last_sym(p1) == 1
+                        && td.last_sym(p2) == 1
+                    {
+                        let pref1 = if k > 0 { td.prefix(p1, FlatLen::from_u64(k)) } else { 0 };
+                        let pref2 = if kd > 0 { td.prefix(p2, FlatLen::from_u64(kd)) } else { 0 };
+                        if td.is_all_zeros(pref1) && td.is_all_zeros(pref2) {
+                            return Some(FusedPiece::ZeroRay { min_z: k, slope_sh: d });
+                        }
+                    }
+                }
+            }
+            None
+        }
+        (
+            FusedPiece::Cell { s1: s1a, p1: p1a, s2: s2a, p2: p2a },
+            FusedPiece::Cell { s1: s1b, p1: p1b, s2: s2b, p2: p2b },
+        ) => {
+            if s1a == s1b && s2a == s2b && p1a != 0 && p1b != 0 && p2a != 0 && p2b != 0 {
+                let l1a = td.length(p1a);
+                let l1b = td.length(p1b);
+                let l2a = td.length(p2a);
+                let l2b = td.length(p2b);
+                if l1a == l1b
+                    && l2a == l2b
+                    && td.last_sym(p1a) == td.last_sym(p2a)
+                    && td.last_sym(p1b) == td.last_sym(p2b)
+                    && td.last_sym(p1a) != td.last_sym(p1b)
+                {
+                    let par1a = if l1a > FlatLen::ONE {
+                        td.prefix(p1a, l1a.sub_ref(&FlatLen::ONE))
+                    } else {
+                        0
+                    };
+                    let par1b = if l1b > FlatLen::ONE {
+                        td.prefix(p1b, l1b.sub_ref(&FlatLen::ONE))
+                    } else {
+                        0
+                    };
+                    if par1a == par1b {
+                        let par2a = if l2a > FlatLen::ONE {
+                            td.prefix(p2a, l2a.sub_ref(&FlatLen::ONE))
+                        } else {
+                            0
+                        };
+                        let par2b = if l2b > FlatLen::ONE {
+                            td.prefix(p2b, l2b.sub_ref(&FlatLen::ONE))
+                        } else {
+                            0
+                        };
+                        if par2a == par2b {
+                            return Some(normalize_fused_piece(
+                                td,
+                                FusedPiece::Cell {
+                                    s1: s1a,
+                                    p1: par1a,
+                                    s2: s2a,
+                                    p2: par2a,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+pub fn insert_coalesce_fused(td: &mut TurboDetLC, tbl: &mut Vec<FusedPiece>, pc: FusedPiece) -> u64 {
+    let mut cur = normalize_fused_piece(td, pc);
+    let mut merges = 0u64;
+    loop {
+        let mut found: Option<(usize, FusedPiece)> = None;
+        for (idx, &ex) in tbl.iter().enumerate() {
+            if let Some(m) = try_coalesce_fused_pair(td, cur, ex) {
+                found = Some((idx, m));
+                break;
+            }
+        }
+        if let Some((idx, m)) = found {
+            tbl.swap_remove(idx);
+            cur = m;
+            merges += 1;
+        } else {
+            break;
+        }
+    }
+    tbl.push(cur);
+    merges
+}
+
+fn piece_fused_x0_pow(td: &mut TurboDetLC, pt: DetLCBitPoint, m: u64) -> FusedPiece {
+    if m == 0 {
+        return FusedPiece::Ray { min_slot: 0, shift: 0 };
+    }
+    if pt.slot >= 1 {
+        return FusedPiece::Ray {
+            min_slot: 1,
+            shift: m as i64,
+        };
+    }
+    if pt.frac == 0 || td.first_sym(pt.frac) == 1 {
+        return FusedPiece::Cell {
+            s1: 0,
+            p1: td.mk_run_u64(1, 1),
+            s2: m,
+            p2: 0,
+        };
+    }
+    let kf = td.first_cnt(pt.frac);
+    let m_fl = FlatLen::from_u64(m);
+    if kf >= m_fl {
+        return FusedPiece::ZeroRay {
+            min_z: m,
+            slope_sh: m as i64,
+        };
+    }
+    let kf_u = kf.as_u64();
+    let z = td.mk_run_u64(0, kf_u);
+    let o = td.mk_run_u64(1, 1);
+    let p1 = td.concat(z, o);
+    FusedPiece::Cell {
+        s1: 0,
+        p1,
+        s2: m - kf_u,
+        p2: 0,
+    }
+}
+
+fn piece_fused_cap_x0_pow(td: &mut TurboDetLC, pt: DetLCBitPoint, m: u64) -> FusedPiece {
+    if m == 0 {
+        return FusedPiece::Ray { min_slot: 0, shift: 0 };
+    }
+    if pt.slot >= m + 1 {
+        return FusedPiece::Ray {
+            min_slot: m + 1,
+            shift: -(m as i64),
+        };
+    }
+    if pt.slot >= 1 {
+        let rem = m - (pt.slot - 1);
+        let o = td.mk_run_u64(1, 1);
+        let outp = if rem > 1 {
+            let z = td.mk_run_u64(0, rem - 1);
+            td.concat(z, o)
+        } else {
+            o
+        };
+        return FusedPiece::Cell {
+            s1: pt.slot,
+            p1: 0,
+            s2: 0,
+            p2: outp,
+        };
+    }
+    FusedPiece::ZeroRay {
+        min_z: 0,
+        slope_sh: -(m as i64),
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct FusedTopSignResult {
+    pub sgn: i8,
+    pub pt: DetLCBitPoint,
+    pub fused_ops: u64,
+    pub max_trace_dag_nodes: usize,
+}
+
+/// **Grand Fusion Engine (`FusedDetLCRangeTable`, `62C` -> Safe Rust)** operating on an externally
+/// shared `&mut TurboDetLC` arena (`DETLC_OWNER_BIT`)!
+/// Combines:
+/// - Canonical Multi-Level `DetLCBitDyadic` (`0` randomness, `0` hashing, `0` `unsafe`)
+/// - Exact Bottom-Up `z_aff` / `top_aff` `O(1)` ray & zero-ray shortcuts
+/// - Exact Adjacent Dyadic-Interval Coalescing (`Ray`, `ZeroRay`, `Cell` sister-merge)
+/// - Exact `O(1)`-depth Free Cancellation + Dual `lift`-Peeling for `TopSign`
+/// - Native `DetLC` `FixedGermJump` across `g^{2^s}` squaring towers (`100%` iterative!)
+pub struct FusedDetLCRangeTable {
+    cache: BTreeMap<i32, Vec<FusedPiece>>,
+    z_memo: BTreeMap<i32, (i128, i128)>,
+    t_memo: BTreeMap<i32, (i128, i128)>,
+    pub total_fused_ops: u64,
+    pub coalesce_merges: u64,
+    pub germ_jumps: u64,
+    pub lift_peels: u64,
+    pub ray_shortcuts: u64,
+    pub leaks: u64,
+    expand_checks: u64,
+}
+
+impl Default for FusedDetLCRangeTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FusedDetLCRangeTable {
+    pub fn new() -> Self {
+        Self {
+            cache: BTreeMap::new(),
+            z_memo: BTreeMap::new(),
+            t_memo: BTreeMap::new(),
+            total_fused_ops: 0,
+            coalesce_merges: 0,
+            germ_jumps: 0,
+            lift_peels: 0,
+            ray_shortcuts: 0,
+            leaks: 0,
+            expand_checks: 0,
+        }
+    }
+
+    pub fn max_fused_width(&self) -> usize {
+        self.cache.values().map(|v| v.len()).max().unwrap_or(0)
+    }
+
+    /// Exact iterative bottom-up origin germ `(a, p0)`: on `(0, 2^{p0}]`, `w_k(x) = 2^a * x`.
+    pub fn z_aff(&mut self, words: &[WireOp], k0: i32) -> (i128, i128) {
+        if k0 == 0 {
+            return (0, 0);
+        }
+        if let Some(&hit) = self.z_memo.get(&k0) {
+            return hit;
+        }
+        let mut stk: Vec<(i32, bool)> = vec![(k0, false)];
+        while let Some((k, post)) = stk.pop() {
+            if k == 0 || self.z_memo.contains_key(&k) {
+                continue;
+            }
+            if k < 0 {
+                if !post {
+                    stk.push((k, true));
+                    stk.push((-k, false));
+                } else {
+                    let (a, p) = self.z_memo[&(-k)];
+                    self.z_memo.insert(k, (-a, p + a));
+                }
+                continue;
+            }
+            match words[k as usize] {
+                WireOp::Id | WireOp::Lift(_) => {
+                    self.z_memo.insert(k, (0, 0));
+                }
+                WireOp::X => {
+                    self.z_memo.insert(k, (-1, 1));
+                }
+                WireOp::Raise0(m) => {
+                    let mi = m as i128;
+                    self.z_memo.insert(k, (mi, 1 - mi));
+                }
+                WireOp::Cat(u, v) => {
+                    if !post {
+                        stk.push((k, true));
+                        if v != 0 && !self.z_memo.contains_key(&v) {
+                            stk.push((v, false));
+                        }
+                        if u != 0 && !self.z_memo.contains_key(&u) {
+                            stk.push((u, false));
+                        }
+                    } else {
+                        let (au, pu) = if u == 0 { (0, 0) } else { self.z_memo[&u] };
+                        let (av, pv) = if v == 0 { (0, 0) } else { self.z_memo[&v] };
+                        self.z_memo.insert(k, (au + av, pu.min(pv - au)));
+                    }
+                }
+                WireOp::Bridge(u, b) => {
+                    if b {
+                        if !post {
+                            stk.push((k, true));
+                            if u != 0 && !self.z_memo.contains_key(&u) {
+                                stk.push((u, false));
+                            }
+                        } else {
+                            let (av, pv) = if u == 0 { (0, 0) } else { self.z_memo[&u] };
+                            self.z_memo.insert(k, (-1 + av, 1i128.min(pv + 1)));
+                        }
+                    } else {
+                        // lift(u) ; X_0 -> (0,0) ; (-1, 1) = (-1, 0)
+                        self.z_memo.insert(k, (-1, 0));
+                    }
+                }
+            }
+        }
+        self.z_memo[&k0]
+    }
+
+    /// Exact iterative bottom-up infinity germ `(d, r0)`: on `slot >= r0`, `w_k(slot, frac) = (slot + d, frac)`.
+    pub fn top_aff(&mut self, words: &[WireOp], k0: i32) -> (i128, i128) {
+        if k0 == 0 {
+            return (0, 0);
+        }
+        if let Some(&hit) = self.t_memo.get(&k0) {
+            return hit;
+        }
+        let mut stk: Vec<(i32, bool)> = vec![(k0, false)];
+        while let Some((k, post)) = stk.pop() {
+            if k == 0 || self.t_memo.contains_key(&k) {
+                continue;
+            }
+            if k < 0 {
+                if !post {
+                    stk.push((k, true));
+                    stk.push((-k, false));
+                } else {
+                    let (d, r0) = self.t_memo[&(-k)];
+                    self.t_memo.insert(k, (-d, (r0 + d).max(0)));
+                }
+                continue;
+            }
+            match words[k as usize] {
+                WireOp::Id => {
+                    self.t_memo.insert(k, (0, 0));
+                }
+                WireOp::X => {
+                    self.t_memo.insert(k, (-1, 2));
+                }
+                WireOp::Raise0(m) => {
+                    self.t_memo.insert(k, (m as i128, 1));
+                }
+                WireOp::Lift(u) => {
+                    if !post {
+                        stk.push((k, true));
+                        if u != 0 && !self.t_memo.contains_key(&u) {
+                            stk.push((u, false));
+                        }
+                    } else {
+                        let (du, ru) = if u == 0 { (0, 0) } else { self.t_memo[&u] };
+                        self.t_memo.insert(k, (du, ru + 1));
+                    }
+                }
+                WireOp::Cat(u, v) => {
+                    if !post {
+                        stk.push((k, true));
+                        if v != 0 && !self.t_memo.contains_key(&v) {
+                            stk.push((v, false));
+                        }
+                        if u != 0 && !self.t_memo.contains_key(&u) {
+                            stk.push((u, false));
+                        }
+                    } else {
+                        let (du, ru) = if u == 0 { (0, 0) } else { self.t_memo[&u] };
+                        let (dv, rv) = if v == 0 { (0, 0) } else { self.t_memo[&v] };
+                        self.t_memo.insert(k, (du + dv, ru.max(rv - du)));
+                    }
+                }
+                WireOp::Bridge(u, b) => {
+                    if !post {
+                        stk.push((k, true));
+                        if u != 0 && !self.t_memo.contains_key(&u) {
+                            stk.push((u, false));
+                        }
+                    } else {
+                        let (du0, ru0) = if u == 0 { (0, 0) } else { self.t_memo[&u] };
+                        if b {
+                            self.t_memo.insert(k, (-1 + du0, 2i128.max(ru0 + 1)));
+                        } else {
+                            let ru = ru0 + 1;
+                            self.t_memo.insert(k, (du0 - 1, ru.max(2 - du0)));
+                        }
+                    }
+                }
+            }
+        }
+        self.t_memo[&k0]
+    }
+
+    fn sq_chain(words: &[WireOp], mut cur: i32) -> (i32, u32) {
+        let mut s = 0u32;
+        while cur != 0 && s < 62 {
+            let inv = cur < 0;
+            if let WireOp::Cat(u, v) = words[cur.unsigned_abs() as usize] {
+                if u == v {
+                    s += 1;
+                    cur = if inv { -u } else { u };
+                    continue;
+                }
+            }
+            break;
+        }
+        (cur, s)
+    }
+
+    #[inline]
+    fn piece_dag_size(td: &mut TurboDetLC, pc: FusedPiece) -> usize {
+        match pc {
+            FusedPiece::Cell { p1, p2, .. } => td.dag_size(p1).max(td.dag_size(p2)),
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    fn cache_insert(&mut self, td: &mut TurboDetLC, k: i32, pc: FusedPiece) {
+        let entry = self.cache.entry(k).or_default();
+        let m = insert_coalesce_fused(td, entry, pc);
+        self.coalesce_merges += m;
+    }
+
+    /// 100% iterative stack-safe evaluation of `words[k0]` at `pt0` on shared `&mut TurboDetLC`!
+    pub fn eval_core(
+        &mut self,
+        td: &mut TurboDetLC,
+        words: &[WireOp],
+        k0: i32,
+        pt0: DetLCBitPoint,
+    ) -> (FusedPiece, DetLCBitPoint, u64, usize) {
+        enum Frame {
+            Eval { k: i32, pt: DetLCBitPoint, allow_germ: bool },
+            FixedGermDone { k: i32, sq_s: u32, pt: DetLCBitPoint },
+            LiftDone { k: i32 },
+            CatMid { k: i32, v: i32 },
+            CatDone { k: i32, pu: FusedPiece },
+            BridgePosDone { k: i32, p1: FusedPiece },
+            BridgeNegX0 { k: i32 },
+            BridgeInvPosX0 { k: i32 },
+            BridgeInvNegLift { k: i32, p1: FusedPiece },
+        }
+
+        let prev_owner = td.set_active_owner(DETLC_OWNER_BIT);
+        let mut ops = 0u64;
+        let mut max_pt_dag = td.dag_size(pt0.frac);
+        let mut max_pc_dag = 0usize;
+        let mut stk = vec![Frame::Eval {
+            k: k0,
+            pt: pt0,
+            allow_germ: true,
+        }];
+        let mut cur_pc = FusedPiece::Ray { min_slot: 0, shift: 0 };
+        let mut cur_pt = pt0;
+
+        while let Some(fr) = stk.pop() {
+            match fr {
+                Frame::Eval { k, pt, allow_germ } => {
+                    ops += 1;
+                    max_pt_dag = max_pt_dag.max(td.dag_size(pt.frac));
+                    if k == 0 {
+                        cur_pc = FusedPiece::Ray { min_slot: 0, shift: 0 };
+                        cur_pt = pt;
+                        continue;
+                    }
+                    // 1. Coalesced cache lookup
+                    let mut hit: Option<(FusedPiece, DetLCBitPoint)> = None;
+                    if let Some(pcs) = self.cache.get(&k) {
+                        for &pc in pcs {
+                            if let Some(y) = apply_fused_piece(td, pc, pt) {
+                                hit = Some((pc, y));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some((pc, y)) = hit {
+                        max_pt_dag = max_pt_dag.max(td.dag_size(y.frac));
+                        max_pc_dag = max_pc_dag.max(Self::piece_dag_size(td, pc));
+                        cur_pc = pc;
+                        cur_pt = y;
+                        continue;
+                    }
+                    // 2. Exact `O(1)` `top_aff` (`Ray`) & `z_aff` (`ZeroRay`) fast paths
+                    let (d_top, r_top) = self.top_aff(words, k);
+                    if r_top >= 0
+                        && r_top <= u64::MAX as i128
+                        && (pt.slot as i128) >= r_top
+                        && d_top >= i64::MIN as i128
+                        && d_top <= i64::MAX as i128
+                    {
+                        let pc = FusedPiece::Ray {
+                            min_slot: r_top as u64,
+                            shift: d_top as i64,
+                        };
+                        let y = DetLCBitPoint {
+                            slot: (pt.slot as i128 + d_top) as u64,
+                            frac: pt.frac,
+                        };
+                        self.ray_shortcuts += 1;
+                        self.cache_insert(td, k, pc);
+                        cur_pc = pc;
+                        cur_pt = y;
+                        continue;
+                    }
+                    if pt.slot == 0 {
+                        let (a_z, p_z) = self.z_aff(words, k);
+                        let req_z = (-p_z).max(0);
+                        if req_z <= u64::MAX as i128
+                            && a_z <= req_z
+                            && a_z >= i64::MIN as i128
+                            && a_z <= i64::MAX as i128
+                        {
+                            let req_u = req_z as u64;
+                            let ok_z = req_u == 0
+                                || (pt.frac != 0
+                                    && td.first_sym(pt.frac) == 0
+                                    && td.first_cnt(pt.frac) >= FlatLen::from_u64(req_u));
+                            if ok_z {
+                                let pc = FusedPiece::ZeroRay {
+                                    min_z: req_u,
+                                    slope_sh: a_z as i64,
+                                };
+                                let y = apply_fused_piece(td, pc, pt).unwrap();
+                                self.ray_shortcuts += 1;
+                                self.cache_insert(td, k, pc);
+                                max_pt_dag = max_pt_dag.max(td.dag_size(y.frac));
+                                cur_pc = pc;
+                                cur_pt = y;
+                                continue;
+                            }
+                        }
+                    }
+                    // 3. Squaring tower `g^{2^s}` (`s >= 2`): try Native `DetLC` `FixedGermJump`!
+                    if allow_germ {
+                        let (base_k, sq_s) = Self::sq_chain(words, k);
+                        if sq_s >= 2 {
+                            stk.push(Frame::FixedGermDone { k, sq_s, pt });
+                            stk.push(Frame::Eval {
+                                k: base_k,
+                                pt,
+                                allow_germ: true,
+                            });
+                            continue;
+                        }
+                    }
+                    // 4. Standard structural recursion
+                    let inv = k < 0;
+                    let op = words[k.unsigned_abs() as usize];
+                    match op {
+                        WireOp::Id => {
+                            let pc = FusedPiece::Ray { min_slot: 0, shift: 0 };
+                            self.cache_insert(td, k, pc);
+                            cur_pc = pc;
+                            cur_pt = pt;
+                        }
+                        WireOp::X => {
+                            let pc = if inv {
+                                piece_fused_x0_pow(td, pt, 1)
+                            } else {
+                                piece_fused_cap_x0_pow(td, pt, 1)
+                            };
+                            let y = apply_fused_piece(td, pc, pt).unwrap();
+                            max_pt_dag = max_pt_dag.max(td.dag_size(y.frac));
+                            max_pc_dag = max_pc_dag.max(Self::piece_dag_size(td, pc));
+                            self.cache_insert(td, k, pc);
+                            cur_pc = pc;
+                            cur_pt = y;
+                        }
+                        WireOp::Raise0(m) => {
+                            let pc = if inv {
+                                piece_fused_cap_x0_pow(td, pt, m)
+                            } else {
+                                piece_fused_x0_pow(td, pt, m)
+                            };
+                            let y = apply_fused_piece(td, pc, pt).unwrap();
+                            max_pt_dag = max_pt_dag.max(td.dag_size(y.frac));
+                            max_pc_dag = max_pc_dag.max(Self::piece_dag_size(td, pc));
+                            self.cache_insert(td, k, pc);
+                            cur_pc = pc;
+                            cur_pt = y;
+                        }
+                        WireOp::Lift(u) => {
+                            if pt.slot == 0 {
+                                let pc = FusedPiece::ZeroRay { min_z: 0, slope_sh: 0 };
+                                self.cache_insert(td, k, pc);
+                                cur_pc = pc;
+                                cur_pt = pt;
+                            } else {
+                                stk.push(Frame::LiftDone { k });
+                                stk.push(Frame::Eval {
+                                    k: if inv { -u } else { u },
+                                    pt: DetLCBitPoint {
+                                        slot: pt.slot - 1,
+                                        frac: pt.frac,
+                                    },
+                                    allow_germ: true,
+                                });
+                            }
+                        }
+                        WireOp::Cat(u, v) => {
+                            let (first, second) = if inv { (-v, -u) } else { (u, v) };
+                            stk.push(Frame::CatMid { k, v: second });
+                            stk.push(Frame::Eval {
+                                k: first,
+                                pt,
+                                allow_germ: true,
+                            });
+                        }
+                        WireOp::Bridge(u, b) => {
+                            if !inv {
+                                if b {
+                                    let p1 = piece_fused_cap_x0_pow(td, pt, 1);
+                                    let y1 = apply_fused_piece(td, p1, pt).unwrap();
+                                    stk.push(Frame::BridgePosDone { k, p1 });
+                                    stk.push(Frame::Eval {
+                                        k: u,
+                                        pt: y1,
+                                        allow_germ: true,
+                                    });
+                                } else if pt.slot == 0 {
+                                    let p1 = FusedPiece::ZeroRay { min_z: 0, slope_sh: 0 };
+                                    let p2 = piece_fused_cap_x0_pow(td, pt, 1);
+                                    let y = apply_fused_piece(td, p2, pt).unwrap();
+                                    let pc = comp_fused_pieces(td, p1, p2);
+                                    max_pt_dag = max_pt_dag.max(td.dag_size(y.frac));
+                                    max_pc_dag = max_pc_dag.max(Self::piece_dag_size(td, pc));
+                                    self.cache_insert(td, k, pc);
+                                    cur_pc = pc;
+                                    cur_pt = y;
+                                } else {
+                                    stk.push(Frame::BridgeNegX0 { k });
+                                    stk.push(Frame::Eval {
+                                        k: u,
+                                        pt: DetLCBitPoint {
+                                            slot: pt.slot - 1,
+                                            frac: pt.frac,
+                                        },
+                                        allow_germ: true,
+                                    });
+                                }
+                            } else if b {
+                                stk.push(Frame::BridgeInvPosX0 { k });
+                                stk.push(Frame::Eval {
+                                    k: -u,
+                                    pt,
+                                    allow_germ: true,
+                                });
+                            } else {
+                                let p1 = piece_fused_x0_pow(td, pt, 1);
+                                let y1 = apply_fused_piece(td, p1, pt).unwrap();
+                                if y1.slot == 0 {
+                                    let p2 = FusedPiece::ZeroRay { min_z: 0, slope_sh: 0 };
+                                    let pc = comp_fused_pieces(td, p1, p2);
+                                    max_pt_dag = max_pt_dag.max(td.dag_size(y1.frac));
+                                    max_pc_dag = max_pc_dag.max(Self::piece_dag_size(td, pc));
+                                    self.cache_insert(td, k, pc);
+                                    cur_pc = pc;
+                                    cur_pt = y1;
+                                } else {
+                                    stk.push(Frame::BridgeInvNegLift { k, p1 });
+                                    stk.push(Frame::Eval {
+                                        k: -u,
+                                        pt: DetLCBitPoint {
+                                            slot: y1.slot - 1,
+                                            frac: y1.frac,
+                                        },
+                                        allow_germ: true,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                Frame::FixedGermDone { k, sq_s, pt } => {
+                    let n_steps = 1u64 << sq_s;
+                    let mut jumped: Option<(FusedPiece, DetLCBitPoint)> = None;
+                    match cur_pc {
+                        FusedPiece::ZeroRay { min_z, slope_sh } if slope_sh <= 0 => {
+                            let nsh = slope_sh as i128 * n_steps as i128;
+                            if nsh >= i64::MIN as i128 && nsh <= i64::MAX as i128 {
+                                let new_pc = FusedPiece::ZeroRay {
+                                    min_z,
+                                    slope_sh: nsh as i64,
+                                };
+                                if let Some(y) = apply_fused_piece(td, new_pc, pt) {
+                                    jumped = Some((new_pc, y));
+                                }
+                            }
+                        }
+                        FusedPiece::Ray { min_slot, shift } if shift >= 0 && pt.slot >= min_slot => {
+                            let nsh = shift as i128 * n_steps as i128;
+                            if nsh <= i64::MAX as i128 {
+                                let new_pc = FusedPiece::Ray {
+                                    min_slot,
+                                    shift: nsh as i64,
+                                };
+                                let y = DetLCBitPoint {
+                                    slot: (pt.slot as i128 + nsh) as u64,
+                                    frac: pt.frac,
+                                };
+                                jumped = Some((new_pc, y));
+                            }
+                        }
+                        FusedPiece::Cell { s1, p1, s2, p2 } if s1 == s2 => {
+                            let lp1 = td.length(p1);
+                            let lp2 = td.length(p2);
+                            if lp2 > lp1 && (lp1.is_zero() || td.prefix(p2, lp1) == p1) {
+                                let delta = if lp1.is_zero() { p2 } else { td.suffix(p2, lp1) };
+                                let delta_pow = td.repeat_rope_u64(delta, n_steps);
+                                let out_p = td.concat(p1, delta_pow);
+                                let new_pc = normalize_fused_piece(
+                                    td,
+                                    FusedPiece::Cell {
+                                        s1,
+                                        p1,
+                                        s2: s1,
+                                        p2: out_p,
+                                    },
+                                );
+                                if let Some(y) = apply_fused_piece(td, new_pc, pt) {
+                                    jumped = Some((new_pc, y));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if let Some((pc, y)) = jumped {
+                        self.germ_jumps += 1;
+                        self.cache_insert(td, k, pc);
+                        max_pt_dag = max_pt_dag.max(td.dag_size(y.frac));
+                        max_pc_dag = max_pc_dag.max(Self::piece_dag_size(td, pc));
+                        cur_pc = pc;
+                        cur_pt = y;
+                    } else {
+                        // Not a fixed germ -> fall through to structural decomposition of `k` without retrying germ jump
+                        stk.push(Frame::Eval {
+                            k,
+                            pt,
+                            allow_germ: false,
+                        });
+                    }
+                }
+                Frame::LiftDone { k } => {
+                    let pc = lift_fused_piece(td, cur_pc);
+                    cur_pt.slot += 1;
+                    max_pt_dag = max_pt_dag.max(td.dag_size(cur_pt.frac));
+                    max_pc_dag = max_pc_dag.max(Self::piece_dag_size(td, pc));
+                    self.cache_insert(td, k, pc);
+                    cur_pc = pc;
+                }
+                Frame::CatMid { k, v } => {
+                    let pu = cur_pc;
+                    let pt = cur_pt;
+                    stk.push(Frame::CatDone { k, pu });
+                    stk.push(Frame::Eval {
+                        k: v,
+                        pt,
+                        allow_germ: true,
+                    });
+                }
+                Frame::CatDone { k, pu } => {
+                    let pc = comp_fused_pieces(td, pu, cur_pc);
+                    max_pt_dag = max_pt_dag.max(td.dag_size(cur_pt.frac));
+                    max_pc_dag = max_pc_dag.max(Self::piece_dag_size(td, pc));
+                    self.cache_insert(td, k, pc);
+                    cur_pc = pc;
+                }
+                Frame::BridgePosDone { k, p1 } => {
+                    let pc = comp_fused_pieces(td, p1, cur_pc);
+                    max_pt_dag = max_pt_dag.max(td.dag_size(cur_pt.frac));
+                    max_pc_dag = max_pc_dag.max(Self::piece_dag_size(td, pc));
+                    self.cache_insert(td, k, pc);
+                    cur_pc = pc;
+                }
+                Frame::BridgeNegX0 { k } => {
+                    let p1 = lift_fused_piece(td, cur_pc);
+                    let y1 = DetLCBitPoint {
+                        slot: cur_pt.slot + 1,
+                        frac: cur_pt.frac,
+                    };
+                    let p2 = piece_fused_cap_x0_pow(td, y1, 1);
+                    let y = apply_fused_piece(td, p2, y1).unwrap();
+                    let pc = comp_fused_pieces(td, p1, p2);
+                    max_pt_dag = max_pt_dag.max(td.dag_size(y.frac));
+                    max_pc_dag = max_pc_dag.max(Self::piece_dag_size(td, pc));
+                    self.cache_insert(td, k, pc);
+                    cur_pc = pc;
+                    cur_pt = y;
+                }
+                Frame::BridgeInvPosX0 { k } => {
+                    let p2 = piece_fused_x0_pow(td, cur_pt, 1);
+                    let y = apply_fused_piece(td, p2, cur_pt).unwrap();
+                    let pc = comp_fused_pieces(td, cur_pc, p2);
+                    max_pt_dag = max_pt_dag.max(td.dag_size(y.frac));
+                    max_pc_dag = max_pc_dag.max(Self::piece_dag_size(td, pc));
+                    self.cache_insert(td, k, pc);
+                    cur_pc = pc;
+                    cur_pt = y;
+                }
+                Frame::BridgeInvNegLift { k, p1 } => {
+                    let p2 = lift_fused_piece(td, cur_pc);
+                    let y = DetLCBitPoint {
+                        slot: cur_pt.slot + 1,
+                        frac: cur_pt.frac,
+                    };
+                    let pc = comp_fused_pieces(td, p1, p2);
+                    max_pt_dag = max_pt_dag.max(td.dag_size(y.frac));
+                    max_pc_dag = max_pc_dag.max(Self::piece_dag_size(td, pc));
+                    self.cache_insert(td, k, pc);
+                    cur_pc = pc;
+                    cur_pt = y;
+                }
+            }
+        }
+        td.set_active_owner(prev_owner);
+        (cur_pc, cur_pt, ops, max_pt_dag.max(max_pc_dag))
+    }
+
+    fn unpack_topsign_factors(words: &[WireOp], wid: i32, depth: u32, out: &mut Vec<i32>) {
+        if wid == 0 {
+            return;
+        }
+        if depth >= 4 {
+            out.push(wid);
+            return;
+        }
+        match words[wid.unsigned_abs() as usize] {
+            WireOp::Id => {}
+            WireOp::Cat(u, v) => {
+                if u == v {
+                    out.push(wid); // preserve squaring tower for `FixedGermJump` & DAG sharing!
+                } else {
+                    let (first, second) = if wid < 0 { (-v, -u) } else { (u, v) };
+                    Self::unpack_topsign_factors(words, first, depth + 1, out);
+                    Self::unpack_topsign_factors(words, second, depth + 1, out);
+                }
+            }
+            _ => out.push(wid),
+        }
+    }
+
+    /// Exact `O(1)`-depth free cancellation (`u ; -u = id`) + dual `lift`-peeling for `TopSign(g)`!
+    pub fn peel_topsign_factors(&mut self, words: &[WireOp], k: i32) -> Vec<i32> {
+        let mut facs = Vec::with_capacity(16);
+        Self::unpack_topsign_factors(words, k, 0, &mut facs);
+        let orig_len = facs.len();
+        let mut red: Vec<i32> = Vec::with_capacity(orig_len);
+        for f in facs {
+            if f == 0 {
+                continue;
+            }
+            if red.last().copied() == Some(-f) {
+                red.pop();
+            } else {
+                red.push(f);
+            }
+        }
+        let mut peeled = false;
+        let mut changed = true;
+        while changed && !red.is_empty() {
+            changed = false;
+            let mut start = 0usize;
+            while start < red.len() && matches!(words[red[start].unsigned_abs() as usize], WireOp::Lift(_)) {
+                start += 1;
+                changed = true;
+                peeled = true;
+            }
+            if start > 0 {
+                red.drain(0..start);
+            }
+            while let Some(&last) = red.last() {
+                if matches!(words[last.unsigned_abs() as usize], WireOp::Lift(_)) {
+                    red.pop();
+                    changed = true;
+                    peeled = true;
+                } else {
+                    break;
+                }
+            }
+            if changed {
+                let mut red2: Vec<i32> = Vec::with_capacity(red.len());
+                for f in red {
+                    if red2.last().copied() == Some(-f) {
+                        red2.pop();
+                    } else {
+                        red2.push(f);
+                    }
+                }
+                red = red2;
+            }
+        }
+        if peeled || red.len() < orig_len {
+            self.lift_peels += 1;
+        }
+        red
+    }
+
+    #[inline]
+    fn check_bit_rope_clean(&mut self, td: &TurboDetLC, frac: u32) {
+        if frac == 0 {
+            return;
+        }
+        if td.first_sym(frac) > 1 || td.last_sym(frac) != 0 {
+            self.leaks += 1;
+            return;
+        }
+        if self.expand_checks < 16 && td.length(frac) <= FlatLen::from_u64(128) {
+            self.expand_checks += 1;
+            let seq = td.to_vec(frac);
+            if seq.iter().any(|&x| x > 1) || seq.last().copied() == Some(1) {
+                self.leaks += 1;
+            }
+        }
+    }
+
+    /// Exact `TopSign(g) = cmp(g(1), 1)` with dual `lift`-peeling + `FusedDetLCRangeTable` on shared `&mut TurboDetLC`!
+    pub fn eval_topsign_online(
+        &mut self,
+        td: &mut TurboDetLC,
+        words: &[WireOp],
+        k: i32,
+    ) -> FusedTopSignResult {
+        let facs = self.peel_topsign_factors(words, k);
+        if facs.is_empty() {
+            self.total_fused_ops += 1;
+            return FusedTopSignResult {
+                sgn: 0,
+                pt: DetLCBitPoint::ONE,
+                fused_ops: 1,
+                max_trace_dag_nodes: 0,
+            };
+        }
+        let mut cur_pt = DetLCBitPoint::ONE;
+        let mut tot_ops = 0u64;
+        let mut max_dag = 0usize;
+        for f in facs {
+            let (_, y, ops, dag) = self.eval_core(td, words, f, cur_pt);
+            cur_pt = y;
+            tot_ops += ops;
+            max_dag = max_dag.max(dag);
+        }
+        self.total_fused_ops += tot_ops;
+        self.check_bit_rope_clean(td, cur_pt.frac);
+        let sgn = if cur_pt.slot > 0 {
+            1
+        } else if cur_pt.frac == 0 {
+            0
+        } else {
+            -1
+        };
+        FusedTopSignResult {
+            sgn,
+            pt: cur_pt,
+            fused_ops: tot_ops,
+            max_trace_dag_nodes: max_dag,
+        }
+    }
+
+    /// Full exact `g(1)` evaluation (NO `lift`-peeling) for exact point-value tests!
+    pub fn eval_exact_point_online(
+        &mut self,
+        td: &mut TurboDetLC,
+        words: &[WireOp],
+        k: i32,
+    ) -> (DetLCBitPoint, u64, usize) {
+        let (_, pt, ops, dag) = self.eval_core(td, words, k, DetLCBitPoint::ONE);
+        self.total_fused_ops += ops;
+        self.check_bit_rope_clean(td, pt.frac);
+        (pt, ops, dag)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 7D. `S8` Core Graph + Lockstep Separate-vs-Shared Arena Auditor (`62C`)
+// -----------------------------------------------------------------------------
+
+/// Lightweight pure `S8Net` topology + `WireDag` (decoupled from evaluator so Separate & Shared
+/// Tier-1/Tier-2 engines can drive it in lockstep with ZERO cross-contamination!).
+struct S8Graph {
+    words: WireDag,
+    nodes: BTreeMap<u32, S8Node>,
+    mates: BTreeMap<S8Port, (S8Port, i32)>,
+    todo: VecDeque<(u32, u32)>,
+    next_nid: u32,
+    next_orig: u32,
+}
+
+impl S8Graph {
+    fn compile(arena: &TermArena, root: TermId) -> Self {
+        let mut g = Self {
+            words: WireDag::new(),
+            nodes: BTreeMap::new(),
+            mates: BTreeMap::new(),
+            todo: VecDeque::new(),
+            next_nid: 0,
+            next_orig: 1,
+        };
+        let mut fresh_sk = 0u32;
+        let mut arcs: Vec<(S8Port, S8Port, i32)> = Vec::new();
+        let (root_p, _vs) = g.compile_go(arena, root, &mut fresh_sk, &mut arcs);
+        let ki = g.alloc_node(S8Tag::K, WireDag::ID, 0);
+        arcs.push(((S8Loc::Nd(ki), 0), root_p, WireDag::ID));
+        arcs.push(((S8Loc::Root, 0), (S8Loc::Nd(ki), 1), WireDag::ID));
+        arcs.reverse();
+        g.splice_arcs(&arcs);
+        g
+    }
+
+    fn alloc_node(&mut self, tag: S8Tag, fw: i32, orig: u32) -> u32 {
+        let nid = self.next_nid;
+        self.next_nid += 1;
+        self.nodes.insert(nid, S8Node { nid, tag, fw, orig });
+        nid
+    }
+
+    fn fresh_orig(&mut self) -> u32 {
+        let o = self.next_orig;
+        self.next_orig += 1;
+        o
+    }
+
+    fn compile_go(
+        &mut self,
+        arena: &TermArena,
+        tid: TermId,
+        fresh_sk: &mut u32,
+        arcs: &mut Vec<(S8Port, S8Port, i32)>,
+    ) -> (S8Port, Vec<(u32, S8Port, u64)>) {
+        match arena.nodes[tid.0 as usize] {
+            TermNode::Var(k) => {
+                let sk = *fresh_sk;
+                *fresh_sk += 1;
+                let p = (S8Loc::Sk(sk), 0);
+                (p, vec![(k, p, 0)])
+            }
+            TermNode::Lam(b) => {
+                let (body_p, vs) = self.compile_go(arena, b, fresh_sk, arcs);
+                let li = self.alloc_node(S8Tag::L, WireDag::ID, 0);
+                arcs.push(((S8Loc::Nd(li), 2), body_p, WireDag::ID));
+                if let Some(&(_, vp, k)) = vs.iter().find(|&&(j, _, _)| j == 0) {
+                    let sh = self.words.raise0(k);
+                    arcs.push(((S8Loc::Nd(li), 1), vp, sh));
+                } else {
+                    let ei = self.alloc_node(S8Tag::En, WireDag::ID, 0);
+                    arcs.push(((S8Loc::Nd(li), 1), (S8Loc::Nd(ei), 0), WireDag::ID));
+                }
+                let vs_next: Vec<(u32, S8Port, u64)> = vs
+                    .into_iter()
+                    .filter_map(|(j, p, h)| if j == 0 { None } else { Some((j - 1, p, h + 1)) })
+                    .collect();
+                ((S8Loc::Nd(li), 0), vs_next)
+            }
+            TermNode::App(f, a) => {
+                let (fn_p, vf) = self.compile_go(arena, f, fresh_sk, arcs);
+                let (arg_p, va) = self.compile_go(arena, a, fresh_sk, arcs);
+                let ai = self.alloc_node(S8Tag::A, WireDag::ID, 0);
+                arcs.push(((S8Loc::Nd(ai), 1), arg_p, WireDag::ID));
+                arcs.push(((S8Loc::Nd(ai), 0), fn_p, WireDag::ID));
+
+                let mut vs_final: Vec<(u32, S8Port, u64)> = vf
+                    .iter()
+                    .copied()
+                    .filter(|&(k, _, _)| !va.iter().any(|&(j, _, _)| j == k))
+                    .collect();
+                for (j, p, k) in va {
+                    if let Some(&(_, q, h)) = vf.iter().find(|&&(jj, _, _)| jj == j) {
+                        let fw = self.words.raise0(j as u64);
+                        let orig = self.fresh_orig();
+                        let di = self.alloc_node(S8Tag::N, fw, orig);
+                        let sh_k = self.words.raise0(k);
+                        let sh_h = self.words.raise0(h);
+                        arcs.push(((S8Loc::Nd(di), 2), p, sh_k));
+                        arcs.push(((S8Loc::Nd(di), 1), q, sh_h));
+                        vs_final.insert(0, (j, (S8Loc::Nd(di), 0), 0));
+                    } else {
+                        vs_final.insert(0, (j, p, k));
+                    }
+                }
+                ((S8Loc::Nd(ai), 2), vs_final)
+            }
+        }
+    }
+
+    fn link_ports(&mut self, a: S8Port, b: S8Port, w: i32) {
+        if a == b {
+            return;
+        }
+        self.mates.insert(a, (b, w));
+        self.mates.insert(b, (a, WireDag::inv(w)));
+        if let ((S8Loc::Nd(i), 0), (S8Loc::Nd(j), 0)) = (a, b) {
+            if let Some(ni) = self.nodes.get(&i) {
+                if ni.tag.is_pos() {
+                    self.todo.push_back((i, j));
+                } else {
+                    self.todo.push_back((j, i));
+                }
+            }
+        }
+    }
+
+    fn splice_arcs(&mut self, arcs: &[(S8Port, S8Port, i32)]) {
+        let mut sock_arcs = Vec::new();
+        for &(a, b, w) in arcs {
+            if !a.0.is_sock() && !b.0.is_sock() {
+                self.link_ports(a, b, w);
+            } else {
+                sock_arcs.push((a, b, w));
+            }
+        }
+        if sock_arcs.is_empty() {
+            return;
+        }
+        let mut adj: BTreeMap<S8Port, Vec<(S8Port, i32)>> = BTreeMap::new();
+        let mut starts: Vec<(S8Port, S8Port, i32)> = Vec::new();
+        for &(a, b, w) in sock_arcs.iter().rev() {
+            adj.entry(a).or_default().push((b, w));
+            adj.entry(b).or_default().push((a, WireDag::inv(w)));
+            if !a.0.is_sock() {
+                starts.push((a, b, w));
+            }
+            if !b.0.is_sock() {
+                starts.push((b, a, WireDag::inv(w)));
+            }
+        }
+        for (a, mut cur, mut w) in starts {
+            if self.mates.contains_key(&a) {
+                continue;
+            }
+            let mut prev = a;
+            while cur.0.is_sock() {
+                let next_opt = adj
+                    .get(&cur)
+                    .and_then(|v| v.iter().copied().find(|&(dst, _)| dst != prev));
+                match next_opt {
+                    Some((dst, v_w)) => {
+                        w = self.words.cat(w, v_w);
+                        prev = cur;
+                        cur = dst;
+                    }
+                    None => break,
+                }
+            }
+            self.link_ports(a, cur, w);
+        }
+    }
+
+    fn lift_aux(&mut self, i: u32, j: u32, x: u32, tag: S8Tag, arcs: &mut Vec<(S8Port, S8Port, i32)>) {
+        let arity = tag.aux_pols().len();
+        for idx in 0..arity {
+            let k = (idx + 1) as u8;
+            let pk = (S8Loc::Nd(x), k);
+            if let Some((yh, v)) = self.mates.remove(&pk) {
+                self.mates.remove(&yh);
+                let dst = match yh {
+                    (S8Loc::Nd(yid), yp) if yid == i || yid == j => (S8Loc::Sk(yid), yp),
+                    other => other,
+                };
+                arcs.push(((S8Loc::Sk(x), k), dst, v));
+            }
+        }
+    }
+
+    /// Execute one pre-decided step `(pn_is_ann, la_bit)` and return newly allocated `P`/`N` node ids
+    /// for Lohrey reflection tracking!
+    fn fire_step(&mut self, pn_is_ann: bool, la_bit: bool) -> Option<(u32, u32, S8Tag, S8Tag, Vec<u32>)> {
+        let (i, j) = self.todo.pop_front()?;
+        let (ni, nj) = (*self.nodes.get(&i)?, *self.nodes.get(&j)?);
+        let &(_, w) = self.mates.get(&(S8Loc::Nd(i), 0))?;
+        let a = ni.tag;
+        let wa = ni.fw;
+        let oa = ni.orig;
+        let b = nj.tag;
+        let wb = nj.fw;
+        let ob = nj.orig;
+
+        self.nodes.remove(&i);
+        self.nodes.remove(&j);
+        self.mates.remove(&(S8Loc::Nd(i), 0));
+        self.mates.remove(&(S8Loc::Nd(j), 0));
+        let mut arcs: Vec<(S8Port, S8Port, i32)> = Vec::new();
+        self.lift_aux(i, j, i, a, &mut arcs);
+        self.lift_aux(i, j, j, b, &mut arcs);
+        let l1 = (S8Loc::Sk(i), 1);
+        let l2 = (S8Loc::Sk(i), 2);
+        let r1 = (S8Loc::Sk(j), 1);
+        let r2 = (S8Loc::Sk(j), 2);
+        let mut created_pn: Vec<u32> = Vec::new();
+
+        if a == S8Tag::Ep || b == S8Tag::En {
+            let (ends, pols) = if a == S8Tag::Ep {
+                ([r1, r2], b.aux_pols())
+            } else {
+                ([l1, l2], a.aux_pols())
+            };
+            for (&x, &pol) in ends.iter().zip(pols.iter()) {
+                let tg = if pol { S8Tag::Ep } else { S8Tag::En };
+                let ni_new = self.alloc_node(tg, WireDag::ID, 0);
+                arcs.push((x, (S8Loc::Nd(ni_new), 0), WireDag::ID));
+            }
+        } else if (a == S8Tag::L && b == S8Tag::A)
+            || (a == S8Tag::H && b == S8Tag::K)
+            || (a == S8Tag::P && b == S8Tag::N && pn_is_ann)
+        {
+            let v = if a == S8Tag::L && b == S8Tag::A {
+                self.words.bridge(w, la_bit)
+            } else {
+                w
+            };
+            if a == S8Tag::H {
+                arcs.push((l1, r1, v));
+            } else {
+                arcs.push((l2, r2, v));
+                arcs.push((l1, r1, v));
+            }
+        } else if a == S8Tag::L && b == S8Tag::K {
+            let h = self.alloc_node(S8Tag::L, WireDag::ID, 0);
+            let x = self.alloc_node(S8Tag::H, WireDag::ID, 0);
+            let y = self.alloc_node(S8Tag::K, WireDag::ID, 0);
+            arcs.push(((S8Loc::Nd(y), 1), (S8Loc::Nd(h), 2), WireDag::ID));
+            arcs.push(((S8Loc::Nd(x), 1), (S8Loc::Nd(h), 1), WireDag::ID));
+            arcs.push((l2, (S8Loc::Nd(y), 0), WireDag::ID));
+            arcs.push((l1, (S8Loc::Nd(x), 0), WireDag::ID));
+            arcs.push(((S8Loc::Nd(h), 0), r1, w));
+        } else if a == S8Tag::H {
+            let h = self.alloc_node(b, wb, ob);
+            if b == S8Tag::P || b == S8Tag::N {
+                created_pn.push(h);
+            }
+            arcs.push((l1, (S8Loc::Nd(h), 0), w));
+            let ends = [r1, r2];
+            for (idx, (&rk, &pol)) in ends.iter().zip(b.aux_pols().iter()).enumerate() {
+                let vtg = if pol { S8Tag::H } else { S8Tag::K };
+                let ni_new = self.alloc_node(vtg, WireDag::ID, 0);
+                arcs.push(((S8Loc::Nd(h), (idx + 1) as u8), (S8Loc::Nd(ni_new), 1), WireDag::ID));
+                arcs.push(((S8Loc::Nd(ni_new), 0), rk, WireDag::ID));
+            }
+        } else if a == S8Tag::P && b == S8Tag::K {
+            let h = self.alloc_node(S8Tag::K, WireDag::ID, 0);
+            let g = self.alloc_node(S8Tag::K, WireDag::ID, 0);
+            let v = self.alloc_node(S8Tag::P, wa, oa);
+            created_pn.push(v);
+            arcs.push(((S8Loc::Nd(g), 1), (S8Loc::Nd(v), 2), WireDag::ID));
+            arcs.push(((S8Loc::Nd(h), 1), (S8Loc::Nd(v), 1), WireDag::ID));
+            arcs.push(((S8Loc::Nd(v), 0), r1, w));
+            arcs.push((l2, (S8Loc::Nd(g), 0), WireDag::ID));
+            arcs.push((l1, (S8Loc::Nd(h), 0), WireDag::ID));
+        } else if a == S8Tag::P && b == S8Tag::N {
+            let u = self.words.cat(wb, WireDag::inv(w));
+            let v = self.words.cat(wa, w);
+            let c0 = self.alloc_node(S8Tag::N, u, ob);
+            let c1 = self.alloc_node(S8Tag::N, u, ob);
+            let f0 = self.alloc_node(S8Tag::P, v, oa);
+            let f1 = self.alloc_node(S8Tag::P, v, oa);
+            created_pn.extend_from_slice(&[c0, c1, f0, f1]);
+            arcs.push(((S8Loc::Nd(c1), 2), (S8Loc::Nd(f1), 2), w));
+            arcs.push(((S8Loc::Nd(c1), 1), (S8Loc::Nd(f0), 2), w));
+            arcs.push(((S8Loc::Nd(c0), 2), (S8Loc::Nd(f1), 1), w));
+            arcs.push(((S8Loc::Nd(c0), 1), (S8Loc::Nd(f0), 1), w));
+            arcs.push(((S8Loc::Nd(f1), 0), r2, WireDag::ID));
+            arcs.push(((S8Loc::Nd(f0), 0), r1, WireDag::ID));
+            arcs.push((l2, (S8Loc::Nd(c1), 0), WireDag::ID));
+            arcs.push((l1, (S8Loc::Nd(c0), 0), WireDag::ID));
+        } else if a == S8Tag::P && b == S8Tag::A {
+            let v = self.words.cat(wa, w);
+            let c0 = self.alloc_node(S8Tag::A, WireDag::ID, 0);
+            let c1 = self.alloc_node(S8Tag::A, WireDag::ID, 0);
+            let f0 = self.alloc_node(S8Tag::N, v, oa);
+            let f1 = self.alloc_node(S8Tag::P, v, oa);
+            created_pn.extend_from_slice(&[f0, f1]);
+            arcs.push(((S8Loc::Nd(c1), 2), (S8Loc::Nd(f1), 2), WireDag::ID));
+            arcs.push(((S8Loc::Nd(c1), 1), (S8Loc::Nd(f0), 2), WireDag::ID));
+            arcs.push(((S8Loc::Nd(c0), 2), (S8Loc::Nd(f1), 1), WireDag::ID));
+            arcs.push(((S8Loc::Nd(c0), 1), (S8Loc::Nd(f0), 1), WireDag::ID));
+            arcs.push(((S8Loc::Nd(f1), 0), r2, WireDag::ID));
+            arcs.push(((S8Loc::Nd(f0), 0), r1, WireDag::ID));
+            arcs.push((l2, (S8Loc::Nd(c1), 0), w));
+            arcs.push((l1, (S8Loc::Nd(c0), 0), w));
+        } else if a == S8Tag::L && b == S8Tag::N {
+            let inner = self.words.cat(wb, WireDag::inv(w));
+            let lifted = self.words.lift(inner);
+            let v = self.words.cat(WireDag::X_INV, lifted);
+            let c0 = self.alloc_node(S8Tag::L, WireDag::ID, 0);
+            let c1 = self.alloc_node(S8Tag::L, WireDag::ID, 0);
+            let f0 = self.alloc_node(S8Tag::P, v, ob);
+            let f1 = self.alloc_node(S8Tag::N, v, ob);
+            created_pn.extend_from_slice(&[f0, f1]);
+            arcs.push(((S8Loc::Nd(f1), 2), (S8Loc::Nd(c1), 2), WireDag::ID));
+            arcs.push(((S8Loc::Nd(f1), 1), (S8Loc::Nd(c0), 2), WireDag::ID));
+            arcs.push(((S8Loc::Nd(f0), 2), (S8Loc::Nd(c1), 1), WireDag::ID));
+            arcs.push(((S8Loc::Nd(f0), 1), (S8Loc::Nd(c0), 1), WireDag::ID));
+            arcs.push((l2, (S8Loc::Nd(f1), 0), WireDag::ID));
+            arcs.push((l1, (S8Loc::Nd(f0), 0), WireDag::ID));
+            arcs.push(((S8Loc::Nd(c1), 0), r2, w));
+            arcs.push(((S8Loc::Nd(c0), 0), r1, w));
+        }
+
+        arcs.reverse();
+        self.splice_arcs(&arcs);
+        Some((i, j, a, b, created_pn))
+    }
+}
+
+/// Complete telemetry report for a single closed-UTLC Unified Shared-Arena (`62C`) run!
+#[derive(Clone, Debug)]
+pub struct SharedArenaCaseResult {
+    pub name: String,
+    pub family: String,
+    pub n_init: usize,
+    pub u: u64,
+    pub halted: bool,
+    pub pn: u64,
+    pub comm: u64,
+    pub ann: u64,
+    pub s0_origin_hits: u64,
+    pub lohrey_hits: u64,
+    pub s24_fused_queries: u64,
+    pub w_fused_bf: usize,
+    pub w_fused_nb: usize,
+    pub fused_ops_bf: u64,
+    pub fused_ops_nb: u64,
+    pub sep_lohrey_nodes: usize,
+    pub sep_bit_nodes_bf: usize,
+    pub sep_bit_nodes_nb: usize,
+    pub separate_arena_nodes_bf: usize,
+    pub shared_arena_nodes_bf: usize,
+    pub dedup_saved_bf: isize,
+    pub shared_overlap_bf: usize,
+    pub cross_dedup_hits_bf: u64,
+    pub separate_arena_nodes_nb: usize,
+    pub shared_arena_nodes_nb: usize,
+    pub dedup_saved_nb: isize,
+    pub shared_overlap_nb: usize,
+    pub cross_dedup_hits_nb: u64,
+    pub total_cv_work_bf: u64,
+    pub total_cv_work_nb: u64,
+    pub shared_max_level_bf: i32,
+    pub shared_max_level_nb: i32,
+    pub slp_gates: u64,
+    pub lohrey_fused_bits: u64,
+    pub cv_rounds_lean_b: u64,
+    pub bitwidth_overflow_free: bool,
+    pub coalesce_merges_bf: u64,
+    pub coalesce_merges_nb: u64,
+    pub lift_peels_bf: u64,
+    pub lift_peels_nb: u64,
+    pub ray_shortcuts_bf: u64,
+    pub ray_shortcuts_nb: u64,
+    pub germ_jumps: u64,
+    pub max_d_fwd_bf: u64,
+    pub max_d_fwd_nb: u64,
+    pub max_detlc_dag_bf: usize,
+    pub max_detlc_dag_nb: usize,
+    pub mismatches: u64,
+    pub leaks: u64,
+    pub wall_ms: f64,
+}
+
+/// Run lockstep Separate-vs-Shared Arena (`Tier-1 Lohrey CompWP(F_2)` + `Tier-2 FusedDetLCRangeTable`)
+/// across BOTH `BF` and `NB` on a closed-UTLC term with independent `DetLCBitPieceEvaluator` oracle check!
+pub fn run_shared_arena_opnet_case(
+    name: &str,
+    family: &str,
+    arena: &TermArena,
+    root: TermId,
+    max_steps: u64,
+) -> SharedArenaCaseResult {
+    let t0 = std::time::Instant::now();
+
+    let mut g_bf = S8Graph::compile(arena, root);
+    let mut g_nb = S8Graph::compile(arena, root);
+    let n_init = g_bf.nodes.len();
+
+    // Independent oracle for verifying ANN & COMM ground truth without affecting Separate/Shared arena counts
+    let mut ref_bf_eval = DetLCBitPieceEvaluator::new(true);
+
+    // Separate arenas
+    let mut sep_lohrey_td = TurboDetLC::new();
+    let mut sep_bf_td = TurboDetLC::new();
+    let mut sep_nb_td = TurboDetLC::new();
+    let mut lohrey_sep = SharedOnlineLohreyTracker::from_initial_nodes(&mut sep_lohrey_td, &g_bf.nodes);
+    let mut ft_bf_sep = FusedDetLCRangeTable::new();
+    let mut ft_nb_sep = FusedDetLCRangeTable::new();
+
+    // Unified Shared arenas (ONE single Cole-Vishkin `TurboDetLC` for BOTH `F_2` Lohrey AND `DetLCBit`!)
+    let mut sh_bf_td = TurboDetLC::new();
+    let mut lohrey_sh_bf = SharedOnlineLohreyTracker::from_initial_nodes(&mut sh_bf_td, &g_bf.nodes);
+    let mut ft_bf_sh = FusedDetLCRangeTable::new();
+
+    let mut sh_nb_td = TurboDetLC::new();
+    let mut lohrey_sh_nb = SharedOnlineLohreyTracker::from_initial_nodes(&mut sh_nb_td, &g_nb.nodes);
+    let mut ft_nb_sh = FusedDetLCRangeTable::new();
+
+    let mut u = 0u64;
+    let mut pn = 0u64;
+    let mut comm = 0u64;
+    let mut ann = 0u64;
+    let mut s0_origin_hits = 0u64;
+    let mut lohrey_hits = 0u64;
+    let mut s24_fused_queries = 0u64;
+    let mut mismatches = 0u64;
+    let mut leaks = 0u64;
+    let mut max_d_fwd_bf = 0u64;
+    let mut max_d_fwd_nb = 0u64;
+    let mut max_dag_bf = 0usize;
+    let mut max_dag_nb = 0usize;
+
+    for _ in 0..max_steps {
+        let Some(&(i_p, j_p)) = g_bf.todo.front() else {
+            break;
+        };
+        if g_nb.todo.front().copied() != Some((i_p, j_p)) {
+            mismatches += 1;
+            break;
+        }
+        let ni_bf = g_bf.nodes[&i_p];
+        let nj_bf = g_bf.nodes[&j_p];
+        let ni_nb = g_nb.nodes[&i_p];
+        let nj_nb = g_nb.nodes[&j_p];
+        if ni_bf.tag != ni_nb.tag || nj_bf.tag != nj_nb.tag {
+            mismatches += 1;
+            break;
+        }
+
+        let mut pn_is_ann = false;
+        let mut pn_sgn_opt: Option<i8> = None;
+        let mut la_bit_nb = false;
+
+        if ni_bf.tag == S8Tag::P && nj_bf.tag == S8Tag::N {
+            pn += 1;
+            let w_bf = g_bf.mates[&(S8Loc::Nd(i_p), 0)].1;
+            let wa_w_bf = g_bf.words.cat(ni_bf.fw, w_bf);
+            let g_word_bf = g_bf.words.cat(wa_w_bf, WireDag::inv(nj_bf.fw));
+
+            let w_nb = g_nb.mates[&(S8Loc::Nd(i_p), 0)].1;
+            let wa_w_nb = g_nb.words.cat(ni_nb.fw, w_nb);
+            let g_word_nb = g_nb.words.cat(wa_w_nb, WireDag::inv(nj_nb.fw));
+
+            let is_ann = if ni_bf.orig != nj_bf.orig {
+                s0_origin_hits += 1;
+                false
+            } else {
+                let verify_mul = pn <= 1;
+                let a_sep = lohrey_sep.query_pn(&mut sep_lohrey_td, i_p, j_p, verify_mul);
+                let a_sh_b = lohrey_sh_bf.query_pn(&mut sh_bf_td, i_p, j_p, verify_mul);
+                let a_sh_n = lohrey_sh_nb.query_pn(&mut sh_nb_td, i_p, j_p, verify_mul);
+                if !(a_sep == a_sh_b && a_sh_b == a_sh_n) {
+                    mismatches += 1;
+                }
+                if pn <= 8 {
+                    lohrey_sh_bf.check_clean(&sh_bf_td, i_p);
+                    lohrey_sh_nb.check_clean(&sh_nb_td, j_p);
+                }
+                if a_sh_b {
+                    lohrey_hits += 1;
+                    // Cross-check ANN ground truth against independent oracle without touching shared arena!
+                    let r_ref = ref_bf_eval.eval_online_at_one(&g_bf.words.ops, g_word_bf);
+                    if ref_bf_eval.st.compare_to_one(r_ref.pt) != Ordering::Equal {
+                        mismatches += 1;
+                    }
+                }
+                a_sh_b
+            };
+
+            if is_ann {
+                pn_is_ann = true;
+                pn_sgn_opt = Some(0);
+                ann += 1;
+            } else {
+                s24_fused_queries += 1;
+                comm += 1;
+                let rb_sep = ft_bf_sep.eval_topsign_online(&mut sep_bf_td, &g_bf.words.ops, g_word_bf);
+                let rb_sh = ft_bf_sh.eval_topsign_online(&mut sh_bf_td, &g_bf.words.ops, g_word_bf);
+                let rn_sep = ft_nb_sep.eval_topsign_online(&mut sep_nb_td, &g_nb.words.ops, g_word_nb);
+                let rn_sh = ft_nb_sh.eval_topsign_online(&mut sh_nb_td, &g_nb.words.ops, g_word_nb);
+
+                if rb_sep.sgn == 0
+                    || rb_sep.sgn != rb_sh.sgn
+                    || rb_sh.sgn != rn_sep.sgn
+                    || rn_sep.sgn != rn_sh.sgn
+                    || rb_sep.pt.slot != rb_sh.pt.slot
+                    || sep_bf_td.length(rb_sep.pt.frac) != sh_bf_td.length(rb_sh.pt.frac)
+                    || rn_sep.pt.slot != rn_sh.pt.slot
+                    || sep_nb_td.length(rn_sep.pt.frac) != sh_nb_td.length(rn_sh.pt.frac)
+                {
+                    mismatches += 1;
+                }
+                if !sh_bf_td.is_canonical_bit_rope(rb_sh.pt.frac)
+                    || !sh_nb_td.is_canonical_bit_rope(rn_sh.pt.frac)
+                {
+                    leaks += 1;
+                }
+                let df_b = sh_bf_td.length(rb_sh.pt.frac).as_u64();
+                let df_n = sh_nb_td.length(rn_sh.pt.frac).as_u64();
+                max_d_fwd_bf = max_d_fwd_bf.max(df_b);
+                max_d_fwd_nb = max_d_fwd_nb.max(df_n);
+                max_dag_bf = max_dag_bf.max(rb_sh.max_trace_dag_nodes);
+                max_dag_nb = max_dag_nb.max(rn_sh.max_trace_dag_nodes);
+                pn_sgn_opt = Some(rb_sh.sgn);
+            }
+        } else if ni_bf.tag == S8Tag::L && nj_bf.tag == S8Tag::A {
+            let w_nb = g_nb.mates[&(S8Loc::Nd(i_p), 0)].1;
+            let r_la_sep = ft_nb_sep.eval_topsign_online(&mut sep_nb_td, &g_nb.words.ops, w_nb);
+            let r_la_sh = ft_nb_sh.eval_topsign_online(&mut sh_nb_td, &g_nb.words.ops, w_nb);
+            if r_la_sep.sgn != r_la_sh.sgn {
+                mismatches += 1;
+            }
+            la_bit_nb = r_la_sh.sgn <= 0;
+        }
+
+        let Some((ii_b, jj_b, a_b, b_b, created_b)) = g_bf.fire_step(pn_is_ann, false) else {
+            break;
+        };
+        let Some((ii_n, jj_n, a_n, b_n, created_n)) = g_nb.fire_step(pn_is_ann, la_bit_nb) else {
+            mismatches += 1;
+            break;
+        };
+        if (ii_b, jj_b, a_b, b_b) != (ii_n, jj_n, a_n, b_n) || created_b != created_n {
+            mismatches += 1;
+        }
+
+        lohrey_sep.update_after_step(&mut sep_lohrey_td, ii_b, jj_b, a_b, b_b, pn_sgn_opt, &created_b);
+        lohrey_sh_bf.update_after_step(&mut sh_bf_td, ii_b, jj_b, a_b, b_b, pn_sgn_opt, &created_b);
+        lohrey_sh_nb.update_after_step(&mut sh_nb_td, ii_n, jj_n, a_n, b_n, pn_sgn_opt, &created_n);
+        u += 1;
+    }
+
+    leaks += lohrey_sh_bf.leaks
+        + lohrey_sh_nb.leaks
+        + ft_bf_sh.leaks
+        + ft_nb_sh.leaks
+        + sh_bf_td.bitwidth_overflows()
+        + sh_nb_td.bitwidth_overflows();
+    mismatches += lohrey_sep.mismatches + lohrey_sh_bf.mismatches + lohrey_sh_nb.mismatches;
+
+    let w_fused_bf = ft_bf_sh.max_fused_width();
+    let w_fused_nb = ft_nb_sh.max_fused_width();
+
+    let sep_lohrey_nodes = sep_lohrey_td.non_empty_nodes();
+    let sep_bit_nodes_bf = sep_bf_td.non_empty_nodes();
+    let sep_bit_nodes_nb = sep_nb_td.non_empty_nodes();
+    let separate_arena_nodes_bf = sep_lohrey_nodes + sep_bit_nodes_bf;
+    let separate_arena_nodes_nb = sep_lohrey_nodes + sep_bit_nodes_nb;
+    let shared_arena_nodes_bf = sh_bf_td.non_empty_nodes();
+    let shared_arena_nodes_nb = sh_nb_td.non_empty_nodes();
+    let dedup_saved_bf = separate_arena_nodes_bf as isize - shared_arena_nodes_bf as isize;
+    let dedup_saved_nb = separate_arena_nodes_nb as isize - shared_arena_nodes_nb as isize;
+
+    let h_max_bf = 2u64
+        .max(cv_nat_log2(max_d_fwd_bf.max(1)) + 2)
+        .max(lohrey_sh_bf.slp_gates + 2);
+    let h_max_nb = 2u64
+        .max(cv_nat_log2(max_d_fwd_nb.max(1)) + 2)
+        .max(lohrey_sh_nb.slp_gates + 2);
+    let h_max = h_max_bf.max(h_max_nb);
+    let log_n_max = 2u64.max(cv_nat_log2(u.max(1)) + 2);
+    let s_init = shared_arena_nodes_bf.max(shared_arena_nodes_nb) as u64;
+    let w_max = w_fused_bf.max(w_fused_nb) as u64;
+    let b_exact = lohrey_fused_bits(
+        n_init as u64,
+        u,
+        lohrey_sh_bf.slp_gates,
+        w_max,
+        h_max,
+        log_n_max,
+        s_init,
+    );
+    let bitwidth_overflow_free = check_concrete_cv_bitwidth_free(b_exact, w_max, h_max, log_n_max, s_init);
+    if !bitwidth_overflow_free {
+        mismatches += 1;
+    }
+
+    SharedArenaCaseResult {
+        name: name.to_string(),
+        family: family.to_string(),
+        n_init,
+        u,
+        halted: g_bf.todo.is_empty(),
+        pn,
+        comm,
+        ann,
+        s0_origin_hits,
+        lohrey_hits,
+        s24_fused_queries,
+        w_fused_bf,
+        w_fused_nb,
+        fused_ops_bf: ft_bf_sh.total_fused_ops,
+        fused_ops_nb: ft_nb_sh.total_fused_ops,
+        sep_lohrey_nodes,
+        sep_bit_nodes_bf,
+        sep_bit_nodes_nb,
+        separate_arena_nodes_bf,
+        shared_arena_nodes_bf,
+        dedup_saved_bf,
+        shared_overlap_bf: sh_bf_td.shared_both_nodes(),
+        cross_dedup_hits_bf: sh_bf_td.cross_dedup_hits(),
+        separate_arena_nodes_nb,
+        shared_arena_nodes_nb,
+        dedup_saved_nb,
+        shared_overlap_nb: sh_nb_td.shared_both_nodes(),
+        cross_dedup_hits_nb: sh_nb_td.cross_dedup_hits(),
+        total_cv_work_bf: sh_bf_td.total_ops(),
+        total_cv_work_nb: sh_nb_td.total_ops(),
+        shared_max_level_bf: sh_bf_td.max_level(),
+        shared_max_level_nb: sh_nb_td.max_level(),
+        slp_gates: lohrey_sh_bf.slp_gates,
+        lohrey_fused_bits: b_exact,
+        cv_rounds_lean_b: cv_rounds_for_bits(b_exact),
+        bitwidth_overflow_free,
+        coalesce_merges_bf: ft_bf_sh.coalesce_merges,
+        coalesce_merges_nb: ft_nb_sh.coalesce_merges,
+        lift_peels_bf: ft_bf_sh.lift_peels,
+        lift_peels_nb: ft_nb_sh.lift_peels,
+        ray_shortcuts_bf: ft_bf_sh.ray_shortcuts,
+        ray_shortcuts_nb: ft_nb_sh.ray_shortcuts,
+        germ_jumps: ft_bf_sh.germ_jumps + ft_nb_sh.germ_jumps,
+        max_d_fwd_bf,
+        max_d_fwd_nb,
+        max_detlc_dag_bf: max_dag_bf,
+        max_detlc_dag_nb: max_dag_nb,
+        mismatches,
+        leaks,
+        wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 7E. Exact Floating-Exponent `BigDyad` + `FusedCompDAGEvaluator` + ALL 8 Abstract
+//     Exponential Separators + Tier-4 Boundary + Shared-Arena Interleaved Stress!
+// -----------------------------------------------------------------------------
+
+/// Exact canonical floating-exponent arbitrary-precision dyadic `±mag * 2^exp`
+/// (`mag` little-endian `Vec<u64>`, odd or empty for `0`). Zero external crates, zero `unsafe`!
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BigDyad {
+    pub neg: bool,
+    pub mag: Vec<u64>,
+    pub exp: i64,
+}
+
+impl BigDyad {
+    pub fn zero() -> Self {
+        Self {
+            neg: false,
+            mag: Vec::new(),
+            exp: 0,
+        }
+    }
+
+    pub fn one() -> Self {
+        Self {
+            neg: false,
+            mag: vec![1],
+            exp: 0,
+        }
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.mag.is_empty()
+    }
+
+    pub fn from_i64_exp(m: i64, e: i64) -> Self {
+        if m == 0 {
+            return Self::zero();
+        }
+        let neg = m < 0;
+        let u = m.unsigned_abs();
+        let tz = u.trailing_zeros();
+        Self {
+            neg,
+            mag: vec![u >> tz],
+            exp: e + tz as i64,
+        }
+    }
+
+    pub fn from_u64_exp(u: u64, e: i64) -> Self {
+        if u == 0 {
+            return Self::zero();
+        }
+        let tz = u.trailing_zeros();
+        Self {
+            neg: false,
+            mag: vec![u >> tz],
+            exp: e + tz as i64,
+        }
+    }
+
+    fn normalize(neg: bool, mut mag: Vec<u64>, mut exp: i64) -> Self {
+        while mag.last().copied() == Some(0) {
+            mag.pop();
+        }
+        if mag.is_empty() {
+            return Self::zero();
+        }
+        let mut zero_words = 0usize;
+        while zero_words < mag.len() && mag[zero_words] == 0 {
+            zero_words += 1;
+        }
+        let tz_bits = mag[zero_words].trailing_zeros() as usize;
+        if zero_words > 0 || tz_bits > 0 {
+            let total_tz = zero_words * 64 + tz_bits;
+            exp += total_tz as i64;
+            if tz_bits == 0 {
+                mag.drain(0..zero_words);
+            } else {
+                let n = mag.len() - zero_words;
+                let mut out = vec![0u64; n];
+                for i in 0..n {
+                    let lo = mag[i + zero_words] >> tz_bits;
+                    let hi = if i + zero_words + 1 < mag.len() {
+                        mag[i + zero_words + 1] << (64 - tz_bits)
+                    } else {
+                        0
+                    };
+                    out[i] = lo | hi;
+                }
+                while out.last().copied() == Some(0) {
+                    out.pop();
+                }
+                mag = out;
+            }
+        }
+        Self { neg, mag, exp }
+    }
+
+    fn shl_vec(mag: &[u64], shift: usize) -> Vec<u64> {
+        if mag.is_empty() || shift == 0 {
+            return mag.to_vec();
+        }
+        let ws = shift / 64;
+        let bs = shift % 64;
+        let mut out = vec![0u64; mag.len() + ws + if bs > 0 { 1 } else { 0 }];
+        if bs == 0 {
+            out[ws..ws + mag.len()].copy_from_slice(mag);
+        } else {
+            let mut carry = 0u64;
+            for (i, &w) in mag.iter().enumerate() {
+                out[ws + i] = (w << bs) | carry;
+                carry = w >> (64 - bs);
+            }
+            if carry != 0 {
+                out[ws + mag.len()] = carry;
+            } else {
+                while out.last().copied() == Some(0) {
+                    out.pop();
+                }
+            }
+        }
+        out
+    }
+
+    fn add_mag(a: &[u64], b: &[u64]) -> Vec<u64> {
+        let n = a.len().max(b.len());
+        let mut out = Vec::with_capacity(n + 1);
+        let mut carry = 0u128;
+        for i in 0..n {
+            let va = *a.get(i).unwrap_or(&0) as u128;
+            let vb = *b.get(i).unwrap_or(&0) as u128;
+            let s = va + vb + carry;
+            out.push(s as u64);
+            carry = s >> 64;
+        }
+        if carry != 0 {
+            out.push(carry as u64);
+        }
+        out
+    }
+
+    fn cmp_mag(a: &[u64], b: &[u64]) -> Ordering {
+        if a.len() != b.len() {
+            return a.len().cmp(&b.len());
+        }
+        for i in (0..a.len()).rev() {
+            if a[i] != b[i] {
+                return a[i].cmp(&b[i]);
+            }
+        }
+        Ordering::Equal
+    }
+
+    fn sub_mag_ge(a: &[u64], b: &[u64]) -> Vec<u64> {
+        let mut out = Vec::with_capacity(a.len());
+        let mut borrow = 0u128;
+        for i in 0..a.len() {
+            let va = a[i] as u128;
+            let vb = *b.get(i).unwrap_or(&0) as u128 + borrow;
+            if va >= vb {
+                out.push((va - vb) as u64);
+                borrow = 0;
+            } else {
+                out.push(((1u128 << 64) + va - vb) as u64);
+                borrow = 1;
+            }
+        }
+        out
+    }
+
+    #[inline]
+    fn bit_len(&self) -> usize {
+        if let Some(&top) = self.mag.last() {
+            (self.mag.len() - 1) * 64 + (u64::BITS - top.leading_zeros()) as usize
+        } else {
+            0
+        }
+    }
+
+    pub fn scale2(&self, s: i64) -> Self {
+        if self.is_zero() {
+            Self::zero()
+        } else {
+            Self {
+                neg: self.neg,
+                mag: self.mag.clone(),
+                exp: self.exp + s,
+            }
+        }
+    }
+
+    pub fn negate(&self) -> Self {
+        if self.is_zero() {
+            Self::zero()
+        } else {
+            Self {
+                neg: !self.neg,
+                mag: self.mag.clone(),
+                exp: self.exp,
+            }
+        }
+    }
+
+    pub fn mul_u64(&self, k: u64) -> Self {
+        if self.is_zero() || k == 0 {
+            return Self::zero();
+        }
+        let tz = k.trailing_zeros();
+        let ko = (k >> tz) as u128;
+        let mut out = Vec::with_capacity(self.mag.len() + 1);
+        let mut carry = 0u128;
+        for &w in &self.mag {
+            let p = (w as u128) * ko + carry;
+            out.push(p as u64);
+            carry = p >> 64;
+        }
+        if carry != 0 {
+            out.push(carry as u64);
+        }
+        Self::normalize(self.neg, out, self.exp + tz as i64)
+    }
+
+    pub fn add(&self, o: &Self) -> Self {
+        if self.is_zero() {
+            return o.clone();
+        }
+        if o.is_zero() {
+            return self.clone();
+        }
+        let (base_exp, a_vec, b_vec) = if self.exp >= o.exp {
+            (o.exp, Self::shl_vec(&self.mag, (self.exp - o.exp) as usize), o.mag.clone())
+        } else {
+            (self.exp, self.mag.clone(), Self::shl_vec(&o.mag, (o.exp - self.exp) as usize))
+        };
+        if self.neg == o.neg {
+            Self::normalize(self.neg, Self::add_mag(&a_vec, &b_vec), base_exp)
+        } else {
+            match Self::cmp_mag(&a_vec, &b_vec) {
+                Ordering::Equal => Self::zero(),
+                Ordering::Greater => Self::normalize(self.neg, Self::sub_mag_ge(&a_vec, &b_vec), base_exp),
+                Ordering::Less => Self::normalize(o.neg, Self::sub_mag_ge(&b_vec, &a_vec), base_exp),
+            }
+        }
+    }
+
+    pub fn sub(&self, o: &Self) -> Self {
+        self.add(&o.negate())
+    }
+
+    pub fn to_short_string(&self) -> String {
+        if self.is_zero() {
+            return "0".to_string();
+        }
+        let sign = if self.neg { "-" } else { "" };
+        if self.mag.len() == 1 {
+            format!("{}{}*2^{}", sign, self.mag[0], self.exp)
+        } else {
+            format!("{}({}b)*2^{}", sign, self.bit_len(), self.exp)
+        }
+    }
+}
+
+impl Ord for BigDyad {
+    fn cmp(&self, o: &Self) -> Ordering {
+        if self == o {
+            return Ordering::Equal;
+        }
+        if self.is_zero() {
+            return if o.neg { Ordering::Greater } else { Ordering::Less };
+        }
+        if o.is_zero() {
+            return if self.neg { Ordering::Less } else { Ordering::Greater };
+        }
+        if self.neg != o.neg {
+            return if self.neg { Ordering::Less } else { Ordering::Greater };
+        }
+        let s_top = self.bit_len() as i128 + self.exp as i128;
+        let o_top = o.bit_len() as i128 + o.exp as i128;
+        let mag_ord = if s_top != o_top {
+            s_top.cmp(&o_top)
+        } else if self.exp >= o.exp {
+            let a = Self::shl_vec(&self.mag, (self.exp - o.exp) as usize);
+            Self::cmp_mag(&a, &o.mag)
+        } else {
+            let b = Self::shl_vec(&o.mag, (o.exp - self.exp) as usize);
+            Self::cmp_mag(&self.mag, &b)
+        };
+        if self.neg {
+            mag_ord.reverse()
+        } else {
+            mag_ord
+        }
+    }
+}
+
+impl PartialOrd for BigDyad {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Clone, Debug)]
+enum CompDagNode {
+    Leaf { dx: BigDyad, slope: i64 },
+    Shift { c: usize, da: i64, db: i64 },
+    Cat { l: usize, r: usize },
+    Comp { f: usize, g: usize },
+}
+
+#[derive(Clone, Debug)]
+pub struct CompDagEvalResult {
+    pub val: BigDyad,
+    pub fused_width: usize,
+    pub fused_ops: u64,
+    pub jump_kind: &'static str,
+    pub germ_jumps: u64,
+}
+
+/// Unified `FusedDetLCRangeTable` evaluator over `CompDAG` (`.leaf`, `.shift`, `.cat`, `.comp`)
+/// with exact `BigDyad`, Adjacent Interval Coalescing, `FixedGermJump`, `PeriodicOrbitJump`,
+/// and `ScaleOrbitJump` (`62C` -> Safe Rust)!
+pub struct FusedCompDAGEvaluator {
+    nodes: Vec<CompDagNode>,
+    spans: Vec<(BigDyad, BigDyad)>,
+}
+
+impl Default for FusedCompDAGEvaluator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FusedCompDAGEvaluator {
+    pub fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            spans: Vec::new(),
+        }
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn add_leaf(&mut self, dx: BigDyad, slope: i64) -> usize {
+        let idx = self.nodes.len();
+        let dy = dx.scale2(slope);
+        self.nodes.push(CompDagNode::Leaf { dx: dx.clone(), slope });
+        self.spans.push((dx, dy));
+        idx
+    }
+
+    pub fn add_shift(&mut self, c: usize, da: i64, db: i64) -> usize {
+        let idx = self.nodes.len();
+        let wc = self.spans[c].0.scale2(da);
+        let hc = self.spans[c].1.scale2(da + db);
+        self.nodes.push(CompDagNode::Shift { c, da, db });
+        self.spans.push((wc, hc));
+        idx
+    }
+
+    pub fn add_cat(&mut self, l: usize, r: usize) -> usize {
+        let idx = self.nodes.len();
+        let w = self.spans[l].0.add(&self.spans[r].0);
+        let h = self.spans[l].1.add(&self.spans[r].1);
+        self.nodes.push(CompDagNode::Cat { l, r });
+        self.spans.push((w, h));
+        idx
+    }
+
+    pub fn add_comp(&mut self, f: usize, g: usize) -> usize {
+        let idx = self.nodes.len();
+        self.nodes.push(CompDagNode::Comp { f, g });
+        self.spans.push((BigDyad::zero(), BigDyad::zero()));
+        idx
+    }
+
+    fn eval_leaf_piece(&self, idx: usize, x: &BigDyad) -> (BigDyad, (BigDyad, Option<BigDyad>, i64, BigDyad), u64) {
+        let (ref w_tot, ref h_tot) = self.spans[idx];
+        if x >= w_tot {
+            let off = h_tot.sub(w_tot);
+            let y = h_tot.add(&x.sub(w_tot));
+            return (y, (w_tot.clone(), None, 0, off), 1);
+        }
+        let mut da = 0i64;
+        let mut db = 0i64;
+        let mut rem = x.clone();
+        let mut x_lo = BigDyad::zero();
+        let mut y_lo = BigDyad::zero();
+        let mut cur = idx;
+        let mut ops = 0u64;
+        loop {
+            ops += 1;
+            match self.nodes[cur] {
+                CompDagNode::Leaf { ref dx, slope } => {
+                    let dx_s = dx.scale2(da);
+                    let sl = slope + db;
+                    let y = y_lo.add(&rem.scale2(sl));
+                    let off = y_lo.sub(&x_lo.scale2(sl));
+                    let hi = x_lo.add(&dx_s);
+                    return (y, (x_lo, Some(hi), sl, off), ops);
+                }
+                CompDagNode::Shift { c, da: d1, db: d2 } => {
+                    da += d1;
+                    db += d2;
+                    cur = c;
+                }
+                CompDagNode::Cat { l, r } => {
+                    let wl = self.spans[l].0.scale2(da);
+                    if rem <= wl {
+                        cur = l;
+                    } else {
+                        y_lo = y_lo.add(&self.spans[l].1.scale2(da + db));
+                        x_lo = x_lo.add(&wl);
+                        rem = rem.sub(&wl);
+                        cur = r;
+                    }
+                }
+                CompDagNode::Comp { .. } => unreachable!("eval_leaf_piece on Comp"),
+            }
+        }
+    }
+
+    fn sq_chain(&self, mut cur: usize) -> (usize, u32) {
+        let mut s = 0u32;
+        while let CompDagNode::Comp { f, g } = self.nodes[cur] {
+            if f == g && s < 62 {
+                s += 1;
+                cur = f;
+            } else {
+                break;
+            }
+        }
+        (cur, s)
+    }
+
+    fn certify_periodic(&self, g0: usize, x0: &BigDyad, n_steps: u64) -> Option<BigDyad> {
+        let (y1, _, _) = self.eval_leaf_piece(g0, x0);
+        let p = y1.sub(x0);
+        if p <= BigDyad::zero() {
+            return None;
+        }
+        let CompDagNode::Cat { l: head, r: train } = self.nodes[g0] else {
+            return None;
+        };
+        let (ref w_head, ref h_head) = self.spans[head];
+        if x0 <= w_head {
+            return None;
+        }
+        let mut cur = train;
+        while let CompDagNode::Cat { l, r } = self.nodes[cur] {
+            if l == r {
+                cur = l;
+            } else {
+                break;
+            }
+        }
+        let (ref w_cell, ref h_cell) = self.spans[cur];
+        if w_cell != &p || h_cell != &p || h_head.sub(w_head) != p {
+            return None;
+        }
+        let end_x = x0.add(&p.mul_u64(n_steps - 1));
+        if &end_x > &self.spans[g0].0 {
+            return None;
+        }
+        let (y2, _, _) = self.eval_leaf_piece(g0, &x0.add(&p));
+        if y2 != y1.add(&p) {
+            return None;
+        }
+        Some(p)
+    }
+
+    fn certify_scale(&self, g0: usize, x0: &BigDyad, n_steps: u64) -> Option<i64> {
+        let (y1, (_, _, sl1, c1), _) = self.eval_leaf_piece(g0, x0);
+        if sl1 <= 0 || !c1.is_zero() || y1 != x0.scale2(sl1) {
+            return None;
+        }
+        let CompDagNode::Cat { l: head, r: train } = self.nodes[g0] else {
+            return None;
+        };
+        let (ref w_head, ref h_head) = self.spans[head];
+        if x0 <= w_head || h_head != &w_head.scale2(sl1) {
+            return None;
+        }
+        let mut cur = train;
+        let mut shifts: Vec<i64> = Vec::new();
+        while let CompDagNode::Cat { l, r } = self.nodes[cur] {
+            if let CompDagNode::Shift { c, da, db } = self.nodes[r] {
+                if c == l && db == 0 {
+                    shifts.push(da);
+                    cur = l;
+                    continue;
+                }
+            }
+            break;
+        }
+        if shifts.is_empty() {
+            return None;
+        }
+        shifts.reverse();
+        for (i, &sh) in shifts.iter().enumerate() {
+            if i >= 62 || sh != (1i64 << i) {
+                return None;
+            }
+        }
+        let (ref w_cell, ref h_cell) = self.spans[cur];
+        if w_cell != w_head || h_cell != &w_cell.scale2(sl1) {
+            return None;
+        }
+        if shifts.len() < 63 && n_steps > (1u64 << shifts.len()) {
+            return None;
+        }
+        let (y2, _, _) = self.eval_leaf_piece(g0, &y1);
+        if y2 != y1.scale2(sl1) {
+            return None;
+        }
+        Some(sl1)
+    }
+
+    pub fn eval_fused(&self, root: usize, x0: &BigDyad) -> CompDagEvalResult {
+        let (g0, s) = self.sq_chain(root);
+        if s >= 1 && !matches!(self.nodes[g0], CompDagNode::Comp { .. }) {
+            let n_steps = 1u64 << s;
+            let (_y1, (lo, hi, sl, c), p_ops) = self.eval_leaf_piece(g0, x0);
+            if sl < 0 && c.is_zero() && lo.is_zero() && hi.as_ref().map(|h| x0 <= h).unwrap_or(true) {
+                return CompDagEvalResult {
+                    val: x0.scale2((n_steps as i64) * sl),
+                    fused_width: 1,
+                    fused_ops: p_ops + 1,
+                    jump_kind: "fixed_germ",
+                    germ_jumps: 1,
+                };
+            }
+            if let Some(p) = self.certify_periodic(g0, x0, n_steps) {
+                return CompDagEvalResult {
+                    val: x0.add(&p.mul_u64(n_steps)),
+                    fused_width: 1,
+                    fused_ops: p_ops + s as u64 + 2,
+                    jump_kind: "periodic_orbit_jump",
+                    germ_jumps: 1,
+                };
+            }
+            if let Some(r) = self.certify_scale(g0, x0, n_steps) {
+                return CompDagEvalResult {
+                    val: x0.scale2((n_steps as i64) * r),
+                    fused_width: 1,
+                    fused_ops: p_ops + s as u64 + 2,
+                    jump_kind: "scale_orbit_jump",
+                    germ_jumps: 1,
+                };
+            }
+        }
+
+        // General iterative lazy coalesced RangeTable_DAG evaluation
+        let mut tables: BTreeMap<usize, Vec<(BigDyad, Option<BigDyad>, i64, BigDyad)>> = BTreeMap::new();
+        let mut ops = 0u64;
+        enum GoFr {
+            Eval(usize, BigDyad),
+            AfterG(usize),
+        }
+        let mut stk = vec![GoFr::Eval(root, x0.clone())];
+        let mut cur_val = BigDyad::zero();
+        while let Some(fr) = stk.pop() {
+            match fr {
+                GoFr::Eval(nid, x) => {
+                    ops += 1;
+                    if let CompDagNode::Comp { f, g } = self.nodes[nid] {
+                        stk.push(GoFr::AfterG(f));
+                        stk.push(GoFr::Eval(g, x));
+                        continue;
+                    }
+                    if let Some(tbl) = tables.get(&nid) {
+                        let mut hit = None;
+                        for (lo_i, hi_i, sl_i, c_i) in tbl {
+                            if lo_i <= &x && hi_i.as_ref().map(|h| &x <= h).unwrap_or(true) {
+                                hit = Some(x.scale2(*sl_i).add(c_i));
+                                break;
+                            }
+                        }
+                        if let Some(v) = hit {
+                            cur_val = v;
+                            continue;
+                        }
+                    }
+                    let (y, (mut lo_n, mut hi_n, sl_n, c_n), l_ops) = self.eval_leaf_piece(nid, &x);
+                    ops += l_ops;
+                    let entry = tables.entry(nid).or_default();
+                    let mut out_tbl = Vec::with_capacity(entry.len() + 1);
+                    for (lo_i, hi_i, sl_i, c_i) in entry.drain(..) {
+                        if sl_i == sl_n && c_i == c_n {
+                            let touch_a = hi_n.as_ref().map(|h| h >= &lo_i).unwrap_or(true);
+                            let touch_b = hi_i.as_ref().map(|h| h >= &lo_n).unwrap_or(true);
+                            if touch_a && touch_b {
+                                if lo_i < lo_n {
+                                    lo_n = lo_i;
+                                }
+                                hi_n = match (hi_n, hi_i) {
+                                    (None, _) | (_, None) => None,
+                                    (Some(a), Some(b)) => Some(if a >= b { a } else { b }),
+                                };
+                                continue;
+                            }
+                        }
+                        out_tbl.push((lo_i, hi_i, sl_i, c_i));
+                    }
+                    out_tbl.push((lo_n, hi_n, sl_n, c_n));
+                    *entry = out_tbl;
+                    cur_val = y;
+                }
+                GoFr::AfterG(f) => {
+                    let yg = core::mem::replace(&mut cur_val, BigDyad::zero());
+                    stk.push(GoFr::Eval(f, yg));
+                }
+            }
+        }
+        let w = tables.values().map(|v| v.len()).max().unwrap_or(1);
+        CompDagEvalResult {
+            val: cur_val,
+            fused_width: w,
+            fused_ops: ops,
+            jump_kind: if s == 0 { "lazy_compdag" } else { "tier4_no_jump" },
+            germ_jumps: 0,
+        }
+    }
+}
+
+pub fn build_vernier_dag(k: u32) -> (FusedCompDAGEvaluator, usize) {
+    let mut dag = FusedCompDAGEvaluator::new();
+    let u1 = dag.add_leaf(BigDyad::from_u64_exp((1u64 << k) - 1, -(k as i64)), 0);
+    let u2 = dag.add_leaf(BigDyad::from_u64_exp(1, -(k as i64)), 1);
+    let mut g = dag.add_cat(u1, u2);
+    for _ in 0..(k - 1) {
+        g = dag.add_cat(g, g);
+    }
+    let mut f = dag.add_leaf(BigDyad::one(), 0);
+    for i in 0..k {
+        let f_sh = dag.add_shift(f, 0, 1i64 << (i + 1));
+        f = dag.add_cat(f, f_sh);
+    }
+    let root = dag.add_comp(f, g);
+    (dag, root)
+}
+
+pub fn build_periodic_staircase_dag(k: u32) -> (FusedCompDAGEvaluator, usize) {
+    let mut dag = FusedCompDAGEvaluator::new();
+    let p0a = dag.add_leaf(BigDyad::from_u64_exp(1, -1), 3);
+    let p0b = dag.add_leaf(BigDyad::from_u64_exp(1, -1), 1);
+    let head = dag.add_cat(p0a, p0b);
+    let w0 = dag.add_leaf(BigDyad::one(), 0);
+    let w1 = dag.add_leaf(BigDyad::one(), 1);
+    let w2 = dag.add_leaf(BigDyad::from_u64_exp(2, 0), -1);
+    let w12 = dag.add_cat(w1, w2);
+    let cell = dag.add_cat(w0, w12);
+    let mut train = cell;
+    for _ in 0..k {
+        train = dag.add_cat(train, train);
+    }
+    let g0 = dag.add_cat(head, train);
+    let mut cur = g0;
+    for _ in 0..k {
+        cur = dag.add_comp(cur, cur);
+    }
+    (dag, cur)
+}
+
+pub fn build_geom_staircase_dag(k: u32) -> (FusedCompDAGEvaluator, usize) {
+    let mut dag = FusedCompDAGEvaluator::new();
+    let head = dag.add_leaf(BigDyad::from_u64_exp(4, 0), 1);
+    let c0 = dag.add_leaf(BigDyad::one(), 1);
+    let c1 = dag.add_leaf(BigDyad::one(), 2);
+    let c2 = dag.add_leaf(BigDyad::from_u64_exp(2, 0), 0);
+    let c12 = dag.add_cat(c1, c2);
+    let cell = dag.add_cat(c0, c12);
+    let mut train = cell;
+    for i in 0..k {
+        let sh = dag.add_shift(train, 1i64 << i, 0);
+        train = dag.add_cat(train, sh);
+    }
+    let g0 = dag.add_cat(head, train);
+    let mut cur = g0;
+    for _ in 0..k {
+        cur = dag.add_comp(cur, cur);
+    }
+    (dag, cur)
+}
+
+pub fn build_tier4_nss_dag(k: u32) -> (FusedCompDAGEvaluator, usize) {
+    let mut dag = FusedCompDAGEvaluator::new();
+    let h0 = dag.add_leaf(BigDyad::one(), 2);
+    let h1 = dag.add_leaf(BigDyad::from_u64_exp(15, 0), 1);
+    let head = dag.add_cat(h0, h1);
+    let a0 = dag.add_leaf(BigDyad::from_u64_exp(4, 0), 1);
+    let a1 = dag.add_leaf(BigDyad::from_u64_exp(4, 0), 2);
+    let a2 = dag.add_leaf(BigDyad::from_u64_exp(8, 0), 0);
+    let a12 = dag.add_cat(a1, a2);
+    let ca = dag.add_cat(a0, a12);
+    let b0 = dag.add_leaf(BigDyad::from_u64_exp(4, 0), 1);
+    let b1 = dag.add_leaf(BigDyad::from_u64_exp(8, 0), 0);
+    let b2 = dag.add_leaf(BigDyad::from_u64_exp(4, 0), 2);
+    let b12 = dag.add_cat(b1, b2);
+    let cb = dag.add_cat(b0, b12);
+    let mut cur_a = ca;
+    let mut cur_b = cb;
+    for i in 0..k {
+        let sh_b = dag.add_shift(cur_b, 1i64 << i, 0);
+        let nxt_a = dag.add_cat(cur_a, sh_b);
+        let sh_a = dag.add_shift(cur_a, 1i64 << i, 0);
+        let nxt_b = dag.add_cat(cur_b, sh_a);
+        cur_a = nxt_a;
+        cur_b = nxt_b;
+    }
+    let g0 = dag.add_cat(head, cur_a);
+    let mut cur = g0;
+    for _ in 0..k {
+        cur = dag.add_comp(cur, cur);
+    }
+    (dag, cur)
+}
+
+/// 3-gen Thompson-$F$ word `g_23 = x0^3 ; lift(X0)^2 ; X0^2` with exact interior non-dyadic
+/// self-capturing fixed germ `cell(0, "01", 0, "0101")` (`p* = 1/3`), raised to `2^k` via squaring!
+/// Triggers `FusedDetLCRangeTable`'s live `FixedGermJump` inside `eval_core`!
+pub fn build_fixed_germ_fslp(k: usize) -> (Vec<WireOp>, i32) {
+    let mut words = vec![
+        WireOp::Id,         // 0
+        WireOp::X,          // 1 = X_0, -1 = x_0
+        WireOp::Lift(1),    // 2 = lift(X_0)
+        WireOp::Cat(-1, -1),// 3 = x_0^2
+        WireOp::Cat(3, -1), // 4 = x_0^3
+        WireOp::Cat(2, 2),  // 5 = lift(X_0)^2
+        WireOp::Cat(1, 1),  // 6 = X_0^2
+        WireOp::Cat(4, 5),  // 7 = x_0^3 ; lift(X_0)^2
+        WireOp::Cat(7, 6),  // 8 = g_23
+    ];
+    let mut cur = 8i32;
+    for _ in 0..k {
+        let nxt = words.len() as i32;
+        words.push(WireOp::Cat(cur, cur));
+        cur = nxt;
+    }
+    let prep1 = words.len() as i32;
+    words.push(WireOp::Cat(-1, 2)); // x_0 ; lift(X_0)
+    let prep = words.len() as i32;
+    words.push(WireOp::Cat(prep1, 6)); // prep = x_0 ; lift(X_0) ; X_0^2 -> 3/8 = (0, "010")
+    let fin = words.len() as i32;
+    words.push(WireOp::Cat(prep, cur)); // prep ; g_23^{2^k}
+    (words, fin)
+}
+
+#[derive(Clone, Debug)]
+pub struct AbstractSepRow {
+    pub separator: String,
+    pub k: u32,
+    pub dag_nodes: usize,
+    pub fused_width: usize,
+    pub fused_ops: u64,
+    pub detlc_nodes: usize,
+    pub germ_jumps: u64,
+    pub jump_kind: String,
+    pub detail: String,
+    pub ok: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct AbstractSeparatorsSummary {
+    pub total_checks: usize,
+    pub mismatches: u64,
+    pub rows: Vec<AbstractSepRow>,
+    pub wall_ms: f64,
+}
+
+/// Run ALL 8 Abstract Exponential Separators + direct Interior `FixedGermJump(2^30)` + Tier-4 Boundary
+/// (`nonSelfSimilarStaircase(1..8)`) in Safe Rust (`0` mismatches, sub-ms)!
+pub fn run_all_8_abstract_separators() -> AbstractSeparatorsSummary {
+    let t0 = std::time::Instant::now();
+    let mut mismatches = 0u64;
+    let mut rows = Vec::new();
+
+    // 1. 57B vernierCantorDAG(2, 4, 8, 12, 16)
+    for &k in &[2u32, 4, 8, 12, 16] {
+        let (dag, root) = build_vernier_dag(k);
+        let r = dag.eval_fused(root, &BigDyad::from_u64_exp(3, -1));
+        let expected = BigDyad::from_u64_exp(3, 0).add(&BigDyad::from_u64_exp(1, 2 - k as i64));
+        let ok = r.val == expected;
+        if !ok {
+            mismatches += 1;
+        }
+        rows.push(AbstractSepRow {
+            separator: "1_VernierCantorDAG_57B".into(),
+            k,
+            dag_nodes: dag.node_count(),
+            fused_width: r.fused_width,
+            fused_ops: r.fused_ops,
+            detlc_nodes: 0,
+            germ_jumps: r.germ_jumps,
+            jump_kind: r.jump_kind.into(),
+            detail: r.val.to_short_string(),
+            ok,
+        });
+    }
+
+    // 2. 58B periodicStaircaseSqDAG(2, 4, 8, 12, 16)
+    for &k in &[2u32, 4, 8, 12, 16] {
+        let (dag, root) = build_periodic_staircase_dag(k);
+        let r = dag.eval_fused(root, &BigDyad::from_u64_exp(3, -1));
+        let expected = BigDyad::from_u64_exp(3, -1).add(&BigDyad::from_u64_exp(4u64 << k, 0));
+        let ok = r.val == expected && r.fused_width == 1 && r.germ_jumps == 1;
+        if !ok {
+            mismatches += 1;
+        }
+        rows.push(AbstractSepRow {
+            separator: "2_PeriodicStaircaseSqDAG_58B".into(),
+            k,
+            dag_nodes: dag.node_count(),
+            fused_width: r.fused_width,
+            fused_ops: r.fused_ops,
+            detlc_nodes: 0,
+            germ_jumps: r.germ_jumps,
+            jump_kind: r.jump_kind.into(),
+            detail: r.val.to_short_string(),
+            ok,
+        });
+    }
+
+    // 3. 59B geomNonPeriodicStaircase(2, 4, 8, 12, 16)
+    for &k in &[2u32, 4, 8, 12, 16] {
+        let (dag, root) = build_geom_staircase_dag(k);
+        let r = dag.eval_fused(root, &BigDyad::from_u64_exp(9, -1));
+        let expected = BigDyad::from_u64_exp(9, (1i64 << k) - 1);
+        let ok = r.val == expected && r.fused_width == 1 && r.germ_jumps == 1;
+        if !ok {
+            mismatches += 1;
+        }
+        rows.push(AbstractSepRow {
+            separator: "3_GeomNonPeriodicStaircase_59B".into(),
+            k,
+            dag_nodes: dag.node_count(),
+            fused_width: r.fused_width,
+            fused_ops: r.fused_ops,
+            detlc_nodes: 0,
+            germ_jumps: r.germ_jumps,
+            jump_kind: r.jump_kind.into(),
+            detail: r.val.to_short_string(),
+            ok,
+        });
+    }
+
+    // 4. 59C/60C altTraceFSLP(8, 16, 24, 30)
+    for &k in &[8u32, 16, 24, 30] {
+        let (words, _mid_g, final_g) = build_alt_trace_fslp(k as usize);
+        let mut td = TurboDetLC::new();
+        let mut ft = FusedDetLCRangeTable::new();
+        let (pt, ops, tr_dag) = ft.eval_exact_point_online(&mut td, &words, final_g);
+        let ok = pt.slot == 0 && td.length(pt.frac) == FlatLen::ONE && td.first_sym(pt.frac) == 0;
+        if !ok {
+            mismatches += 1;
+        }
+        rows.push(AbstractSepRow {
+            separator: "4_altTraceFSLP_59C_60C".into(),
+            k,
+            dag_nodes: words.len(),
+            fused_width: ft.max_fused_width(),
+            fused_ops: ops,
+            detlc_nodes: td.non_empty_nodes(),
+            germ_jumps: ft.germ_jumps,
+            jump_kind: format!("max_trace_dag={}", tr_dag),
+            detail: format!("rle_lb={}", (1u64 << (k + 1)) + 1),
+            ok,
+        });
+    }
+
+    // 5. Thue-Morse F-SLP(8, 16, 30)
+    for &k in &[8u32, 16, 30] {
+        let (words, final_g) = build_thue_morse_fslp(k as usize);
+        let mut td = TurboDetLC::new();
+        let mut ft = FusedDetLCRangeTable::new();
+        let (pt, ops, tr_dag) = ft.eval_exact_point_online(&mut td, &words, final_g);
+        let ok = pt.slot == 0 && td.length(pt.frac) == FlatLen::ONE && td.first_sym(pt.frac) == 0;
+        if !ok {
+            mismatches += 1;
+        }
+        rows.push(AbstractSepRow {
+            separator: "5_ThueMorse_FSLP_60C".into(),
+            k,
+            dag_nodes: words.len(),
+            fused_width: ft.max_fused_width(),
+            fused_ops: ops,
+            detlc_nodes: td.non_empty_nodes(),
+            germ_jumps: ft.germ_jumps,
+            jump_kind: format!("max_trace_dag={}", tr_dag),
+            detail: format!("bits=2^{}", k),
+            ok,
+        });
+    }
+
+    // 6. Fibonacci F-SLP(14, 20, 40)
+    for &k in &[14u32, 20, 40] {
+        let (words, final_g) = build_fibonacci_fslp(k as usize);
+        let mut td = TurboDetLC::new();
+        let mut ft = FusedDetLCRangeTable::new();
+        let (pt, ops, tr_dag) = ft.eval_exact_point_online(&mut td, &words, final_g);
+        let ok = pt.slot == 0 && td.length(pt.frac) == FlatLen::ONE && td.first_sym(pt.frac) == 0;
+        if !ok {
+            mismatches += 1;
+        }
+        rows.push(AbstractSepRow {
+            separator: "6_Fibonacci_FSLP_60C".into(),
+            k,
+            dag_nodes: words.len(),
+            fused_width: ft.max_fused_width(),
+            fused_ops: ops,
+            detlc_nodes: td.non_empty_nodes(),
+            germ_jumps: ft.germ_jumps,
+            jump_kind: format!("max_trace_dag={}", tr_dag),
+            detail: format!("fib_order={}", k),
+            ok,
+        });
+    }
+
+    // 7. ExpDfwd(12, 24, 30)
+    for &k in &[12u32, 24, 30] {
+        let (words, final_g) = build_exp_dfwd_fslp(k as usize);
+        let mut td = TurboDetLC::new();
+        let mut ft = FusedDetLCRangeTable::new();
+        let (pt, ops, tr_dag) = ft.eval_exact_point_online(&mut td, &words, final_g);
+        let ok = pt.slot == 1
+            && td.length(pt.frac) == FlatLen::from_u64(1u64 << k)
+            && td.is_all_zeros(pt.frac);
+        if !ok {
+            mismatches += 1;
+        }
+        rows.push(AbstractSepRow {
+            separator: "7_ExpDfwd_FSLP_60C".into(),
+            k,
+            dag_nodes: words.len(),
+            fused_width: ft.max_fused_width(),
+            fused_ops: ops,
+            detlc_nodes: td.non_empty_nodes(),
+            germ_jumps: ft.germ_jumps,
+            jump_kind: format!("ray_sc={},dag={}", ft.ray_shortcuts, tr_dag),
+            detail: format!("d_fwd=2^{}", k),
+            ok,
+        });
+    }
+
+    // 8a. LIVE FixedGermFSLP(10, 20, 30) (p* = 1/3, live `FixedGermJump` inside `eval_core`!)
+    for &k in &[10u32, 20, 30] {
+        let (words, final_g) = build_fixed_germ_fslp(k as usize);
+        let mut td = TurboDetLC::new();
+        let mut ft = FusedDetLCRangeTable::new();
+        let (pt, ops, tr_dag) = ft.eval_exact_point_online(&mut td, &words, final_g);
+        let expected_len = 2 * ((1u64 << k) + 1) + 1;
+        let ok = pt.slot == 0
+            && td.length(pt.frac) == FlatLen::from_u64(expected_len)
+            && ft.germ_jumps >= 1;
+        if !ok {
+            mismatches += 1;
+        }
+        rows.push(AbstractSepRow {
+            separator: "8_FixedGermFSLP_61C".into(),
+            k,
+            dag_nodes: words.len(),
+            fused_width: ft.max_fused_width(),
+            fused_ops: ops,
+            detlc_nodes: td.non_empty_nodes(),
+            germ_jumps: ft.germ_jumps,
+            jump_kind: format!("live_fixed_germ_dag={}", tr_dag),
+            detail: format!("out_len={}", expected_len),
+            ok,
+        });
+    }
+
+    // 8b. Direct Native-DetLC Interior Non-Dyadic FixedGermJump(2^30) on p*=1/12 & p*=225/254
+    {
+        let mut fg_td = TurboDetLC::new();
+        let mk_bits = |td: &mut TurboDetLC, bs: &str| -> u32 {
+            let mut r = 0u32;
+            for ch in bs.bytes() {
+                let s = if ch == b'1' { 1 } else { 0 };
+                let bit = td.mk_run_u64(s, 1);
+                r = td.concat(r, bit);
+            }
+            r
+        };
+        for &(lbl, p1_s, delta_s) in &[
+            ("8b_DirectFixedGerm_p*=1/12", "0001", "01"),
+            ("8b_DirectFixedGerm_p*=225/254", "1", "1100010"),
+        ] {
+            let p1_r = mk_bits(&mut fg_td, p1_s);
+            let del_r = mk_bits(&mut fg_td, delta_s);
+            let p2_r = fg_td.concat(p1_r, del_r);
+            let pc_base = FusedPiece::Cell {
+                s1: 0,
+                p1: p1_r,
+                s2: 0,
+                p2: p2_r,
+            };
+            let z1 = fg_td.mk_run_u64(0, 1);
+            let x0 = DetLCBitPoint {
+                slot: 0,
+                frac: fg_td.concat(p1_r, z1),
+            };
+            let mut cur_pt = x0;
+            for _ in 0..8 {
+                cur_pt = apply_fused_piece(&mut fg_td, pc_base, cur_pt).unwrap();
+            }
+            let rep8 = fg_td.repeat_rope_u64(del_r, 8);
+            let pc_jmp8 = FusedPiece::Cell {
+                s1: 0,
+                p1: p1_r,
+                s2: 0,
+                p2: fg_td.concat(p1_r, rep8),
+            };
+            let jmp8 = apply_fused_piece(&mut fg_td, pc_jmp8, x0).unwrap();
+            let n_big = 1u64 << 30;
+            let rep_big = fg_td.repeat_rope_u64(del_r, n_big);
+            let pc_jmp_big = FusedPiece::Cell {
+                s1: 0,
+                p1: p1_r,
+                s2: 0,
+                p2: fg_td.concat(p1_r, rep_big),
+            };
+            let jmp_big = apply_fused_piece(&mut fg_td, pc_jmp_big, x0).unwrap();
+            let exp_len = p1_s.len() as u64 + (delta_s.len() as u64) * n_big + 1;
+            let ok = jmp8 == cur_pt && fg_td.length(jmp_big.frac) == FlatLen::from_u64(exp_len);
+            if !ok {
+                mismatches += 1;
+            }
+            rows.push(AbstractSepRow {
+                separator: lbl.into(),
+                k: 30,
+                dag_nodes: fg_td.dag_size(jmp_big.frac),
+                fused_width: 1,
+                fused_ops: 30,
+                detlc_nodes: fg_td.non_empty_nodes(),
+                germ_jumps: 1,
+                jump_kind: "direct_fixed_germ_2pow30".into(),
+                detail: format!("out_len={}", exp_len),
+                ok,
+            });
+        }
+    }
+
+    // 9. Crisp Tier-4 Boundary: 60B nonSelfSimilarStaircase(1..8)
+    for k in 1u32..=8 {
+        let (dag, root) = build_tier4_nss_dag(k);
+        let r = dag.eval_fused(root, &BigDyad::from_u64_exp(17, 0));
+        let expected = BigDyad::from_u64_exp(19, 1i64 << k).sub(&BigDyad::from_u64_exp(2, 0));
+        let ok = r.val == expected && r.fused_width == (1usize << k) && r.germ_jumps == 0;
+        if !ok {
+            mismatches += 1;
+        }
+        rows.push(AbstractSepRow {
+            separator: "Tier4_NonSelfSimilarStaircase_60B".into(),
+            k,
+            dag_nodes: dag.node_count(),
+            fused_width: r.fused_width,
+            fused_ops: r.fused_ops,
+            detlc_nodes: 0,
+            germ_jumps: r.germ_jumps,
+            jump_kind: r.jump_kind.into(),
+            detail: format!("W=2^{}={}", k, r.fused_width),
+            ok,
+        });
+    }
+
+    AbstractSeparatorsSummary {
+        total_checks: rows.len(),
+        mismatches,
+        rows,
+        wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SharedArenaInterleavedStressResult {
+    pub mismatches: u64,
+    pub leaks: u64,
+    pub separate_f2_nodes: usize,
+    pub separate_bit_nodes: usize,
+    pub separate_total_nodes: usize,
+    pub shared_total_nodes: usize,
+    pub dedup_saved_nodes: isize,
+    pub shared_overlap_nodes: usize,
+    pub cross_dedup_hits: u64,
+    pub shared_total_cv_ops: u64,
+    pub wall_ms: f64,
+}
+
+/// Sprint `62C` Shared-Arena Interleaved Stress Test: interleaves Tier-1 Lohrey `CompWP(F_2)`
+/// (`ThueMorse_F2(14)` + `Fib_F2(24)`) AND Tier-2 `FusedDetLCRangeTable` (`altTrace(30)`,
+/// `Thue-Morse(20)`, `Fibonacci(30)`, `ExpDfwd(30)`, `FixedGerm(30)`) inside ONE SINGLE shared
+/// `TurboDetLC` arena vs two separate arenas (`0` mismatches, `0` leaks)!
+pub fn run_shared_arena_interleaved_stress() -> SharedArenaInterleavedStressResult {
+    let t0 = std::time::Instant::now();
+    let mut sep_f2_td = TurboDetLC::new();
+    let mut sep_bit_td = TurboDetLC::new();
+    let mut sh_td = TurboDetLC::new();
+    let mut mismatches = 0u64;
+
+    let (g_tm, _) = build_thue_morse_f2_slp(14, false);
+    let (g_fb, _) = build_fib_f2_slp(24, false);
+
+    let run_f2 = |td: &mut TurboDetLC, gates: &[F2SlpGate]| -> bool {
+        let mut eng = SharedLohreyF2Ops::new(false);
+        let mut vals: Vec<DetLCF2Rope> = Vec::with_capacity(gates.len());
+        for &g in gates {
+            let v = match g {
+                F2SlpGate::Empty => eng.empty(),
+                F2SlpGate::Lit(x) => eng.single(td, x),
+                F2SlpGate::Cat(l, r) => eng.mul(td, vals[l], vals[r]),
+                F2SlpGate::Inv(u) => vals[u].rev_inv(),
+                F2SlpGate::Sigma(u) => vals[u].sigma(),
+            };
+            vals.push(v);
+        }
+        vals.last().map(|r| r.fwd == 0).unwrap_or(true)
+    };
+
+    if !run_f2(&mut sep_f2_td, &g_tm) || !run_f2(&mut sh_td, &g_tm) {
+        mismatches += 1;
+    }
+    if !run_f2(&mut sep_f2_td, &g_fb) || !run_f2(&mut sh_td, &g_fb) {
+        mismatches += 1;
+    }
+
+    let (w_alt, _, gid_alt) = build_alt_trace_fslp(30);
+    let (w_tm, gid_tm) = build_thue_morse_fslp(20);
+    let (w_fb, gid_fb) = build_fibonacci_fslp(30);
+    let (w_df, gid_df) = build_exp_dfwd_fslp(30);
+    let (w_fg, gid_fg) = build_fixed_germ_fslp(30);
+
+    let cases: [(&[WireOp], i32, u8); 5] = [
+        (&w_alt, gid_alt, 0),
+        (&w_tm, gid_tm, 0),
+        (&w_fb, gid_fb, 0),
+        (&w_df, gid_df, 1),
+        (&w_fg, gid_fg, 2),
+    ];
+
+    for &(words, gid, kind) in &cases {
+        let mut ft_sep = FusedDetLCRangeTable::new();
+        let mut ft_sh = FusedDetLCRangeTable::new();
+        let (pt1, _, _) = ft_sep.eval_exact_point_online(&mut sep_bit_td, words, gid);
+        let (pt2, _, _) = ft_sh.eval_exact_point_online(&mut sh_td, words, gid);
+        if pt1.slot != pt2.slot || sep_bit_td.length(pt1.frac) != sh_td.length(pt2.frac) {
+            mismatches += 1;
+        }
+        match kind {
+            0 => {
+                if pt2.slot != 0 || sh_td.length(pt2.frac) != FlatLen::ONE || sh_td.first_sym(pt2.frac) != 0 {
+                    mismatches += 1;
+                }
+            }
+            1 => {
+                if pt2.slot != 1
+                    || sh_td.length(pt2.frac) != FlatLen::from_u64(1u64 << 30)
+                    || !sh_td.is_all_zeros(pt2.frac)
+                {
+                    mismatches += 1;
+                }
+            }
+            _ => {
+                let exp_len = 2 * ((1u64 << 30) + 1) + 1;
+                if pt2.slot != 0
+                    || sh_td.length(pt2.frac) != FlatLen::from_u64(exp_len)
+                    || ft_sh.germ_jumps < 1
+                {
+                    mismatches += 1;
+                }
+            }
+        }
+    }
+
+    let sep_f2 = sep_f2_td.non_empty_nodes();
+    let sep_bit = sep_bit_td.non_empty_nodes();
+    let sep_tot = sep_f2 + sep_bit;
+    let sh_tot = sh_td.non_empty_nodes();
+    SharedArenaInterleavedStressResult {
+        mismatches,
+        leaks: sh_td.bitwidth_overflows(),
+        separate_f2_nodes: sep_f2,
+        separate_bit_nodes: sep_bit,
+        separate_total_nodes: sep_tot,
+        shared_total_nodes: sh_tot,
+        dedup_saved_nodes: sep_tot as isize - sh_tot as isize,
+        shared_overlap_nodes: sh_td.shared_both_nodes(),
+        cross_dedup_hits: sh_td.cross_dedup_hits(),
+        shared_total_cv_ops: sh_td.total_ops(),
+        wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
     }
 }

@@ -1,8 +1,8 @@
 [package]
 name = "in4in_gpu_slab_rs"
-version = "0.8.8"
+version = "0.8.9"
 edition = "2021"
-description = "Track 61F: Flagship Pure-Rust Flat-Slab Engine IN4IN-HW v0.8.8 (60F Sector-0-First ljump Hybrid RangeTable_DAG + 60C Zero-Randomness DetLCBitDyadic with Adjacent-Interval Merging + 60B/60D/60E Verification + BetaQuery=0)"
+description = "Track 63F: Flagship Pure-Rust Flat-Slab Engine IN4IN-HW v0.8.9 (62F Dual lift_peel + RangeTable-Before-Cut64 + Tight Left-Spine eval_at + 62C Unified Shared-Arena F_2 Lohrey + DetLCBitDyadic + 62B/62D/62E Verification + BetaQuery=0)"
 
 [dependencies]
 

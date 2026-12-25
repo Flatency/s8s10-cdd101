@@ -1,11 +1,25 @@
 #![forbid(unsafe_code)]
-//! Track 61F: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.8.8`)
+//! Track 63F: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.8.9`)
 //!
 //! Next-Generation Flagship Hardware-First Converged Flat-Slab Engine:
 //! - 100% Safe (`#![forbid(unsafe_code)]`), Zero-Dependency, Zero-Heap-Per-Node
 //! - Bit-for-bit preserved 10 GPU/ASIC POD struct widths (`FastL0Cell=32B`, `L0Slot=32B`,
 //!   `L0BkSlot=32B`, `L1RopeSlot=64B`, `L1BitSlot=64B`, `L1BitAuxSlot=64B`, `BigLimbSlot=64B`,
 //!   `ZEntrySlot=32B`, `BasePtSlot=8B`, `IOMsg=32B`) — `0` extra bytes!
+//! - `v0.8.9` Upgrades (`62B` + `62C` + `62D` + `62E` + `62F` + `63F`):
+//!   - Ported `62F`'s lock-free `O(1)` dual `lift_peel` (`peel_pair_rw` + `is_strict_lift_rw` in
+//!     `RankWordDAG`/`RangeTable_DAG`, plus `peel_l1_x0_lift1` & `lo >= 1` peeling in `Cut64`),
+//!     `RangeTable`-before-`Cut64` hot-path ordering in `layer0.rs`, and `62F` tight inner-loop
+//!     left-spine descent in `RangeTableDagEngine::eval_at`!
+//!   - Executable safe-Rust `62C` Unified Shared-Arena `F_2` Lohrey + `DetLCBitDyadic` Engine
+//!     (`SharedArenaDetLCStore`, `SharedLohreyDetLCF2Engine`, `SharedFusedDetLCRangeTable` with
+//!     `Ray`/`ZeroRay`/`Cell` coalescing + `lift_peel` + `FixedGermJump` + `ScaleOrbitJump`,
+//!     `SharedArenaOpNet`, `FusedCompDAGEvaluator` across ALL 8 abstract exponential separators +
+//!     `--bench-shared-arena` across `85+` closed-UTLC titans, `0` randomness, `0` hashing, `0` `unsafe`)!
+//!   - Full Sprint `62B`/`62D`/`62E` Verification Suite (`Cpl3way(L^16(N4)_Sk, B3)` `W_fused=20`,
+//!     `ExpRocket(1..6)`, `TM_ExpRocket(1..4)`, `utD_DI` `low_dl0_at_A2` sub-interval cert,
+//!     `utC2_D_KXI` `COMM=1` & `utC3_D_I` `COMM=2` `(H1)` vs `BF`, and `62`-cell exact twins
+//!     `DblZeroC_k4e1_k5e1` & `DblZeroC_k5e1_k4e2`), `BetaQuery = 0`, `0` leaks!
 //! - `v0.8.8` Upgrades (`60B` + `60C` + `60D` + `60E` + `60F` + `61F`):
 //!   - Ported `60F`'s Sector-0-First `ljump`-Guarded Hybrid `rt_lookup` (`find_run_nxt_sector0`,
 //!     `replace_left_run`, `match_cat_deep`, 1-entry `last_run_x` cache, out-of-line `mk_cat_alloc_slow`,

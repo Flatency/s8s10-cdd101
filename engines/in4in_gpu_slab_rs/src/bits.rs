@@ -280,6 +280,7 @@ pub struct LocalL1Stats {
     pub rt_dag_soft_clears: u64,
     pub rt_dag_fast_rejects: u64,
     pub rt_dag_ljumps: u64,
+    pub rt_dag_lift_peels: u64,
     pub beta_xw_coalesced: u64,
     pub wait_pair_avoided: u64,
     pub max_bit_len: FlatLen,
@@ -400,6 +401,7 @@ impl LocalL1Stats {
         self.rt_dag_soft_clears += other.rt_dag_soft_clears;
         self.rt_dag_fast_rejects += other.rt_dag_fast_rejects;
         self.rt_dag_ljumps += other.rt_dag_ljumps;
+        self.rt_dag_lift_peels += other.rt_dag_lift_peels;
         self.beta_xw_coalesced += other.beta_xw_coalesced;
         self.wait_pair_avoided += other.wait_pair_avoided;
         if other.max_bit_len > self.max_bit_len {

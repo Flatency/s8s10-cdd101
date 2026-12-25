@@ -2665,3 +2665,354 @@ pub fn make_cpl_h7jk1_zeroc4e2(arena: &mut TermArena) -> TermId {
     debug_assert_eq!(arena.ast_size(tm), 44);
     tm
 }
+
+// =============================================================================
+// Sprint 62B / 62D / 62E Closed-UTLC Verification & Pantheon Constructors (`v0.8.9`)
+// =============================================================================
+
+/// Sprint 55D / 60B / 61B / 62B primitive bump wrapper `u_pr6(f) = λ(w_wrap(S_COMB) ((lift(f, 1) K) 0))`.
+pub fn make_u_pr6(arena: &mut TermArena, f: TermId) -> TermId {
+    let tm = db_u_pr6(arena, f);
+    debug_assert!(arena.is_closed(tm));
+    tm
+}
+
+fn db_l_op(arena: &mut TermArena) -> TermId {
+    let v1 = arena.var(1);
+    let v0 = arena.var(0);
+    let ap = arena.app(v1, v0);
+    db_lams(arena, 2, ap)
+}
+
+/// Sprint 62B `O(k)`-AST closed-UTLC shift operator `(C2^k L_OP) target = L^{2^k}(target)`.
+pub fn make_sk_app(arena: &mut TermArena, k: usize, target: TermId) -> TermId {
+    let v0 = arena.var(0);
+    let lt = db_lift(arena, target, (k + 2) as u32);
+    let mut cur = arena.app(v0, lt);
+    for j in (0..k).rev() {
+        let lam_cur = arena.lam(cur);
+        let vj1 = arena.var((j + 1) as u32);
+        let v0j = arena.var(0);
+        let ap_j = arena.app(vj1, v0j);
+        cur = arena.app(lam_cur, ap_j);
+    }
+    let l_op = db_l_op(arena);
+    let l_op_1 = db_lift(arena, l_op, 1);
+    let lam_cur = arena.lam(cur);
+    let inner = arena.app(lam_cur, l_op_1);
+    let outer_lam = arena.lam(inner);
+    let c2 = arena.church(2);
+    let tm = arena.app(outer_lam, c2);
+    debug_assert!(arena.is_closed(tm));
+    tm
+}
+
+/// Sprint 60B / 62B generalized 3-way coupled driver:
+/// `(λ ((λ (((left_chain(a, 1) right_chain(b, 1)) (0 1)))) t_inner)) t_outer`.
+pub fn make_cpl_3way_custom(
+    arena: &mut TermArena,
+    t_outer: TermId,
+    t_inner: TermId,
+    a: usize,
+    b: usize,
+) -> TermId {
+    let lca = db_left_chain(arena, a, 1);
+    let rcb = db_right_chain(arena, b, 1);
+    let ap_lr = arena.app(lca, rcb);
+    let v0 = arena.var(0);
+    let v1 = arena.var(1);
+    let ap_01 = arena.app(v0, v1);
+    let core = arena.app(ap_lr, ap_01);
+    let lam_in = arena.lam(core);
+    let ap_in = arena.app(lam_in, t_inner);
+    let lam_out = arena.lam(ap_in);
+    let tm = arena.app(lam_out, t_outer);
+    debug_assert!(arena.is_closed(tm));
+    tm
+}
+
+/// Sprint 62B Record-Holder `Cpl3way(L^16(N4)_Sk, B3)` (`ast_size == 114`, `W_fused(BF) = 20`!):
+/// `make_cpl_3way_custom(make_sk_app(4, make_kv_nested(4, 2, 1)), make_kv_nested(3, 2, 0), 5, 3)`.
+pub fn make_cpl_3way_l16_n4_sk_b3(arena: &mut TermArena) -> TermId {
+    let n4_e1 = make_kv_nested(arena, 4, 2, 1);
+    let sk4_n4 = make_sk_app(arena, 4, n4_e1);
+    let b3 = make_kv_nested(arena, 3, 2, 0);
+    let tm = make_cpl_3way_custom(arena, sk4_n4, b3, 5, 3);
+    debug_assert!(arena.is_closed(tm));
+    debug_assert_eq!(arena.ast_size(tm), 114);
+    tm
+}
+
+/// Sprint 61B / 62B Closed-UTLC Transient-Crossing Rocket `ExpRocket(k)` (`|t| = 15k + 167`):
+/// `let C2 = C2; S0 = L_OP; S_{i} = C2 S_{i-1} (1..=k+1); B0 = u_pr6(FC);`
+/// `B_i = λ(B_{i-1} ((S_i B_{i-1}) 0)) (1..=k) in λ(FC (B_k ((S_{k+1} (L^2(H2_3))) 0)))`.
+pub fn make_exp_rocket(arena: &mut TermArena, k: usize) -> TermId {
+    let c2 = arena.church(2);
+    let l_op = db_l_op(arena);
+    let fc0 = db_fc(arena);
+    let bump_fc = make_u_pr6(arena, fc0);
+
+    // Build let-chain environments matching `boss1_singularity_audit.py::make_exp_B_rocket`:
+    // Binding order: C2 (idx 0), S0 (1), S1..S_{k+1} (2..k+2), B0 (k+3), B1..B_k (k+4..2k+3).
+    // Total bindings = 2k + 4. At binding index `idx`, variable bound at earlier `j` has DB index `idx - 1 - j`.
+    let mut rhss: Vec<TermId> = Vec::with_capacity(2 * k + 4);
+    // idx 0: C2
+    rhss.push(c2);
+    // idx 1: S0 = lift(L_OP, 1)
+    rhss.push(db_lift(arena, l_op, 1));
+    // idx 2..=k+2: S_i = C2 S_{i-1}
+    for i in 1..=(k + 1) {
+        let cur_depth = 1 + i; // number of bound vars before this rhs
+        let v_c2 = arena.var((cur_depth - 1) as u32); // C2 is at binding 0
+        let v_prev = arena.var(0); // S_{i-1} is immediately preceding binding
+        rhss.push(arena.app(v_c2, v_prev));
+    }
+    // idx k+3: B0 = lift(bump_fc, k+3)
+    rhss.push(db_lift(arena, bump_fc, (k + 3) as u32));
+    // idx k+4..=2k+3: B_i = λ(B_{i-1} ((S_i B_{i-1}) 0))
+    for i in 1..=k {
+        let cur_depth = (k + 3) + i; // bindings 0..cur_depth-1 exist outside λ
+        let s_i_bind = 1 + i;
+        let b_prev_bind = (k + 3) + (i - 1);
+        let db_si = (cur_depth - 1 - s_i_bind + 1) as u32;
+        let db_bi = (cur_depth - 1 - b_prev_bind + 1) as u32;
+        let v_bi1 = arena.var(db_bi);
+        let v_si = arena.var(db_si);
+        let v_bi2 = arena.var(db_bi);
+        let v0 = arena.var(0);
+        let si_bi = arena.app(v_si, v_bi2);
+        let si_bi_0 = arena.app(si_bi, v0);
+        let ap = arena.app(v_bi1, si_bi_0);
+        rhss.push(arena.lam(ap));
+    }
+
+    // Body under `2k + 4` lets + 1 inner λ (`d = 2k + 5`):
+    // `λ(lift(FC, d) (B_k ((S_{k+1} lift(L^2(H2_3), d)) 0)))`
+    let n_lets = rhss.len();
+    let d = (n_lets + 1) as u32;
+    let bk_bind = n_lets - 1;
+    let sk1_bind = k + 2;
+    let db_bk = (n_lets - 1 - bk_bind + 1) as u32;
+    let db_sk1 = (n_lets - 1 - sk1_bind + 1) as u32;
+    let fc_b = db_fc(arena);
+    let l_fc = db_lift(arena, fc_b, d);
+    let h2_3 = make_ut_eq_exp_h2(arena, 3);
+    let l2_h2_3 = db_l_pow(arena, 2, h2_3);
+    let l_germ = db_lift(arena, l2_h2_3, d);
+    let v_sk1 = arena.var(db_sk1);
+    let v_bk = arena.var(db_bk);
+    let v0 = arena.var(0);
+    let sk1_germ = arena.app(v_sk1, l_germ);
+    let sk1_germ_0 = arena.app(sk1_germ, v0);
+    let bk_ap = arena.app(v_bk, sk1_germ_0);
+    let fc_ap = arena.app(l_fc, bk_ap);
+    let mut tm = arena.lam(fc_ap);
+    for &rhs in rhss.iter().rev() {
+        let lam_tm = arena.lam(tm);
+        tm = arena.app(lam_tm, rhs);
+    }
+    debug_assert!(arena.is_closed(tm));
+    debug_assert_eq!(arena.ast_size(tm), 15 * k + 167);
+    tm
+}
+
+/// Sprint 62B Closed-UTLC Thue-Morse Aperiodic Shell Rocket `TM_ExpRocket(k)` (`|t| = 25k + 198`):
+/// alternating `A_i = λ(A_{i-1} ((S_i B_{i-1}) 0))`, `B_i = λ(B_{i-1} ((S_i A_{i-1}) 0))`.
+pub fn make_tm_exp_rocket(arena: &mut TermArena, k: usize) -> TermId {
+    let c2 = arena.church(2);
+    let l_op = db_l_op(arena);
+    let fc0 = db_fc(arena);
+    let bump_a = make_u_pr6(arena, fc0);
+    let fc1 = db_fc(arena);
+    let l1_fc = db_l_pow(arena, 1, fc1);
+    let bump_b = make_u_pr6(arena, l1_fc);
+
+    // Binding order: C2 (0), S0 (1), S1..S_{k+1} (2..k+2), A0 (k+3), B0 (k+4),
+    // then for i=1..=k: A_i (k+3+2i), B_i (k+4+2i).
+    let mut rhss: Vec<TermId> = Vec::with_capacity(3 * k + 5);
+    rhss.push(c2);
+    rhss.push(db_lift(arena, l_op, 1));
+    for i in 1..=(k + 1) {
+        let cur_depth = 1 + i;
+        let v_c2 = arena.var((cur_depth - 1) as u32);
+        let v_prev = arena.var(0);
+        rhss.push(arena.app(v_c2, v_prev));
+    }
+    rhss.push(db_lift(arena, bump_a, (k + 3) as u32));
+    rhss.push(db_lift(arena, bump_b, (k + 4) as u32));
+    for i in 1..=k {
+        let s_i_bind = 1 + i;
+        let a_prev_bind = (k + 3) + 2 * (i - 1);
+        let b_prev_bind = (k + 4) + 2 * (i - 1);
+        // A_i at depth `d_a = k + 5 + 2*(i-1)`
+        let d_a = rhss.len();
+        let db_ap_a = (d_a - 1 - a_prev_bind + 1) as u32;
+        let db_bp_a = (d_a - 1 - b_prev_bind + 1) as u32;
+        let db_si_a = (d_a - 1 - s_i_bind + 1) as u32;
+        let va1 = arena.var(db_ap_a);
+        let vsi1 = arena.var(db_si_a);
+        let vb1 = arena.var(db_bp_a);
+        let v0a = arena.var(0);
+        let s_b = arena.app(vsi1, vb1);
+        let s_b_0 = arena.app(s_b, v0a);
+        let ai_body = arena.app(va1, s_b_0);
+        rhss.push(arena.lam(ai_body));
+        // B_i at depth `d_b = d_a + 1` (A_i was just pushed!)
+        let d_b = rhss.len();
+        let db_ap_b = (d_b - 1 - a_prev_bind + 1) as u32;
+        let db_bp_b = (d_b - 1 - b_prev_bind + 1) as u32;
+        let db_si_b = (d_b - 1 - s_i_bind + 1) as u32;
+        let vb2 = arena.var(db_bp_b);
+        let vsi2 = arena.var(db_si_b);
+        let va2 = arena.var(db_ap_b);
+        let v0b = arena.var(0);
+        let s_a = arena.app(vsi2, va2);
+        let s_a_0 = arena.app(s_a, v0b);
+        let bi_body = arena.app(vb2, s_a_0);
+        rhss.push(arena.lam(bi_body));
+    }
+
+    let n_lets = rhss.len();
+    let d = (n_lets + 1) as u32;
+    let ak_bind = (k + 3) + 2 * k;
+    let sk1_bind = k + 2;
+    let db_ak = (n_lets - 1 - ak_bind + 1) as u32;
+    let db_sk1 = (n_lets - 1 - sk1_bind + 1) as u32;
+    let fc_b = db_fc(arena);
+    let l_fc = db_lift(arena, fc_b, d);
+    let h2_3 = make_ut_eq_exp_h2(arena, 3);
+    let l2_h2_3 = db_l_pow(arena, 2, h2_3);
+    let l_germ = db_lift(arena, l2_h2_3, d);
+    let v_sk1 = arena.var(db_sk1);
+    let v_ak = arena.var(db_ak);
+    let v0 = arena.var(0);
+    let sk1_germ = arena.app(v_sk1, l_germ);
+    let sk1_germ_0 = arena.app(sk1_germ, v0);
+    let ak_ap = arena.app(v_ak, sk1_germ_0);
+    let fc_ap = arena.app(l_fc, ak_ap);
+    let mut tm = arena.lam(fc_ap);
+    for &rhs in rhss.iter().rev() {
+        let lam_tm = arena.lam(tm);
+        tm = arena.app(lam_tm, rhs);
+    }
+    debug_assert!(arena.is_closed(tm));
+    debug_assert_eq!(arena.ast_size(tm), 25 * k + 198);
+    tm
+}
+
+/// Sprint 62D Minimal `low_dl0_at_A2` Sub-Interval Witness `utD_DI = D (D I)` (`ast_size == 12`).
+pub fn make_ut_d_di(arena: &mut TermArena) -> TermId {
+    let d1 = db_d(arena);
+    let d2 = db_d(arena);
+    let id = db_id(arena);
+    let di = arena.app(d2, id);
+    let tm = arena.app(d1, di);
+    debug_assert!(arena.is_closed(tm));
+    debug_assert_eq!(arena.ast_size(tm), 12);
+    tm
+}
+
+/// Sprint 62D `COMM = 1` Operational `(H1)` vs `BF` Separator `utC2_D_KXI = C2 D (λx. K x I)` (`ast_size == 22`).
+pub fn make_ut_c2_d_kxi(arena: &mut TermArena) -> TermId {
+    let c2 = arena.church(2);
+    let d = db_d(arena);
+    let k = db_k(arena);
+    let v0 = arena.var(0);
+    let k0 = arena.app(k, v0);
+    let id = db_id(arena);
+    let k0i = arena.app(k0, id);
+    let lam_kxi = arena.lam(k0i);
+    let c2d = arena.app(c2, d);
+    let tm = arena.app(c2d, lam_kxi);
+    debug_assert!(arena.is_closed(tm));
+    debug_assert_eq!(arena.ast_size(tm), 22);
+    tm
+}
+
+/// Sprint 62D `COMM = 2` Multi-COMM Operational `(H1)` Witness `utC3_D_I = C3 D I` (`ast_size == 17`).
+pub fn make_ut_c3_d_i(arena: &mut TermArena) -> TermId {
+    let c3 = arena.church(3);
+    let d = db_d(arena);
+    let id = db_id(arena);
+    let c3d = arena.app(c3, d);
+    let tm = arena.app(c3d, id);
+    debug_assert!(arena.is_closed(tm));
+    debug_assert_eq!(arena.ast_size(tm), 17);
+    tm
+}
+
+/// Sprint 61E / 62E Zero-Church body `utZeroC{k}E{end}` (`end_var_under_dbl = end_idx + 1`, so `e1 => 2`, `e2 => 3`).
+pub fn make_zeroc_body(arena: &mut TermArena, k: usize, end_var_under_dbl: u32) -> TermId {
+    assert!(k >= 2 && (end_var_under_dbl as usize) <= k);
+    let ve = arena.var(end_var_under_dbl);
+    let v0a = arena.var(0);
+    let ap_0e = arena.app(v0a, ve);
+    let v0b = arena.var(0);
+    let ap_dbl = arena.app(v0b, ap_0e);
+    let dbl = arena.lam(ap_dbl);
+
+    let mut chain = arena.var(0);
+    for v in (1..=(k as u32)).rev() {
+        let vv = arena.var(v);
+        chain = arena.app(vv, chain);
+    }
+    let v1 = arena.var(1);
+    let v0 = arena.var(0);
+    let ap10 = arena.app(v1, v0);
+    let ap_body = arena.app(chain, ap10);
+    let body = arena.lam(ap_body);
+
+    let ap_top = arena.app(dbl, body);
+    let tm = db_lams(arena, k, ap_top);
+    debug_assert!(arena.is_closed(tm));
+    tm
+}
+
+/// Sprint 62E `62`-Cell Exact Twin Side-A Witness `DblZeroC_k4e1_k5e1` (`ast_size == 76`, `62` `S8Net` cells):
+/// `(λ. (λ. (left_chain(5, 1) left_chain(5, 0))) utZeroC5E1Body) utZeroC4E1Body`.
+pub fn make_dbl_zeroc_k4e1_k5e1(arena: &mut TermArena) -> TermId {
+    let lc1 = db_left_chain(arena, 5, 1);
+    let lc0 = db_left_chain(arena, 5, 0);
+    let core = arena.app(lc1, lc0);
+    let lam_in = arena.lam(core);
+    let zc5e1 = make_zeroc_body(arena, 5, 2);
+    let ap_in = arena.app(lam_in, zc5e1);
+    let lam_out = arena.lam(ap_in);
+    let zc4e1 = make_zeroc_body(arena, 4, 2);
+    let tm = arena.app(lam_out, zc4e1);
+    debug_assert!(arena.is_closed(tm));
+    debug_assert_eq!(arena.ast_size(tm), 76);
+    tm
+}
+
+/// Sprint 62E `62`-Cell Exact Twin Side-B Witness `DblZeroC_k5e1_k4e2` (`ast_size == 76`, `62` `S8Net` cells):
+/// `(λ. (λ. (left_chain(5, 1) left_chain(5, 0))) utZeroC4E2Body) utZeroC5E1Body`.
+pub fn make_dbl_zeroc_k5e1_k4e2(arena: &mut TermArena) -> TermId {
+    let lc1 = db_left_chain(arena, 5, 1);
+    let lc0 = db_left_chain(arena, 5, 0);
+    let core = arena.app(lc1, lc0);
+    let lam_in = arena.lam(core);
+    let zc4e2 = make_zeroc_body(arena, 4, 3);
+    let ap_in = arena.app(lam_in, zc4e2);
+    let lam_out = arena.lam(ap_in);
+    let zc5e1 = make_zeroc_body(arena, 5, 2);
+    let tm = arena.app(lam_out, zc5e1);
+    debug_assert!(arena.is_closed(tm));
+    debug_assert_eq!(arena.ast_size(tm), 76);
+    tm
+}
+
+/// Sprint 61E `58`-Cell Double-Zero-Church Witness `DblZeroC_k4e1_k4e2` (`ast_size == 71`).
+pub fn make_dbl_zeroc_k4e1_k4e2(arena: &mut TermArena) -> TermId {
+    let lc1 = db_left_chain(arena, 5, 1);
+    let lc0 = db_left_chain(arena, 5, 0);
+    let core = arena.app(lc1, lc0);
+    let lam_in = arena.lam(core);
+    let zc4e2 = make_zeroc_body(arena, 4, 3);
+    let ap_in = arena.app(lam_in, zc4e2);
+    let lam_out = arena.lam(ap_in);
+    let zc4e1 = make_zeroc_body(arena, 4, 2);
+    let tm = arena.app(lam_out, zc4e1);
+    debug_assert!(arena.is_closed(tm));
+    tm
+}

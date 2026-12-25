@@ -257,8 +257,6 @@ struct ZeroEvalSlot {
 
 #[derive(Copy, Clone, Debug)]
 enum RtEvalFrame {
-    Eval { w: i32, x: u32 },
-    EvalZero { w: i32 },
     Second { v: i32 },
     SecondFromZero { v: i32 },
     Merge { w: i32, r1: RtRecVal },
@@ -2322,21 +2320,27 @@ impl RangeTableDagEngine {
         }
     }
 
-    /// Dedicated zero-`ropes`-load lookup for `x == DAG_RID_ZERO` (`[0]`)!
-    #[inline]
-    fn rt_lookup_zero(&mut self, wid: i32) -> Result<Option<u32>, CutErr> {
+    /// `v0.8.9` (`62F`) 1-load `#[inline(always)]` `RtHead` pre-filter for `x == DAG_RID_ZERO` (`[0]`).
+    #[inline(always)]
+    fn rt_head_probe_zero(&mut self, wid: i32) -> Option<RtHead> {
         let slot = Self::wid_slot(wid);
         if slot >= self.rt_heads.len() {
-            return Ok(None);
+            return None;
         }
         let hd = self.rt_heads[slot];
         if hd.epoch() != self.rt_table_epoch {
-            return Ok(None);
+            return None;
         }
         if (hd.word & (1u64 << 32)) == 0 {
             self.diag_rt_fast_rejects += 1;
-            return Ok(None);
+            return None;
         }
+        Some(hd)
+    }
+
+    /// Zero-`ropes`-load chain scan for `x == DAG_RID_ZERO` (`[0]`).
+    #[inline]
+    fn rt_lookup_zero_chain(&mut self, hd: RtHead) -> Result<Option<u32>, CutErr> {
         let mut idx = hd.head();
         while idx != RT_HEAD_EMPTY20 {
             let (rec_p, rec_q, rec_lo, rec_hi, rec_next) = {
@@ -2362,6 +2366,15 @@ impl RangeTableDagEngine {
             idx = rec_next;
         }
         Ok(None)
+    }
+
+    /// Dedicated zero-`ropes`-load lookup for `x == DAG_RID_ZERO` (`[0]`)!
+    #[inline(always)]
+    fn rt_lookup_zero(&mut self, wid: i32) -> Result<Option<u32>, CutErr> {
+        match self.rt_head_probe_zero(wid) {
+            Some(hd) => self.rt_lookup_zero_chain(hd),
+            None => Ok(None),
+        }
     }
 
     /// Out-of-line Sprint 60F Sector-0-first `ljump`-guarded hybrid `RangeTable_DAG` lookup
@@ -2483,8 +2496,11 @@ impl RangeTableDagEngine {
                             }
                         } else if x_kind == DAG_ROPE_CAT && x_a == rec_p {
                             let xs = self.ropes[x as usize].b;
-                            let nxt = self.ropes[xs as usize].first_sym;
-                            if nxt >= rec_lo && nxt <= rec_hi {
+                            let ok = (rec_lo == 0 && rec_hi == DAG_SYM_INF) || {
+                                let nxt = self.ropes[xs as usize].first_sym;
+                                nxt >= rec_lo && nxt <= rec_hi
+                            };
+                            if ok {
                                 let out = if rec_q == DAG_RID_EMPTY {
                                     xs
                                 } else {
@@ -2584,12 +2600,29 @@ impl RangeTableDagEngine {
         Ok(None)
     }
 
-    /// Ultra-fast `v0.8.8` (`60F` Sector-0-first `ljump`-guarded hybrid) `RangeTable_DAG` lookup:
-    /// 1. 1-cycle single-register `RtHead::sym_mask()` bit-test using `xf_hint` BEFORE touching `rt_recs`,
-    /// 2. Single-branch out-of-line dispatch (`x_h >= RT_HYBRID_MIN_H`) to `rt_lookup_deep_60f`
-    ///    (`find_run_nxt_sector0` + `last_run_x` cache + `match_cat_deep`),
-    /// 3. Zero-overhead razor-sharp single-pass shallow path for `x_h < RT_HYBRID_MIN_H`!
-    #[inline]
+    /// `v0.8.9` (`62F`) 1-load `#[inline(always)]` `RtHead` pre-filter for `xf_hint`!
+    #[inline(always)]
+    fn rt_head_probe(&mut self, wid: i32, xf_hint: u32) -> Option<RtHead> {
+        let slot = Self::wid_slot(wid);
+        if slot >= self.rt_heads.len() {
+            return None;
+        }
+        let hd = self.rt_heads[slot];
+        if hd.epoch() != self.rt_table_epoch {
+            return None;
+        }
+        if (hd.sym_mask() & (1u32 << xf_hint.min(31))) == 0 {
+            self.diag_rt_fast_rejects += 1;
+            return None;
+        }
+        Some(hd)
+    }
+
+    /// Ultra-fast `v0.8.9` (`60F` + `62F` split-head hybrid) `RangeTable_DAG` lookup:
+    /// 1. 1-cycle single-register `RtHead::sym_mask()` bit-test inline in `eval_at` BEFORE any call,
+    /// 2. Out-of-line chain scan keeping `eval_at` ultra-compact in L1 I-cache with zero register spills,
+    /// 3. Zero-overhead unconstrained `(rec_lo == 0 && rec_hi == DAG_SYM_INF)` fast bypass!
+    #[inline(always)]
     fn rt_lookup(
         &mut self,
         wid: i32,
@@ -2597,18 +2630,19 @@ impl RangeTableDagEngine {
         xf_hint: u32,
     ) -> Result<Option<(u32, RtRecVal)>, CutErr> {
         debug_assert_ne!(x, DAG_RID_ZERO);
-        let slot = Self::wid_slot(wid);
-        if slot >= self.rt_heads.len() {
-            return Ok(None);
+        match self.rt_head_probe(wid, xf_hint) {
+            Some(hd) => self.rt_lookup_chain(hd, x, xf_hint),
+            None => Ok(None),
         }
-        let hd = self.rt_heads[slot];
-        if hd.epoch() != self.rt_table_epoch {
-            return Ok(None);
-        }
-        if (hd.sym_mask() & (1u32 << xf_hint.min(31))) == 0 {
-            self.diag_rt_fast_rejects += 1;
-            return Ok(None);
-        }
+    }
+
+    #[inline]
+    fn rt_lookup_chain(
+        &mut self,
+        hd: RtHead,
+        x: u32,
+        xf_hint: u32,
+    ) -> Result<Option<(u32, RtRecVal)>, CutErr> {
         let x = if self.has_canon_unions {
             self.find_canon(x)
         } else {
@@ -2727,8 +2761,11 @@ impl RangeTableDagEngine {
                             }
                         } else if x_kind == DAG_ROPE_CAT && x_a == rec_p {
                             let xs = self.ropes[x as usize].b;
-                            let nxt = self.ropes[xs as usize].first_sym;
-                            if nxt >= rec_lo && nxt <= rec_hi {
+                            let ok = (rec_lo == 0 && rec_hi == DAG_SYM_INF) || {
+                                let nxt = self.ropes[xs as usize].first_sym;
+                                nxt >= rec_lo && nxt <= rec_hi
+                            };
+                            if ok {
                                 let out = if rec_q == DAG_RID_EMPTY {
                                     xs
                                 } else {
@@ -2745,7 +2782,7 @@ impl RangeTableDagEngine {
                                 )));
                             }
                         } else {
-                            // Razor-sharp shallow single-pass left-spine walk (zero second walk!)
+                            // Razor-sharp shallow single-pass left-spine walk + unconstrained bypass!
                             let mut cur = x;
                             let mut slen = 0usize;
                             loop {
@@ -2763,8 +2800,11 @@ impl RangeTableDagEngine {
                                 slen += 1;
                                 cur = la;
                             }
-                            let nxt = self.ropes[self.spine_buf[slen - 1] as usize].first_sym;
-                            if nxt >= rec_lo && nxt <= rec_hi {
+                            let ok = (rec_lo == 0 && rec_hi == DAG_SYM_INF) || {
+                                let nxt = self.ropes[self.spine_buf[slen - 1] as usize].first_sym;
+                                nxt >= rec_lo && nxt <= rec_hi
+                            };
+                            if ok {
                                 let out =
                                     self.splice_head_and_spine(rec_q, DAG_RID_EMPTY, slen)?;
                                 return Ok(Some((
@@ -2832,8 +2872,12 @@ impl RangeTableDagEngine {
                             }
                             let rp_h1 = self.ropes[rec_p as usize].h1;
                             if cur_len == plen {
-                                let nxt = self.ropes[self.spine_buf[slen - 1] as usize].first_sym;
-                                if nxt >= rec_lo && nxt <= rec_hi {
+                                let ok = (rec_lo == 0 && rec_hi == DAG_SYM_INF) || {
+                                    let nxt =
+                                        self.ropes[self.spine_buf[slen - 1] as usize].first_sym;
+                                    nxt >= rec_lo && nxt <= rec_hi
+                                };
+                                if ok {
                                     let c_cur = self.find_canon(cur);
                                     let c_p = self.find_canon(rec_p);
                                     let eq = c_cur == c_p
@@ -3523,7 +3567,8 @@ impl RangeTableDagEngine {
             }
         }
 
-        // Root miss: expand `(u0_dir, v0_dir)` directly (ZERO duplicate root `rt_lookup`!)
+        // Root miss: expand `(u0_dir, v0_dir)` directly + Sprint 62F zero-bloat tight inner-loop
+        // left-spine descent (eliminates Eval/EvalZero stack roundtrips AND redundant ropes[x] loads!).
         self.diag_rt_misses += 1;
         let mut ops = 1u64;
         if ops > work_budget {
@@ -3534,41 +3579,42 @@ impl RangeTableDagEngine {
         if self.eval_stk.capacity() < 32 {
             return Err(CutErr::Overflow);
         }
-        if in_rid == DAG_RID_ZERO {
+        let mut cur_w = u0_dir;
+        let mut cur_x = in_rid;
+        let mut eval_zero_mode = in_rid == DAG_RID_ZERO;
+        if eval_zero_mode {
             self.eval_stk.push(RtEvalFrame::StoreZero { w: wid });
             self.eval_stk
                 .push(RtEvalFrame::SecondFromZero { v: v0_dir });
-            self.eval_stk.push(RtEvalFrame::EvalZero { w: u0_dir });
         } else {
             self.eval_stk.push(RtEvalFrame::Merge {
                 w: wid,
                 r1: RtRecVal::id_all(),
             });
             self.eval_stk.push(RtEvalFrame::Second { v: v0_dir });
-            self.eval_stk
-                .push(RtEvalFrame::Eval { w: u0_dir, x: in_rid });
         }
-        let mut res_st = in_rid;
+        let mut res_st;
         let mut res_rec = RtRecVal::id_all();
 
-        while let Some(fr) = self.eval_stk.pop() {
-            match fr {
-                RtEvalFrame::EvalZero { w } => {
+        loop {
+            if eval_zero_mode {
+                let mut w = cur_w;
+                loop {
                     if w == RW_ID {
                         res_st = DAG_RID_ZERO;
-                        continue;
+                        break;
                     }
                     if let Some(hit) = self.zero_memo_get(w) {
                         self.diag_zero_memo_hits += 1;
                         res_st = hit;
-                        continue;
+                        break;
                     }
                     let inv = w < 0;
                     let (knd, _, af) = dag.node_info(w);
                     let (u_dir, v_dir) = match knd {
                         RwKind::Id => {
                             res_st = DAG_RID_ZERO;
-                            continue;
+                            break;
                         }
                         RwKind::Atom(e) => {
                             ops += 1;
@@ -3579,7 +3625,7 @@ impl RangeTableDagEngine {
                             }
                             let (out, _) = self.atomic_step(e, inv, DAG_RID_ZERO)?;
                             res_st = out;
-                            continue;
+                            break;
                         }
                         RwKind::Pow1(exp) => {
                             ops += 1;
@@ -3592,14 +3638,10 @@ impl RangeTableDagEngine {
                             let k = if inv { -k_signed } else { k_signed };
                             let (out, _) = self.pow1_step(k, DAG_RID_ZERO)?;
                             res_st = out;
-                            continue;
+                            break;
                         }
                         RwKind::Cat(u, v) => {
-                            if inv {
-                                (-v, -u)
-                            } else {
-                                (u, v)
-                            }
+                            if inv { (-v, -u) } else { (u, v) }
                         }
                     };
                     let z_at1_bit = if inv { RW_FLAG_Z_NEG_AT1 } else { RW_FLAG_Z_POS_AT1 };
@@ -3613,14 +3655,14 @@ impl RangeTableDagEngine {
                             }
                             res_st = self.mk_run(0, nc as u64)?;
                             self.zero_memo_put(w, res_st);
-                            continue;
+                            break;
                         }
                     }
                     if let Some(out) = self.rt_lookup_zero(w)? {
                         self.diag_rt_hits += 1;
                         self.zero_memo_put(w, out);
                         res_st = out;
-                        continue;
+                        break;
                     }
                     self.diag_rt_misses += 1;
                     ops += 1;
@@ -3629,30 +3671,26 @@ impl RangeTableDagEngine {
                         self.eval_stk.clear();
                         return Err(CutErr::Budget);
                     }
-                    if self.eval_stk.len() + 3 > self.eval_stk.capacity() {
+                    if self.eval_stk.len() + 2 > self.eval_stk.capacity() {
                         self.diag_stk_ovf += 1;
                         self.eval_stk.clear();
                         return Err(CutErr::Overflow);
                     }
                     self.eval_stk.push(RtEvalFrame::StoreZero { w });
                     self.eval_stk.push(RtEvalFrame::SecondFromZero { v: v_dir });
-                    self.eval_stk.push(RtEvalFrame::EvalZero { w: u_dir });
+                    w = u_dir;
                 }
-                RtEvalFrame::SecondFromZero { v } => {
-                    if res_st == DAG_RID_ZERO {
-                        self.eval_stk.push(RtEvalFrame::EvalZero { w: v });
-                    } else {
-                        self.eval_stk.push(RtEvalFrame::Eval { w: v, x: res_st });
-                    }
-                }
-                RtEvalFrame::StoreZero { w } => {
-                    self.zero_memo_put(w, res_st);
-                }
-                RtEvalFrame::Eval { w, x } => {
+            } else {
+                let mut w = cur_w;
+                let x = cur_x;
+                let mut have_rnx = false;
+                let mut sx = 0u32;
+                let mut fcx = 0u64;
+                loop {
                     if w == RW_ID {
                         res_st = x;
                         res_rec = RtRecVal::id_all();
-                        continue;
+                        break;
                     }
                     let inv = w < 0;
                     let (knd, mx, af) = dag.node_info(w);
@@ -3660,7 +3698,7 @@ impl RangeTableDagEngine {
                         RwKind::Id => {
                             res_st = x;
                             res_rec = RtRecVal::id_all();
-                            continue;
+                            break;
                         }
                         RwKind::Atom(e) => {
                             ops += 1;
@@ -3672,7 +3710,7 @@ impl RangeTableDagEngine {
                             let (out, rec) = self.atomic_step(e, inv, x)?;
                             res_st = out;
                             res_rec = rec;
-                            continue;
+                            break;
                         }
                         RwKind::Pow1(exp) => {
                             ops += 1;
@@ -3686,20 +3724,18 @@ impl RangeTableDagEngine {
                             let (out, rec) = self.pow1_step(k, x)?;
                             res_st = out;
                             res_rec = rec;
-                            continue;
+                            break;
                         }
                         RwKind::Cat(u, v) => {
-                            if inv {
-                                (-v, -u)
-                            } else {
-                                (u, v)
-                            }
+                            if inv { (-v, -u) } else { (u, v) }
                         }
                     };
-                    let (sx, fcx) = {
+                    if !have_rnx {
                         let rnx = &self.ropes[x as usize];
-                        (rnx.first_sym, rnx.first_cnt)
-                    };
+                        sx = rnx.first_sym;
+                        fcx = rnx.first_cnt;
+                        have_rnx = true;
+                    }
                     if sx > mx {
                         self.diag_invisible_skips += 1;
                         res_st = x;
@@ -3709,7 +3745,7 @@ impl RangeTableDagEngine {
                             lo: mx + 1,
                             hi: DAG_SYM_INF,
                         };
-                        continue;
+                        break;
                     }
                     if sx == mx && mx >= 1 {
                         let top_bit = if fcx == 1 {
@@ -3748,7 +3784,7 @@ impl RangeTableDagEngine {
                                         hi: DAG_SYM_INF,
                                     }
                                 };
-                                continue;
+                                break;
                             }
                         }
                     } else if sx == 0 {
@@ -3788,7 +3824,7 @@ impl RangeTableDagEngine {
                                         hi: DAG_SYM_INF,
                                     }
                                 };
-                                continue;
+                                break;
                             }
                         }
                     }
@@ -3797,7 +3833,7 @@ impl RangeTableDagEngine {
                         self.diag_rt_hits += 1;
                         res_st = out;
                         res_rec = rec;
-                        continue;
+                        break;
                     }
 
                     self.diag_rt_misses += 1;
@@ -3807,7 +3843,7 @@ impl RangeTableDagEngine {
                         self.eval_stk.clear();
                         return Err(CutErr::Budget);
                     }
-                    if self.eval_stk.len() + 3 > self.eval_stk.capacity() {
+                    if self.eval_stk.len() + 2 > self.eval_stk.capacity() {
                         self.diag_stk_ovf += 1;
                         self.eval_stk.clear();
                         return Err(CutErr::Overflow);
@@ -3817,18 +3853,42 @@ impl RangeTableDagEngine {
                         r1: RtRecVal::id_all(),
                     });
                     self.eval_stk.push(RtEvalFrame::Second { v: v_dir });
-                    self.eval_stk.push(RtEvalFrame::Eval { w: u_dir, x });
+                    w = u_dir;
                 }
-                RtEvalFrame::Second { v } => {
-                    if let Some(RtEvalFrame::Merge { r1, .. }) = self.eval_stk.last_mut() {
-                        *r1 = res_rec;
+            }
+
+            // Drain continuation frames until next evaluation work item or completion!
+            let mut has_next = false;
+            while let Some(fr) = self.eval_stk.pop() {
+                match fr {
+                    RtEvalFrame::StoreZero { w } => {
+                        self.zero_memo_put(w, res_st);
                     }
-                    self.eval_stk.push(RtEvalFrame::Eval { w: v, x: res_st });
+                    RtEvalFrame::Merge { w, r1 } => {
+                        res_rec = self.compose_rec(r1, res_rec)?;
+                        self.rt_insert(w, res_rec)?;
+                    }
+                    RtEvalFrame::SecondFromZero { v } => {
+                        cur_w = v;
+                        cur_x = res_st;
+                        eval_zero_mode = res_st == DAG_RID_ZERO;
+                        has_next = true;
+                        break;
+                    }
+                    RtEvalFrame::Second { v } => {
+                        if let Some(RtEvalFrame::Merge { r1, .. }) = self.eval_stk.last_mut() {
+                            *r1 = res_rec;
+                        }
+                        cur_w = v;
+                        cur_x = res_st;
+                        eval_zero_mode = false;
+                        has_next = true;
+                        break;
+                    }
                 }
-                RtEvalFrame::Merge { w, r1 } => {
-                    res_rec = self.compose_rec(r1, res_rec)?;
-                    self.rt_insert(w, res_rec)?;
-                }
+            }
+            if !has_next {
+                break;
             }
         }
 

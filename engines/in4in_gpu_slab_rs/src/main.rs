@@ -1,4 +1,4 @@
-//! CLI Benchmark & Hardware Telemetry Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.8.8`).
+//! CLI Benchmark & Hardware Telemetry Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.8.9`).
 
 use std::env;
 use std::fs;
@@ -7,12 +7,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use in4in_gpu_slab_rs::benchmarks::{
-    make_alt_b68_b0101_s1, make_cant_then_sq_box, make_comm4_sq, make_cpl_3way_l5r3,
-    make_cpl_h7_nke, make_ct_arg_loop, make_ct_t2, make_d_alt_s1, make_dead_fan,
-    make_double_conj_m, make_fc_4step, make_ho_cant_sq, make_min_b68f0_lin, make_omega,
+    make_alt_b68_b0101_s1, make_cant_then_sq_box, make_comm4_sq, make_cpl_3way_l16_n4_sk_b3,
+    make_cpl_3way_l5r3, make_cpl_h7_nke, make_cpl_h7jk1_zeroc4e1, make_cpl_h7jk1_zeroc4e2,
+    make_ct_arg_loop, make_ct_t2, make_d_alt_s1, make_dbl_zeroc_k4e1_k4e2,
+    make_dbl_zeroc_k4e1_k5e1, make_dbl_zeroc_k5e1_k4e2, make_dead_fan, make_double_conj_m,
+    make_exp_rocket, make_fc_4step, make_ho_cant_sq, make_min_b68f0_lin, make_omega,
     make_rc2_dsh1, make_rc2_not_c2g, make_read_pn, make_shared_nest_cant_ua,
     make_shared_nest_sq_ua, make_sq_alt_f0f1, make_sq_c2_on_cant, make_t_dual_tqbf,
-    make_t_eq_tqbf, make_tm_ua_ub, make_ut_direct_ua3_ki3, make_ut_eq_exp_h2,
+    make_t_eq_tqbf, make_tm_exp_rocket, make_tm_ua_ub, make_ut_c2_d_kxi, make_ut_c3_d_i,
+    make_ut_comm3_kret, make_ut_d_di, make_ut_direct_ua3_ki3, make_ut_eq_exp_h2,
     make_ut_eq_exp_h2_comm3, make_ut_g_hybrid, make_ut_g_mini, make_ut_m1, make_ut_nest_lk4d5e1,
     make_ut_tower_b2sol, make_veri_sq, QbfMatrix,
 };
@@ -25,8 +28,10 @@ use in4in_gpu_slab_rs::det_lc::{
     multi_det_lc_concat, multi_det_lc_lcp, multi_det_lc_root_id, multi_det_lc_split, reduce_f2_slp,
     reduce_f2_slp_with_opts, ref_inv_f2, ref_reduce_f2, ref_sigma_f2, rle_cap_x0_pow,
     rle_cap_x1_pow, rle_compare_to_one, rle_fc_inv_pow, rle_fc_pow, rle_is_canonical, rle_x0_pow,
-    rle_x1_pow, CatTree, DetLCBitOpNet, DetLCBitPieceEvaluator, DetLCBitStore,
-    ExactMultiLevelDetLC, F2SlpGate, NaiveJumpCatRope, RleStackEvaluator, TurboDetLC,
+    rle_x1_pow, run_all_8_abstract_separators, run_shared_arena_interleaved_stress,
+    run_shared_arena_opnet_case, CatTree, DetLCBitOpNet, DetLCBitPieceEvaluator, DetLCBitStore,
+    ExactMultiLevelDetLC, F2SlpGate, NaiveJumpCatRope, RleStackEvaluator, SharedArenaCaseResult,
+    TurboDetLC,
 };
 use in4in_gpu_slab_rs::layer0::{
     reduce_converged_hw, reduce_converged_hw_reusable, BetaFreeMode, ConvergedHwConfig,
@@ -119,6 +124,7 @@ struct BenchRow {
     rt_dag_soft_clears: u64,
     rt_dag_fast_rejects: u64,
     rt_dag_ljumps: u64,
+    rt_dag_lift_peels: u64,
     beta_xw_coalesced: u64,
     wait_pair_avoided: u64,
     rw_tainted: bool,
@@ -150,7 +156,7 @@ impl BenchRow {
                 "\"l0_eal_hit_rate_pct\":{:.2},\"l0_no_io_hit_rate_pct\":{:.2},",
                 "\"bytes_per_commit\":{:.2},\"io_msgs_sent\":{},\"io_worker_exec\":{},\"io_inline_fast\":{},",
                 "\"rep_mod_hits\":{},\"transport_cache_hits\":{},\"transport_fallbacks\":{},",
-                "\"shortcut_hits\":{},\"zmemo_hits\":{},\"pow_coalesces\":{},\"lcp_calls\":{},\"lcp_cancels\":{},\"conj_pow_folds\":{},\"suffix_strips\":{},\"lazy_lcp_triggers\":{},\"l0_bp_shortcut_hits\":{},\"orbit_memo_hits\":{},\"sym_canon_folds\":{},\"lead0_skips\":{},\"left_spine_jumps\":{},\"left_spine_hops_saved\":{},\"sh_inf_comm_kills\":{},\"dyad_beta_exits\":{},\"dyad_comm_exits\":{},\"inert_wrapper_strips\":{},\"core_jet_hits\":{},\"beta_dual_splits\":{},\"beta_lo_strips\":{},\"beta_thresh_hits\":{},\"local_id_fwd_hits\":{},\"local_id_fwd_installs\":{},\"sched_beta_before_dup\":{},\"sched_dup_deferred_waves\":{},\"beta_queries\":{},\"beta_free_skips\":{},\"dup_comm\":{},\"orig_comm_kills\":{},\"orig_fast_comm\":{},\"orig_comm_audited\":{},\"orig_comm_audit_mismatches\":{},\"sl2_comm_kills\":{},\"cut64_ann_hits\":{},\"cut64_comm_hits\":{},\"cut64_dir_hits\":{},\"l1a_key_ann_hits\":{},\"rw_id_ann_hits\":{},\"gramcut_ann_hits\":{},\"gramcut_comm_hits\":{},\"gramcut_dir_hits\":{},\"gramcut_ops\":{},\"gramcut_fallbacks\":{},\"gramcut_max_g\":{},\"gramcut_aff_top_hits\":{},\"gramcut_aff_z_hits\":{},\"gramcut_qcut_exact_hits\":{},\"gramcut_qcut_g_hits\":{},\"gramcut_rope_hits\":{},\"rt_dag_hits\":{},\"rt_dag_misses\":{},\"rt_dag_inserts\":{},\"rt_dag_max_w\":{},\"rt_dag_max_h\":{},\"rt_dag_soft_clears\":{},\"rt_dag_fast_rejects\":{},\"rt_dag_ljumps\":{},\"beta_xw_coalesced\":{},\"wait_pair_avoided\":{},\"rw_tainted\":{},\"max_bit_height\":{},",
+                "\"shortcut_hits\":{},\"zmemo_hits\":{},\"pow_coalesces\":{},\"lcp_calls\":{},\"lcp_cancels\":{},\"conj_pow_folds\":{},\"suffix_strips\":{},\"lazy_lcp_triggers\":{},\"l0_bp_shortcut_hits\":{},\"orbit_memo_hits\":{},\"sym_canon_folds\":{},\"lead0_skips\":{},\"left_spine_jumps\":{},\"left_spine_hops_saved\":{},\"sh_inf_comm_kills\":{},\"dyad_beta_exits\":{},\"dyad_comm_exits\":{},\"inert_wrapper_strips\":{},\"core_jet_hits\":{},\"beta_dual_splits\":{},\"beta_lo_strips\":{},\"beta_thresh_hits\":{},\"local_id_fwd_hits\":{},\"local_id_fwd_installs\":{},\"sched_beta_before_dup\":{},\"sched_dup_deferred_waves\":{},\"beta_queries\":{},\"beta_free_skips\":{},\"dup_comm\":{},\"orig_comm_kills\":{},\"orig_fast_comm\":{},\"orig_comm_audited\":{},\"orig_comm_audit_mismatches\":{},\"sl2_comm_kills\":{},\"cut64_ann_hits\":{},\"cut64_comm_hits\":{},\"cut64_dir_hits\":{},\"l1a_key_ann_hits\":{},\"rw_id_ann_hits\":{},\"gramcut_ann_hits\":{},\"gramcut_comm_hits\":{},\"gramcut_dir_hits\":{},\"gramcut_ops\":{},\"gramcut_fallbacks\":{},\"gramcut_max_g\":{},\"gramcut_aff_top_hits\":{},\"gramcut_aff_z_hits\":{},\"gramcut_qcut_exact_hits\":{},\"gramcut_qcut_g_hits\":{},\"gramcut_rope_hits\":{},\"rt_dag_hits\":{},\"rt_dag_misses\":{},\"rt_dag_inserts\":{},\"rt_dag_max_w\":{},\"rt_dag_max_h\":{},\"rt_dag_soft_clears\":{},\"rt_dag_fast_rejects\":{},\"rt_dag_ljumps\":{},\"rt_dag_lift_peels\":{},\"beta_xw_coalesced\":{},\"wait_pair_avoided\":{},\"rw_tainted\":{},\"max_bit_height\":{},",
                 "\"peak_l0\":{},\"peak_l0_bk\":{},\"peak_ropes\":{},\"peak_bits\":{},",
                 "\"peak_big_limbs\":{},\"peak_base_pts\":{},\"peak_zentries\":{},",
                 "\"max_bit_len_bits\":{},\"max_bit_len_digits\":{},",
@@ -237,6 +243,7 @@ impl BenchRow {
             self.rt_dag_soft_clears,
             self.rt_dag_fast_rejects,
             self.rt_dag_ljumps,
+            self.rt_dag_lift_peels,
             self.beta_xw_coalesced,
             self.wait_pair_avoided,
             self.rw_tainted,
@@ -381,6 +388,7 @@ fn run_one(
         rt_dag_soft_clears: l1.rt_dag_soft_clears,
         rt_dag_fast_rejects: l1.rt_dag_fast_rejects,
         rt_dag_ljumps: l1.rt_dag_ljumps,
+        rt_dag_lift_peels: l1.rt_dag_lift_peels,
         beta_xw_coalesced: l1.beta_xw_coalesced,
         wait_pair_avoided: l1.wait_pair_avoided,
         rw_tainted,
@@ -441,6 +449,7 @@ struct SuiteRow {
     total_rt_dag_soft_clears: u64,
     total_rt_dag_fast_rejects: u64,
     total_rt_dag_ljumps: u64,
+    total_rt_dag_lift_peels: u64,
     total_wait_pair_avoided: u64,
     peak_ropes: usize,
     peak_bits: usize,
@@ -456,7 +465,7 @@ impl SuiteRow {
                 "\"mismatches\":{},\"timeouts\":{},\"leaks\":{},\"heap_growths\":{},",
                 "\"layer0_completed\":{},\"layer0_fallback\":{},\"cert_violations\":{},",
                 "\"total_u\":{},\"total_l1_steps\":{},\"total_beta_queries\":{},\"total_beta_free_skips\":{},",
-                "\"total_dup_comm\":{},\"total_orig_comm_kills\":{},\"total_orig_fast_comm\":{},\"total_orig_comm_audited\":{},\"total_orig_comm_audit_mismatches\":{},\"total_sl2_comm_kills\":{},\"total_cut64_hits\":{},\"total_l1a_key_ann_hits\":{},\"total_rw_id_ann_hits\":{},\"total_gramcut_hits\":{},\"total_gramcut_ops\":{},\"total_gramcut_fallbacks\":{},\"total_gramcut_aff_top_hits\":{},\"total_gramcut_aff_z_hits\":{},\"total_rt_dag_hits\":{},\"total_rt_dag_inserts\":{},\"max_rt_dag_w\":{},\"max_rt_dag_h\":{},\"total_rt_dag_soft_clears\":{},\"total_rt_dag_fast_rejects\":{},\"total_rt_dag_ljumps\":{},\"total_wait_pair_avoided\":{},",
+                "\"total_dup_comm\":{},\"total_orig_comm_kills\":{},\"total_orig_fast_comm\":{},\"total_orig_comm_audited\":{},\"total_orig_comm_audit_mismatches\":{},\"total_sl2_comm_kills\":{},\"total_cut64_hits\":{},\"total_l1a_key_ann_hits\":{},\"total_rw_id_ann_hits\":{},\"total_gramcut_hits\":{},\"total_gramcut_ops\":{},\"total_gramcut_fallbacks\":{},\"total_gramcut_aff_top_hits\":{},\"total_gramcut_aff_z_hits\":{},\"total_rt_dag_hits\":{},\"total_rt_dag_inserts\":{},\"max_rt_dag_w\":{},\"max_rt_dag_h\":{},\"total_rt_dag_soft_clears\":{},\"total_rt_dag_fast_rejects\":{},\"total_rt_dag_ljumps\":{},\"total_rt_dag_lift_peels\":{},\"total_wait_pair_avoided\":{},",
                 "\"peak_ropes\":{},\"peak_bits\":{},\"wall_ms\":{:.4}",
                 "}}"
             ),
@@ -499,6 +508,7 @@ impl SuiteRow {
             self.total_rt_dag_soft_clears,
             self.total_rt_dag_fast_rejects,
             self.total_rt_dag_ljumps,
+            self.total_rt_dag_lift_peels,
             self.total_wait_pair_avoided,
             self.peak_ropes,
             self.peak_bits,
@@ -562,6 +572,7 @@ fn run_converged_suite(
     let mut tot_rtsc = 0u64;
     let mut tot_rtfr = 0u64;
     let mut tot_rtlj = 0u64;
+    let mut tot_rtlp = 0u64;
     let mut tot_wp_av = 0u64;
     let mut peak_r = 0usize;
     let mut peak_b = 0usize;
@@ -609,6 +620,7 @@ fn run_converged_suite(
                     let mut lrtsc = 0u64;
                     let mut lrtfr = 0u64;
                     let mut lrtlj = 0u64;
+                    let mut lrtlp = 0u64;
                     let mut lwp_av = 0u64;
                     let mut lpr = 0usize;
                     let mut lpb = 0usize;
@@ -678,6 +690,7 @@ fn run_converged_suite(
                                 lrtsc += res.l1_stats.rt_dag_soft_clears;
                                 lrtfr += res.l1_stats.rt_dag_fast_rejects;
                                 lrtlj += res.l1_stats.rt_dag_ljumps;
+                                lrtlp += res.l1_stats.rt_dag_lift_peels;
                                 lwp_av += res.l1_stats.wait_pair_avoided;
                                 lc += res.stats.cert_violations;
                                 if res.stats.layer0_completed {
@@ -748,7 +761,7 @@ fn run_converged_suite(
                     }
                     (
                         (lp, lp_eta, lh, lm, lt, ll, lhg, ll0, lfb, lc, lu, ll1, lbq, lbsk, ldc, lok, lofc, loca, locm),
-                        (ls2k, lc64, lkan, lrwid, lgc, lgc_ops, lgc_fb, lgc_at, lgc_az, lrth, lrti, lrtw, lrth_max, lrtsc, lrtfr, lrtlj, lwp_av, lpr, lpb),
+                        (ls2k, lc64, lkan, lrwid, lgc, lgc_ops, lgc_fb, lgc_at, lgc_az, lrth, lrti, lrtw, lrth_max, lrtsc, lrtfr, lrtlj, lrtlp, lwp_av, lpr, lpb),
                     )
                 })
                 .expect("spawn suite worker");
@@ -757,7 +770,7 @@ fn run_converged_suite(
         for h in handles {
             let (
                 (lp, lp_eta, lh, lm, lt, ll, lhg, ll0, lfb, lc, lu, ll1, lbq, lbsk, ldc, lok, lofc, loca, locm),
-                (ls2k, lc64, lkan, lrwid, lgc, lgc_ops, lgc_fb, lgc_at, lgc_az, lrth, lrti, lrtw, lrth_max, lrtsc, lrtfr, lrtlj, lwp_av, lpr, lpb),
+                (ls2k, lc64, lkan, lrwid, lgc, lgc_ops, lgc_fb, lgc_at, lgc_az, lrth, lrti, lrtw, lrth_max, lrtsc, lrtfr, lrtlj, lrtlp, lwp_av, lpr, lpb),
             ) = h.join().unwrap();
             passed += lp;
             passed_beta_eta += lp_eta;
@@ -798,6 +811,7 @@ fn run_converged_suite(
             tot_rtsc += lrtsc;
             tot_rtfr += lrtfr;
             tot_rtlj += lrtlj;
+            tot_rtlp += lrtlp;
             tot_wp_av += lwp_av;
             if lpr > peak_r {
                 peak_r = lpr;
@@ -848,6 +862,7 @@ fn run_converged_suite(
         total_rt_dag_soft_clears: tot_rtsc,
         total_rt_dag_fast_rejects: tot_rtfr,
         total_rt_dag_ljumps: tot_rtlj,
+        total_rt_dag_lift_peels: tot_rtlp,
         total_wait_pair_avoided: tot_wp_av,
         peak_ropes: peak_r,
         peak_bits: peak_b,
@@ -947,9 +962,12 @@ fn parse_v08_mode(s: &str) -> (&'static str, V08Config) {
         "v086-sound-sl2" => ("v086-sound-sl2", V08Config::v086_sound_sl2()),
         "v087-sound" | "v087" => ("v087-sound", V08Config::v087_sound()),
         "v087-sound-sl2" => ("v087-sound-sl2", V08Config::v087_sound_sl2()),
-        "sound" | "v088-sound" | "v088" | "fast" => ("v088-sound", V08Config::v088_sound()),
-        "sound-sl2" | "v088-sound-sl2" => ("v088-sound-sl2", V08Config::v088_sound_sl2()),
+        "v088-sound" | "v088" => ("v088-sound", V08Config::v088_sound()),
+        "v088-sound-sl2" => ("v088-sound-sl2", V08Config::v088_sound_sl2()),
+        "sound" | "v089-sound" | "v089" | "fast" => ("v089-sound", V08Config::v089_sound()),
+        "sound-sl2" | "v089-sound-sl2" => ("v089-sound-sl2", V08Config::v089_sound_sl2()),
         "sound-uncond" => ("sound-uncond", V08Config::v08_sound_uncond()),
+        "audit-v089" => ("audit-v089", V08Config::audit_v089()),
         "audit-v088" => ("audit-v088", V08Config::audit_v088()),
         "audit-v087" => ("audit-v087", V08Config::audit_v087()),
         "audit-lohrey" => ("audit-lohrey", V08Config::audit_lohrey()),
@@ -1020,9 +1038,11 @@ fn run_cli() {
     let mut profile_v086 = false;
     let mut profile_v087 = false;
     let mut profile_v088 = false;
+    let mut profile_v089 = false;
     let mut bench_jumprope = false;
     let mut bench_detlc = false;
     let mut bench_detlc_bit = false;
+    let mut bench_shared_arena = false;
     let mut bench_lohrey = false;
     let mut bench_shared_cant = false;
     let mut bench_crucible_58 = false;
@@ -1053,9 +1073,11 @@ fn run_cli() {
             "--profile-v086" => profile_v086 = true,
             "--profile-v087" => profile_v087 = true,
             "--profile-v088" => profile_v088 = true,
+            "--profile-v089" => profile_v089 = true,
             "--bench-jumprope" => bench_jumprope = true,
             "--bench-detlc" => bench_detlc = true,
             "--bench-detlc-bit" => bench_detlc_bit = true,
+            "--bench-shared-arena" => bench_shared_arena = true,
             "--bench-lohrey" => bench_lohrey = true,
             "--bench-shared-cant" => bench_shared_cant = true,
             "--bench-crucible-58" => bench_crucible_58 = true,
@@ -1122,7 +1144,7 @@ fn run_cli() {
 
     let sz = struct_size_audit();
     println!(
-        "IN4IN-HW (in4in_gpu_slab_rs v0.8.8, lcp={:?}, sched={:?}, mode={}) Struct Sizes: FastL0Cell={}B, L0Slot={}B, L0BkSlot={}B, L1RopeSlot={}B, L1BitSlot={}B, L1BitAuxSlot={}B, BigLimbSlot={}B, ZEntrySlot={}B, BasePtSlot={}B, IOMsg={}B",
+        "IN4IN-HW (in4in_gpu_slab_rs v0.8.9, lcp={:?}, sched={:?}, mode={}) Struct Sizes: FastL0Cell={}B, L0Slot={}B, L0BkSlot={}B, L1RopeSlot={}B, L1BitSlot={}B, L1BitAuxSlot={}B, BigLimbSlot={}B, ZEntrySlot={}B, BasePtSlot={}B, IOMsg={}B",
         lcp_mode,
         sched_policy,
         v08_mode_name,
@@ -1179,16 +1201,551 @@ fn run_cli() {
         && !profile_v086
         && !profile_v087
         && !profile_v088
+        && !profile_v089
         && !bench_jumprope
         && !bench_detlc
         && !bench_detlc_bit
+        && !bench_shared_arena
         && !bench_lohrey
         && !bench_shared_cant
         && !bench_crucible_58
         && !audit_v08
     {
-        println!("Usage: in4in_gpu_slab_rs --bench-all|--bench-ladders|--bench-sched|--bench-conv-ladders|--bench-titans|--profile-ladders|--profile-v083|--profile-v084|--profile-v085|--profile-v086|--profile-v087|--profile-v088|--bench-jumprope|--bench-detlc|--bench-detlc-bit|--bench-lohrey|--bench-shared-cant|--bench-crucible-58|--audit-v08 [--v08-mode baseline|v08-sound|...|v088-sound|sound|audit-v088|audit-lohrey] [--lcp-mode off|lazy|always] [--sched-policy fifo|lifo|demand-prio|beta-first] [--comm4-cap S] [--json-out results.json]");
+        println!("Usage: in4in_gpu_slab_rs --bench-all|--bench-ladders|--bench-sched|--bench-conv-ladders|--bench-titans|--profile-ladders|--profile-v083|--profile-v084|--profile-v085|--profile-v086|--profile-v087|--profile-v088|--profile-v089|--bench-jumprope|--bench-detlc|--bench-detlc-bit|--bench-shared-arena|--bench-lohrey|--bench-shared-cant|--bench-crucible-58|--audit-v08 [--v08-mode baseline|v08-sound|...|v088-sound|v089-sound|sound|audit-v089|audit-lohrey] [--lcp-mode off|lazy|always] [--sched-policy fifo|lifo|demand-prio|beta-first] [--comm4-cap S] [--json-out results.json]");
         println!("       in4in_gpu_slab_rs --suite tests_eal|tests|uni_tower2 [--v08-mode ...] [--threads 1|4] [--timeout S]");
+        return;
+    }
+
+    if bench_shared_arena {
+        // Track 63F / 62C: Unified Shared-Arena `F_2` Lohrey + `FusedDetLCRangeTable` (`DetLCBitDyadic`)
+        // 0 randomness, 0 hashing, 0 `unsafe`, 0 external crates!
+        let t_all = Instant::now();
+        println!("========================================================================================================================");
+        println!("IN4IN-HW v0.8.9 — UNIFIED SHARED-ARENA (`F_2` Lohrey + `FusedDetLCRangeTable`) BENCHMARK (62C -> Native Safe Rust)");
+        println!("========================================================================================================================");
+
+        // Part 1: ALL 8 Abstract Exponential Separators + Direct FixedGermJump(2^30) + Tier-4 Boundary
+        let abs_res = run_all_8_abstract_separators();
+        let stress_res = run_shared_arena_interleaved_stress();
+        println!(
+            "[shared-1] ALL 8 Abstract Exponential Separators + Tier-4: {}/{} PASS | mismatches={} | wall={:.3}ms",
+            abs_res.rows.iter().filter(|r| r.ok).count(),
+            abs_res.total_checks,
+            abs_res.mismatches,
+            abs_res.wall_ms
+        );
+        for r in &abs_res.rows {
+            if matches!(r.k, 16 | 30 | 40) || r.separator.contains("DirectFixedGerm") || (r.separator.contains("Tier4") && r.k == 8) {
+                println!(
+                    "  {:34} k={:2} | dag={:4} W={:3} ops={:5} detlc={:4} germJmp={:2} | {:24} | {} | ok={}",
+                    r.separator, r.k, r.dag_nodes, r.fused_width, r.fused_ops, r.detlc_nodes, r.germ_jumps, r.jump_kind, r.detail, r.ok
+                );
+            }
+        }
+        println!(
+            "[shared-2] Interleaved F_2 + DetLCBit Stress: sep={} (F2={} + Bit={}) vs shared={} (saved={:+}, overlap={}, cross_hits={}) | mis={} leaks={} | {:.3}ms",
+            stress_res.separate_total_nodes,
+            stress_res.separate_f2_nodes,
+            stress_res.separate_bit_nodes,
+            stress_res.shared_total_nodes,
+            stress_res.dedup_saved_nodes,
+            stress_res.shared_overlap_nodes,
+            stress_res.cross_dedup_hits,
+            stress_res.mismatches,
+            stress_res.leaks,
+            stress_res.wall_ms
+        );
+        assert_eq!(abs_res.mismatches, 0, "Abstract separator mismatch!");
+        assert_eq!(stress_res.mismatches, 0, "Interleaved stress mismatch!");
+        assert_eq!(stress_res.leaks, 0, "Interleaved stress leak!");
+
+        // Part 2: 95+ Closed-UTLC Titans Pantheon (including 62B Cpl3way W=20, ExpRocket, TM_ExpRocket, 62D, 62E!)
+        let mut cases: Vec<(String, String, TermArena, TermId, u64)> = Vec::new();
+        let mut add_case = |name: String, family: &str, arena: TermArena, root: TermId, max_steps: u64| {
+            cases.push((name, family.to_string(), arena, root, max_steps));
+        };
+
+        // 1. 62B Flagships: Cpl3way(L^16(N4)_Sk, B3) (W=20!), ExpRocket(1..6), TM_ExpRocket(1..4)
+        {
+            let mut a = TermArena::new();
+            let r = make_cpl_3way_l16_n4_sk_b3(&mut a);
+            add_case("Cpl3way(L16_N4_Sk,B3)".into(), "Boss1_62B_W20", a, r, 6000);
+        }
+        for k in 1..=6usize {
+            let mut a = TermArena::new();
+            let r = make_exp_rocket(&mut a, k);
+            add_case(format!("ExpRocket({})", k), "ExpRocket_62B", a, r, 1000);
+        }
+        for k in 1..=4usize {
+            let mut a = TermArena::new();
+            let r = make_tm_exp_rocket(&mut a, k);
+            add_case(format!("TM_ExpRocket({})", k), "TM_ExpRocket_62B", a, r, 1000);
+        }
+        // 2. DoubleConj(1..8)
+        for m in 1..=8usize {
+            let mut a = TermArena::new();
+            let r = make_double_conj_m(&mut a, m);
+            add_case(format!("DoubleConj({})", m), "DoubleConj", a, r, 1000);
+        }
+        // 3. D(AltS1(1..8))
+        for m in 1..=8usize {
+            let mut a = TermArena::new();
+            let r = make_d_alt_s1(&mut a, m);
+            add_case(format!("D(AltS1({}))", m), "D_AltS1", a, r, 1200);
+        }
+        // 4. HO_CantSq(1..3, 1)
+        for k in 1..=3usize {
+            let mut a = TermArena::new();
+            let r = make_ho_cant_sq(&mut a, k, 1);
+            add_case(format!("HO_CantSq({},1)", k), "HO_CantSq", a, r, 1200);
+        }
+        // 5. SqC2_Cant(1..6, 1..6)
+        for k in 1..=6usize {
+            let mut a = TermArena::new();
+            let r = make_sq_c2_on_cant(&mut a, k, k);
+            add_case(format!("SqC2_Cant({},{})", k, k), "SqC2_Cant", a, r, 800);
+        }
+        // 6. CantThenSqBox(1..3, 1..3)
+        for k in 1..=3usize {
+            let mut a = TermArena::new();
+            let r = make_cant_then_sq_box(&mut a, k, k);
+            add_case(format!("CantThenSqBox({},{})", k, k), "CantThenSqBox", a, r, 800);
+        }
+        // 7. SharedNestCant_UA_k(1..10) & SharedNestSq_UA_k(1..6)
+        for k in 1..=10usize {
+            let mut a = TermArena::new();
+            let r = make_shared_nest_cant_ua(&mut a, k);
+            add_case(format!("SharedNestCant_UA_k{}", k), "SharedNestCant_UA", a, r, 600);
+        }
+        for k in 1..=6usize {
+            let mut a = TermArena::new();
+            let r = make_shared_nest_sq_ua(&mut a, k);
+            add_case(format!("SharedNestSq_UA_k{}", k), "SharedNestSq_UA", a, r, 600);
+        }
+        // 8. SqAltF0F1(1..4) & Comm4_Sq(1..2)
+        for d in 1..=4usize {
+            let mut a = TermArena::new();
+            let r = make_sq_alt_f0f1(&mut a, d);
+            add_case(format!("SqAltF0F1({})", d), "SqAlt", a, r, 1200);
+        }
+        for d in 1..=2usize {
+            let mut a = TermArena::new();
+            let r = make_comm4_sq(&mut a, d);
+            add_case(format!("Comm4_Sq({})", d), "Comm4_Sq", a, r, 800);
+        }
+        // 9. RC2_Dsh1(4..24 step 4)
+        for &k in &[4usize, 8, 12, 16, 20, 24] {
+            let mut a = TermArena::new();
+            let r = make_rc2_dsh1(&mut a, k);
+            add_case(format!("RC2_Dsh1({})", k), "RC2_Dsh1", a, r, 1200);
+        }
+        // 10. Coupled H7/ZeroC/3way + 62E Exact Twins
+        for k in 4..=10usize {
+            let mut a = TermArena::new();
+            let r = make_cpl_h7_nke(&mut a, k, 1);
+            add_case(format!("Cpl_H7jK1_n{}e1", k), "Cpl_H7_S4b", a, r, 1000);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_cpl_3way_l5r3(&mut a);
+            add_case("Cpl_3way_L5R3_B3_N5".into(), "Cpl_H7_S4b", a, r, 1000);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_cpl_h7jk1_zeroc4e1(&mut a);
+            add_case("Cpl_H7jK1_ZeroC4e1".into(), "Atlas_ZeroC_62E", a, r, 1000);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_cpl_h7jk1_zeroc4e2(&mut a);
+            add_case("Cpl_H7jK1_ZeroC4e2".into(), "Atlas_ZeroC_62E", a, r, 1000);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_dbl_zeroc_k4e1_k5e1(&mut a);
+            add_case("DblZeroC_k4e1_k5e1".into(), "Atlas_ZeroC_62E", a, r, 1000);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_dbl_zeroc_k5e1_k4e2(&mut a);
+            add_case("DblZeroC_k5e1_k4e2".into(), "Atlas_ZeroC_62E", a, r, 1000);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_dbl_zeroc_k4e1_k4e2(&mut a);
+            add_case("DblZeroC_k4e1_k4e2".into(), "Atlas_ZeroC_62E", a, r, 1000);
+        }
+        // 11. Sprint 62D / 60D Operational Net Witnesses
+        {
+            let mut a = TermArena::new();
+            let r = make_ut_d_di(&mut a);
+            add_case("utD_DI".into(), "OpNet_62D", a, r, 200);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_ut_c2_d_kxi(&mut a);
+            add_case("utC2_D_KXI".into(), "OpNet_62D", a, r, 200);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_ut_c3_d_i(&mut a);
+            add_case("utC3_D_I".into(), "OpNet_62D", a, r, 200);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_ut_comm3_kret(&mut a);
+            add_case("utComm3Kret".into(), "OpNet_62D", a, r, 200);
+        }
+        // 12. 58D/56D/53D Crucible & Hybrid Titans
+        for &m in &[3usize, 4, 5] {
+            let mut a = TermArena::new();
+            let r = make_ut_eq_exp_h2(&mut a, m);
+            add_case(format!("utEqExp_H2({})", m), "Crucible_58D", a, r, 800);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_ut_eq_exp_h2_comm3(&mut a);
+            add_case("utEqExp_H2_comm3".into(), "Crucible_58D", a, r, 800);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_ut_direct_ua3_ki3(&mut a);
+            add_case("utDirectUA3KI3".into(), "Crucible_58D", a, r, 800);
+        }
+        for &k in &[6usize, 12] {
+            let mut a = TermArena::new();
+            let r = make_tm_ua_ub(&mut a, k, 3);
+            add_case(format!("TM_UA_UB({})_KI3", k), "Crucible_58D", a, r, 800);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_ut_nest_lk4d5e1(&mut a);
+            add_case("utNestLK4D5E1".into(), "Crucible_58D", a, r, 800);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_ut_g_hybrid(&mut a);
+            add_case("utG_hybrid".into(), "Hybrid_56D", a, r, 800);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_ut_g_mini(&mut a);
+            add_case("utG_mini".into(), "Hybrid_56D", a, r, 800);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_ut_m1(&mut a);
+            add_case("utM1".into(), "Hybrid_56D", a, r, 800);
+        }
+        for &b in &[true, false] {
+            let mut a = TermArena::new();
+            let r = make_read_pn(&mut a, b);
+            add_case(format!("ReadPN({})", b), "Hybrid_56D", a, r, 500);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_ct_t2(&mut a);
+            add_case("ctT2".into(), "Hybrid_56D", a, r, 500);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_ct_arg_loop(&mut a);
+            add_case("ctArgLoop".into(), "Hybrid_56D", a, r, 500);
+        }
+        // 13. TQBF / VerI / Linear / Tower / DeadFan / FC6
+        {
+            let mut a = TermArena::new();
+            let (r, _, _) = make_t_eq_tqbf(&mut a, "E", &QbfMatrix::Var(0));
+            add_case("T_EQ_TQBF(E:T)".into(), "TQBF_55D", a, r, 800);
+        }
+        {
+            let mut a = TermArena::new();
+            let (r, _, _) = make_t_eq_tqbf(&mut a, "A", &QbfMatrix::Var(0));
+            add_case("T_EQ_TQBF(A:F)".into(), "TQBF_55D", a, r, 800);
+        }
+        {
+            let mut a = TermArena::new();
+            let (r, _, _) = make_t_dual_tqbf(&mut a, "E", &QbfMatrix::Var(0));
+            add_case("T_DUAL_TQBF(E:T)".into(), "TQBF_55D", a, r, 800);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_veri_sq(&mut a, 2, 3, 2);
+            add_case("VerI_Sq(2,3,2)".into(), "TQBF_55D", a, r, 800);
+        }
+        for &k in &[8usize, 16] {
+            let mut a = TermArena::new();
+            let r = make_min_b68f0_lin(&mut a, k);
+            add_case(format!("Min_B68F0_Lin({})", k), "Ladders", a, r, 800);
+        }
+        for &m in &[4usize, 8, 12] {
+            let mut a = TermArena::new();
+            let r = make_alt_b68_b0101_s1(&mut a, m);
+            add_case(format!("AltS1({})", m), "Ladders", a, r, 800);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_fc_4step(&mut a, 6);
+            add_case("FC6_4step".into(), "Ladders", a, r, 800);
+        }
+        for &k in &[4usize, 16] {
+            let mut a = TermArena::new();
+            let r = make_dead_fan(&mut a, k);
+            add_case(format!("DeadFan({})", k), "Ladders", a, r, 800);
+        }
+        for &k in &[10usize, 20] {
+            let mut a = TermArena::new();
+            let r = make_rc2_not_c2g(&mut a, k);
+            add_case(format!("RC2^{}", k), "Ladders", a, r, 800);
+        }
+        for m in 1..=4usize {
+            let mut a = TermArena::new();
+            let r = make_ut_tower_b2sol(&mut a, m);
+            add_case(format!("utTowerB2Sol({})", m), "Ladders", a, r, 800);
+        }
+
+        let total_cases = cases.len();
+        let mut results: Vec<SharedArenaCaseResult> = Vec::with_capacity(total_cases);
+        let mut tot_u = 0u64;
+        let mut tot_pn = 0u64;
+        let mut tot_s0 = 0u64;
+        let mut tot_loh = 0u64;
+        let mut tot_mis = 0u64;
+        let mut tot_leaks = 0u64;
+        let mut sum_sep_bf = 0usize;
+        let mut sum_sh_bf = 0usize;
+        let mut sum_sep_nb = 0usize;
+        let mut sum_sh_nb = 0usize;
+        let mut sum_ov_bf = 0usize;
+        let mut sum_ov_nb = 0usize;
+        let mut sum_cross_bf = 0u64;
+        let mut sum_cross_nb = 0u64;
+        let mut max_w_bf = 0usize;
+        let mut max_w_nb = 0usize;
+        let mut max_b = 0u64;
+        let mut all_bw_ok = true;
+
+        let highlights = [
+            "Cpl3way(L16_N4_Sk,B3)",
+            "ExpRocket(1)",
+            "ExpRocket(4)",
+            "ExpRocket(6)",
+            "TM_ExpRocket(1)",
+            "TM_ExpRocket(4)",
+            "DoubleConj(2)",
+            "DoubleConj(8)",
+            "D(AltS1(8))",
+            "HO_CantSq(3,1)",
+            "SqC2_Cant(6,6)",
+            "SqAltF0F1(4)",
+            "Comm4_Sq(2)",
+            "RC2_Dsh1(24)",
+            "Cpl_H7jK1_n10e1",
+            "DblZeroC_k4e1_k5e1",
+            "DblZeroC_k5e1_k4e2",
+            "utD_DI",
+            "utC2_D_KXI",
+            "utC3_D_I",
+        ];
+
+        println!(
+            "\n[shared-3] CLOSED-UTLC PANTHEON: {} TITAN BENCHMARKS (SEPARATE vs SHARED ARENA, BF & NB):",
+            total_cases
+        );
+        for (idx, (nm, fam, arena, root, ms)) in cases.into_iter().enumerate() {
+            let r = run_shared_arena_opnet_case(&nm, &fam, &arena, root, ms);
+            tot_u += r.u;
+            tot_pn += r.pn;
+            tot_s0 += r.s0_origin_hits;
+            tot_loh += r.lohrey_hits;
+            tot_mis += r.mismatches;
+            tot_leaks += r.leaks;
+            sum_sep_bf += r.separate_arena_nodes_bf;
+            sum_sh_bf += r.shared_arena_nodes_bf;
+            sum_sep_nb += r.separate_arena_nodes_nb;
+            sum_sh_nb += r.shared_arena_nodes_nb;
+            sum_ov_bf += r.shared_overlap_bf;
+            sum_ov_nb += r.shared_overlap_nb;
+            sum_cross_bf += r.cross_dedup_hits_bf;
+            sum_cross_nb += r.cross_dedup_hits_nb;
+            max_w_bf = max_w_bf.max(r.w_fused_bf);
+            max_w_nb = max_w_nb.max(r.w_fused_nb);
+            max_b = max_b.max(r.lohrey_fused_bits);
+            all_bw_ok &= r.bitwidth_overflow_free;
+            if highlights.contains(&r.name.as_str()) {
+                println!(
+                    "  [{:3}/{:3}] {:24} u={:4} PN={:4} | W={:2}/{:2} | BF sep/sh={:5}/{:5} (ov={:3}) | NB sep/sh={:5}/{:5} | B={:3} ({:6.2}ms)",
+                    idx + 1,
+                    total_cases,
+                    r.name,
+                    r.u,
+                    r.pn,
+                    r.w_fused_bf,
+                    r.w_fused_nb,
+                    r.separate_arena_nodes_bf,
+                    r.shared_arena_nodes_bf,
+                    r.shared_overlap_bf,
+                    r.separate_arena_nodes_nb,
+                    r.shared_arena_nodes_nb,
+                    r.lohrey_fused_bits,
+                    r.wall_ms
+                );
+            }
+            results.push(r);
+        }
+
+        let wall_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+        let saved_bf = sum_sep_bf as isize - sum_sh_bf as isize;
+        let saved_nb = sum_sep_nb as isize - sum_sh_nb as isize;
+        println!("========================================================================================================================");
+        println!(
+            "[SHARED-ARENA DONE in {:.2}ms] {} Closed-UTLC Titans + 8 Abstract Separators + Tier-4 | u={} | PN={} (S0={}, Lohrey_S1={}) | Global Max W_fused(BF/NB)={}/{} | BF sep/sh={}/{} (saved={:+}, ov={}, cross={}) | NB sep/sh={}/{} (saved={:+}, ov={}, cross={}) | max_B={} (overflow_free={}) | MISMATCHES={} | LEAKS={}",
+            wall_ms,
+            total_cases,
+            tot_u,
+            tot_pn,
+            tot_s0,
+            tot_loh,
+            max_w_bf,
+            max_w_nb,
+            sum_sep_bf,
+            sum_sh_bf,
+            saved_bf,
+            sum_ov_bf,
+            sum_cross_bf,
+            sum_sep_nb,
+            sum_sh_nb,
+            saved_nb,
+            sum_ov_nb,
+            sum_cross_nb,
+            max_b,
+            all_bw_ok,
+            tot_mis,
+            tot_leaks
+        );
+        println!("========================================================================================================================");
+        assert_eq!(tot_mis, 0, "Shared-arena UTLC mismatches!");
+        assert_eq!(tot_leaks, 0, "Shared-arena UTLC leaks!");
+        assert!(all_bw_ok, "ConcreteCV bitwidth overflow!");
+
+        if let Some(out_p) = json_out {
+            let abs_json: Vec<String> = abs_res
+                .rows
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{{\"separator\":\"{}\",\"k\":{},\"dag_nodes\":{},\"fused_width\":{},\"fused_ops\":{},\"detlc_nodes\":{},\"germ_jumps\":{},\"jump_kind\":\"{}\",\"detail\":\"{}\",\"ok\":{}}}",
+                        r.separator, r.k, r.dag_nodes, r.fused_width, r.fused_ops, r.detlc_nodes, r.germ_jumps, r.jump_kind, r.detail, r.ok
+                    )
+                })
+                .collect();
+            let bench_json: Vec<String> = results
+                .iter()
+                .map(|r| {
+                    format!(
+                        concat!(
+                            "{{\"name\":\"{}\",\"family\":\"{}\",\"n_init\":{},\"u\":{},\"halted\":{},\"pn\":{},\"comm\":{},\"ann\":{},",
+                            "\"s0_origin_hits\":{},\"lohrey_hits\":{},\"s24_fused_queries\":{},",
+                            "\"fused_width_bf\":{},\"fused_width_nb\":{},\"fused_ops_bf\":{},\"fused_ops_nb\":{},",
+                            "\"sep_lohrey_nodes\":{},\"sep_bit_nodes_bf\":{},\"sep_bit_nodes_nb\":{},",
+                            "\"separate_arena_nodes_bf\":{},\"shared_arena_nodes_bf\":{},\"dedup_saved_bf\":{},\"shared_overlap_bf\":{},\"cross_dedup_hits_bf\":{},",
+                            "\"separate_arena_nodes_nb\":{},\"shared_arena_nodes_nb\":{},\"dedup_saved_nb\":{},\"shared_overlap_nb\":{},\"cross_dedup_hits_nb\":{},",
+                            "\"total_cv_work_bf\":{},\"total_cv_work_nb\":{},\"shared_max_level_bf\":{},\"shared_max_level_nb\":{},",
+                            "\"slp_gates\":{},\"lohrey_fused_bits\":{},\"cv_rounds_lean_b\":{},\"bitwidth_overflow_free\":{},",
+                            "\"coalesce_merges_bf\":{},\"coalesce_merges_nb\":{},\"lift_peels_bf\":{},\"lift_peels_nb\":{},\"ray_shortcuts_bf\":{},\"ray_shortcuts_nb\":{},\"germ_jumps\":{},",
+                            "\"max_d_fwd_bf\":{},\"max_d_fwd_nb\":{},\"max_detlc_dag_bf\":{},\"max_detlc_dag_nb\":{},\"mismatches\":{},\"leaks\":{},\"wall_ms\":{:.4}}}"
+                        ),
+                        r.name, r.family, r.n_init, r.u, r.halted, r.pn, r.comm, r.ann,
+                        r.s0_origin_hits, r.lohrey_hits, r.s24_fused_queries,
+                        r.w_fused_bf, r.w_fused_nb, r.fused_ops_bf, r.fused_ops_nb,
+                        r.sep_lohrey_nodes, r.sep_bit_nodes_bf, r.sep_bit_nodes_nb,
+                        r.separate_arena_nodes_bf, r.shared_arena_nodes_bf, r.dedup_saved_bf, r.shared_overlap_bf, r.cross_dedup_hits_bf,
+                        r.separate_arena_nodes_nb, r.shared_arena_nodes_nb, r.dedup_saved_nb, r.shared_overlap_nb, r.cross_dedup_hits_nb,
+                        r.total_cv_work_bf, r.total_cv_work_nb, r.shared_max_level_bf, r.shared_max_level_nb,
+                        r.slp_gates, r.lohrey_fused_bits, r.cv_rounds_lean_b, r.bitwidth_overflow_free,
+                        r.coalesce_merges_bf, r.coalesce_merges_nb, r.lift_peels_bf, r.lift_peels_nb, r.ray_shortcuts_bf, r.ray_shortcuts_nb, r.germ_jumps,
+                        r.max_d_fwd_bf, r.max_d_fwd_nb, r.max_detlc_dag_bf, r.max_detlc_dag_nb, r.mismatches, r.leaks, r.wall_ms
+                    )
+                })
+                .collect();
+            let payload = format!(
+                concat!(
+                    "{{\n",
+                    "  \"engine\": \"in4in_gpu_slab_rs\",\n",
+                    "  \"version\": \"0.8.9\",\n",
+                    "  \"mode\": \"unified_shared_arena_f2_lohrey_detlc_bit\",\n",
+                    "  \"zero_randomness_zero_hashing\": true,\n",
+                    "  \"zero_unsafe\": true,\n",
+                    "  \"wall_ms\": {:.4},\n",
+                    "  \"total_closed_utlc_titans\": {},\n",
+                    "  \"total_u\": {},\n",
+                    "  \"total_pn\": {},\n",
+                    "  \"total_s0_origin_hits\": {},\n",
+                    "  \"total_lohrey_hits\": {},\n",
+                    "  \"global_max_w_fused_bf\": {},\n",
+                    "  \"global_max_w_fused_nb\": {},\n",
+                    "  \"sum_separate_arena_nodes_bf\": {},\n",
+                    "  \"sum_shared_arena_nodes_bf\": {},\n",
+                    "  \"net_dedup_saved_bf\": {},\n",
+                    "  \"sum_shared_overlap_bf\": {},\n",
+                    "  \"sum_cross_dedup_hits_bf\": {},\n",
+                    "  \"sum_separate_arena_nodes_nb\": {},\n",
+                    "  \"sum_shared_arena_nodes_nb\": {},\n",
+                    "  \"net_dedup_saved_nb\": {},\n",
+                    "  \"sum_shared_overlap_nb\": {},\n",
+                    "  \"sum_cross_dedup_hits_nb\": {},\n",
+                    "  \"max_lohrey_fused_bits\": {},\n",
+                    "  \"all_bitwidth_overflow_free\": {},\n",
+                    "  \"total_mismatches\": {},\n",
+                    "  \"total_leaks\": {},\n",
+                    "  \"interleaved_stress\": {{\"mismatches\":{},\"leaks\":{},\"separate_f2_nodes\":{},\"separate_bit_nodes\":{},\"separate_total_nodes\":{},\"shared_total_nodes\":{},\"dedup_saved_nodes\":{},\"shared_overlap_nodes\":{},\"cross_dedup_hits\":{},\"shared_total_cv_ops\":{},\"wall_ms\":{:.4}}},\n",
+                    "  \"abstract_separators_wall_ms\": {:.4},\n",
+                    "  \"abstract_separators_mismatches\": {},\n",
+                    "  \"abstract_separators\": [\n    {}\n  ],\n",
+                    "  \"utlc_titans\": [\n    {}\n  ]\n",
+                    "}}\n"
+                ),
+                wall_ms,
+                total_cases,
+                tot_u,
+                tot_pn,
+                tot_s0,
+                tot_loh,
+                max_w_bf,
+                max_w_nb,
+                sum_sep_bf,
+                sum_sh_bf,
+                saved_bf,
+                sum_ov_bf,
+                sum_cross_bf,
+                sum_sep_nb,
+                sum_sh_nb,
+                saved_nb,
+                sum_ov_nb,
+                sum_cross_nb,
+                max_b,
+                all_bw_ok,
+                tot_mis,
+                tot_leaks,
+                stress_res.mismatches,
+                stress_res.leaks,
+                stress_res.separate_f2_nodes,
+                stress_res.separate_bit_nodes,
+                stress_res.separate_total_nodes,
+                stress_res.shared_total_nodes,
+                stress_res.dedup_saved_nodes,
+                stress_res.shared_overlap_nodes,
+                stress_res.cross_dedup_hits,
+                stress_res.shared_total_cv_ops,
+                stress_res.wall_ms,
+                abs_res.wall_ms,
+                abs_res.mismatches,
+                abs_json.join(",\n    "),
+                bench_json.join(",\n    ")
+            );
+            fs::write(&out_p, payload).expect("write shared-arena json");
+            println!("Wrote Shared-Arena JSON to {}", out_p);
+        }
         return;
     }
 
@@ -2887,9 +3444,11 @@ fn run_cli() {
         return;
     }
 
-    if profile_v084 || profile_v085 || profile_v086 || profile_v087 || profile_v088 {
+    if profile_v084 || profile_v085 || profile_v086 || profile_v087 || profile_v088 || profile_v089 {
         let mut out_rows: Vec<BenchRow> = Vec::new();
-        let tag = if profile_v088 {
+        let tag = if profile_v089 {
+            "v089"
+        } else if profile_v088 {
             "v088"
         } else if profile_v087 {
             "v087"
@@ -2990,7 +3549,7 @@ fn run_cli() {
         if let Some(out_p) = json_out {
             let bj: Vec<String> = out_rows.iter().map(|b| b.to_json()).collect();
             let payload = format!(
-                "{{\"engine\":\"in4in_gpu_slab_rs\",\"version\":\"0.8.8\",\"v08_mode\":\"{}\",\"benchmarks\":[\n  {}\n]}}\n",
+                "{{\"engine\":\"in4in_gpu_slab_rs\",\"version\":\"0.8.9\",\"v08_mode\":\"{}\",\"benchmarks\":[\n  {}\n]}}\n",
                 v08_mode_name,
                 bj.join(",\n  ")
             );
@@ -3641,7 +4200,7 @@ fn run_cli() {
             concat!(
                 "{{\n",
                 "  \"engine\": \"in4in_gpu_slab_rs\",\n",
-                "  \"version\": \"0.8.8\",\n",
+                "  \"version\": \"0.8.9\",\n",
                 "  \"v08_mode\": \"{}\",\n",
                 "  \"struct_sizes\": {{\"FastL0Cell\":{},\"L0Slot\":{},\"L0BkSlot\":{},\"L1RopeSlot\":{},\"L1BitSlot\":{},\"L1BitAuxSlot\":{},\"BigLimbSlot\":{},\"ZEntrySlot\":{},\"BasePtSlot\":{},\"IOMsg\":{}}},\n",
                 "  \"suites\": [\n    {}\n  ],\n",

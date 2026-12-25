@@ -709,6 +709,8 @@ pub type V086Config = V08Config;
 pub type V087Config = V08Config;
 /// Alias for `v0.8.8` flagship configuration preset clarity (`60F` Sector-0-First `ljump`-Guarded Hybrid `rt_lookup` + `60C` `DetLCBitDyadic` + `60B`/`60D`/`60E` Verification).
 pub type V088Config = V08Config;
+/// Alias for `v0.8.9` flagship configuration preset clarity (`62F` Dual `lift_peel` + `RangeTable`-Before-`Cut64` + Tight Left-Spine `eval_at` + `62C` Shared-Arena `F_2` Lohrey + `DetLCBitDyadic` + `62B`/`62D`/`62E` Verification).
+pub type V089Config = V08Config;
 
 impl V08Config {
     pub const fn v07_baseline() -> Self {
@@ -931,6 +933,27 @@ impl V08Config {
             audit_rank_gramcut: true,
             audit_orig_comm: true,
             ..Self::v088_sound()
+        }
+    }
+
+    /// Flagship `v0.8.9` 100% proved-sound preset (`62F` Lock-Free Dual `lift_peel` +
+    /// `RangeTable`-Before-`Cut64` + Tight Left-Spine `eval_at` + `62C` Shared-Arena `F_2` Lohrey +
+    /// `DetLCBitDyadic` + `62B`/`62D`/`62E` Verification; `BetaQuery = 0`, `0` `unsafe`!).
+    pub const fn v089_sound() -> Self {
+        Self::v088_sound()
+    }
+
+    /// Proved-sound `v0.8.9` + `SL_2(F_65521)` same-origin COMM kills (for `Omega(200k)` workloads).
+    pub const fn v089_sound_sl2() -> Self {
+        Self::v088_sound_sl2()
+    }
+
+    /// Diagnostic `v0.8.9` full 3-way audit (`audit_rank_gramcut` + `audit_orig_comm` + `58C` `oa=ob => a_∞=0`).
+    pub const fn audit_v089() -> Self {
+        Self {
+            audit_rank_gramcut: true,
+            audit_orig_comm: true,
+            ..Self::v089_sound()
         }
     }
 
@@ -1410,6 +1433,63 @@ impl L0CoreState {
     /// required, skip eager `BitSlp` `base_pt` propagation in L0 so `orig_fast_comm` + `Cut64` +
     /// `RangeTable_DAG` resolve pairs with ZERO `BitSlp` allocations, while preserving legacy
     /// `v0.7.0`..`v0.8.2` telemetry bit-for-bit!
+    /// Register-only (4-arg Win64 ABI!) `RangeTable_DAG` / `GramCut_Q` pair decider helper
+    /// (keeps `step_pair_inner` ultra-compact in L1 I-cache with ZERO stack arguments & ZERO code dup!).
+    #[inline(never)]
+    fn try_rank_gramcut_decide(
+        &mut self,
+        a_traj_rw: i32,
+        w_ab_rw: i32,
+        b_traj_rw: i32,
+    ) -> Option<(i8, u64, u8, Option<(u32, bool)>)> {
+        let (gc_ord, gc_ops, gc_g, p_ja_hint) = self.rank_gramcut.decide_pair_ord(
+            a_traj_rw,
+            w_ab_rw,
+            b_traj_rw,
+            self.v08.audit_rank_gramcut,
+        );
+        if self.rank_gramcut.is_saturated() {
+            self.rw_active = false;
+        }
+        self.l1_stats.gramcut_ops += gc_ops;
+        if u32::from(gc_g) > self.l1_stats.gramcut_max_g {
+            self.l1_stats.gramcut_max_g = u32::from(gc_g);
+        }
+        if let Some(o) = gc_ord {
+            let ord = match o {
+                core::cmp::Ordering::Less => -1,
+                core::cmp::Ordering::Equal => 0,
+                core::cmp::Ordering::Greater => 1,
+            };
+            Some((ord, gc_ops, gc_g, p_ja_hint))
+        } else {
+            self.l1_stats.gramcut_fallbacks += 1;
+            None
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn audit_rank_gramcut_result(
+        &mut self,
+        shared: &L1SharedHost,
+        a_traj: u32,
+        w_ab: u32,
+        b_traj: u32,
+        a_orig: u32,
+        b_orig: u32,
+        ord: i8,
+        gc_g: u8,
+    ) {
+        let exact_ord = self.audit_exact_pair_ord(shared, a_traj, w_ab, b_traj);
+        assert_eq!(
+            ord, exact_ord,
+            "v0.8.9 RangeTable_DAG AUDIT MISMATCH! u={} orig=({},{}) gc_ord={} exact_ord={} g={} dup_lapp={}",
+            self.stats.u_commits, a_orig, b_orig, ord, exact_ord, gc_g, self.stats.dup_lapp
+        );
+    }
+
     #[inline(always)]
     fn skip_eager_bp_in_rt_dag(&self) -> bool {
         self.rw_active && self.v08.rangetable_dag_fast && !self.v08.tracks_keys()
@@ -3800,6 +3880,35 @@ impl L0CoreState {
                 }
             }
         }
+        // v0.8.9 (62F) RangeTable-Before-Cut64 when `rangetable_dag_fast` is active!
+        if self.track_rw() && self.v08.rangetable_dag_fast {
+            let (gc_ord, gc_ops, gc_g, _) = self.rank_gramcut.decide_pair_ord(
+                a_traj_rw,
+                w_ab_rw,
+                b_traj_rw,
+                self.v08.audit_rank_gramcut,
+            );
+            if self.rank_gramcut.is_saturated() {
+                self.rw_active = false;
+            }
+            self.l1_stats.gramcut_ops += gc_ops;
+            if u32::from(gc_g) > self.l1_stats.gramcut_max_g {
+                self.l1_stats.gramcut_max_g = u32::from(gc_g);
+            }
+            if let Some(o) = gc_ord {
+                match o {
+                    CmpOrd::Less => {
+                        self.l1_stats.gramcut_dir_hits += 1;
+                        return (-1, opt_ja);
+                    }
+                    CmpOrd::Greater => {
+                        self.l1_stats.gramcut_dir_hits += 1;
+                        return (1, opt_ja);
+                    }
+                    CmpOrd::Equal => {}
+                }
+            }
+        }
         if self.v08.cut64_fast {
             if let Some(o) = shared.store.cut64_apply_two_decide(a_traj, w_ab, b_traj, 64) {
                 match o {
@@ -3823,7 +3932,7 @@ impl L0CoreState {
             Some(CmpOrd::Greater) => return (1, opt_ja),
             _ => {}
         }
-        if self.track_rw() {
+        if self.track_rw() && !self.v08.rangetable_dag_fast {
             let (gc_ord, gc_ops, gc_g, _) = self.rank_gramcut.decide_pair_ord(
                 a_traj_rw,
                 w_ab_rw,
@@ -4867,27 +4976,65 @@ impl L0CoreState {
                                         }
                                         self.end_contract(&buf);
                                     } else {
-                                        // 4. v0.8.1 / 47F Stackless L1B `Cut64` zero-allocation register exact/interval decision!
-                                        let cut64_ord: Option<i8> = if self.v08.cut64_fast {
-                                            shared
+                                        // 4. Unified v0.8.9 (`62F`) RangeTable-Before-Cut64 Hot-Path (ZERO code duplication!):
+                                        //    - When `rw_active && rangetable_dag_fast`: `RangeTable_DAG` FIRST -> `Cut64` on fallback!
+                                        //    - Legacy `v0.8.0`/`v0.8.1`/`v0.8.2` (`!rangetable_dag_fast`): `Cut64` FIRST -> `GramCut_Q`!
+                                        let mut resolved: Option<(i8, u64, bool, Option<(u32, bool)>)> = None;
+                                        if self.rw_active && self.v08.rangetable_dag_fast {
+                                            if let Some((ord, gc_ops, gc_g, p_ja_hint)) =
+                                                self.try_rank_gramcut_decide(a_traj_rw, w_ab_rw, b_traj_rw)
+                                            {
+                                                if self.v08.audit_rank_gramcut {
+                                                    self.audit_rank_gramcut_result(
+                                                        shared, a_traj, w_ab, b_traj, a_orig, b_orig,
+                                                        ord, gc_g,
+                                                    );
+                                                }
+                                                resolved = Some((ord, gc_ops, true, p_ja_hint));
+                                            }
+                                        }
+                                        if resolved.is_none() && self.v08.cut64_fast {
+                                            if let Some(o) = shared
                                                 .store
                                                 .cut64_apply_two_decide(a_traj, w_ab, b_traj, 64)
-                                                .map(|o| match o {
+                                            {
+                                                let ord = match o {
                                                     CmpOrd::Less => -1,
                                                     CmpOrd::Equal => 0,
                                                     CmpOrd::Greater => 1,
-                                                })
-                                        } else {
-                                            None
-                                        };
-                                        if let Some(ord) = cut64_ord {
+                                                };
+                                                resolved = Some((ord, 0, false, None));
+                                            }
+                                        }
+                                        if resolved.is_none()
+                                            && self.rw_active
+                                            && !self.v08.rangetable_dag_fast
+                                        {
+                                            if let Some((ord, gc_ops, gc_g, p_ja_hint)) =
+                                                self.try_rank_gramcut_decide(a_traj_rw, w_ab_rw, b_traj_rw)
+                                            {
+                                                if self.v08.audit_rank_gramcut {
+                                                    self.audit_rank_gramcut_result(
+                                                        shared, a_traj, w_ab, b_traj, a_orig, b_orig,
+                                                        ord, gc_g,
+                                                    );
+                                                }
+                                                resolved = Some((ord, gc_ops, true, p_ja_hint));
+                                            }
+                                        }
+                                        if let Some((ord, gc_ops, is_gc, p_ja_hint)) = resolved {
                                             is_commit = true;
-                                            self.l1_stats.l1_steps += 1;
-                                            self.l1_stats.query_pair_steps += 1;
+                                            let cost = 1 + gc_ops;
+                                            self.l1_stats.l1_steps += cost;
+                                            self.l1_stats.query_pair_steps += cost;
                                             self.stats.io_inline_fast += 1;
                                             self.stats.l0_no_io_hits += 1;
                                             if ord == 0 {
-                                                self.l1_stats.cut64_ann_hits += 1;
+                                                if is_gc {
+                                                    self.l1_stats.gramcut_ann_hits += 1;
+                                                } else {
+                                                    self.l1_stats.cut64_ann_hits += 1;
+                                                }
                                                 if let Some((_, b_ja)) = opt_ja_owned.take() {
                                                     self.era.push_bit(b_ja);
                                                 }
@@ -4898,7 +5045,18 @@ impl L0CoreState {
                                                     w_ab, w_ab_rw, &mut born,
                                                 );
                                             } else {
-                                                self.l1_stats.cut64_comm_hits += 1;
+                                                if is_gc {
+                                                    self.l1_stats.gramcut_comm_hits += 1;
+                                                    if w_ab_rw != RW_ID {
+                                                        if let Some((sid_ja, ex_ja)) = p_ja_hint {
+                                                            let p_ja_seed = self.rw_cat(a_traj_rw, w_ab_rw);
+                                                            self.rank_gramcut
+                                                                .seed_from_zero(p_ja_seed, sid_ja, ex_ja);
+                                                        }
+                                                    }
+                                                } else {
+                                                    self.l1_stats.cut64_comm_hits += 1;
+                                                }
                                                 self.commit_dup_comm(
                                                     shared, &mut buf, aa0, aa1, ba0, ba1,
                                                     aa0_rw, aa1_rw, ba0_rw, ba1_rw,
@@ -4909,96 +5067,16 @@ impl L0CoreState {
                                             }
                                             self.end_contract(&buf);
                                         } else {
-                                            // 5. v0.8.2 Lean-4-Proved (`47C` + `48C`) `GramCut_Q` (`top_aff`/`z_aff`
-                                            //    O(1) Affine Shifts + Inline `CutState` `g <= 8` + Exact `GramRope`)!
-                                            let gramcut_res: Option<(i8, u64, u8, Option<(u32, bool)>)> =
-                                                if self.rw_active {
-                                                    let (gc_ord, gc_ops, gc_g, p_ja_hint) =
-                                                        self.rank_gramcut.decide_pair_ord(
-                                                            a_traj_rw,
-                                                            w_ab_rw,
-                                                            b_traj_rw,
-                                                            self.v08.audit_rank_gramcut,
-                                                        );
-                                                    if self.rank_gramcut.is_saturated() {
-                                                        self.rw_active = false;
-                                                    }
-                                                    self.l1_stats.gramcut_ops += gc_ops;
-                                                    if u32::from(gc_g) > self.l1_stats.gramcut_max_g {
-                                                        self.l1_stats.gramcut_max_g = u32::from(gc_g);
-                                                    }
-                                                    if let Some(o) = gc_ord {
-                                                        let ord = match o {
-                                                            CmpOrd::Less => -1,
-                                                            CmpOrd::Equal => 0,
-                                                            CmpOrd::Greater => 1,
-                                                        };
-                                                        Some((ord, gc_ops, gc_g, p_ja_hint))
-                                                    } else {
-                                                        self.l1_stats.gramcut_fallbacks += 1;
-                                                        None
-                                                    }
-                                                } else {
-                                                    None
-                                                };
-
-                                            if let Some((ord, gc_ops, gc_g, p_ja_hint)) = gramcut_res {
-                                                if self.v08.audit_rank_gramcut {
-                                                    let exact_ord = self.audit_exact_pair_ord(
-                                                        shared, a_traj, w_ab, b_traj,
-                                                    );
-                                                    assert_eq!(
-                                                        ord, exact_ord,
-                                                        "v0.8.1 GramCut AUDIT MISMATCH! u={} orig=({},{}) gc_ord={} exact_ord={} g={} dup_lapp={}",
-                                                        self.stats.u_commits, a_orig, b_orig, ord, exact_ord, gc_g, self.stats.dup_lapp
-                                                    );
-                                                }
+                                            if let Some((_, b_ja)) = opt_ja_owned.take() {
+                                                self.era.push_bit(b_ja);
+                                            }
+                                            if let Some(worker) = sync_worker {
                                                 is_commit = true;
-                                                let cost = 1 + gc_ops;
-                                                self.l1_stats.l1_steps += cost;
-                                                self.l1_stats.query_pair_steps += cost;
-                                                self.stats.io_inline_fast += 1;
-                                                self.stats.l0_no_io_hits += 1;
-                                                if ord == 0 {
-                                                    self.l1_stats.gramcut_ann_hits += 1;
-                                                    if let Some((_, b_ja)) = opt_ja_owned.take() {
-                                                        self.era.push_bit(b_ja);
-                                                    }
-                                                    self.commit_dup_ann(
-                                                        shared, &mut buf, aa0, aa1, ba0, ba1,
-                                                        aa0_rw, aa1_rw, ba0_rw, ba1_rw,
-                                                        a_traj, b_traj, a_orig, b_orig, a_key, b_key,
-                                                        w_ab, w_ab_rw, &mut born,
-                                                    );
-                                                } else {
-                                                    self.l1_stats.gramcut_comm_hits += 1;
-                                                    if w_ab_rw != RW_ID {
-                                                        if let Some((sid_ja, ex_ja)) = p_ja_hint {
-                                                            let p_ja_seed = self.rw_cat(a_traj_rw, w_ab_rw);
-                                                            self.rank_gramcut
-                                                                .seed_from_zero(p_ja_seed, sid_ja, ex_ja);
-                                                        }
-                                                    }
-                                                    self.commit_dup_comm(
-                                                        shared, &mut buf, aa0, aa1, ba0, ba1,
-                                                        aa0_rw, aa1_rw, ba0_rw, ba1_rw,
-                                                        a_traj, b_traj, a_traj_rw, b_traj_rw,
-                                                        a_orig, b_orig, a_bp, b_bp, a_key, b_key, ord,
-                                                        opt_ja_owned.take(), false, w_ab, w_ab_rw, &mut born,
-                                                    );
-                                                }
-                                                self.end_contract(&buf);
-                                            } else {
-                                                if let Some((_, b_ja)) = opt_ja_owned.take() {
-                                                    self.era.push_bit(b_ja);
-                                                }
-                                                if let Some(worker) = sync_worker {
-                                                    is_commit = true;
-                                                    let ord = if a_orig == b_orig
-                                                        && a_orig != 0
-                                                        && !self.is_orig_dirty(a_orig)
-                                                    {
-                                                        self.l1_stats.l1_steps += 1;
+                                                let ord = if a_orig == b_orig
+                                                    && a_orig != 0
+                                                    && !self.is_orig_dirty(a_orig)
+                                                {
+                                                    self.l1_stats.l1_steps += 1;
                                                         self.l1_stats.query_pair_steps += 1;
                                                         self.l1_stats.stab_cancels += 1;
                                                         self.stats.io_inline_fast += 1;
@@ -5111,7 +5189,6 @@ impl L0CoreState {
                                 }
                             }
                         }
-                    }
                     (SlotTag::DupPos, SlotTag::App) => {
                         is_commit = true;
                         self.stats.dup_app += 1;
@@ -5917,6 +5994,10 @@ impl IN4INHwMachine {
         Self::new_v08(cfg, v088)
     }
 
+    pub fn new_v089(cfg: SlabConfig, v089: V089Config) -> Self {
+        Self::new_v08(cfg, v089)
+    }
+
     pub fn set_v08_config(&mut self, v08: V08Config) {
         self.l0.v08 = v08;
         self.l0.ensure_rank_gramcut_allocated();
@@ -5952,6 +6033,10 @@ impl IN4INHwMachine {
 
     pub fn set_v088_config(&mut self, v088: V088Config) {
         self.set_v08_config(v088);
+    }
+
+    pub fn set_v089_config(&mut self, v089: V089Config) {
+        self.set_v08_config(v089);
     }
 
     pub fn lohrey_tracker(&self) -> Option<&OnlineLohreyReflTracker> {
@@ -7609,6 +7694,7 @@ impl IN4INHwMachine {
         self.l0.l1_stats.rt_dag_soft_clears = self.l0.rank_gramcut.rt_dag.diag_soft_clears;
         self.l0.l1_stats.rt_dag_fast_rejects = self.l0.rank_gramcut.rt_dag.diag_rt_fast_rejects;
         self.l0.l1_stats.rt_dag_ljumps = self.l0.rank_gramcut.rt_dag.diag_dag_ljumps;
+        self.l0.l1_stats.rt_dag_lift_peels = self.l0.rank_gramcut.diag_lift_peels;
     }
 }
 
@@ -7705,6 +7791,13 @@ impl ConvergedHwConfig {
     pub fn v088_sound() -> Self {
         Self {
             v08: V088Config::v088_sound(),
+            ..Self::default()
+        }
+    }
+
+    pub fn v089_sound() -> Self {
+        Self {
+            v08: V089Config::v089_sound(),
             ..Self::default()
         }
     }
