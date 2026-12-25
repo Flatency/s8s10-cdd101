@@ -1,11 +1,22 @@
 #![forbid(unsafe_code)]
-//! Track 59F: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.8.7`)
+//! Track 61F: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.8.8`)
 //!
 //! Next-Generation Flagship Hardware-First Converged Flat-Slab Engine:
 //! - 100% Safe (`#![forbid(unsafe_code)]`), Zero-Dependency, Zero-Heap-Per-Node
 //! - Bit-for-bit preserved 10 GPU/ASIC POD struct widths (`FastL0Cell=32B`, `L0Slot=32B`,
 //!   `L0BkSlot=32B`, `L1RopeSlot=64B`, `L1BitSlot=64B`, `L1BitAuxSlot=64B`, `BigLimbSlot=64B`,
 //!   `ZEntrySlot=32B`, `BasePtSlot=8B`, `IOMsg=32B`) — `0` extra bytes!
+//! - `v0.8.8` Upgrades (`60B` + `60C` + `60D` + `60E` + `60F` + `61F`):
+//!   - Ported `60F`'s Sector-0-First `ljump`-Guarded Hybrid `rt_lookup` (`find_run_nxt_sector0`,
+//!     `replace_left_run`, `match_cat_deep`, 1-entry `last_run_x` cache, out-of-line `mk_cat_alloc_slow`,
+//!     single-load left-spine walks, and zero-`LOCK XCHG` single-thread ERA teardown)!
+//!   - Executable safe-Rust `60C` `DetLCBitDyadic` Engine (`DetLCBitStore`, `DetLCBitPoint`,
+//!     `DetLCBitPiece` with **adjacent-interval merging**, `DetLCBitPieceEvaluator`, `RleStackEvaluator`,
+//!     all 6 Thompson-$F$ generators + power-run skips + `O(1)` `compare_to_one` + dual-mode `BF`/`NB`
+//!     `DetLCBitOpNet` + `--bench-detlc-bit`, `0` randomness, `0` hashing, `0` `unsafe`)!
+//!   - Full Sprint `60B`/`60D`/`60E` Verification Suite (`utP0Contract`, `utComm3Kret`,
+//!     `HasOpNetContextTyping`, `Cpl_H7jK1_n{4..10}e1`, `Cpl_3way_L5R3_B3_N5`, `38`-cell Zero-Church
+//!     coupled twins `Cpl_H7jK1_ZeroC4e1` & `Cpl_H7jK1_ZeroC4e2`), `BetaQuery = 0`, `0` leaks!
 //! - `v0.8.7` Upgrades (`57C` + `58B` + `58C` + `58D` + `58F` + `59F`):
 //!   - Ported `58F`'s Adaptive `Cut64` Depth-Gate (`depth > 44 && base_pt_idx < 2`) + `ROPE_ID`
 //!     zero-stack-init fast-exit, Direct `zero_eval_memo` `O(1)` fast-path in `decide_pair_ord_rt` /

@@ -2457,3 +2457,211 @@ pub fn make_read_pn(arena: &mut TermArena, val: bool) -> TermId {
     debug_assert!(arena.is_closed(tm));
     tm
 }
+
+// =============================================================================
+// Sprint 60B / 60D / 60E Closed-UTLC Verification & Coupled-Family Constructors
+// =============================================================================
+
+fn db_left_chain(arena: &mut TermArena, n: usize, var_idx: u32) -> TermId {
+    assert!(n >= 1);
+    let mut e = arena.var(var_idx);
+    for _ in 1..n {
+        let v = arena.var(var_idx);
+        e = arena.app(e, v);
+    }
+    e
+}
+
+fn db_right_chain(arena: &mut TermArena, n: usize, var_idx: u32) -> TermId {
+    assert!(n >= 1);
+    let mut e = arena.var(var_idx);
+    for _ in 1..n {
+        let v = arena.var(var_idx);
+        e = arena.app(v, e);
+    }
+    e
+}
+
+/// Sprint 60D Minimal `P.0` Contraction Witness `utP0Contract` (`ast_size == 13`):
+/// `D (λ ((λ (1 0)) I))`.
+/// At step 4 (both `NB` and `BF`), live `P` fan has `w = X` (`w(1) = 1/2 < 1`),
+/// while `β(P) = 2` (`fanPt = 5/2`) and `w(β(P)) = 1 >= 1`!
+pub fn make_ut_p0_contract(arena: &mut TermArena) -> TermId {
+    let d = db_d(arena);
+    let v1 = arena.var(1);
+    let v0 = arena.var(0);
+    let ap_in = arena.app(v1, v0);
+    let lam_in = arena.lam(ap_in);
+    let id = db_id(arena);
+    let ap_body = arena.app(lam_in, id);
+    let lam_out = arena.lam(ap_body);
+    let tm = arena.app(d, lam_out);
+    debug_assert!(arena.is_closed(tm));
+    debug_assert_eq!(arena.ast_size(tm), 13);
+    tm
+}
+
+/// Sprint 60D Machine-Proved `COMM = 3` `(H1)` Witness `utComm3Kret` (`ast_size == 39`):
+/// halts at `62` steps (`COMM = 3`, single-`L` NF `root = id`) with exact Lean-certified
+/// `NB` loop `(1/16, 1/8, 1/4, 1/2) -> (1/32, 1/16, 1/4, 1/2)` and
+/// `BF` loop `(1/16, 1/8, 1/4, 1/2) -> (1/32, 1/16, 1/8, 1/2)`.
+pub fn make_ut_comm3_kret(arena: &mut TermArena) -> TermId {
+    // kret = λ^2 ((λ (0 I)) (λ 1))
+    let id0 = db_id(arena);
+    let v0a = arena.var(0);
+    let ap_0i = arena.app(v0a, id0);
+    let l_0i = arena.lam(ap_0i);
+    let v1a = arena.var(1);
+    let l_1 = arena.lam(v1a);
+    let ap_kr = arena.app(l_0i, l_1);
+    let kret = db_lams(arena, 2, ap_kr);
+
+    // inner = (((D (λ (0 (λ 1)))) ((λ^2 (0 1)) I)) I) I
+    let d = db_d(arena);
+    let v1b = arena.var(1);
+    let l_v1 = arena.lam(v1b);
+    let v0b = arena.var(0);
+    let ap_s50 = arena.app(v0b, l_v1);
+    let s50 = arena.lam(ap_s50);
+    let d_s50 = arena.app(d, s50);
+
+    let sw0 = arena.var(0);
+    let sw1 = arena.var(1);
+    let sw_ap = arena.app(sw0, sw1);
+    let swap1 = db_lams(arena, 2, sw_ap);
+    let id1 = db_id(arena);
+    let sw_id = arena.app(swap1, id1);
+
+    let a1 = arena.app(d_s50, sw_id);
+    let id2 = db_id(arena);
+    let a2 = arena.app(a1, id2);
+    let id3 = db_id(arena);
+    let inner = arena.app(a2, id3);
+
+    // λ ((kret inner) 0)
+    let kret_in = arena.app(kret, inner);
+    let v0_top = arena.var(0);
+    let top_ap = arena.app(kret_in, v0_top);
+    let tm = arena.lam(top_ap);
+    debug_assert!(arena.is_closed(tm));
+    debug_assert_eq!(arena.ast_size(tm), 39);
+    tm
+}
+
+/// Sprint 48E / 59C / 60B Parametric Nested Block `make_kv_nested(k, c_num, end_idx)`:
+/// `λx_{k-1}..x_0. C_{c_num} (λc. (x_0 (x_1 (... (x_{k-1} c)))) (x_0 c)) x_{end_idx}`.
+pub fn make_kv_nested(arena: &mut TermArena, k: usize, c_num: usize, end_idx: u32) -> TermId {
+    assert!(k >= 1 && (end_idx as usize) < k);
+    let mut inner = arena.var(0);
+    for v in (1..=k).rev() {
+        let vv = arena.var(v as u32);
+        inner = arena.app(vv, inner);
+    }
+    let v1 = arena.var(1);
+    let v0 = arena.var(0);
+    let ap10 = arena.app(v1, v0);
+    let body_ap = arena.app(inner, ap10);
+    let body = arena.lam(body_ap);
+    let cn = arena.church(c_num);
+    let cn_body = arena.app(cn, body);
+    let ve = arena.var(end_idx);
+    let top = arena.app(cn_body, ve);
+    let tm = db_lams(arena, k, top);
+    debug_assert!(arena.is_closed(tm));
+    tm
+}
+
+/// Sprint 59C / 60B / 60E Driver `make_drv_h7(a, b, right_inner)`:
+/// `λ (left_chain(a, 0) (0 (inner_chain(b, 0))))`.
+pub fn make_drv_h7(arena: &mut TermArena, a: usize, b: usize, right_inner: bool) -> TermId {
+    let lc = db_left_chain(arena, a, 0);
+    let inner = if right_inner {
+        db_right_chain(arena, b, 0)
+    } else {
+        db_left_chain(arena, b, 0)
+    };
+    let v0 = arena.var(0);
+    let r_ap = arena.app(v0, inner);
+    let body = arena.app(lc, r_ap);
+    let tm = arena.lam(body);
+    debug_assert!(arena.is_closed(tm));
+    tm
+}
+
+/// Sprint 59C / 60B / 60C Parametric Coupled Family `Cpl_H7jK1_n{k}e{end_idx}`:
+/// `make_drv_h7(5, 3, false) (make_kv_nested(k, 2, end_idx))`.
+pub fn make_cpl_h7_nke(arena: &mut TermArena, k: usize, end_idx: u32) -> TermId {
+    let drv = make_drv_h7(arena, 5, 3, false);
+    let blk = make_kv_nested(arena, k, 2, end_idx);
+    let tm = arena.app(drv, blk);
+    debug_assert!(arena.is_closed(tm));
+    tm
+}
+
+/// Sprint 59C / 60C 3-Way Coupled Term `Cpl_3way_L5R3_B3_N5`:
+/// `(λ ((λ (((left_chain(5, 1) right_chain(3, 1)) (0 1)))) B3)) N5_E1`.
+pub fn make_cpl_3way_l5r3(arena: &mut TermArena) -> TermId {
+    let lc5 = db_left_chain(arena, 5, 1);
+    let rc3 = db_right_chain(arena, 3, 1);
+    let ap_lr = arena.app(lc5, rc3);
+    let v0 = arena.var(0);
+    let v1 = arena.var(1);
+    let ap_01 = arena.app(v0, v1);
+    let core = arena.app(ap_lr, ap_01);
+    let lam_in = arena.lam(core);
+    let b3 = make_kv_nested(arena, 3, 2, 0);
+    let ap_b3 = arena.app(lam_in, b3);
+    let lam_out = arena.lam(ap_b3);
+    let n5_e1 = make_kv_nested(arena, 5, 2, 1);
+    let tm = arena.app(lam_out, n5_e1);
+    debug_assert!(arena.is_closed(tm));
+    tm
+}
+
+fn make_cpl_h7jk1_zeroc4_body(arena: &mut TermArena, end_var_under_dbl: u32) -> TermId {
+    // λ^4 ((λ (0 (0 end_var))) (λ ((1 (2 (3 (4 0)))) (1 0))))
+    let ve = arena.var(end_var_under_dbl);
+    let v0a = arena.var(0);
+    let ap_0e = arena.app(v0a, ve);
+    let v0b = arena.var(0);
+    let ap_dbl = arena.app(v0b, ap_0e);
+    let dbl = arena.lam(ap_dbl);
+
+    let mut chain = arena.var(0);
+    for v in (1..=4u32).rev() {
+        let vv = arena.var(v);
+        chain = arena.app(vv, chain);
+    }
+    let v1 = arena.var(1);
+    let v0 = arena.var(0);
+    let ap10 = arena.app(v1, v0);
+    let ap_body = arena.app(chain, ap10);
+    let body = arena.lam(ap_body);
+
+    let ap_top = arena.app(dbl, body);
+    let tm = db_lams(arena, 4, ap_top);
+    debug_assert!(arena.is_closed(tm));
+    tm
+}
+
+/// Sprint 60E 38-Cell Zero-Church Coupled Twin Side-A Witness `Cpl_H7jK1_ZeroC4e1` (`ast_size == 44`):
+/// `utDrvH7jK1 (λ^4 ((λ (0 (0 2))) (λ ((1 (2 (3 (4 0)))) (1 0)))))`.
+pub fn make_cpl_h7jk1_zeroc4e1(arena: &mut TermArena) -> TermId {
+    let drv = make_drv_h7(arena, 5, 3, false);
+    let body = make_cpl_h7jk1_zeroc4_body(arena, 2);
+    let tm = arena.app(drv, body);
+    debug_assert!(arena.is_closed(tm));
+    debug_assert_eq!(arena.ast_size(tm), 44);
+    tm
+}
+
+/// Sprint 60E 38-Cell Zero-Church Coupled Twin Side-B Witness `Cpl_H7jK1_ZeroC4e2` (`ast_size == 44`):
+/// `utDrvH7jK1 (λ^4 ((λ (0 (0 3))) (λ ((1 (2 (3 (4 0)))) (1 0)))))`.
+pub fn make_cpl_h7jk1_zeroc4e2(arena: &mut TermArena) -> TermId {
+    let drv = make_drv_h7(arena, 5, 3, false);
+    let body = make_cpl_h7jk1_zeroc4_body(arena, 3);
+    let tm = arena.app(drv, body);
+    debug_assert!(arena.is_closed(tm));
+    debug_assert_eq!(arena.ast_size(tm), 44);
+    tm
+}

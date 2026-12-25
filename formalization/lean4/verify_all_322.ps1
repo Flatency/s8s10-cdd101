@@ -334,7 +334,13 @@ $modules = @(
     "DetLCBitDyadicHighway3Upgrade",
     "FanIntervalDisjointAndH1Operational",
     "ZeroC38CoupledE1SideAClosure",
-    "ZeroC38CoupledE2SideBClosure"
+    "ZeroC38CoupledE2SideBClosure",
+    "ScopeChannelClosureAndConfluentTreeSheet",
+    "Boss1SingularityAndFusion",
+    "FusedHighway13OpNet",
+    "NonlinearBetaContextAndH1OpNet",
+    "IterMycE1SideAClosure",
+    "DblZeroCMixedSideBClosure"
 )
 if ($includeBridge) {
     $modules += "RAMCostCertificate"
@@ -373,11 +379,11 @@ if ($includeLampingBridge) {
 $leanVer = (& $LeanExe --version 2>&1 | Out-String).Trim()
 Write-Host "Lean compiler: $leanVer"
 if ($includeLampingBridge) {
-    Write-Host "=== Compiling ALL 316/316 Lean 4 modules (287 standalone + 29 upstream bridges) ==="
+    Write-Host "=== Compiling ALL 322/322 Lean 4 modules (293 standalone + 29 upstream bridges) ==="
 } elseif ($includeBridge) {
-    Write-Host "=== Compiling 289/316 Lean 4 modules (287 standalone + 2 S8S10 bridges; pass -UpstreamLampingLib for 316/316) ==="
+    Write-Host "=== Compiling 295/322 Lean 4 modules (293 standalone + 2 S8S10 bridges; pass -UpstreamLampingLib for 322/322) ==="
 } else {
-    Write-Host "=== Compiling 287/316 standalone Lean 4 modules (pass -UpstreamS8S10Lib <path> for all 316/316) ==="
+    Write-Host "=== Compiling 293/322 standalone Lean 4 modules (pass -UpstreamS8S10Lib <path> for all 322/322) ==="
 }
 
 $totalLines = 0

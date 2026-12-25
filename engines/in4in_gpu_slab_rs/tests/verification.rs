@@ -1,4 +1,4 @@
-//! Comprehensive Verification Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.8.7`).
+//! Comprehensive Verification Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.8.8`).
 //!
 //! Verifies:
 //! 1. Hardware struct widths (`FastL0Cell == 32B`, `L0Slot == 32B`, `L0BkSlot == 32B`, `L1RopeSlot == 64B`, `L1BitSlot == 64B`, `L1BitAuxSlot == 64B`, `BigLimbSlot == 64B`, `ZEntrySlot == 32B`, `BasePtSlot == 8B`, `IOMsg == 32B`).
@@ -17,31 +17,35 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 
 use in4in_gpu_slab_rs::benchmarks::{
-    make_alt_b68_b0101_s1, make_cant_then_sq_box, make_comm4_sq, make_ct_arg_loop, make_ct_t2,
-    make_d_alt_s1, make_dead_fan, make_dist_k, make_distinct_g6, make_double_conj_m, make_fc_4step,
-    make_ho_cant_sq, make_min_b68f0_lin, make_nest_l_k3_d4, make_omega, make_rc2_dsh1,
-    make_rc2_not_c2g, make_read_pn, make_shared_nest_cant_ua, make_shared_nest_sq_ua,
-    make_sq_alt_f0f1, make_sq_c2_on_cant, make_sqpow_ff, make_t_bf, make_t_dual_tqbf,
-    make_t_eq_tqbf, make_t_nb, make_t_swap, make_t_topsign_qbf, make_tm11_lams, make_tm_ua_ub,
-    make_unsafe_ls_btree, make_ut_d5r_dkeep1, make_ut_direct_ua3_ki3, make_ut_eq_exp_h2,
-    make_ut_eq_exp_h2_comm3, make_ut_g_hybrid, make_ut_g_mini, make_ut_m1, make_ut_nest_lk4d5e1,
-    make_ut_s284, make_ut_s509, make_ut_tower_b2sol, make_ut_ua, make_veri_sq, make_w_fc_below1,
-    QbfMatrix,
+    make_alt_b68_b0101_s1, make_cant_then_sq_box, make_comm4_sq, make_cpl_3way_l5r3,
+    make_cpl_h7_nke, make_cpl_h7jk1_zeroc4e1, make_cpl_h7jk1_zeroc4e2, make_ct_arg_loop,
+    make_ct_t2, make_d_alt_s1, make_dead_fan, make_dist_k, make_distinct_g6, make_double_conj_m,
+    make_fc_4step, make_ho_cant_sq, make_min_b68f0_lin, make_nest_l_k3_d4, make_omega,
+    make_rc2_dsh1, make_rc2_not_c2g, make_read_pn, make_shared_nest_cant_ua,
+    make_shared_nest_sq_ua, make_sq_alt_f0f1, make_sq_c2_on_cant, make_sqpow_ff, make_t_bf,
+    make_t_dual_tqbf, make_t_eq_tqbf, make_t_nb, make_t_swap, make_t_topsign_qbf, make_tm11_lams,
+    make_tm_ua_ub, make_unsafe_ls_btree, make_ut_comm3_kret, make_ut_d5r_dkeep1,
+    make_ut_direct_ua3_ki3, make_ut_eq_exp_h2, make_ut_eq_exp_h2_comm3, make_ut_g_hybrid,
+    make_ut_g_mini, make_ut_m1, make_ut_nest_lk4d5e1, make_ut_p0_contract, make_ut_s284,
+    make_ut_s509, make_ut_tower_b2sol, make_ut_ua, make_veri_sq, make_w_fc_below1, QbfMatrix,
 };
 use in4in_gpu_slab_rs::bigint::FlatLen;
 use in4in_gpu_slab_rs::bits::{BitCtx, BitSlabStore, LocalL1Stats, PassIdx, BIT_EMPTY, BIT_ONE, BIT_ZERO};
 use in4in_gpu_slab_rs::det_lc::{
-    build_deep_cancel_ladder_slp, build_fib_f2_slp, build_nested_comm_f2_slp,
-    build_thue_morse_f2_slp, detlc_f2_mul, detlc_lcp_bit_ropes, eval_f2_slp_reference_expanded,
-    lohrey_comp_wp_f2_equal, lohrey_comp_wp_f2_trivial, multi_det_lc_concat, multi_det_lc_lcp,
-    multi_det_lc_root_id, multi_det_lc_split, reduce_f2_slp, reduce_f2_slp_with_opts, ref_inv_f2,
-    ref_reduce_f2, ref_sigma_f2, CatTree, ExactMultiLevelDetLC, F2SlpGate, LohreyDetLCF2Engine,
-    NaiveJumpCatRope, TurboDetLC, F2_LIT_A, F2_LIT_B,
+    build_alt_trace_fslp, build_deep_cancel_ladder_slp, build_exp_dfwd_fslp, build_fib_f2_slp,
+    build_fibonacci_fslp, build_nested_comm_f2_slp, build_thue_morse_f2_slp, build_thue_morse_fslp,
+    detlc_f2_mul, detlc_lcp_bit_ropes, eval_f2_slp_reference_expanded, lohrey_comp_wp_f2_equal,
+    lohrey_comp_wp_f2_trivial, multi_det_lc_concat, multi_det_lc_lcp, multi_det_lc_root_id,
+    multi_det_lc_split, reduce_f2_slp, reduce_f2_slp_with_opts, ref_inv_f2, ref_reduce_f2,
+    ref_sigma_f2, rle_cap_x0_pow, rle_cap_x1_pow, rle_compare_to_one, rle_fc_inv_pow, rle_fc_pow,
+    rle_is_canonical, rle_x0_pow, rle_x1_pow, CatTree, DetLCBitOpNet, DetLCBitPieceEvaluator,
+    DetLCBitPoint, DetLCBitStore, ExactMultiLevelDetLC, F2SlpGate, LohreyDetLCF2Engine,
+    NaiveJumpCatRope, RleStackEvaluator, TurboDetLC, WireDag, F2_LIT_A, F2_LIT_B,
 };
 use in4in_gpu_slab_rs::layer0::{
     reduce_converged_hw, reduce_converged_hw_reusable, BetaFreeMode, ConvergedHwConfig,
     IN4INHwMachine, SchedPolicy, ScheduleMode, V081Config, V082Config, V083Config, V084Config,
-    V085Config, V086Config, V087Config, V08Config,
+    V085Config, V086Config, V087Config, V088Config, V08Config,
 };
 use in4in_gpu_slab_rs::layer1::{
     compose_lead0, pack_lead0, pow_lead0, unpack_lead0, Cut64, DyadBound, DyadEnd, L1SlabStore,
@@ -7962,4 +7966,715 @@ fn test_v087_58c_same_origin_ainf_zero_audit_across_all_suites() {
     }
     assert!(total_ainf_aud > 1_000, "Expected > 1000 58C a_inf=0 audits, got {}", total_ainf_aud);
     assert!(total_orig_aud > 1_000, "Expected > 1000 54A orig audits, got {}", total_orig_aud);
+}
+
+
+// =============================================================================
+// v0.8.8 Verification Tests (Track 61F: 60F Sector-0 ljump Hybrid rt_lookup +
+// 60C DetLCBitDyadic & Interval Merging + 60B/60D/60E Verification)
+// =============================================================================
+
+#[test]
+fn test_v088_60f_sector0_ljump_hybrid_rt_lookup_parity_and_pod_sizes() {
+    // 1. All 10 GPU/ASIC POD struct sizes bit-for-bit unchanged (+0B!)
+    let sz = struct_size_audit();
+    assert_eq!(sz.fast_l0_cell, 32);
+    assert_eq!(sz.l0_slot, 32);
+    assert_eq!(sz.l0_bk_slot, 32);
+    assert_eq!(sz.l1_rope_slot, 64);
+    assert_eq!(sz.l1_bit_slot, 64);
+    assert_eq!(sz.l1_bit_aux_slot, 64);
+    assert_eq!(sz.big_limb_slot, 64);
+    assert_eq!(sz.z_entry_slot, 32);
+    assert_eq!(sz.base_pt_slot, 8);
+    assert_eq!(sz.io_msg, 32);
+    assert_eq!(RangeTableDagEngine::rt_head_size(), 8);
+    assert_eq!(RangeTableDagEngine::rt_rec_slot_size(), 32);
+    assert_eq!(RangeTableDagEngine::dag_rope_node_size(), 64);
+    assert_eq!(RangeTableDagEngine::dag_jump_node_size(), 32);
+
+    // 2. Proved-sound `V088Config::v088_sound()` & `ConvergedHwConfig::v088_sound()` checks
+    let v088 = V088Config::v088_sound();
+    assert_eq!(v088.beta_free, BetaFreeMode::CoalescedO1);
+    assert!(v088.orig_comm_fast && v088.cut64_fast && v088.rangetable_dag_fast);
+    assert!(!v088.exp_l1a_key_ann && !v088.audit_rank_gramcut);
+    let conv88 = ConvergedHwConfig::v088_sound();
+    assert!(conv88.v08.rangetable_dag_fast && !conv88.v08.exp_l1a_key_ann);
+
+    // 3. Direct deep-rope (`height >= 24`) `RangeTableDagEngine` `ljump` + Sector-0 parity check!
+    {
+        let mut eng = RankGramCutEngine::new_rangetable_dag(8192, 32768, 16384);
+        let cap0 = eng.capacity_sum();
+        let base = eng.rt_dag.encode_concrete_stack(&[3, 2, 1, 0, 2, 1, 0]).unwrap();
+        let mut deep = base;
+        for _ in 0..64 {
+            deep = eng.rt_dag.concat(deep, deep).unwrap();
+        }
+        assert!(eng.rt_dag.rope_height(deep) >= 64);
+        assert!(eng.rt_dag.check_invariants(deep));
+
+        // Build word `X_1 · X_2 · X_1^{-1} · X_3 · X_2^{-1}` and evaluate repeatedly on deep ropes!
+        let mut wid = RW_ID;
+        for &lit in &[1i32, 2, -1, 3, -2, 1, -3] {
+            let a = if lit > 0 {
+                eng.dag.atom(lit as u32)
+            } else {
+                rw_inv(eng.dag.atom((-lit) as u32))
+            };
+            wid = eng.dag.cat(wid, a);
+        }
+        let (y1, _) = eng.rt_dag.eval_at(&eng.dag, wid, deep, 100_000).unwrap();
+        let (y2, _) = eng.rt_dag.eval_at(&eng.dag, wid, deep, 100_000).unwrap();
+        assert!(eng.rt_dag.rope_eq(y1, y2).unwrap());
+        let (rt, _) = eng.rt_dag.eval_at(&eng.dag, rw_inv(wid), y1, 100_000).unwrap();
+        assert!(eng.rt_dag.rope_eq(rt, deep).unwrap());
+        assert_eq!(eng.rt_dag.cmp_stacks(rt, deep).unwrap(), core::cmp::Ordering::Equal);
+        assert_eq!(eng.capacity_sum(), cap0);
+    }
+
+    // 4. Deep closed-UTLC workloads (`SqAltF0F1(5)`, `Comm4_Sq(2)`, `DoubleConj_m(8)`, `D(AltS1(6))`)
+    //    exercise Sector-0 `ljump` hybrid `rt_lookup` with 0 mismatches, BetaQuery = 0, pkB = 0, 0 leaks!
+    let audit88 = V08Config::audit_v088();
+    for (name, arena, root, cfg, check_ljumps) in [
+        {
+            let mut a = TermArena::new();
+            let r = make_sq_alt_f0f1(&mut a, 5);
+            ("SqAltF0F1(5)", a, r, SlabConfig::large(), true)
+        },
+        {
+            let mut a = TermArena::new();
+            let r = make_comm4_sq(&mut a, 2);
+            ("Comm4_Sq(2)", a, r, SlabConfig::default(), false)
+        },
+        {
+            let mut a = TermArena::new();
+            let r = make_double_conj_m(&mut a, 8);
+            ("DoubleConj_m(8)", a, r, SlabConfig::large(), false)
+        },
+        {
+            let mut a = TermArena::new();
+            let r = make_d_alt_s1(&mut a, 6);
+            ("D(AltS1(6))", a, r, SlabConfig::large(), false)
+        },
+    ] {
+        let mut m = IN4INHwMachine::new_v088(cfg, v088);
+        m.compile_term(&arena, root);
+        m.run(ScheduleMode::Warp(32), 5_000_000, 30.0);
+        assert!(m.stats().halted, "{} v0.8.8 did not halt", name);
+        assert_eq!(m.stats().beta_queries, 0);
+        assert_eq!(m.l1_stats().gramcut_fallbacks, 0);
+        assert_eq!(m.l1_stats().rt_dag_soft_clears, 0);
+        if check_ljumps {
+            assert!(
+                m.l1_stats().rt_dag_ljumps > 0,
+                "{} expected rt_dag_ljumps > 0 on deep rope",
+                name
+            );
+        }
+        let u_s = m.stats().u_commits;
+        let aud = m.teardown_and_audit();
+        assert_eq!(aud.peak_bits, 0);
+        assert!(aud.zero_heap_alloc_during_run && aud.leak_free);
+
+        let mut ma = IN4INHwMachine::new_v088(cfg, audit88);
+        ma.compile_term(&arena, root);
+        ma.run(ScheduleMode::Warp(32), 5_000_000, 30.0);
+        assert!(ma.stats().halted);
+        assert_eq!(ma.stats().u_commits, u_s);
+        assert_eq!(ma.l1_stats().orig_comm_audit_mismatches, 0);
+        assert_eq!(ma.l1_stats().same_orig_ainf_violations, 0);
+        assert!(ma.teardown_and_audit().leak_free);
+    }
+}
+
+#[test]
+fn test_v088_60c_detlc_bit_dyadic_primitives_and_all6_generators() {
+    let mut st = DetLCBitStore::new();
+    let alt17: Vec<(bool, u64)> = (0..17).map(|i| ((i & 1) == 1, 1u64)).collect();
+    let test_rle: Vec<(u64, Vec<(bool, u64)>)> = vec![
+        (0, vec![]),
+        (1, vec![]),
+        (2, vec![]),
+        (3, vec![]),
+        (0, vec![(false, 1)]),
+        (0, vec![(false, 3)]),
+        (0, vec![(true, 1), (false, 1)]),
+        (0, vec![(true, 3), (false, 2)]),
+        (0, vec![(false, 2), (true, 2), (false, 1)]),
+        (0, vec![(true, 3), (false, 3), (true, 1), (false, 1)]),
+        (0, vec![(true, 4), (false, 3), (true, 1), (false, 3), (true, 1), (false, 1)]),
+        (1, vec![(false, 2), (true, 1), (false, 2)]),
+        (2, vec![(true, 2), (false, 1)]),
+        (2, alt17),
+    ];
+
+    let mut checks = 0usize;
+    for (sl, ru) in &test_rle {
+        assert!(rle_is_canonical(ru));
+        let pt = st.from_rle(*sl, ru);
+        assert!(st.is_canonical_bit_rope(pt.frac));
+        assert_eq!(st.to_rle(pt), (*sl, ru.clone()));
+        if pt.frac != 0 {
+            assert_eq!(
+                st.td.leftmost_lvl1(pt.frac),
+                Some((st.td.first_sym(pt.frac), st.td.first_cnt(pt.frac)))
+            );
+            assert_eq!(
+                st.td.rightmost_lvl1(pt.frac),
+                Some((st.td.last_sym(pt.frac), st.td.last_cnt(pt.frac)))
+            );
+            let flat = st.td.to_vec(pt.frac);
+            assert_eq!(pt.frac, st.td.from_seq_scratch(&flat));
+        }
+        for m in 0..7u64 {
+            let pairs: [(
+                fn(u64, &[(bool, u64)], u64) -> (u64, Vec<(bool, u64)>),
+                fn(&mut DetLCBitStore, DetLCBitPoint, u64) -> DetLCBitPoint,
+            ); 6] = [
+                (rle_x0_pow, DetLCBitStore::x0_pow),
+                (rle_cap_x0_pow, DetLCBitStore::cap_x0_pow),
+                (rle_x1_pow, DetLCBitStore::x1_pow),
+                (rle_cap_x1_pow, DetLCBitStore::cap_x1_pow),
+                (rle_fc_pow, DetLCBitStore::fc_pow),
+                (rle_fc_inv_pow, DetLCBitStore::fc_inv_pow),
+            ];
+            for (rfn, dfn) in pairs {
+                let r_out = rfn(*sl, ru, m);
+                let d_out = dfn(&mut st, pt, m);
+                assert!(st.is_canonical_bit_rope(d_out.frac));
+                assert_eq!(st.to_rle(d_out), r_out);
+                assert_eq!(st.compare_to_one(d_out), rle_compare_to_one(&r_out));
+                if d_out.frac != 0 {
+                    assert_eq!(
+                        st.td.leftmost_lvl1(d_out.frac),
+                        Some((st.td.first_sym(d_out.frac), st.td.first_cnt(d_out.frac)))
+                    );
+                    assert_eq!(
+                        st.td.rightmost_lvl1(d_out.frac),
+                        Some((st.td.last_sym(d_out.frac), st.td.last_cnt(d_out.frac)))
+                    );
+                }
+                checks += 1;
+            }
+        }
+    }
+    assert_eq!(checks, 14 * 6 * 7);
+
+    // Huge M = 2^24 round-trip checks across all 6 generators!
+    let m_big = 1u64 << 24;
+    for (sl, ru) in &test_rle {
+        let pt = st.from_rle(*sl, ru);
+        let a = st.x0_pow(pt, m_big);
+        assert_eq!(st.cap_x0_pow(a, m_big), pt);
+        let b = st.cap_x0_pow(pt, m_big);
+        assert_eq!(st.x0_pow(b, m_big), pt);
+        let c = st.x1_pow(pt, m_big);
+        assert_eq!(st.cap_x1_pow(c, m_big), pt);
+        let d = st.fc_pow(pt, m_big);
+        assert_eq!(st.fc_inv_pow(d, m_big), pt);
+        let e = st.fc_inv_pow(pt, m_big);
+        assert_eq!(st.fc_pow(e, m_big), pt);
+    }
+
+    // Exact dyadic encoding & `cmp_points` order check across 32 dyadic rationals
+    let dyads: Vec<(u64, u32)> = vec![
+        (1, 5), (1, 4), (3, 4), (1, 3), (3, 3), (1, 2), (5, 3), (3, 2), (7, 3),
+        (1, 1), (9, 4), (5, 2), (11, 4), (3, 1), (13, 4), (7, 2), (15, 4), (1, 0),
+        (17, 4), (19, 4), (5, 2), (3, 1), (7, 2), (2, 0), (5, 1), (3, 0), (7, 1), (4, 0),
+    ];
+    let pts: Vec<(DetLCBitPoint, u64, u32)> = dyads
+        .iter()
+        .map(|&(n, e)| {
+            let p = st.from_dyadic(n, e);
+            assert!(st.is_canonical_bit_rope(p.frac));
+            let (rn, re) = st.to_dyadic_u64(p).unwrap();
+            assert_eq!((n as u128) << re, (rn as u128) << e);
+            (p, rn, re)
+        })
+        .collect();
+    for &(pa, na, ea) in &pts {
+        for &(pb, nb, eb) in &pts {
+            let exp = ((na as u128) << eb).cmp(&((nb as u128) << ea));
+            assert_eq!(st.cmp_points(pa, pb), exp);
+        }
+    }
+
+    // Huge 2^21-bit alternating rope: `lcp_with_hops == lcp_binsearch`
+    let z1 = st.td.mk_run_u64(0, 1);
+    let o1 = st.td.mk_run_u64(1, 1);
+    let mut alt = st.td.concat(z1, o1);
+    for _ in 0..20 {
+        alt = st.td.concat(alt, alt);
+    }
+    let alt_p = st.td.concat(alt, z1);
+    let (lcp_td, _) = st.td.lcp_with_hops(alt_p, alt);
+    let lcp_bs = st.td.lcp_binsearch(alt_p, alt);
+    assert_eq!(lcp_td, lcp_bs);
+    assert_eq!(lcp_td, FlatLen::from_u64(1u64 << 21));
+    assert!(st.dag_size(alt_p) <= 15);
+}
+
+#[test]
+fn test_v088_60c_detlc_bit_dyadic_exponential_separations() {
+    // 1. `altTraceFSLP(k = 4, 8, 12, 16, 24, 30)`:
+    //    `k=16` matches RLE-Stack's exact 131,073 runs; `k=30` crushes 2.14B runs to 11 DAG nodes!
+    for &k in &[4usize, 8, 12, 16, 24, 30] {
+        let (words, _mid_g, final_g) = build_alt_trace_fslp(k);
+        let r_unm = DetLCBitPieceEvaluator::eval_fresh_at_one(&words, final_g, false);
+        let r_mrg = DetLCBitPieceEvaluator::eval_fresh_at_one(&words, final_g, true);
+        assert_eq!(r_unm.slot, 0);
+        assert_eq!(r_unm.frac_len, FlatLen::ONE);
+        assert_eq!(r_unm.cmp_one, core::cmp::Ordering::Less);
+        assert_eq!(r_mrg.slot, 0);
+        assert_eq!(r_mrg.frac_len, FlatLen::ONE);
+        assert_eq!(r_mrg.cmp_one, core::cmp::Ordering::Less);
+        assert!(
+            r_unm.max_trace_dag_nodes <= 15,
+            "altTraceFSLP(k={}) expected <= 15 DAG nodes, got {}",
+            k,
+            r_unm.max_trace_dag_nodes
+        );
+        if k == 30 {
+            assert_eq!(
+                r_unm.max_trace_dag_nodes, 11,
+                "altTraceFSLP(k=30) expected exact 60C 11 DAG nodes!"
+            );
+        }
+        if k <= 16 {
+            let rr = RleStackEvaluator::eval_fresh_at_one(&words, final_g);
+            assert_eq!(rr.pt, (0, vec![(false, 1)]));
+            assert_eq!(rr.max_pt_runs as u64, (1u64 << (k + 1)) + 1);
+        }
+    }
+
+    // 2. Aperiodic Thue-Morse (`k = 8, 16, 30`, 1.07B bits at k=30!)
+    for &k in &[8usize, 16, 30] {
+        let (words, final_g) = build_thue_morse_fslp(k);
+        let r_unm = DetLCBitPieceEvaluator::eval_fresh_at_one(&words, final_g, false);
+        let r_mrg = DetLCBitPieceEvaluator::eval_fresh_at_one(&words, final_g, true);
+        assert_eq!(r_unm.slot, 0);
+        assert_eq!(r_unm.frac_len, FlatLen::ONE);
+        assert_eq!(r_mrg.slot, 0);
+        assert_eq!(r_mrg.frac_len, FlatLen::ONE);
+        assert!(
+            r_unm.max_trace_dag_nodes <= 600,
+            "ThueMorse(k={}) expected O(k) DAG nodes <= 600, got {}",
+            k,
+            r_unm.max_trace_dag_nodes
+        );
+        if k <= 16 {
+            let rr = RleStackEvaluator::eval_fresh_at_one(&words, final_g);
+            assert_eq!(rr.pt, (0, vec![(false, 1)]));
+            assert!(rr.max_trace_runs > 100);
+        }
+    }
+
+    // 3. Aperiodic Sturmian Fibonacci (`k = 14, 20, 40`)
+    for &k in &[14usize, 20, 40] {
+        let (words, final_g) = build_fibonacci_fslp(k);
+        let r_unm = DetLCBitPieceEvaluator::eval_fresh_at_one(&words, final_g, false);
+        let r_mrg = DetLCBitPieceEvaluator::eval_fresh_at_one(&words, final_g, true);
+        assert_eq!(r_unm.slot, 0);
+        assert_eq!(r_unm.frac_len, FlatLen::ONE);
+        assert_eq!(r_mrg.slot, 0);
+        assert_eq!(r_mrg.frac_len, FlatLen::ONE);
+        assert!(
+            r_unm.max_trace_dag_nodes <= 600,
+            "Fibonacci(k={}) expected O(k) DAG nodes <= 600, got {}",
+            k,
+            r_unm.max_trace_dag_nodes
+        );
+        if k <= 20 {
+            let rr = RleStackEvaluator::eval_fresh_at_one(&words, final_g);
+            assert_eq!(rr.pt, (0, vec![(false, 1)]));
+        }
+    }
+
+    // 4. `ExpDfwd(k = 24, 30)` (`1.07B` bits at k=30!)
+    for &k in &[24usize, 30] {
+        let (words, gp) = build_exp_dfwd_fslp(k);
+        let res = DetLCBitPieceEvaluator::eval_fresh_at_one(&words, gp, true);
+        assert_eq!(res.slot, 1);
+        assert_eq!(res.frac_len, FlatLen::from_u64(1u64 << k));
+        assert!(res.max_trace_dag_nodes <= 10);
+    }
+}
+
+#[test]
+fn test_v088_60c_detlc_bit_dyadic_closed_utlc_and_interval_merging() {
+    let mut cases: Vec<(String, TermArena, TermId, u64)> = Vec::new();
+    for m in 1..=6usize {
+        let mut a = TermArena::new();
+        let r = make_d_alt_s1(&mut a, m);
+        cases.push((format!("D(AltS1({}))", m), a, r, 1000));
+    }
+    for d in 1..=3usize {
+        let mut a = TermArena::new();
+        let r = make_sq_alt_f0f1(&mut a, d);
+        cases.push((format!("SqAlt({})", d), a, r, 1200));
+    }
+    for m in 1..=4usize {
+        let mut a = TermArena::new();
+        let r = make_double_conj_m(&mut a, m);
+        cases.push((format!("DoubleConj({})", m), a, r, 900));
+    }
+    for &k in &[4usize, 12, 20] {
+        let mut a = TermArena::new();
+        let r = make_rc2_dsh1(&mut a, k);
+        cases.push((format!("RC2_Dsh1({})", k), a, r, 450));
+    }
+    for k in 1..=4usize {
+        let mut a = TermArena::new();
+        let r = make_shared_nest_cant_ua(&mut a, k);
+        cases.push((format!("SharedNestCant_UA_k{}", k), a, r, 800));
+    }
+
+    let mut total_pns = 0u64;
+    let mut total_merges_bf = 0u64;
+    let mut total_merges_nb = 0u64;
+
+    for (name, arena, root, max_steps) in &cases {
+        let mut bf_unm = DetLCBitOpNet::compile_term(arena, *root, true, false, true);
+        bf_unm.run_steps(*max_steps, false);
+        let mut bf_mrg = DetLCBitOpNet::compile_term(arena, *root, true, true, false);
+        bf_mrg.run_steps(*max_steps, false);
+        let mut nb_unm = DetLCBitOpNet::compile_term(arena, *root, false, false, true);
+        nb_unm.run_steps(*max_steps, false);
+        let mut nb_mrg = DetLCBitOpNet::compile_term(arena, *root, false, true, false);
+        nb_mrg.run_steps(*max_steps, false);
+
+        assert_eq!(bf_unm.mismatches, 0, "{} BF unmerged mismatch", name);
+        assert_eq!(bf_mrg.mismatches, 0, "{} BF merged mismatch", name);
+        assert_eq!(nb_unm.mismatches, 0, "{} NB unmerged mismatch", name);
+        assert_eq!(nb_mrg.mismatches, 0, "{} NB merged mismatch", name);
+        assert_eq!(bf_unm.steps, bf_mrg.steps, "{} BF step drift", name);
+        assert_eq!(bf_unm.comm_count, bf_mrg.comm_count, "{} BF comm drift", name);
+        assert_eq!(bf_unm.ann_count, bf_mrg.ann_count, "{} BF ann drift", name);
+        assert_eq!(nb_unm.steps, nb_mrg.steps, "{} NB step drift", name);
+        assert_eq!(nb_unm.comm_count, nb_mrg.comm_count, "{} NB comm drift", name);
+        assert_eq!(nb_unm.ann_count, nb_mrg.ann_count, "{} NB ann drift", name);
+        assert_eq!(bf_unm.comm_count, nb_unm.comm_count, "{} BF vs NB comm drift", name);
+        assert_eq!(bf_unm.ann_count, nb_unm.ann_count, "{} BF vs NB ann drift", name);
+        assert!(
+            bf_mrg.eval.max_piece_tbl() <= bf_unm.eval.max_piece_tbl(),
+            "{} BF interval merge grew max_piece_tbl",
+            name
+        );
+        assert!(
+            nb_mrg.eval.max_piece_tbl() <= nb_unm.eval.max_piece_tbl(),
+            "{} NB interval merge grew max_piece_tbl",
+            name
+        );
+        total_pns += bf_unm.pns;
+        total_merges_bf += bf_mrg.eval.total_merges;
+        total_merges_nb += nb_mrg.eval.total_merges;
+    }
+
+    assert!(total_pns > 500, "Expected > 500 PN queries, got {}", total_pns);
+    assert!(
+        total_merges_bf > 0 && total_merges_nb > 0,
+        "Expected adjacent-interval merges > 0 (bf={}, nb={})",
+        total_merges_bf,
+        total_merges_nb
+    );
+}
+
+#[test]
+fn test_v088_60b_pl_ivt_fixed_germ_and_cpl_h7jk1_parametric_parity() {
+    let v088 = V088Config::v088_sound();
+    let audit88 = V08Config::audit_v088();
+    let lohrey_cfg = V08Config::audit_lohrey();
+
+    let mut cases: Vec<(String, TermArena, TermId, u64)> = Vec::new();
+    for &k in &[4usize, 5, 6, 7, 8, 10] {
+        let mut a = TermArena::new();
+        let r = make_cpl_h7_nke(&mut a, k, 1);
+        cases.push((format!("Cpl_H7jK1_n{}e1", k), a, r, 1_000));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_cpl_3way_l5r3(&mut a);
+        cases.push(("Cpl_3way_L5R3_B3_N5".into(), a, r, 1_500));
+    }
+
+    for (name, arena, root, max_steps) in &cases {
+        // 1. DetLCBitOpNet (`BF` + `NB`, interval-merged + RLE cross-check, 0 mismatches!)
+        let mut bf = DetLCBitOpNet::compile_term(arena, *root, true, true, true);
+        bf.run_steps(*max_steps, false);
+        let mut nb = DetLCBitOpNet::compile_term(arena, *root, false, true, true);
+        nb.run_steps(*max_steps, false);
+        assert_eq!(bf.mismatches, 0, "{} DetLC BF mismatch", name);
+        assert_eq!(nb.mismatches, 0, "{} DetLC NB mismatch", name);
+        assert_eq!(bf.comm_count, nb.comm_count, "{} BF vs NB comm mismatch", name);
+        assert_eq!(bf.ann_count, nb.ann_count, "{} BF vs NB ann mismatch", name);
+        assert!(bf.comm_count > 10, "{} expected substantial COMM activity", name);
+
+        // 2. IN4INHwMachine (`v088_sound` + `audit_v088` + `audit_lohrey`) bounded parity!
+        let mut ms = IN4INHwMachine::new_v088(SlabConfig::default(), v088);
+        ms.compile_term(arena, *root);
+        ms.run(ScheduleMode::Sequential, *max_steps, 15.0);
+        assert_eq!(ms.stats().beta_queries, 0);
+        assert_eq!(ms.stats().cert_violations, 0);
+        assert!(ms.stats().zero_heap_alloc_during_run);
+        let comm_s = ms.stats().dup_comm;
+        let ann_s = ms.stats().dup_ann;
+        assert!(ms.teardown_and_audit().leak_free);
+
+        let mut ma = IN4INHwMachine::new_v088(SlabConfig::default(), audit88);
+        ma.compile_term(arena, *root);
+        ma.run(ScheduleMode::Sequential, *max_steps, 15.0);
+        assert_eq!(ma.stats().dup_comm, comm_s);
+        assert_eq!(ma.stats().dup_ann, ann_s);
+        assert_eq!(ma.l1_stats().orig_comm_audit_mismatches, 0);
+        assert_eq!(ma.l1_stats().same_orig_ainf_violations, 0);
+        assert!(ma.teardown_and_audit().leak_free);
+
+        let mut ml = IN4INHwMachine::new_v088(SlabConfig::default(), lohrey_cfg);
+        ml.compile_term(arena, *root);
+        ml.run(ScheduleMode::Sequential, (*max_steps).min(600), 15.0);
+        assert_eq!(ml.l1_stats().same_orig_ainf_violations, 0);
+        assert_eq!(ml.lohrey_tracker().unwrap().mismatches, 0);
+        assert!(ml.teardown_and_audit().leak_free);
+    }
+}
+
+#[test]
+fn test_v088_60d_ut_p0_contract_and_context_typing_parity() {
+    // 1. Exact Sprint 60D Witness 1: `utP0Contract` (`ast_size == 13`) at step 4 (BOTH NB & BF)!
+    //    Lean 60D `theorem_kernel_cert_utP0Contract_refutes_P0_w1_ge_one`:
+    //      live P fan has `w = paX` (`w(1) = 1/2 < 1`), `beta(P) = 2`, `fanPt = 5/2`, `w(beta(P)) = 1 >= 1`!
+    let mut a_p0 = TermArena::new();
+    let r_p0 = make_ut_p0_contract(&mut a_p0);
+    assert_eq!(a_p0.ast_size(r_p0), 13);
+
+    for &beta_free in &[false, true] {
+        let mut net = DetLCBitOpNet::compile_term(&a_p0, r_p0, beta_free, true, true);
+        net.run_steps(4, true);
+        assert_eq!(net.mismatches, 0);
+        let fans = net.inspect_pos_fans();
+        assert_eq!(fans.len(), 1, "utP0Contract step 4 expected exactly 1 live P fan");
+        let f = &fans[0];
+        assert_eq!(f.wire, WireDag::X, "utP0Contract step 4 expected P.0 wire == paX");
+        assert_eq!(f.w_one, (1, 1), "w(1) expected 1/2 < 1");
+        assert_eq!(f.beta_p, (2, 0), "beta(P) expected 2");
+        assert_eq!(f.fan_pt, (5, 1), "fanPt expected 5/2");
+        assert_eq!(f.w_beta_p, (1, 0), "w(beta(P)) expected 1 >= 1");
+
+        // Run to completion checking `PosFanBetaGeOne ∧ PosFanWireBetaGeOne ∧ LamBinderWireGeOne ∧ FanIntervalDisjoint`!
+        net.run_steps(200, true);
+        assert!(net.todo.is_empty(), "utP0Contract should halt");
+        assert_eq!(net.inv_audit.pos_fan_beta_violations, 0);
+        assert_eq!(net.inv_audit.pos_fan_wire_beta_violations, 0);
+        assert_eq!(net.inv_audit.lam_binder_violations, 0);
+        assert_eq!(net.inv_audit.fan_interval_disjoint_violations, 0);
+    }
+
+    // Also verify `utP0Contract` NF parity on `IN4INHwMachine` (`v0.7` vs `v088_sound` vs `audit_v088` vs `DemandWalk`)!
+    let (nf_ref, _, _, _) = run_and_readback(&a_p0, r_p0, SlabConfig::default(), ScheduleMode::Warp(32));
+    for cfg in [V088Config::v088_sound(), V08Config::audit_v088()] {
+        let mut m = IN4INHwMachine::new_v088(SlabConfig::default(), cfg);
+        m.compile_term(&a_p0, r_p0);
+        m.run(ScheduleMode::Warp(32), 100_000, 10.0);
+        assert!(m.stats().halted && m.stats().beta_queries == 0);
+        let (ra, rr) = m.readback(100_000).unwrap();
+        assert_eq!(ra.to_blc(rr), nf_ref);
+        assert!(m.teardown_and_audit().leak_free);
+    }
+
+    // 2. Exact Sprint 60D Witness 2: `utM1` (`ast_size == 15`) at step 31 (`COMM 2 -> 3`, BOTH NB & BF)!
+    //    Lean 60D `theorem_kernel_cert_utM1_dl1_vs_dl1_comm`:
+    //      (comm=2, p=3/2, q=5/2, wbu=1, bv=2, g1=3/8, gi=19/16)!
+    let mut a_m1 = TermArena::new();
+    let r_m1 = make_ut_m1(&mut a_m1);
+    assert_eq!(a_m1.ast_size(r_m1), 15);
+    for &beta_free in &[false, true] {
+        let mut net = DetLCBitOpNet::compile_term(&a_m1, r_m1, beta_free, true, true);
+        net.run_steps(31, true);
+        assert_eq!(net.mismatches, 0);
+        let snap = net.inspect_head_pn().expect("utM1 step 31 head pair must be P><N");
+        assert_eq!(snap.comm_count, 2);
+        assert_eq!(snap.p, (3, 1), "p expected 3/2");
+        assert_eq!(snap.q, (5, 1), "q expected 5/2");
+        assert_eq!(snap.w_beta_u, (1, 0), "w(beta(u)) expected 1");
+        assert_eq!(snap.beta_v, (2, 0), "beta(v) expected 2");
+        assert_eq!(snap.g1, (3, 3), "g(1) expected 3/8");
+        assert_eq!(snap.gi, (19, 4), "g^-1(1) expected 19/16");
+
+        // Advance through step 100 verifying ZERO 60D context-typing / FanIntervalDisjoint violations!
+        net.run_steps(70, true);
+        assert_eq!(net.mismatches, 0);
+        assert_eq!(net.inv_audit.pos_fan_beta_violations, 0);
+        assert_eq!(net.inv_audit.pos_fan_wire_beta_violations, 0);
+        assert_eq!(net.inv_audit.lam_binder_violations, 0);
+        assert_eq!(net.inv_audit.fan_interval_disjoint_violations, 0);
+        assert!(net.inv_audit.pn_comms_checked >= 3);
+    }
+
+    // 3. `HasOpNetContextTyping` invariant stress on `D(AltS1(2))` & `DoubleConj(1)`!
+    for (a, r) in [
+        {
+            let mut a = TermArena::new();
+            let r = make_d_alt_s1(&mut a, 2);
+            (a, r)
+        },
+        {
+            let mut a = TermArena::new();
+            let r = make_double_conj_m(&mut a, 1);
+            (a, r)
+        },
+    ] {
+        for &beta_free in &[false, true] {
+            let mut net = DetLCBitOpNet::compile_term(&a, r, beta_free, true, false);
+            net.run_steps(250, true);
+            assert_eq!(net.mismatches, 0);
+            assert_eq!(net.inv_audit.pos_fan_beta_violations, 0);
+            assert_eq!(net.inv_audit.pos_fan_wire_beta_violations, 0);
+            assert_eq!(net.inv_audit.lam_binder_violations, 0);
+            assert_eq!(net.inv_audit.fan_interval_disjoint_violations, 0);
+        }
+    }
+}
+
+#[test]
+fn test_v088_60d_ut_comm3_kret_h1_and_bf_nb_parity() {
+    // Exact Sprint 60D Witness 3: `utComm3Kret` (`ast_size == 39`, `62` steps, `COMM = 3`, single-`L` NF)!
+    // Lean 60D `theorem_kernel_cert_utComm3Kret_H1`:
+    //   NB at (1/16, 1/8, 1/4, 1/2): root = id, loop = (1/32, 1/16, 1/4, 1/2)
+    //   BF at (1/16, 1/8, 1/4, 1/2): root = id, loop = (1/32, 1/16, 1/8, 1/2)
+    let mut a = TermArena::new();
+    let r = make_ut_comm3_kret(&mut a);
+    assert_eq!(a.ast_size(r), 39);
+
+    let probes = [(1u64, 4u32), (1, 3), (1, 2), (1, 1)];
+    for (beta_free, exp_loop) in [
+        (false, [(1u64, 5u32), (1, 4), (1, 2), (1, 1)]),
+        (true, [(1u64, 5u32), (1, 4), (1, 3), (1, 1)]),
+    ] {
+        let mut net = DetLCBitOpNet::compile_term(&a, r, beta_free, true, true);
+        net.run_steps(62, true);
+        assert_eq!(net.steps, 62, "utComm3Kret expected exact 62 steps");
+        assert!(net.todo.is_empty(), "utComm3Kret must halt at step 62");
+        assert_eq!(net.mismatches, 0);
+        assert_eq!(net.inv_audit.pos_fan_beta_violations, 0);
+        assert_eq!(net.inv_audit.pos_fan_wire_beta_violations, 0);
+        assert_eq!(net.inv_audit.lam_binder_violations, 0);
+        assert_eq!(net.inv_audit.fan_interval_disjoint_violations, 0);
+
+        let snap = net.inspect_single_l(probes).expect("utComm3Kret NF must be single-L");
+        assert!(snap.halted);
+        assert_eq!(snap.comm_count, 3);
+        assert_eq!(snap.root_vals, probes, "root wire must be identity");
+        assert_eq!(snap.loop_vals, exp_loop, "single-L loop values mismatch (bf={})", beta_free);
+    }
+
+    // Full `IN4INHwMachine` parity across v0.7 baseline, v088_sound, audit_v088, audit_lohrey, DemandWalk!
+    let (nf0, _, _, _) = run_and_readback(&a, r, SlabConfig::default(), ScheduleMode::Sequential);
+    assert_eq!(nf0, "0010", "utComm3Kret normal form must be I (0010)");
+    for cfg in [
+        V088Config::v088_sound(),
+        V08Config::audit_v088(),
+        V08Config::audit_lohrey(),
+    ] {
+        let mut m = IN4INHwMachine::new_v088(SlabConfig::default(), cfg);
+        m.compile_term(&a, r);
+        m.run(ScheduleMode::Sequential, 100_000, 10.0);
+        assert!(m.stats().halted);
+        assert_eq!(m.stats().dup_comm, 3);
+        assert_eq!(m.stats().beta_queries, 0);
+        assert_eq!(m.l1_stats().orig_comm_audit_mismatches, 0);
+        assert_eq!(m.l1_stats().same_orig_ainf_violations, 0);
+        if let Some(tr) = m.lohrey_tracker() {
+            assert_eq!(tr.mismatches, 0);
+        }
+        let (ra, rr) = m.readback(100_000).unwrap();
+        assert_eq!(ra.to_blc(rr), nf0);
+        assert!(m.teardown_and_audit().leak_free);
+    }
+    let dw = reduce_converged_hw(&a, r, ConvergedHwConfig::v088_sound(), 100_000, 10.0, true).unwrap();
+    assert!(dw.stats.halted && dw.stats.beta_queries == 0 && dw.audit.leak_free);
+    let (da, dr) = dw.readback.unwrap();
+    assert_eq!(da.to_blc(dr), nf0);
+}
+
+#[test]
+fn test_v088_60e_zeroc38_coupled_twins_e1_e2_exact_parity() {
+    // Exact Sprint 60E 38-cell Zero-Church coupled twins `Cpl_H7jK1_ZeroC4e1` & `Cpl_H7jK1_ZeroC4e2`
+    // (`ast_size == 44` each, zero Church numerals, divergent infinite `e1`/`e2` coupled twins):
+    // verified across v0.7 baseline, v088_sound, audit_v088, audit_lohrey, and DetLCBitOpNet (BF & NB)!
+    let twins = [
+        {
+            let mut a = TermArena::new();
+            let r = make_cpl_h7jk1_zeroc4e1(&mut a);
+            ("Cpl_H7jK1_ZeroC4e1", a, r)
+        },
+        {
+            let mut a = TermArena::new();
+            let r = make_cpl_h7jk1_zeroc4e2(&mut a);
+            ("Cpl_H7jK1_ZeroC4e2", a, r)
+        },
+    ];
+
+    for (name, arena, root) in &twins {
+        assert_eq!(arena.ast_size(*root), 44, "{} expected ast_size == 44", name);
+
+        // 1. Exact `DetLCBitOpNet` (BF & NB, interval-merged + RLE cross-check + 60D invariant check)
+        let mut bf = DetLCBitOpNet::compile_term(arena, *root, true, true, true);
+        let mut nb = DetLCBitOpNet::compile_term(arena, *root, false, true, true);
+        assert_eq!(bf.nodes.len(), 38, "{} expected exact 60E 38 compiled cells!", name);
+        assert_eq!(nb.nodes.len(), 38, "{} expected exact 60E 38 compiled cells!", name);
+        bf.run_steps(1_200, false);
+        nb.run_steps(1_200, false);
+        assert_eq!(bf.mismatches, 0, "{} DetLC BF mismatch", name);
+        assert_eq!(nb.mismatches, 0, "{} DetLC NB mismatch", name);
+        assert_eq!(bf.comm_count, nb.comm_count, "{} BF vs NB comm mismatch", name);
+        assert_eq!(bf.ann_count, nb.ann_count, "{} BF vs NB ann mismatch", name);
+        assert!(bf.comm_count > 100, "{} expected > 100 COMMs in 1,200 steps", name);
+
+        // Check 60D invariants over first 200 steps on both BF & NB!
+        let mut bf_inv = DetLCBitOpNet::compile_term(arena, *root, true, true, false);
+        bf_inv.run_steps(200, true);
+        assert_eq!(bf_inv.inv_audit.pos_fan_beta_violations, 0);
+        assert_eq!(bf_inv.inv_audit.pos_fan_wire_beta_violations, 0);
+        assert_eq!(bf_inv.inv_audit.lam_binder_violations, 0);
+        assert_eq!(bf_inv.inv_audit.fan_interval_disjoint_violations, 0);
+
+        // 2. Exact `IN4INHwMachine` parity across `v0.7` baseline, `v088_sound`, `audit_v088`, `audit_lohrey`!
+        let bound_u = 1_500u64;
+        let mut m0 = IN4INHwMachine::new_v08(SlabConfig::default(), V08Config::v07_baseline());
+        m0.compile_term(arena, *root);
+        m0.run(ScheduleMode::Sequential, bound_u, 15.0);
+        assert_eq!(m0.stats().u_commits, bound_u);
+        assert!(m0.stats().dup_comm > 100);
+        assert!(m0.teardown_and_audit().leak_free);
+
+        let mut ms = IN4INHwMachine::new_v088(SlabConfig::default(), V088Config::v088_sound());
+        ms.compile_term(arena, *root);
+        ms.run(ScheduleMode::Sequential, bound_u, 15.0);
+        assert_eq!(ms.stats().u_commits, bound_u);
+        assert_eq!(ms.stats().beta_queries, 0);
+        assert_eq!(ms.stats().cert_violations, 0);
+        assert!(ms.stats().zero_heap_alloc_during_run);
+        let comm_s = ms.stats().dup_comm;
+        let ann_s = ms.stats().dup_ann;
+        assert!(comm_s > 100);
+        assert!(ms.teardown_and_audit().leak_free);
+
+        let mut ma = IN4INHwMachine::new_v088(SlabConfig::default(), V08Config::audit_v088());
+        ma.compile_term(arena, *root);
+        ma.run(ScheduleMode::Sequential, bound_u, 15.0);
+        assert_eq!(ma.stats().dup_comm, comm_s);
+        assert_eq!(ma.stats().dup_ann, ann_s);
+        assert_eq!(ma.stats().beta_queries, 0);
+        assert_eq!(ma.l1_stats().orig_comm_audit_mismatches, 0);
+        assert_eq!(ma.l1_stats().same_orig_ainf_violations, 0);
+        assert!(ma.teardown_and_audit().leak_free);
+
+        let mut ml = IN4INHwMachine::new_v088(SlabConfig::default(), V08Config::audit_lohrey());
+        ml.compile_term(arena, *root);
+        ml.run(ScheduleMode::Sequential, 600, 15.0);
+        assert_eq!(ml.stats().beta_queries, 0);
+        assert_eq!(ml.l1_stats().same_orig_ainf_violations, 0);
+        assert_eq!(ml.lohrey_tracker().unwrap().mismatches, 0);
+        assert!(ml.teardown_and_audit().leak_free);
+    }
 }

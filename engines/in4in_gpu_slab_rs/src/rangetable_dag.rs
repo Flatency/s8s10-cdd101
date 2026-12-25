@@ -52,7 +52,8 @@ const DAG_LEN_HI_MASK: u64 = (1u64 << 54) - 1;
 const DAG_MAX_LEN: u128 = ((DAG_LEN_HI_MASK as u128) << 64) | (u64::MAX as u128);
 const DAG_HASH_MAX_PROBE: usize = 16;
 const DAG_MAX_CHAIN_LEN: usize = 64;
-const DAG_LJUMP_MIN_HEIGHT: u8 = 48;
+const DAG_LJUMP_MIN_HEIGHT: u8 = 24;
+const RT_HYBRID_MIN_H: u8 = 56;
 const DAG_LJUMP_MAX_LEVELS: usize = 5; // 2^1=2 .. 2^5=32 left hops per 32B cache slot!
 const DAG_LJUMP_CACHE_CAP: usize = 4096; // 4096 * 32B = 128 KB L2-hot, O(1) epoch flush!
 
@@ -290,10 +291,13 @@ pub struct RangeTableDagEngine {
     rope_len: usize,
     rope_intern: Vec<EpochSlot>,
     rope_mask: usize,
-    // Sprint 52C compact direct-mapped left-spine binary-lifting cache (128KB, ZERO mk_cat writes!)
+    // Sprint 52C / 60F compact direct-mapped left-spine binary-lifting cache (256KB, ZERO mk_cat writes!)
     ljump_cache: Vec<DagJumpNode>,
     ljump_mask: usize,
     ljump_len: usize,
+    // Sprint 60F 1-entry Sector-0-first `x -> x[x.first_cnt]` cache (cleared on epoch/pool reset!)
+    last_run_x: u32,
+    last_run_nxt: u32,
     // L1-resident direct LUTs (zero hash probes for common small ropes!)
     run1_lut: [u32; DAG_SYM_LUT_LEN],
     pair_0e_lut: [u32; DAG_SYM_LUT_LEN],
@@ -362,6 +366,8 @@ impl RangeTableDagEngine {
             ljump_cache: vec![DagJumpNode::default(); lj_cap],
             ljump_mask: lj_cap - 1,
             ljump_len: 0,
+            last_run_x: DAG_RID_EMPTY,
+            last_run_nxt: DAG_SYM_INF,
             run1_lut: [0u32; DAG_SYM_LUT_LEN],
             pair_0e_lut: [0u32; DAG_SYM_LUT_LEN],
             pair_e0_lut: [0u32; DAG_SYM_LUT_LEN],
@@ -411,6 +417,8 @@ impl RangeTableDagEngine {
             ljump_cache: Vec::new(),
             ljump_mask: 0,
             ljump_len: 0,
+            last_run_x: DAG_RID_EMPTY,
+            last_run_nxt: DAG_SYM_INF,
             run1_lut: [0u32; DAG_SYM_LUT_LEN],
             pair_0e_lut: [0u32; DAG_SYM_LUT_LEN],
             pair_e0_lut: [0u32; DAG_SYM_LUT_LEN],
@@ -545,6 +553,8 @@ impl RangeTableDagEngine {
         }
         self.rope_len = DAG_ROPE_BASE_LEN;
         self.ljump_len = 0;
+        self.last_run_x = DAG_RID_EMPTY;
+        self.last_run_nxt = DAG_SYM_INF;
         self.rt_rec_len = 0;
         self.run1_lut = [0u32; DAG_SYM_LUT_LEN];
         self.run1_lut[0] = DAG_RID_ZERO;
@@ -690,18 +700,21 @@ impl RangeTableDagEngine {
         (u.wrapping_mul(0x9e37_79b1) as usize) & self.ljump_mask
     }
 
-    /// Looks up or builds a 32B epoch-stamped binary-lifting jump entry (`2^1..2^5` left hops)
-    /// for deep `DagRope`s (`height >= 48`). ZERO per-rope write overhead on `mk_cat_raw`!
-    #[inline]
-    fn get_or_build_ljump(&mut self, u: u32) -> Option<DagJumpNode> {
+    #[inline(always)]
+    fn peek_ljump(&self, u: u32) -> Option<DagJumpNode> {
         if self.ljump_cache.is_empty() {
             return None;
         }
-        let slot = self.ljump_slot(u);
-        let cur_e = self.ljump_cache[slot];
+        let cur_e = self.ljump_cache[self.ljump_slot(u)];
         if cur_e.epoch == self.rt_epoch && cur_e.rid == u {
-            return Some(cur_e);
+            Some(cur_e)
+        } else {
+            None
         }
+    }
+
+    #[inline(never)]
+    fn build_ljump_slow(&mut self, u: u32) -> Option<DagJumpNode> {
         let mut tgt = [0u32; DAG_LJUMP_MAX_LEVELS];
         let mut cur = u;
         let mut step = 0u32;
@@ -732,9 +745,24 @@ impl RangeTableDagEngine {
             levels,
             tgt,
         };
+        let slot = self.ljump_slot(u);
         self.ljump_cache[slot] = node;
         self.ljump_len += 1;
         Some(node)
+    }
+
+    /// Looks up or builds a 32B epoch-stamped binary-lifting jump entry (`2^1..2^5` left hops)
+    /// for deep `DagRope`s (`height >= 12`). Fast-path cache hit stays inline; miss builds out-of-line!
+    #[inline(always)]
+    fn get_or_build_ljump(&mut self, u: u32) -> Option<DagJumpNode> {
+        if self.ljump_cache.is_empty() {
+            return None;
+        }
+        let cur_e = self.ljump_cache[self.ljump_slot(u)];
+        if cur_e.epoch == self.rt_epoch && cur_e.rid == u {
+            return Some(cur_e);
+        }
+        self.build_ljump_slow(u)
     }
 
     // -------------------------------------------------------------------------
@@ -858,6 +886,18 @@ impl RangeTableDagEngine {
                 return Ok(sl.val);
             }
         }
+        self.mk_cat_alloc_slow(l, r, ep, fp, free_bi)
+    }
+
+    #[inline(never)]
+    fn mk_cat_alloc_slow(
+        &mut self,
+        l: u32,
+        r: u32,
+        ep: u16,
+        fp: u16,
+        free_bi: usize,
+    ) -> Result<u32, CutErr> {
         if self.rope_len >= self.ropes.len() {
             self.diag_pool_ovf += 1;
             return Err(CutErr::PoolFull);
@@ -1396,8 +1436,269 @@ impl RangeTableDagEngine {
             } else {
                 rem -= ll;
                 cur = r;
+                if rem == 0 {
+                    return self.ropes[cur as usize].first_sym;
+                }
             }
         }
+    }
+
+    /// Sprint 60F Sector-0-first `ljump`-accelerated left-spine descent to find `x[x.first_cnt]`.
+    /// Touches ONLY hot bytes `0..32` (`kind`/`height`/`a`) and ZERO `spine_buf` writes until the leaf parent!
+    #[inline(never)]
+    fn find_run_nxt_sector0(&mut self, x: u32, mut cur_h: u8) -> u32 {
+        let mut cur = x;
+        'deep: while cur_h >= DAG_LJUMP_MIN_HEIGHT {
+            if let Some(jn) = self.get_or_build_ljump(cur) {
+                if jn.levels >= 5 {
+                    let t = jn.tgt[4];
+                    let rn_t = &self.ropes[t as usize];
+                    if rn_t.kind() == DAG_ROPE_CAT {
+                        cur = t;
+                        cur_h = rn_t.height();
+                        self.diag_dag_ljumps += 1;
+                        continue 'deep;
+                    }
+                }
+                if jn.levels >= 4 {
+                    let t = jn.tgt[3];
+                    let rn_t = &self.ropes[t as usize];
+                    if rn_t.kind() == DAG_ROPE_CAT {
+                        cur = t;
+                        cur_h = rn_t.height();
+                        self.diag_dag_ljumps += 1;
+                        continue 'deep;
+                    }
+                }
+                if jn.levels >= 3 {
+                    let t = jn.tgt[2];
+                    let rn_t = &self.ropes[t as usize];
+                    if rn_t.kind() == DAG_ROPE_CAT {
+                        cur = t;
+                        cur_h = rn_t.height();
+                        self.diag_dag_ljumps += 1;
+                        continue 'deep;
+                    }
+                }
+                if jn.levels >= 2 {
+                    let t = jn.tgt[1];
+                    let rn_t = &self.ropes[t as usize];
+                    if rn_t.kind() == DAG_ROPE_CAT {
+                        cur = t;
+                        cur_h = rn_t.height();
+                        self.diag_dag_ljumps += 1;
+                        continue 'deep;
+                    }
+                }
+                if jn.levels >= 1 {
+                    let t = jn.tgt[0];
+                    let rn_t = &self.ropes[t as usize];
+                    if rn_t.kind() == DAG_ROPE_CAT {
+                        cur = t;
+                        cur_h = rn_t.height();
+                        self.diag_dag_ljumps += 1;
+                        continue 'deep;
+                    }
+                }
+            }
+            let l = self.ropes[cur as usize].a;
+            let rn_l = &self.ropes[l as usize];
+            if rn_l.kind() != DAG_ROPE_CAT {
+                let b = self.ropes[cur as usize].b;
+                return self.ropes[b as usize].first_sym;
+            }
+            cur = l;
+            cur_h = rn_l.height();
+        }
+        loop {
+            let l = self.ropes[cur as usize].a;
+            if self.ropes[l as usize].kind() != DAG_ROPE_CAT {
+                let b = self.ropes[cur as usize].b;
+                return self.ropes[b as usize].first_sym;
+            }
+            cur = l;
+        }
+    }
+
+    /// Fast out-of-line iterative left-run replacement (no recursion, no `len()` loads along spine!).
+    #[inline(never)]
+    fn replace_left_run(&mut self, x: u32, q: u32) -> Result<u32, CutErr> {
+        let mut cur = x;
+        let mut slen = 0usize;
+        loop {
+            let (ck, la, rb) = {
+                let rn = &self.ropes[cur as usize];
+                (rn.kind(), rn.a, rn.b)
+            };
+            if ck != DAG_ROPE_CAT {
+                break;
+            }
+            if slen >= self.spine_buf.len() {
+                return Err(CutErr::Overflow);
+            }
+            self.spine_buf[slen] = rb;
+            slen += 1;
+            cur = la;
+        }
+        self.splice_head_and_spine(q, DAG_RID_EMPTY, slen)
+    }
+
+    /// Sprint 60F out-of-line deep `!p_is_run` matcher (keeps `rt_lookup` I-cache compact!):
+    /// uses `ljump` binary-lifting with strict `tl.len() > plen`, touches ZERO `spine_buf` on reject,
+    /// and collects/splices the spine ONLY after a match is confirmed!
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn match_cat_deep(
+        &mut self,
+        x: u32,
+        x_h: u8,
+        xlen: u128,
+        rec_p: u32,
+        rec_q: u32,
+        rec_lo: u32,
+        rec_hi: u32,
+        plen: u128,
+    ) -> Result<Option<u32>, CutErr> {
+        let mut cur = x;
+        let mut prev = DAG_RID_EMPTY;
+        let mut cur_h = x_h;
+        let mut cur_kind = DAG_ROPE_CAT;
+        let mut cur_len = xlen;
+        'walk: while cur_len > plen && cur_kind == DAG_ROPE_CAT {
+            if cur_h >= DAG_LJUMP_MIN_HEIGHT {
+                if let Some(jn) = self.get_or_build_ljump(cur) {
+                    if jn.levels >= 5 {
+                        let t = jn.tgt[4];
+                        let rn_t = &self.ropes[t as usize];
+                        let tl = rn_t.len();
+                        if tl > plen {
+                            cur = t;
+                            cur_h = rn_t.height();
+                            cur_kind = rn_t.kind();
+                            cur_len = tl;
+                            self.diag_dag_ljumps += 1;
+                            continue 'walk;
+                        }
+                    }
+                    if jn.levels >= 4 {
+                        let t = jn.tgt[3];
+                        let rn_t = &self.ropes[t as usize];
+                        let tl = rn_t.len();
+                        if tl > plen {
+                            cur = t;
+                            cur_h = rn_t.height();
+                            cur_kind = rn_t.kind();
+                            cur_len = tl;
+                            self.diag_dag_ljumps += 1;
+                            continue 'walk;
+                        }
+                    }
+                    if jn.levels >= 3 {
+                        let t = jn.tgt[2];
+                        let rn_t = &self.ropes[t as usize];
+                        let tl = rn_t.len();
+                        if tl > plen {
+                            cur = t;
+                            cur_h = rn_t.height();
+                            cur_kind = rn_t.kind();
+                            cur_len = tl;
+                            self.diag_dag_ljumps += 1;
+                            continue 'walk;
+                        }
+                    }
+                    if jn.levels >= 2 {
+                        let t = jn.tgt[1];
+                        let rn_t = &self.ropes[t as usize];
+                        let tl = rn_t.len();
+                        if tl > plen {
+                            cur = t;
+                            cur_h = rn_t.height();
+                            cur_kind = rn_t.kind();
+                            cur_len = tl;
+                            self.diag_dag_ljumps += 1;
+                            continue 'walk;
+                        }
+                    }
+                    if jn.levels >= 1 {
+                        let t = jn.tgt[0];
+                        let rn_t = &self.ropes[t as usize];
+                        let tl = rn_t.len();
+                        if tl > plen {
+                            cur = t;
+                            cur_h = rn_t.height();
+                            cur_kind = rn_t.kind();
+                            cur_len = tl;
+                            self.diag_dag_ljumps += 1;
+                            continue 'walk;
+                        }
+                    }
+                }
+            }
+            let l = self.ropes[cur as usize].a;
+            let (ll, lk, lh) = {
+                let rn_l = &self.ropes[l as usize];
+                (rn_l.len(), rn_l.kind(), rn_l.height())
+            };
+            if ll < plen {
+                break;
+            }
+            prev = cur;
+            cur = l;
+            cur_kind = lk;
+            cur_h = lh;
+            cur_len = ll;
+        }
+        let rp_h1 = self.ropes[rec_p as usize].h1;
+        let matched = if cur_len == plen {
+            debug_assert!(prev != DAG_RID_EMPTY && self.ropes[prev as usize].a == cur);
+            let nxt = self.ropes[self.ropes[prev as usize].b as usize].first_sym;
+            if nxt >= rec_lo && nxt <= rec_hi {
+                let c_cur = self.find_canon(cur);
+                let c_p = self.find_canon(rec_p);
+                c_cur == c_p
+                    || (self.ropes[c_cur as usize].h1 == rp_h1
+                        && self.slice_eq(c_cur, 0, c_p, 0, plen)?)
+            } else {
+                false
+            }
+        } else {
+            let nxt_ok = if rec_lo == 0 && rec_hi == DAG_SYM_INF {
+                true
+            } else {
+                let nxt = self.char_at_fast(cur, plen);
+                nxt >= rec_lo && nxt <= rec_hi
+            };
+            if nxt_ok && self.prefix_hash_fast(cur, plen) == rp_h1 {
+                let c_p = self.find_canon(rec_p);
+                self.slice_eq(cur, 0, c_p, 0, plen)?
+            } else {
+                false
+            }
+        };
+        if !matched {
+            return Ok(None);
+        }
+        let mut sc = x;
+        let mut slen = 0usize;
+        while sc != cur {
+            if slen >= self.spine_buf.len() {
+                return Err(CutErr::Overflow);
+            }
+            let (la, rb) = {
+                let rn_s = &self.ropes[sc as usize];
+                (rn_s.a, rn_s.b)
+            };
+            self.spine_buf[slen] = rb;
+            slen += 1;
+            sc = la;
+        }
+        let cur_rem = if cur_len == plen {
+            DAG_RID_EMPTY
+        } else {
+            self.drop_prefix(cur, plen)?
+        };
+        let out = self.splice_head_and_spine(rec_q, cur_rem, slen)?;
+        Ok(Some(out))
     }
 
     fn prefix_hash_fast(&mut self, u: u32, k: u128) -> u64 {
@@ -1428,7 +1729,7 @@ impl RangeTableDagEngine {
             };
             if rem <= ll {
                 if ch >= DAG_LJUMP_MIN_HEIGHT {
-                    if let Some(jn) = self.get_or_build_ljump(cur) {
+                    if let Some(jn) = self.peek_ljump(cur) {
                         let mut jumped = false;
                         for lv in (0..(jn.levels as usize)).rev() {
                             let t = jn.tgt[lv];
@@ -1873,35 +2174,52 @@ impl RangeTableDagEngine {
         if u == v {
             return Ok(Ordering::Equal);
         }
-        let nu = self.ropes[u as usize];
-        let nv = self.ropes[v as usize];
         if u == DAG_RID_EMPTY {
             return Ok(Ordering::Less);
         }
         if v == DAG_RID_EMPTY {
             return Ok(Ordering::Greater);
         }
-        if nu.first_sym != nv.first_sym {
-            return Ok(nv.first_sym.cmp(&nu.first_sym));
+        let (u_fs, u_fc, lu, u_h, u_h1) = {
+            let nu = &self.ropes[u as usize];
+            (nu.first_sym, nu.first_cnt, nu.len(), nu.height(), nu.h1)
+        };
+        let (v_fs, v_fc, lv, v_h, v_h1) = {
+            let nv = &self.ropes[v as usize];
+            (nv.first_sym, nv.first_cnt, nv.len(), nv.height(), nv.h1)
+        };
+        if u_fs != v_fs {
+            return Ok(v_fs.cmp(&u_fs));
         }
-        let lu = nu.len();
-        let lv = nv.len();
-        if lu == lv && nu.h1 == nv.h1 && nu.first_cnt == nv.first_cnt {
+        if lu == lv && u_h1 == v_h1 && u_fc == v_fc {
             if self.slice_eq(u, 0, v, 0, lu)? {
                 return Ok(Ordering::Equal);
             }
         }
-        if nu.first_cnt != nv.first_cnt {
-            let l = (nu.first_cnt.min(nv.first_cnt)) as u128;
-            let su = self.char_at_fast(u, l);
-            let sv = self.char_at_fast(v, l);
-            if su == DAG_SYM_INF {
-                return Ok(Ordering::Less);
+        if u_fc != v_fc {
+            if u_fc < v_fc {
+                let l = u_fc as u128;
+                if lu == l {
+                    return Ok(Ordering::Less);
+                }
+                let su = if u_h >= RT_HYBRID_MIN_H {
+                    self.find_run_nxt_sector0(u, u_h)
+                } else {
+                    self.char_at_fast(u, l)
+                };
+                return Ok(v_fs.cmp(&su));
+            } else {
+                let l = v_fc as u128;
+                if lv == l {
+                    return Ok(Ordering::Greater);
+                }
+                let sv = if v_h >= RT_HYBRID_MIN_H {
+                    self.find_run_nxt_sector0(v, v_h)
+                } else {
+                    self.char_at_fast(v, l)
+                };
+                return Ok(sv.cmp(&u_fs));
             }
-            if sv == DAG_SYM_INF {
-                return Ok(Ordering::Greater);
-            }
-            return Ok(sv.cmp(&su));
         }
         let min_l = lu.min(lv);
         let mut steps = 0u32;
@@ -1918,7 +2236,7 @@ impl RangeTableDagEngine {
         if rid == DAG_RID_ZERO {
             return Ordering::Equal;
         }
-        let rn = self.ropes[rid as usize];
+        let rn = &self.ropes[rid as usize];
         if rn.first_sym > 0 {
             Ordering::Less
         } else if rn.len() == 1 {
@@ -2004,12 +2322,9 @@ impl RangeTableDagEngine {
         }
     }
 
-    /// Ultra-fast `RangeTable_DAG` lookup on direct 8B packed `rt_heads[wid_slot]` chain with:
-    /// 1. 1-cycle single-register `RtHead::sym_mask()` bit-test BEFORE touching cold rope fields or `rt_recs`,
-    /// 2. Zero-copy `&self.ropes[x]` hot-32B-only access (ZERO `ropes` loads for `x == DAG_RID_ZERO`!),
-    /// 3. Sprint 52F 8B zero-load inline fast-reject (`p_len32`, `p_fc_kind`, `RUN`-vs-`CAT`)!
+    /// Dedicated zero-`ropes`-load lookup for `x == DAG_RID_ZERO` (`[0]`)!
     #[inline]
-    fn rt_lookup(&mut self, wid: i32, x: u32) -> Result<Option<(u32, RtRecVal)>, CutErr> {
+    fn rt_lookup_zero(&mut self, wid: i32) -> Result<Option<u32>, CutErr> {
         let slot = Self::wid_slot(wid);
         if slot >= self.rt_heads.len() {
             return Ok(None);
@@ -2018,29 +2333,296 @@ impl RangeTableDagEngine {
         if hd.epoch() != self.rt_table_epoch {
             return Ok(None);
         }
-        if x == DAG_RID_ZERO {
-            if (hd.word & (1u64 << 32)) == 0 {
-                self.diag_rt_fast_rejects += 1;
-                return Ok(None);
-            }
-        } else {
-            let xf_raw = self.ropes[x as usize].first_sym;
-            if (hd.sym_mask() & (1u32 << xf_raw.min(31))) == 0 {
-                self.diag_rt_fast_rejects += 1;
-                return Ok(None);
-            }
+        if (hd.word & (1u64 << 32)) == 0 {
+            self.diag_rt_fast_rejects += 1;
+            return Ok(None);
         }
-        let x = if self.has_canon_unions && x != DAG_RID_ZERO {
+        let mut idx = hd.head();
+        while idx != RT_HEAD_EMPTY20 {
+            let (rec_p, rec_q, rec_lo, rec_hi, rec_next) = {
+                let rec = &self.rt_recs[idx as usize];
+                (rec.p, rec.q, rec.lo, rec.hi, rec.next)
+            };
+            if rec_p == DAG_RID_EMPTY {
+                if rec_lo == 0 {
+                    let out = if rec_q == DAG_RID_EMPTY {
+                        DAG_RID_ZERO
+                    } else {
+                        self.concat(rec_q, DAG_RID_ZERO)?
+                    };
+                    return Ok(Some(out));
+                }
+            } else if rec_p == DAG_RID_ZERO {
+                if rec_hi == DAG_SYM_INF {
+                    return Ok(Some(rec_q));
+                }
+            } else {
+                self.diag_rt_fast_rejects += 1;
+            }
+            idx = rec_next;
+        }
+        Ok(None)
+    }
+
+    /// Out-of-line Sprint 60F Sector-0-first `ljump`-guarded hybrid `RangeTable_DAG` lookup
+    /// invoked ONLY for genuinely deep ropes (`x_h >= RT_HYBRID_MIN_H`), keeping shallow `rt_lookup`
+    /// and `eval_at` compact and 100% free of `ljump`/`last_run_x` register pressure or stores!
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn rt_lookup_deep_60f(
+        &mut self,
+        hd: RtHead,
+        x: u32,
+        xf: u32,
+        xlen: u128,
+        xfc: u64,
+        x_kind: u8,
+        x_h: u8,
+        x_a: u32,
+    ) -> Result<Option<(u32, RtRecVal)>, CutErr> {
+        let mut has_run_nxt = false;
+        let mut run_nxt = DAG_SYM_INF;
+        let mut idx = hd.head();
+        while idx != RT_HEAD_EMPTY20 {
+            let (rec_p, rec_q, rec_lo, rec_hi, rec_next, rec_p_first, rec_p_len32, rec_p_fc_kind) = {
+                let rec = &self.rt_recs[idx as usize];
+                (
+                    rec.p,
+                    rec.q,
+                    rec.lo,
+                    rec.hi,
+                    rec.next,
+                    rec.p_first,
+                    rec.p_len32,
+                    rec.p_fc_kind,
+                )
+            };
+            if rec_p == DAG_RID_EMPTY {
+                if xf >= rec_lo && xf <= rec_hi {
+                    let out = if rec_q == DAG_RID_EMPTY {
+                        x
+                    } else {
+                        self.concat(rec_q, x)?
+                    };
+                    return Ok(Some((
+                        out,
+                        RtRecVal {
+                            p: rec_p,
+                            q: rec_q,
+                            lo: rec_lo,
+                            hi: rec_hi,
+                        },
+                    )));
+                }
+            } else if rec_p_first == xf {
+                if rec_p_len32 != u32::MAX && xlen < (rec_p_len32 as u128) {
+                    self.diag_rt_fast_rejects += 1;
+                    idx = rec_next;
+                    continue;
+                }
+                let p_is_run = (rec_p_fc_kind & 0x8000_0000) != 0;
+                let p_fc31 = rec_p_fc_kind & 0x7FFF_FFFF;
+                if !p_is_run && x_kind == DAG_ROPE_RUN {
+                    self.diag_rt_fast_rejects += 1;
+                    idx = rec_next;
+                    continue;
+                }
+                if p_fc31 != 0x7FFF_FFFF {
+                    if p_is_run {
+                        if xfc < (p_fc31 as u64) {
+                            self.diag_rt_fast_rejects += 1;
+                            idx = rec_next;
+                            continue;
+                        }
+                    } else if xfc != (p_fc31 as u64) {
+                        self.diag_rt_fast_rejects += 1;
+                        idx = rec_next;
+                        continue;
+                    }
+                }
+                if p_is_run {
+                    let plen = if rec_p_len32 != u32::MAX {
+                        rec_p_len32 as u128
+                    } else {
+                        self.ropes[rec_p as usize].len()
+                    };
+                    let p_fc = if p_fc31 != 0x7FFF_FFFF {
+                        p_fc31 as u64
+                    } else {
+                        plen as u64
+                    };
+                    if xlen >= plen && xfc >= p_fc {
+                        if xlen == plen {
+                            if rec_hi == DAG_SYM_INF {
+                                return Ok(Some((
+                                    rec_q,
+                                    RtRecVal {
+                                        p: rec_p,
+                                        q: rec_q,
+                                        lo: rec_lo,
+                                        hi: rec_hi,
+                                    },
+                                )));
+                            }
+                        } else if xfc > p_fc {
+                            if xf >= rec_lo && xf <= rec_hi {
+                                let out = if rec_q == DAG_RID_EMPTY && plen <= (i64::MAX as u128) {
+                                    self.shift_first_cnt(x, -(plen as i64))?
+                                } else {
+                                    self.replace_prefix(x, plen, rec_q)?
+                                };
+                                return Ok(Some((
+                                    out,
+                                    RtRecVal {
+                                        p: rec_p,
+                                        q: rec_q,
+                                        lo: rec_lo,
+                                        hi: rec_hi,
+                                    },
+                                )));
+                            }
+                        } else if x_kind == DAG_ROPE_CAT && x_a == rec_p {
+                            let xs = self.ropes[x as usize].b;
+                            let nxt = self.ropes[xs as usize].first_sym;
+                            if nxt >= rec_lo && nxt <= rec_hi {
+                                let out = if rec_q == DAG_RID_EMPTY {
+                                    xs
+                                } else {
+                                    self.concat(rec_q, xs)?
+                                };
+                                return Ok(Some((
+                                    out,
+                                    RtRecVal {
+                                        p: rec_p,
+                                        q: rec_q,
+                                        lo: rec_lo,
+                                        hi: rec_hi,
+                                    },
+                                )));
+                            }
+                        } else if rec_lo == 0 && rec_hi == DAG_SYM_INF {
+                            let out = self.replace_left_run(x, rec_q)?;
+                            return Ok(Some((
+                                out,
+                                RtRecVal {
+                                    p: rec_p,
+                                    q: rec_q,
+                                    lo: rec_lo,
+                                    hi: rec_hi,
+                                },
+                            )));
+                        } else {
+                            if !has_run_nxt {
+                                if self.last_run_x == x {
+                                    run_nxt = self.last_run_nxt;
+                                } else {
+                                    run_nxt = self.find_run_nxt_sector0(x, x_h);
+                                    self.last_run_x = x;
+                                    self.last_run_nxt = run_nxt;
+                                }
+                                has_run_nxt = true;
+                            }
+                            if run_nxt >= rec_lo && run_nxt <= rec_hi {
+                                let out = self.replace_left_run(x, rec_q)?;
+                                return Ok(Some((
+                                    out,
+                                    RtRecVal {
+                                        p: rec_p,
+                                        q: rec_q,
+                                        lo: rec_lo,
+                                        hi: rec_hi,
+                                    },
+                                )));
+                            }
+                        }
+                    }
+                } else {
+                    let plen = if rec_p_len32 != u32::MAX {
+                        rec_p_len32 as u128
+                    } else {
+                        self.ropes[rec_p as usize].len()
+                    };
+                    let fc_ok =
+                        p_fc31 != 0x7FFF_FFFF || xfc == self.ropes[rec_p as usize].first_cnt;
+                    if fc_ok && xlen >= plen {
+                        if xlen == plen {
+                            if rec_hi == DAG_SYM_INF {
+                                let cp = self.find_canon(rec_p);
+                                if x == cp
+                                    || (self.ropes[x as usize].h1 == self.ropes[rec_p as usize].h1
+                                        && self.slice_eq(x, 0, cp, 0, plen)?)
+                                {
+                                    return Ok(Some((
+                                        rec_q,
+                                        RtRecVal {
+                                            p: rec_p,
+                                            q: rec_q,
+                                            lo: rec_lo,
+                                            hi: rec_hi,
+                                        },
+                                    )));
+                                }
+                            }
+                        } else if let Some(out) = self.match_cat_deep(
+                            x, x_h, xlen, rec_p, rec_q, rec_lo, rec_hi, plen,
+                        )? {
+                            return Ok(Some((
+                                out,
+                                RtRecVal {
+                                    p: rec_p,
+                                    q: rec_q,
+                                    lo: rec_lo,
+                                    hi: rec_hi,
+                                },
+                            )));
+                        }
+                    }
+                }
+            }
+            idx = rec_next;
+        }
+        Ok(None)
+    }
+
+    /// Ultra-fast `v0.8.8` (`60F` Sector-0-first `ljump`-guarded hybrid) `RangeTable_DAG` lookup:
+    /// 1. 1-cycle single-register `RtHead::sym_mask()` bit-test using `xf_hint` BEFORE touching `rt_recs`,
+    /// 2. Single-branch out-of-line dispatch (`x_h >= RT_HYBRID_MIN_H`) to `rt_lookup_deep_60f`
+    ///    (`find_run_nxt_sector0` + `last_run_x` cache + `match_cat_deep`),
+    /// 3. Zero-overhead razor-sharp single-pass shallow path for `x_h < RT_HYBRID_MIN_H`!
+    #[inline]
+    fn rt_lookup(
+        &mut self,
+        wid: i32,
+        x: u32,
+        xf_hint: u32,
+    ) -> Result<Option<(u32, RtRecVal)>, CutErr> {
+        debug_assert_ne!(x, DAG_RID_ZERO);
+        let slot = Self::wid_slot(wid);
+        if slot >= self.rt_heads.len() {
+            return Ok(None);
+        }
+        let hd = self.rt_heads[slot];
+        if hd.epoch() != self.rt_table_epoch {
+            return Ok(None);
+        }
+        if (hd.sym_mask() & (1u32 << xf_hint.min(31))) == 0 {
+            self.diag_rt_fast_rejects += 1;
+            return Ok(None);
+        }
+        let x = if self.has_canon_unions {
             self.find_canon(x)
         } else {
             x
         };
-        let (xf, xlen, xfc, x_kind) = if x == DAG_RID_ZERO {
-            (0u32, 1u128, 1u64, DAG_ROPE_RUN)
-        } else {
+        let xf = xf_hint;
+        // `ropes[x]` bytes 0..32 were just touched by `eval_at` -> guaranteed L1D-hot!
+        let (xlen, x_kind, x_h, xfc, x_a) = {
             let rn_x = &self.ropes[x as usize];
-            (rn_x.first_sym, rn_x.len(), rn_x.first_cnt, rn_x.kind())
+            (rn_x.len(), rn_x.kind(), rn_x.height(), rn_x.first_cnt, rn_x.a)
         };
+        if x_h >= RT_HYBRID_MIN_H {
+            return self.rt_lookup_deep_60f(hd, x, xf, xlen, xfc, x_kind, x_h, x_a);
+        }
 
         let mut idx = hd.head();
         while idx != RT_HEAD_EMPTY20 {
@@ -2103,7 +2685,6 @@ impl RangeTableDagEngine {
                     }
                 }
                 if p_is_run {
-                    // Zero-load `RUN` hit path when `p_len32 < u32::MAX && p_fc31 < 0x7FFF_FFFF`!
                     let plen = if rec_p_len32 != u32::MAX {
                         rec_p_len32 as u128
                     } else {
@@ -2144,7 +2725,7 @@ impl RangeTableDagEngine {
                                     },
                                 )));
                             }
-                        } else if x_kind == DAG_ROPE_CAT && self.ropes[x as usize].a == rec_p {
+                        } else if x_kind == DAG_ROPE_CAT && x_a == rec_p {
                             let xs = self.ropes[x as usize].b;
                             let nxt = self.ropes[xs as usize].first_sym;
                             if nxt >= rec_lo && nxt <= rec_hi {
@@ -2164,24 +2745,28 @@ impl RangeTableDagEngine {
                                 )));
                             }
                         } else {
-                            // v0.8.6 single-pass left-spine walk (eliminates double descent `char_at_fast` + `replace_prefix`!)
+                            // Razor-sharp shallow single-pass left-spine walk (zero second walk!)
                             let mut cur = x;
                             let mut slen = 0usize;
-                            while self.ropes[cur as usize].kind() == DAG_ROPE_CAT {
+                            loop {
+                                let (ck, la, rb) = {
+                                    let rn_c = &self.ropes[cur as usize];
+                                    (rn_c.kind(), rn_c.a, rn_c.b)
+                                };
+                                if ck != DAG_ROPE_CAT {
+                                    break;
+                                }
                                 if slen >= self.spine_buf.len() {
                                     return Err(CutErr::Overflow);
                                 }
-                                let (la, rb) = {
-                                    let rn_c = &self.ropes[cur as usize];
-                                    (rn_c.a, rn_c.b)
-                                };
                                 self.spine_buf[slen] = rb;
                                 slen += 1;
                                 cur = la;
                             }
                             let nxt = self.ropes[self.spine_buf[slen - 1] as usize].first_sym;
                             if nxt >= rec_lo && nxt <= rec_hi {
-                                let out = self.splice_head_and_spine(rec_q, DAG_RID_EMPTY, slen)?;
+                                let out =
+                                    self.splice_head_and_spine(rec_q, DAG_RID_EMPTY, slen)?;
                                 return Ok(Some((
                                     out,
                                     RtRecVal {
@@ -2195,7 +2780,6 @@ impl RangeTableDagEngine {
                         }
                     }
                 } else {
-                    // CAT prefix: O(1) direct left-child match OR single-pass spine descent + O(H) splice!
                     let plen = if rec_p_len32 != u32::MAX {
                         rec_p_len32 as u128
                     } else {
@@ -2466,14 +3050,17 @@ impl RangeTableDagEngine {
             // v0.8.6 single-pass left-spine walk (eliminates double descent `char_at_fast` + `drop_left_run`/`replace_prefix`!)
             let mut cur = x;
             let mut slen = 0usize;
-            while self.ropes[cur as usize].kind() == DAG_ROPE_CAT {
+            loop {
+                let (ck, la, rb) = {
+                    let rn_c = &self.ropes[cur as usize];
+                    (rn_c.kind(), rn_c.a, rn_c.b)
+                };
+                if ck != DAG_ROPE_CAT {
+                    break;
+                }
                 if slen >= self.spine_buf.len() {
                     return Err(CutErr::Overflow);
                 }
-                let (la, rb) = {
-                    let rn_c = &self.ropes[cur as usize];
-                    (rn_c.a, rn_c.b)
-                };
                 self.spine_buf[slen] = rb;
                 slen += 1;
                 cur = la;
@@ -2563,14 +3150,17 @@ impl RangeTableDagEngine {
             // v0.8.6 single-pass left-spine walk!
             let mut cur = x;
             let mut slen = 0usize;
-            while self.ropes[cur as usize].kind() == DAG_ROPE_CAT {
+            loop {
+                let (ck, la, rb) = {
+                    let rn_c = &self.ropes[cur as usize];
+                    (rn_c.kind(), rn_c.a, rn_c.b)
+                };
+                if ck != DAG_ROPE_CAT {
+                    break;
+                }
                 if slen >= self.spine_buf.len() {
                     return Err(CutErr::Overflow);
                 }
-                let (la, rb) = {
-                    let rn_c = &self.ropes[cur as usize];
-                    (rn_c.a, rn_c.b)
-                };
                 self.spine_buf[slen] = rb;
                 slen += 1;
                 cur = la;
@@ -2880,7 +3470,7 @@ impl RangeTableDagEngine {
                     return Ok((out, 1));
                 }
             }
-            if let Some((out, _)) = self.rt_lookup(wid, DAG_RID_ZERO)? {
+            if let Some(out) = self.rt_lookup_zero(wid)? {
                 self.diag_rt_hits += 1;
                 self.zero_memo_put(wid, out);
                 return Ok((out, 1));
@@ -2927,7 +3517,7 @@ impl RangeTableDagEngine {
                     }
                 }
             }
-            if let Some((out, _)) = self.rt_lookup(wid, in_rid)? {
+            if let Some((out, _)) = self.rt_lookup(wid, in_rid, s0)? {
                 self.diag_rt_hits += 1;
                 return Ok((out, 1));
             }
@@ -3026,7 +3616,7 @@ impl RangeTableDagEngine {
                             continue;
                         }
                     }
-                    if let Some((out, _)) = self.rt_lookup(w, DAG_RID_ZERO)? {
+                    if let Some(out) = self.rt_lookup_zero(w)? {
                         self.diag_rt_hits += 1;
                         self.zero_memo_put(w, out);
                         res_st = out;
@@ -3203,7 +3793,7 @@ impl RangeTableDagEngine {
                         }
                     }
 
-                    if let Some((out, rec)) = self.rt_lookup(w, x)? {
+                    if let Some((out, rec)) = self.rt_lookup(w, x, sx)? {
                         self.diag_rt_hits += 1;
                         res_st = out;
                         res_rec = rec;

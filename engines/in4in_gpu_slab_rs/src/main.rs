@@ -1,4 +1,4 @@
-//! CLI Benchmark & Hardware Telemetry Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.8.7`).
+//! CLI Benchmark & Hardware Telemetry Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.8.8`).
 
 use std::env;
 use std::fs;
@@ -7,22 +7,26 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use in4in_gpu_slab_rs::benchmarks::{
-    make_alt_b68_b0101_s1, make_cant_then_sq_box, make_comm4_sq, make_ct_arg_loop, make_ct_t2,
-    make_d_alt_s1, make_dead_fan, make_double_conj_m, make_fc_4step, make_ho_cant_sq,
-    make_min_b68f0_lin, make_omega, make_rc2_dsh1, make_rc2_not_c2g, make_read_pn,
-    make_shared_nest_cant_ua, make_shared_nest_sq_ua, make_sq_alt_f0f1, make_sq_c2_on_cant,
-    make_t_dual_tqbf, make_t_eq_tqbf, make_tm_ua_ub, make_ut_direct_ua3_ki3, make_ut_eq_exp_h2,
+    make_alt_b68_b0101_s1, make_cant_then_sq_box, make_comm4_sq, make_cpl_3way_l5r3,
+    make_cpl_h7_nke, make_ct_arg_loop, make_ct_t2, make_d_alt_s1, make_dead_fan,
+    make_double_conj_m, make_fc_4step, make_ho_cant_sq, make_min_b68f0_lin, make_omega,
+    make_rc2_dsh1, make_rc2_not_c2g, make_read_pn, make_shared_nest_cant_ua,
+    make_shared_nest_sq_ua, make_sq_alt_f0f1, make_sq_c2_on_cant, make_t_dual_tqbf,
+    make_t_eq_tqbf, make_tm_ua_ub, make_ut_direct_ua3_ki3, make_ut_eq_exp_h2,
     make_ut_eq_exp_h2_comm3, make_ut_g_hybrid, make_ut_g_mini, make_ut_m1, make_ut_nest_lk4d5e1,
     make_ut_tower_b2sol, make_veri_sq, QbfMatrix,
 };
 use in4in_gpu_slab_rs::bigint::FlatLen;
 use in4in_gpu_slab_rs::bits::{BitCtx, BitSlabStore, LocalL1Stats, PassIdx, BIT_ONE, BIT_ZERO};
 use in4in_gpu_slab_rs::det_lc::{
-    build_deep_cancel_ladder_slp, build_fib_f2_slp, build_nested_comm_f2_slp,
-    build_thue_morse_f2_slp, detlc_lcp_bit_ropes, eval_f2_slp_reference_expanded,
-    lohrey_comp_wp_f2_equal, multi_det_lc_concat, multi_det_lc_lcp, multi_det_lc_root_id,
-    multi_det_lc_split, reduce_f2_slp, reduce_f2_slp_with_opts, ref_inv_f2, ref_reduce_f2,
-    ref_sigma_f2, CatTree, ExactMultiLevelDetLC, F2SlpGate, NaiveJumpCatRope, TurboDetLC,
+    build_alt_trace_fslp, build_deep_cancel_ladder_slp, build_exp_dfwd_fslp, build_fib_f2_slp,
+    build_fibonacci_fslp, build_nested_comm_f2_slp, build_thue_morse_f2_slp, build_thue_morse_fslp,
+    detlc_lcp_bit_ropes, eval_f2_slp_reference_expanded, lohrey_comp_wp_f2_equal,
+    multi_det_lc_concat, multi_det_lc_lcp, multi_det_lc_root_id, multi_det_lc_split, reduce_f2_slp,
+    reduce_f2_slp_with_opts, ref_inv_f2, ref_reduce_f2, ref_sigma_f2, rle_cap_x0_pow,
+    rle_cap_x1_pow, rle_compare_to_one, rle_fc_inv_pow, rle_fc_pow, rle_is_canonical, rle_x0_pow,
+    rle_x1_pow, CatTree, DetLCBitOpNet, DetLCBitPieceEvaluator, DetLCBitStore,
+    ExactMultiLevelDetLC, F2SlpGate, NaiveJumpCatRope, RleStackEvaluator, TurboDetLC,
 };
 use in4in_gpu_slab_rs::layer0::{
     reduce_converged_hw, reduce_converged_hw_reusable, BetaFreeMode, ConvergedHwConfig,
@@ -941,9 +945,12 @@ fn parse_v08_mode(s: &str) -> (&'static str, V08Config) {
         "v085-sound-sl2" => ("v085-sound-sl2", V08Config::v085_sound_sl2()),
         "v086-sound" | "v086" => ("v086-sound", V08Config::v086_sound()),
         "v086-sound-sl2" => ("v086-sound-sl2", V08Config::v086_sound_sl2()),
-        "sound" | "v087-sound" | "v087" | "fast" => ("v087-sound", V08Config::v087_sound()),
-        "sound-sl2" | "v087-sound-sl2" => ("v087-sound-sl2", V08Config::v087_sound_sl2()),
+        "v087-sound" | "v087" => ("v087-sound", V08Config::v087_sound()),
+        "v087-sound-sl2" => ("v087-sound-sl2", V08Config::v087_sound_sl2()),
+        "sound" | "v088-sound" | "v088" | "fast" => ("v088-sound", V08Config::v088_sound()),
+        "sound-sl2" | "v088-sound-sl2" => ("v088-sound-sl2", V08Config::v088_sound_sl2()),
         "sound-uncond" => ("sound-uncond", V08Config::v08_sound_uncond()),
+        "audit-v088" => ("audit-v088", V08Config::audit_v088()),
         "audit-v087" => ("audit-v087", V08Config::audit_v087()),
         "audit-lohrey" => ("audit-lohrey", V08Config::audit_lohrey()),
         "audit-v086" => (
@@ -1012,8 +1019,10 @@ fn run_cli() {
     let mut profile_v085 = false;
     let mut profile_v086 = false;
     let mut profile_v087 = false;
+    let mut profile_v088 = false;
     let mut bench_jumprope = false;
     let mut bench_detlc = false;
+    let mut bench_detlc_bit = false;
     let mut bench_lohrey = false;
     let mut bench_shared_cant = false;
     let mut bench_crucible_58 = false;
@@ -1043,8 +1052,10 @@ fn run_cli() {
             "--profile-v085" => profile_v085 = true,
             "--profile-v086" => profile_v086 = true,
             "--profile-v087" => profile_v087 = true,
+            "--profile-v088" => profile_v088 = true,
             "--bench-jumprope" => bench_jumprope = true,
             "--bench-detlc" => bench_detlc = true,
+            "--bench-detlc-bit" => bench_detlc_bit = true,
             "--bench-lohrey" => bench_lohrey = true,
             "--bench-shared-cant" => bench_shared_cant = true,
             "--bench-crucible-58" => bench_crucible_58 = true,
@@ -1111,7 +1122,7 @@ fn run_cli() {
 
     let sz = struct_size_audit();
     println!(
-        "IN4IN-HW (in4in_gpu_slab_rs v0.8.7, lcp={:?}, sched={:?}, mode={}) Struct Sizes: FastL0Cell={}B, L0Slot={}B, L0BkSlot={}B, L1RopeSlot={}B, L1BitSlot={}B, L1BitAuxSlot={}B, BigLimbSlot={}B, ZEntrySlot={}B, BasePtSlot={}B, IOMsg={}B",
+        "IN4IN-HW (in4in_gpu_slab_rs v0.8.8, lcp={:?}, sched={:?}, mode={}) Struct Sizes: FastL0Cell={}B, L0Slot={}B, L0BkSlot={}B, L1RopeSlot={}B, L1BitSlot={}B, L1BitAuxSlot={}B, BigLimbSlot={}B, ZEntrySlot={}B, BasePtSlot={}B, IOMsg={}B",
         lcp_mode,
         sched_policy,
         v08_mode_name,
@@ -1167,15 +1178,388 @@ fn run_cli() {
         && !profile_v085
         && !profile_v086
         && !profile_v087
+        && !profile_v088
         && !bench_jumprope
         && !bench_detlc
+        && !bench_detlc_bit
         && !bench_lohrey
         && !bench_shared_cant
         && !bench_crucible_58
         && !audit_v08
     {
-        println!("Usage: in4in_gpu_slab_rs --bench-all|--bench-ladders|--bench-sched|--bench-conv-ladders|--bench-titans|--profile-ladders|--profile-v083|--profile-v084|--profile-v085|--profile-v086|--profile-v087|--bench-jumprope|--bench-detlc|--bench-lohrey|--bench-shared-cant|--bench-crucible-58|--audit-v08 [--v08-mode baseline|v08-sound|...|v087-sound|sound|audit-v087|audit-lohrey] [--lcp-mode off|lazy|always] [--sched-policy fifo|lifo|demand-prio|beta-first] [--comm4-cap S] [--json-out results.json]");
+        println!("Usage: in4in_gpu_slab_rs --bench-all|--bench-ladders|--bench-sched|--bench-conv-ladders|--bench-titans|--profile-ladders|--profile-v083|--profile-v084|--profile-v085|--profile-v086|--profile-v087|--profile-v088|--bench-jumprope|--bench-detlc|--bench-detlc-bit|--bench-lohrey|--bench-shared-cant|--bench-crucible-58|--audit-v08 [--v08-mode baseline|v08-sound|...|v088-sound|sound|audit-v088|audit-lohrey] [--lcp-mode off|lazy|always] [--sched-policy fifo|lifo|demand-prio|beta-first] [--comm4-cap S] [--json-out results.json]");
         println!("       in4in_gpu_slab_rs --suite tests_eal|tests|uni_tower2 [--v08-mode ...] [--threads 1|4] [--timeout S]");
+        return;
+    }
+
+    if bench_detlc_bit {
+        // Track 60C / 61F Safe-Rust Zero-Randomness, Zero-Hashing `DetLCBitDyadic` Showdown!
+        // Part 1: Exhaustive primitive self-test (all 6 Thompson-F generators, M=0..7, M=2^24 round-trips, LCP parity)
+        // Part 2: Abstract F-SLPs: altTraceFSLP(4..30), Thue-Morse(8..30), Fibonacci(14..40), ExpDfwd(12..30)
+        // Part 3: Real Closed-UTLC Showdown (`BF` vs `NB`, unmerged vs adjacent-interval-merged, 0 mismatches!)
+        let t_all = Instant::now();
+
+        // --- Part 1: Primitive Self-Test ---
+        let t_p1 = Instant::now();
+        let mut st = DetLCBitStore::new();
+        let alt17: Vec<(bool, u64)> = (0..17).map(|i| ((i & 1) == 1, 1u64)).collect();
+        let test_rle: Vec<(u64, Vec<(bool, u64)>)> = vec![
+            (0, vec![]),
+            (1, vec![]),
+            (2, vec![]),
+            (3, vec![]),
+            (0, vec![(false, 1)]),
+            (0, vec![(false, 3)]),
+            (0, vec![(true, 1), (false, 1)]),
+            (0, vec![(true, 3), (false, 2)]),
+            (0, vec![(false, 2), (true, 2), (false, 1)]),
+            (0, vec![(true, 3), (false, 3), (true, 1), (false, 1)]),
+            (0, vec![(true, 4), (false, 3), (true, 1), (false, 3), (true, 1), (false, 1)]),
+            (1, vec![(false, 2), (true, 1), (false, 2)]),
+            (2, vec![(true, 2), (false, 1)]),
+            (2, alt17),
+        ];
+        let mut prim_checks = 0u64;
+        for (sl, ru) in &test_rle {
+            assert!(rle_is_canonical(ru));
+            let pt = st.from_rle(*sl, ru);
+            assert!(st.is_canonical_bit_rope(pt.frac));
+            assert_eq!(st.to_rle(pt), (*sl, ru.clone()));
+            if pt.frac != 0 {
+                assert_eq!(st.td.leftmost_lvl1(pt.frac), Some((st.td.first_sym(pt.frac), st.td.first_cnt(pt.frac))));
+                assert_eq!(st.td.rightmost_lvl1(pt.frac), Some((st.td.last_sym(pt.frac), st.td.last_cnt(pt.frac))));
+                let flat = st.td.to_vec(pt.frac);
+                assert_eq!(pt.frac, st.td.from_seq_scratch(&flat));
+            }
+            for m in 0..7u64 {
+                let pairs: [(fn(u64, &[(bool, u64)], u64) -> (u64, Vec<(bool, u64)>), fn(&mut DetLCBitStore, in4in_gpu_slab_rs::det_lc::DetLCBitPoint, u64) -> in4in_gpu_slab_rs::det_lc::DetLCBitPoint); 6] = [
+                    (rle_x0_pow, DetLCBitStore::x0_pow),
+                    (rle_cap_x0_pow, DetLCBitStore::cap_x0_pow),
+                    (rle_x1_pow, DetLCBitStore::x1_pow),
+                    (rle_cap_x1_pow, DetLCBitStore::cap_x1_pow),
+                    (rle_fc_pow, DetLCBitStore::fc_pow),
+                    (rle_fc_inv_pow, DetLCBitStore::fc_inv_pow),
+                ];
+                for (rfn, dfn) in pairs {
+                    let r_out = rfn(*sl, ru, m);
+                    let d_out = dfn(&mut st, pt, m);
+                    assert!(st.is_canonical_bit_rope(d_out.frac));
+                    assert_eq!(st.to_rle(d_out), r_out);
+                    assert_eq!(st.compare_to_one(d_out), rle_compare_to_one(&r_out));
+                    prim_checks += 1;
+                }
+            }
+        }
+        let m_big = 1u64 << 24;
+        for (sl, ru) in &test_rle {
+            let pt = st.from_rle(*sl, ru);
+            let a = st.x0_pow(pt, m_big);
+            assert_eq!(st.cap_x0_pow(a, m_big), pt);
+            let b = st.cap_x0_pow(pt, m_big);
+            assert_eq!(st.x0_pow(b, m_big), pt);
+            let c = st.x1_pow(pt, m_big);
+            assert_eq!(st.cap_x1_pow(c, m_big), pt);
+            let d = st.fc_pow(pt, m_big);
+            assert_eq!(st.fc_inv_pow(d, m_big), pt);
+            let e = st.fc_inv_pow(pt, m_big);
+            assert_eq!(st.fc_pow(e, m_big), pt);
+            prim_checks += 5;
+        }
+        let z1 = st.td.mk_run_u64(0, 1);
+        let o1 = st.td.mk_run_u64(1, 1);
+        let mut alt = st.td.concat(z1, o1);
+        for _ in 0..20 {
+            alt = st.td.concat(alt, alt);
+        }
+        let alt_p = st.td.concat(alt, z1);
+        let (lcp_td, _) = st.td.lcp_with_hops(alt_p, alt);
+        let lcp_bs = st.td.lcp_binsearch(alt_p, alt);
+        assert_eq!(lcp_td, lcp_bs);
+        assert_eq!(lcp_td, FlatLen::from_u64(1u64 << 21));
+        let alt_2p21_dag = st.dag_size(alt_p);
+        prim_checks += 1;
+        let prim_ms = t_p1.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[detlc-bit-1] Primitives: checks={} M_big=2^24 alt_2^21_dag={} store_nodes={} mismatches=0 wall={:.2}ms",
+            prim_checks, alt_2p21_dag, st.node_count(), prim_ms
+        );
+
+        // --- Part 2: Abstract F-SLPs ---
+        let mut alt_json: Vec<String> = Vec::new();
+        for &k in &[4usize, 8, 12, 16, 20, 24, 30] {
+            let (words, _mid_g, final_g) = build_alt_trace_fslp(k);
+            let t0 = Instant::now();
+            let res = DetLCBitPieceEvaluator::eval_fresh_at_one(&words, final_g, true);
+            let d_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(res.slot, 0);
+            assert_eq!(res.frac_len, FlatLen::ONE);
+            assert_eq!(res.cmp_one, core::cmp::Ordering::Less);
+            let exp_rle = (1u64 << (k + 1)) + 1;
+            let (rle_str, rle_runs_json, rle_ms_json) = if k <= 16 {
+                let tr0 = Instant::now();
+                let rr = RleStackEvaluator::eval_fresh_at_one(&words, final_g);
+                let r_ms = tr0.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(rr.pt, (0, vec![(false, 1)]));
+                assert_eq!(rr.max_pt_runs as u64, exp_rle);
+                (
+                    format!("{:8} ({:6.2}ms)", rr.max_trace_runs, r_ms),
+                    format!("{}", rr.max_trace_runs),
+                    format!("{:.4}", r_ms),
+                )
+            } else {
+                (format!("{:10} (skipped)", exp_rle), format!("{}", exp_rle), "null".to_string())
+            };
+            let ratio = (exp_rle as f64) / (res.max_trace_dag_nodes.max(1) as f64);
+            println!(
+                "[detlc-bit-2A] altTraceFSLP(k={:2}) | gates={:2} | RLE_runs={} | DetLC_dag={:2} store={:3} ops={:3} ratio={:12.1}x | {:6.3}ms",
+                k, words.len(), rle_str, res.max_trace_dag_nodes, res.store_nodes, res.piece_ops, ratio, d_ms
+            );
+            alt_json.push(format!(
+                "{{\"k\":{},\"dag_gates\":{},\"rle_d_trace_stack\":{},\"rle_wall_ms\":{},\"detlc_piece_ops\":{},\"detlc_max_trace_dag_nodes\":{},\"detlc_store_nodes\":{},\"detlc_store_ops\":{},\"compression_ratio_rle_over_detlc_dag\":{:.2},\"detlc_wall_ms\":{:.4}}}",
+                k, words.len(), rle_runs_json, rle_ms_json, res.piece_ops, res.max_trace_dag_nodes, res.store_nodes, res.store_ops, ratio, d_ms
+            ));
+        }
+
+        let mut tm_json: Vec<String> = Vec::new();
+        for &k in &[8usize, 12, 16, 20, 30] {
+            let (words, final_g) = build_thue_morse_fslp(k);
+            let t0 = Instant::now();
+            let res = DetLCBitPieceEvaluator::eval_fresh_at_one(&words, final_g, true);
+            let d_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(res.slot, 0);
+            assert_eq!(res.frac_len, FlatLen::ONE);
+            let rle_opt = if k <= 16 {
+                let rr = RleStackEvaluator::eval_fresh_at_one(&words, final_g);
+                assert_eq!(rr.pt, (0, vec![(false, 1)]));
+                Some(rr.max_trace_runs)
+            } else {
+                None
+            };
+            println!(
+                "[detlc-bit-2B] ThueMorse(k={:2}, bits=2^{:2}) | gates={:2} | RLE_runs={:7} | DetLC_dag={:3} store={:4} ops={:3} | {:6.3}ms",
+                k, k, words.len(),
+                rle_opt.map(|x| x.to_string()).unwrap_or_else(|| "skipped".into()),
+                res.max_trace_dag_nodes, res.store_nodes, res.piece_ops, d_ms
+            );
+            tm_json.push(format!(
+                "{{\"k\":{},\"bit_length\":{},\"dag_gates\":{},\"rle_d_trace_stack\":{},\"detlc_piece_ops\":{},\"detlc_max_trace_dag_nodes\":{},\"detlc_store_nodes\":{},\"detlc_store_ops\":{},\"detlc_wall_ms\":{:.4}}}",
+                k, 1u64 << k, words.len(),
+                rle_opt.map(|x| x.to_string()).unwrap_or_else(|| "null".into()),
+                res.piece_ops, res.max_trace_dag_nodes, res.store_nodes, res.store_ops, d_ms
+            ));
+        }
+
+        let mut fib_json: Vec<String> = Vec::new();
+        for &k in &[14usize, 20, 30, 40] {
+            let (words, final_g) = build_fibonacci_fslp(k);
+            let t0 = Instant::now();
+            let res = DetLCBitPieceEvaluator::eval_fresh_at_one(&words, final_g, true);
+            let d_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(res.slot, 0);
+            assert_eq!(res.frac_len, FlatLen::ONE);
+            let rle_opt = if k <= 20 {
+                let rr = RleStackEvaluator::eval_fresh_at_one(&words, final_g);
+                assert_eq!(rr.pt, (0, vec![(false, 1)]));
+                Some(rr.max_trace_runs)
+            } else {
+                None
+            };
+            println!(
+                "[detlc-bit-2C] Fibonacci(k={:2})          | gates={:2} | RLE_runs={:7} | DetLC_dag={:3} store={:4} ops={:3} | {:6.3}ms",
+                k, words.len(),
+                rle_opt.map(|x| x.to_string()).unwrap_or_else(|| "skipped".into()),
+                res.max_trace_dag_nodes, res.store_nodes, res.piece_ops, d_ms
+            );
+            fib_json.push(format!(
+                "{{\"k\":{},\"dag_gates\":{},\"rle_d_trace_stack\":{},\"detlc_piece_ops\":{},\"detlc_max_trace_dag_nodes\":{},\"detlc_store_nodes\":{},\"detlc_store_ops\":{},\"detlc_wall_ms\":{:.4}}}",
+                k, words.len(),
+                rle_opt.map(|x| x.to_string()).unwrap_or_else(|| "null".into()),
+                res.piece_ops, res.max_trace_dag_nodes, res.store_nodes, res.store_ops, d_ms
+            ));
+        }
+
+        let mut dfwd_json: Vec<String> = Vec::new();
+        for &k in &[12usize, 20, 24, 30] {
+            let (words, gp) = build_exp_dfwd_fslp(k);
+            let t0 = Instant::now();
+            let res = DetLCBitPieceEvaluator::eval_fresh_at_one(&words, gp, true);
+            let d_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(res.slot, 1);
+            assert_eq!(res.frac_len, FlatLen::from_u64(1u64 << k));
+            println!(
+                "[detlc-bit-2D] ExpDfwd(k={:2}, len=2^{:2})  | gates={:2} | d_fwd={:10} | DetLC_dag={:2} store={:3} ops={:3} | {:6.3}ms",
+                k, k, words.len(), 1u64 << k, res.max_trace_dag_nodes, res.store_nodes, res.piece_ops, d_ms
+            );
+            dfwd_json.push(format!(
+                "{{\"k\":{},\"d_fwd\":{},\"dag_gates\":{},\"detlc_piece_ops\":{},\"detlc_max_trace_dag_nodes\":{},\"detlc_store_nodes\":{},\"detlc_store_ops\":{},\"detlc_wall_ms\":{:.4}}}",
+                k, 1u64 << k, words.len(), res.piece_ops, res.max_trace_dag_nodes, res.store_nodes, res.store_ops, d_ms
+            ));
+        }
+
+        // --- Part 3: Real Closed-UTLC Showdown (`BF` vs `NB`, unmerged vs adjacent-interval-merged!) ---
+        let mut utlc_cases: Vec<(String, &'static str, TermArena, TermId, u64)> = Vec::new();
+        for m in 1..=8usize {
+            let mut a = TermArena::new();
+            let r = make_d_alt_s1(&mut a, m);
+            let ms = if m <= 5 { 1200 } else if m <= 7 { 1600 } else { 2800 };
+            utlc_cases.push((format!("D(AltS1({}))", m), "D_AltS1", a, r, ms));
+        }
+        for d in 1..=4usize {
+            let mut a = TermArena::new();
+            let r = make_sq_alt_f0f1(&mut a, d);
+            let ms = if d == 3 { 2400 } else { 1200 };
+            utlc_cases.push((format!("SqAlt({})", d), "SqAlt", a, r, ms));
+        }
+        for d in 1..=2usize {
+            let mut a = TermArena::new();
+            let r = make_comm4_sq(&mut a, d);
+            let ms = if d == 2 { 2400 } else { 1200 };
+            utlc_cases.push((format!("Comm4_Sq({})", d), "Comm4_Sq", a, r, ms));
+        }
+        for m in 1..=8usize {
+            let mut a = TermArena::new();
+            let r = make_double_conj_m(&mut a, m);
+            utlc_cases.push((format!("DoubleConj({})", m), "DoubleConj", a, r, 900));
+        }
+        for &k in &[4usize, 8, 12, 16, 20, 24] {
+            let mut a = TermArena::new();
+            let r = make_rc2_dsh1(&mut a, k);
+            utlc_cases.push((format!("RC2_Dsh1({})", k), "RC2_Dsh1", a, r, 450));
+        }
+        for k in 1..=10usize {
+            let mut a = TermArena::new();
+            let r = make_shared_nest_cant_ua(&mut a, k);
+            let ms = if k <= 5 { 1000 } else { 600 };
+            utlc_cases.push((format!("SharedNestCant_UA_k{}", k), "SharedNestCant_UA", a, r, ms));
+        }
+        for &k in &[4usize, 5, 6, 7, 8, 10] {
+            let mut a = TermArena::new();
+            let r = make_cpl_h7_nke(&mut a, k, 1);
+            let ms = if k <= 5 { 1500 } else { 1000 };
+            utlc_cases.push((format!("Cpl_H7jK1_n{}e1", k), "Cpl_H7_S4b", a, r, ms));
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_cpl_3way_l5r3(&mut a);
+            utlc_cases.push(("Cpl_3way_L5R3_B3_N5".into(), "Cpl_H7_S4b", a, r, 2100));
+        }
+
+        let mut utlc_json: Vec<String> = Vec::new();
+        let mut tot_utlc_mm = 0u64;
+        let mut tot_utlc_pns = 0u64;
+        for (name, family, arena, root, max_steps) in &utlc_cases {
+            let t0 = Instant::now();
+            // 1. BF unmerged (with RLE-Stack cross-check!)
+            let mut bf_unm = DetLCBitOpNet::compile_term(arena, *root, true, false, true);
+            bf_unm.run_steps(*max_steps, false);
+            // 2. BF interval-merged
+            let mut bf_mrg = DetLCBitOpNet::compile_term(arena, *root, true, true, false);
+            bf_mrg.run_steps(*max_steps, false);
+            // 3. NB unmerged (with RLE-Stack cross-check!)
+            let mut nb_unm = DetLCBitOpNet::compile_term(arena, *root, false, false, true);
+            nb_unm.run_steps(*max_steps, false);
+            // 4. NB interval-merged
+            let mut nb_mrg = DetLCBitOpNet::compile_term(arena, *root, false, true, false);
+            nb_mrg.run_steps(*max_steps, false);
+            let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let mut mm = bf_unm.mismatches + bf_mrg.mismatches + nb_unm.mismatches + nb_mrg.mismatches;
+            if bf_unm.steps != bf_mrg.steps
+                || bf_unm.comm_count != bf_mrg.comm_count
+                || bf_unm.ann_count != bf_mrg.ann_count
+                || nb_unm.steps != nb_mrg.steps
+                || nb_unm.comm_count != nb_mrg.comm_count
+                || nb_unm.ann_count != nb_mrg.ann_count
+                || bf_unm.comm_count != nb_unm.comm_count
+                || bf_unm.ann_count != nb_unm.ann_count
+            {
+                mm += 1;
+            }
+            tot_utlc_mm += mm;
+            tot_utlc_pns += bf_unm.pns;
+
+            let df_str = if bf_unm.max_dfwd.bit_len() <= 40 {
+                bf_unm.max_dfwd.to_decimal_string()
+            } else {
+                format!("~2^{}", bf_unm.max_dfwd.bit_len().saturating_sub(1))
+            };
+            println!(
+                "[detlc-bit-3] {:22} | st={:4} PN={:3}(C:{:3}/A:{:3}) | maxDf={:9} | RLE_tr={:5} DetLC_tr={:3} | tbl BF:{:2}->{:2} NB:{:3}->{:3} (mrg:{:4}/{:4}) | mm={} {:7.2}ms",
+                name,
+                bf_unm.steps,
+                bf_unm.pns,
+                bf_unm.comm_count,
+                bf_unm.ann_count,
+                df_str,
+                bf_unm.max_rle_trace,
+                bf_unm.max_detlc_trace_dag,
+                bf_unm.eval.max_piece_tbl(),
+                bf_mrg.eval.max_piece_tbl(),
+                nb_unm.eval.max_piece_tbl(),
+                nb_mrg.eval.max_piece_tbl(),
+                bf_mrg.eval.total_merges,
+                nb_mrg.eval.total_merges,
+                mm,
+                wall_ms
+            );
+            utlc_json.push(format!(
+                "{{\"name\":\"{}\",\"family\":\"{}\",\"steps\":{},\"pns\":{},\"same_orig_pns\":{},\"same_orig_comms\":{},\"comm\":{},\"ann\":{},\"max_dfwd_str\":\"{}\",\"max_dfwd_bits\":{},\"rle_max_sep_bf\":{},\"rle_max_trace_bf\":{},\"rle_skipped_bf\":{},\"detlc_max_pt_dag_bf\":{},\"detlc_max_trace_dag_bf\":{},\"detlc_max_trace_dag_nb\":{},\"detlc_store_nodes_bf\":{},\"detlc_store_nodes_nb\":{},\"max_piece_tbl_bf_unmerged\":{},\"max_piece_tbl_bf_merged\":{},\"max_piece_tbl_nb_unmerged\":{},\"max_piece_tbl_nb_merged\":{},\"piece_entries_bf_unmerged\":{},\"piece_entries_bf_merged\":{},\"piece_entries_nb_unmerged\":{},\"piece_entries_nb_merged\":{},\"merges_bf\":{},\"merges_nb\":{},\"mismatches\":{},\"wall_ms\":{:.4}}}",
+                name,
+                family,
+                bf_unm.steps,
+                bf_unm.pns,
+                bf_unm.same_orig_pns,
+                bf_unm.same_orig_comms,
+                bf_unm.comm_count,
+                bf_unm.ann_count,
+                df_str,
+                bf_unm.max_dfwd.bit_len(),
+                bf_unm.max_rle_sep,
+                bf_unm.max_rle_trace,
+                bf_unm.rle_skipped,
+                bf_unm.max_detlc_pt_dag,
+                bf_unm.max_detlc_trace_dag,
+                nb_unm.max_detlc_trace_dag,
+                bf_unm.eval.st.node_count(),
+                nb_unm.eval.st.node_count(),
+                bf_unm.eval.max_piece_tbl(),
+                bf_mrg.eval.max_piece_tbl(),
+                nb_unm.eval.max_piece_tbl(),
+                nb_mrg.eval.max_piece_tbl(),
+                bf_unm.eval.total_piece_entries(),
+                bf_mrg.eval.total_piece_entries(),
+                nb_unm.eval.total_piece_entries(),
+                nb_mrg.eval.total_piece_entries(),
+                bf_mrg.eval.total_merges,
+                nb_mrg.eval.total_merges,
+                mm,
+                wall_ms
+            ));
+        }
+        assert_eq!(tot_utlc_mm, 0, "DetLCBitDyadic UTLC showdown had mismatches!");
+        let total_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[detlc-bit] SUMMARY: ALL_CHECKS_PASSED | zero_randomness=true zero_hashing=true zero_unsafe=true | prim={} | UTLC terms={} PN={} mismatches=0 | total={:.2}ms",
+            prim_checks, utlc_json.len(), tot_utlc_pns, total_ms
+        );
+        if let Some(out_p) = json_out {
+            let payload = format!(
+                "{{\"engine\":\"in4in_gpu_slab_rs\",\"version\":\"0.8.8\",\"suite\":\"detlc_bit_dyadic_60c_61f\",\"zero_randomness\":true,\"zero_hashing\":true,\"zero_unsafe\":true,\"primitive_checks\":{},\"alt_2pow21_dag_nodes\":{},\"primitive_wall_ms\":{:.3},\"alt_trace_fslp\":[\n  {}\n],\"thue_morse_fslp\":[\n  {}\n],\"fibonacci_fslp\":[\n  {}\n],\"exp_dfwd_fslp\":[\n  {}\n],\"utlc_term_count\":{},\"utlc_total_pn\":{},\"utlc_mismatches\":{},\"utlc_cases\":[\n  {}\n],\"total_wall_ms\":{:.3}}}\n",
+                prim_checks,
+                alt_2p21_dag,
+                prim_ms,
+                alt_json.join(",\n  "),
+                tm_json.join(",\n  "),
+                fib_json.join(",\n  "),
+                dfwd_json.join(",\n  "),
+                utlc_json.len(),
+                tot_utlc_pns,
+                tot_utlc_mm,
+                utlc_json.join(",\n  "),
+                total_ms
+            );
+            fs::write(&out_p, payload).expect("write detlc-bit json");
+        }
         return;
     }
 
@@ -1593,7 +1977,7 @@ fn run_cli() {
         );
         if let Some(out_p) = json_out {
             let payload = format!(
-                "{{\"engine\":\"in4in_gpu_slab_rs\",\"version\":\"0.8.7\",\"suite\":\"lohrey_compwp_f2_57c_58c\",\"zero_randomness\":true,\"zero_hashing\":true,\"random_slps_verified\":{},\"random_slp_mismatches\":{},\"random_ms\":{:.3},\"exponential_mismatches\":{},\"exponential_cases\":[\n  {}\n],\"utlc_term_count\":{},\"utlc_total_pn\":{},\"utlc_max_f2_bits\":{},\"utlc_mismatches\":{},\"utlc_ainf_violations\":{},\"utlc_cases\":[\n  {}\n],\"total_wall_ms\":{:.3}}}\n",
+                "{{\"engine\":\"in4in_gpu_slab_rs\",\"version\":\"0.8.8\",\"suite\":\"lohrey_compwp_f2_57c_58c\",\"zero_randomness\":true,\"zero_hashing\":true,\"random_slps_verified\":{},\"random_slp_mismatches\":{},\"random_ms\":{:.3},\"exponential_mismatches\":{},\"exponential_cases\":[\n  {}\n],\"utlc_term_count\":{},\"utlc_total_pn\":{},\"utlc_max_f2_bits\":{},\"utlc_mismatches\":{},\"utlc_ainf_violations\":{},\"utlc_cases\":[\n  {}\n],\"total_wall_ms\":{:.3}}}\n",
                 rand_slp_count,
                 rand_mismatches,
                 rand_ms,
@@ -2503,9 +2887,11 @@ fn run_cli() {
         return;
     }
 
-    if profile_v084 || profile_v085 || profile_v086 || profile_v087 {
+    if profile_v084 || profile_v085 || profile_v086 || profile_v087 || profile_v088 {
         let mut out_rows: Vec<BenchRow> = Vec::new();
-        let tag = if profile_v087 {
+        let tag = if profile_v088 {
+            "v088"
+        } else if profile_v087 {
             "v087"
         } else if profile_v086 {
             "v086"
@@ -2604,7 +2990,7 @@ fn run_cli() {
         if let Some(out_p) = json_out {
             let bj: Vec<String> = out_rows.iter().map(|b| b.to_json()).collect();
             let payload = format!(
-                "{{\"engine\":\"in4in_gpu_slab_rs\",\"version\":\"0.8.7\",\"v08_mode\":\"{}\",\"benchmarks\":[\n  {}\n]}}\n",
+                "{{\"engine\":\"in4in_gpu_slab_rs\",\"version\":\"0.8.8\",\"v08_mode\":\"{}\",\"benchmarks\":[\n  {}\n]}}\n",
                 v08_mode_name,
                 bj.join(",\n  ")
             );
@@ -3255,7 +3641,7 @@ fn run_cli() {
             concat!(
                 "{{\n",
                 "  \"engine\": \"in4in_gpu_slab_rs\",\n",
-                "  \"version\": \"0.8.7\",\n",
+                "  \"version\": \"0.8.8\",\n",
                 "  \"v08_mode\": \"{}\",\n",
                 "  \"struct_sizes\": {{\"FastL0Cell\":{},\"L0Slot\":{},\"L0BkSlot\":{},\"L1RopeSlot\":{},\"L1BitSlot\":{},\"L1BitAuxSlot\":{},\"BigLimbSlot\":{},\"ZEntrySlot\":{},\"BasePtSlot\":{},\"IOMsg\":{}}},\n",
                 "  \"suites\": [\n    {}\n  ],\n",

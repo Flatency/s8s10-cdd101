@@ -707,6 +707,8 @@ pub type V085Config = V08Config;
 pub type V086Config = V08Config;
 /// Alias for `v0.8.7` flagship configuration preset clarity (`58F` Adaptive Cut64 Depth-Gate + Direct zero_eval_memo Fast-Path + `57C`/`58C` Zero-Randomness Lohrey CompWP(F_2) + `58B`/`58D` Adversarial Crucible).
 pub type V087Config = V08Config;
+/// Alias for `v0.8.8` flagship configuration preset clarity (`60F` Sector-0-First `ljump`-Guarded Hybrid `rt_lookup` + `60C` `DetLCBitDyadic` + `60B`/`60D`/`60E` Verification).
+pub type V088Config = V08Config;
 
 impl V08Config {
     pub const fn v07_baseline() -> Self {
@@ -909,6 +911,26 @@ impl V08Config {
             audit_rank_gramcut: true,
             audit_orig_comm: true,
             ..Self::v087_sound()
+        }
+    }
+
+    /// Flagship `v0.8.8` 100% proved-sound preset (`60F` Sector-0-First `ljump`-Guarded Hybrid
+    /// `rt_lookup` + `60C` `DetLCBitDyadic` + `60B`/`60D`/`60E` Verification; `BetaQuery = 0`, `0` `unsafe`!).
+    pub const fn v088_sound() -> Self {
+        Self::v087_sound()
+    }
+
+    /// Proved-sound `v0.8.8` + `SL_2(F_65521)` same-origin COMM kills (for `Omega(200k)` workloads).
+    pub const fn v088_sound_sl2() -> Self {
+        Self::v087_sound_sl2()
+    }
+
+    /// Diagnostic `v0.8.8` full 3-way audit (`audit_rank_gramcut` + `audit_orig_comm` + `58C` `oa=ob => a_∞=0`).
+    pub const fn audit_v088() -> Self {
+        Self {
+            audit_rank_gramcut: true,
+            audit_orig_comm: true,
+            ..Self::v088_sound()
         }
     }
 
@@ -5891,6 +5913,10 @@ impl IN4INHwMachine {
         Self::new_v08(cfg, v087)
     }
 
+    pub fn new_v088(cfg: SlabConfig, v088: V088Config) -> Self {
+        Self::new_v08(cfg, v088)
+    }
+
     pub fn set_v08_config(&mut self, v08: V08Config) {
         self.l0.v08 = v08;
         self.l0.ensure_rank_gramcut_allocated();
@@ -5922,6 +5948,10 @@ impl IN4INHwMachine {
 
     pub fn set_v087_config(&mut self, v087: V087Config) {
         self.set_v08_config(v087);
+    }
+
+    pub fn set_v088_config(&mut self, v088: V088Config) {
+        self.set_v08_config(v088);
     }
 
     pub fn lohrey_tracker(&self) -> Option<&OnlineLohreyReflTracker> {
@@ -7668,6 +7698,13 @@ impl ConvergedHwConfig {
     pub fn v087_sound() -> Self {
         Self {
             v08: V087Config::v087_sound(),
+            ..Self::default()
+        }
+    }
+
+    pub fn v088_sound() -> Self {
+        Self {
+            v08: V088Config::v088_sound(),
             ..Self::default()
         }
     }

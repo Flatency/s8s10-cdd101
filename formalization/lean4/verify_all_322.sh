@@ -315,6 +315,12 @@ MODULES=(
   FanIntervalDisjointAndH1Operational
   ZeroC38CoupledE1SideAClosure
   ZeroC38CoupledE2SideBClosure
+  ScopeChannelClosureAndConfluentTreeSheet
+  Boss1SingularityAndFusion
+  FusedHighway13OpNet
+  NonlinearBetaContextAndH1OpNet
+  IterMycE1SideAClosure
+  DblZeroCMixedSideBClosure
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)

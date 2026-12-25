@@ -1308,7 +1308,8 @@ impl L1SlabStore {
             return;
         }
         let s = &self.ropes[idx as usize];
-        let prev = if self.single_thread.load(Ordering::Relaxed) {
+        let is_st = self.single_thread.load(Ordering::Relaxed);
+        let prev = if is_st {
             let cur = s.rc.load(Ordering::Relaxed);
             debug_assert!(cur >= 1, "era_release_rope_one underflow on {}", idx);
             s.rc.store(cur - 1, Ordering::Relaxed);
@@ -1334,16 +1335,28 @@ impl L1SlabStore {
         if right >= 3 {
             era.push_rope(right);
         }
-        // v0.8.6 (56F): zero-atomic fast-skip when unset (100% of zero-BitSlp RangeTable_DAG ropes!).
-        // Safe because `rc.fetch_sub(1, AcqRel)` == 1 established happens-before with every former holder.
-        if s.shortcut_idx.load(Ordering::Relaxed) != 0 {
-            let sc = s.shortcut_idx.swap(0, Ordering::AcqRel);
+        // v0.8.8: zero-atomic fast-skip when unset AND zero `LOCK XCHG` in single-thread mode!
+        // Safe because `rc` reached 0 (established happens-before in MT, exclusive owner in ST).
+        let sc0 = s.shortcut_idx.load(Ordering::Relaxed);
+        if sc0 != 0 {
+            let sc = if is_st {
+                s.shortcut_idx.store(0, Ordering::Relaxed);
+                sc0
+            } else {
+                s.shortcut_idx.swap(0, Ordering::AcqRel)
+            };
             if sc >= 2 {
                 era.push_rope(sc - 2);
             }
         }
-        if s.base_pt_idx.load(Ordering::Relaxed) != 0 {
-            let bp = s.base_pt_idx.swap(0, Ordering::AcqRel);
+        let bp0 = s.base_pt_idx.load(Ordering::Relaxed);
+        if bp0 != 0 {
+            let bp = if is_st {
+                s.base_pt_idx.store(0, Ordering::Relaxed);
+                bp0
+            } else {
+                s.base_pt_idx.swap(0, Ordering::AcqRel)
+            };
             if bp >= 2 {
                 let bp_idx = bp - 2;
                 let b = self.base_pts.slots[bp_idx as usize].bit_idx.load(Ordering::Relaxed);
@@ -1351,8 +1364,14 @@ impl L1SlabStore {
                 self.base_pts.free(bp_idx);
             }
         }
-        let mut zcur = if s.memo_head.load(Ordering::Relaxed) != 0 {
-            s.memo_head.swap(0, Ordering::AcqRel)
+        let mh0 = s.memo_head.load(Ordering::Relaxed);
+        let mut zcur = if mh0 != 0 {
+            if is_st {
+                s.memo_head.store(0, Ordering::Relaxed);
+                mh0
+            } else {
+                s.memo_head.swap(0, Ordering::AcqRel)
+            }
         } else {
             0
         };

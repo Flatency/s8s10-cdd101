@@ -851,7 +851,8 @@ impl BitSlabStore {
             return;
         }
         let slot = &self.hot[idx as usize];
-        let prev = if self.single_thread.load(Ordering::Relaxed) {
+        let is_st = self.single_thread.load(Ordering::Relaxed);
+        let prev = if is_st {
             let cur = slot.rc.load(Ordering::Relaxed);
             debug_assert!(cur >= 1, "BitSlabStore::era_release_one underflow on {}", idx);
             slot.rc.store(cur - 1, Ordering::Relaxed);
@@ -872,15 +873,26 @@ impl BitSlabStore {
         }
         let kf = slot.kind_flags.load(Ordering::Relaxed);
         let bm = aux.big_mask.load(Ordering::Relaxed);
-        // v0.8.5: `install_binary_lift_iter` ONLY touches `spine_jumps[idx]` when
-        // `kind.is_internal() && left_depth >= 2` — skip `LOCK XCHG` & cache-line write on 99.9% of frees!
+        // v0.8.8: skip `LOCK XCHG` when unset or in single-thread mode!
         if BitKind::from_u32(kf).is_internal() && (bm >> 16) >= 2 {
             let jh = &self.spine_jumps[idx as usize];
-            if (jh.state_levels.load(Ordering::Relaxed) & 0xFF) != 0 {
-                let jst = jh.state_levels.swap(0, Ordering::AcqRel);
+            let jst0 = jh.state_levels.load(Ordering::Relaxed);
+            if (jst0 & 0xFF) != 0 {
+                let jst = if is_st {
+                    jh.state_levels.store(0, Ordering::Relaxed);
+                    jst0
+                } else {
+                    jh.state_levels.swap(0, Ordering::AcqRel)
+                };
                 if (jst & 0xFF) == 3 {
                     let levels = ((jst >> 8) & 0xFF) as usize;
-                    let bidx = jh.block_idx.swap(0, Ordering::Relaxed);
+                    let bidx = if is_st {
+                        let b = jh.block_idx.load(Ordering::Relaxed);
+                        jh.block_idx.store(0, Ordering::Relaxed);
+                        b
+                    } else {
+                        jh.block_idx.swap(0, Ordering::Relaxed)
+                    };
                     if bidx != 0 {
                         let blk = &self.jump_blocks.blocks[bidx as usize];
                         for lv in 0..levels.min(BL_MAX_LEVELS) {
