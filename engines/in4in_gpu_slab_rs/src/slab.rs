@@ -11,7 +11,7 @@
 //! - `CtlDropCache`: lock-free seqlock-verified flat deque drop-refill cache (keyed by monotonic UIDs).
 //! - `FlatEraRing`: fixed-capacity preallocated flat `u64` ring buffer for iterative `CTL_ERA`.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::bigint::{mix64, FlatOff};
 
@@ -267,9 +267,11 @@ pub enum MemoProbeMatch {
 }
 
 /// Lock-free power-of-two open-addressed CAS interning table (`Vec<AtomicU64>`, ZERO Mutex/HashMap).
+/// In exclusive single-thread execution (`single_thread == true`), avoids x86 `LOCK CMPXCHG` barriers!
 pub struct CtlMemoTable {
     buckets: Vec<AtomicU64>,
     mask: usize,
+    single_thread: AtomicBool,
 }
 
 impl CtlMemoTable {
@@ -282,7 +284,13 @@ impl CtlMemoTable {
         Self {
             buckets,
             mask: cap - 1,
+            single_thread: AtomicBool::new(false),
         }
+    }
+
+    #[inline(always)]
+    pub fn set_single_thread(&self, enable: bool) {
+        self.single_thread.store(enable, Ordering::Release);
     }
 
     #[inline]
@@ -309,6 +317,31 @@ impl CtlMemoTable {
     {
         let start = (hash as usize) & self.mask;
         let fp = Self::entry_fp(hash);
+        if self.single_thread.load(Ordering::Relaxed) {
+            for step in 0..MEMO_MAX_PROBE {
+                let bidx = (start + step) & self.mask;
+                let raw = self.buckets[bidx].load(Ordering::Relaxed);
+                if raw == MEMO_EMPTY {
+                    return None;
+                }
+                if raw == MEMO_TOMB {
+                    continue;
+                }
+                let rfp = (raw >> 32) as u32;
+                if rfp != fp {
+                    continue;
+                }
+                let sidx = raw as u32;
+                match check_slot(sidx) {
+                    MemoProbeMatch::Hit(hit) => return Some(hit),
+                    MemoProbeMatch::Dead => {
+                        self.buckets[bidx].store(MEMO_TOMB, Ordering::Relaxed);
+                    }
+                    MemoProbeMatch::Mismatch => {}
+                }
+            }
+            return None;
+        }
         for step in 0..MEMO_MAX_PROBE {
             let bidx = (start + step) & self.mask;
             let raw = self.buckets[bidx].load(Ordering::Acquire);
@@ -349,6 +382,44 @@ impl CtlMemoTable {
         let start = (hash as usize) & self.mask;
         let fp = Self::entry_fp(hash);
         let packed = Self::pack_entry(hash, new_slot_idx);
+
+        if self.single_thread.load(Ordering::Relaxed) {
+            let mut first_free: Option<usize> = None;
+            for step in 0..MEMO_MAX_PROBE {
+                let bidx = (start + step) & self.mask;
+                let raw = self.buckets[bidx].load(Ordering::Relaxed);
+                if raw == MEMO_EMPTY {
+                    let tidx = first_free.unwrap_or(bidx);
+                    self.buckets[tidx].store(packed, Ordering::Relaxed);
+                    return Ok(tidx as u32);
+                }
+                if raw == MEMO_TOMB {
+                    if first_free.is_none() {
+                        first_free = Some(bidx);
+                    }
+                    continue;
+                }
+                let rfp = (raw >> 32) as u32;
+                if rfp == fp {
+                    let sidx = raw as u32;
+                    match check_slot(sidx) {
+                        MemoProbeMatch::Hit(winner) => return Err(winner),
+                        MemoProbeMatch::Dead => {
+                            self.buckets[bidx].store(MEMO_TOMB, Ordering::Relaxed);
+                            if first_free.is_none() {
+                                first_free = Some(bidx);
+                            }
+                        }
+                        MemoProbeMatch::Mismatch => {}
+                    }
+                }
+            }
+            if let Some(tidx) = first_free {
+                self.buckets[tidx].store(packed, Ordering::Relaxed);
+                return Ok(tidx as u32);
+            }
+            return Ok(MEMO_UNINTERNED);
+        }
 
         for _retry in 0..4 {
             let mut first_free: Option<(usize, u64)> = None;
@@ -409,7 +480,7 @@ impl CtlMemoTable {
         Ok(MEMO_UNINTERNED)
     }
 
-    /// Clear bucket on slot death (`CTL_ERA`) in O(1) via lock-free CAS.
+    /// Clear bucket on slot death (`CTL_ERA`) in O(1) via lock-free CAS (or relaxed store in 1T mode).
     #[inline]
     pub fn clear_bucket(&self, bucket_idx: u32, hash: u64, slot_idx: u32) {
         if bucket_idx == MEMO_UNINTERNED {
@@ -418,6 +489,12 @@ impl CtlMemoTable {
         let bidx = bucket_idx as usize;
         if bidx < self.buckets.len() {
             let expected = Self::pack_entry(hash, slot_idx);
+            if self.single_thread.load(Ordering::Relaxed) {
+                if self.buckets[bidx].load(Ordering::Relaxed) == expected {
+                    self.buckets[bidx].store(MEMO_TOMB, Ordering::Relaxed);
+                }
+                return;
+            }
             let _ = self.buckets[bidx].compare_exchange(
                 expected,
                 MEMO_TOMB,

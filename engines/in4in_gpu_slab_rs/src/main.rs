@@ -1,4 +1,4 @@
-//! CLI Benchmark & Hardware Telemetry Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.8.6`).
+//! CLI Benchmark & Hardware Telemetry Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.8.7`).
 
 use std::env;
 use std::fs;
@@ -7,17 +7,22 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use in4in_gpu_slab_rs::benchmarks::{
-    make_alt_b68_b0101_s1, make_comm4_sq, make_ct_arg_loop, make_ct_t2, make_d_alt_s1,
-    make_dead_fan, make_double_conj_m, make_fc_4step, make_min_b68f0_lin, make_omega,
-    make_rc2_not_c2g, make_shared_nest_cant_ua, make_shared_nest_sq_ua, make_sq_alt_f0f1,
-    make_t_dual_tqbf, make_tm_ua_ub, make_ut_direct_ua3_ki3, make_ut_g_hybrid, make_ut_g_mini,
-    make_ut_tower_b2sol, QbfMatrix,
+    make_alt_b68_b0101_s1, make_cant_then_sq_box, make_comm4_sq, make_ct_arg_loop, make_ct_t2,
+    make_d_alt_s1, make_dead_fan, make_double_conj_m, make_fc_4step, make_ho_cant_sq,
+    make_min_b68f0_lin, make_omega, make_rc2_dsh1, make_rc2_not_c2g, make_read_pn,
+    make_shared_nest_cant_ua, make_shared_nest_sq_ua, make_sq_alt_f0f1, make_sq_c2_on_cant,
+    make_t_dual_tqbf, make_t_eq_tqbf, make_tm_ua_ub, make_ut_direct_ua3_ki3, make_ut_eq_exp_h2,
+    make_ut_eq_exp_h2_comm3, make_ut_g_hybrid, make_ut_g_mini, make_ut_m1, make_ut_nest_lk4d5e1,
+    make_ut_tower_b2sol, make_veri_sq, QbfMatrix,
 };
 use in4in_gpu_slab_rs::bigint::FlatLen;
 use in4in_gpu_slab_rs::bits::{BitCtx, BitSlabStore, LocalL1Stats, PassIdx, BIT_ONE, BIT_ZERO};
 use in4in_gpu_slab_rs::det_lc::{
-    detlc_lcp_bit_ropes, multi_det_lc_concat, multi_det_lc_lcp, multi_det_lc_root_id,
-    multi_det_lc_split, CatTree, ExactMultiLevelDetLC, NaiveJumpCatRope, TurboDetLC,
+    build_deep_cancel_ladder_slp, build_fib_f2_slp, build_nested_comm_f2_slp,
+    build_thue_morse_f2_slp, detlc_lcp_bit_ropes, eval_f2_slp_reference_expanded,
+    lohrey_comp_wp_f2_equal, multi_det_lc_concat, multi_det_lc_lcp, multi_det_lc_root_id,
+    multi_det_lc_split, reduce_f2_slp, reduce_f2_slp_with_opts, ref_inv_f2, ref_reduce_f2,
+    ref_sigma_f2, CatTree, ExactMultiLevelDetLC, F2SlpGate, NaiveJumpCatRope, TurboDetLC,
 };
 use in4in_gpu_slab_rs::layer0::{
     reduce_converged_hw, reduce_converged_hw_reusable, BetaFreeMode, ConvergedHwConfig,
@@ -934,9 +939,13 @@ fn parse_v08_mode(s: &str) -> (&'static str, V08Config) {
         "v084-sound-sl2" => ("v084-sound-sl2", V08Config::v084_sound_sl2()),
         "v085-sound" | "v085" => ("v085-sound", V08Config::v085_sound()),
         "v085-sound-sl2" => ("v085-sound-sl2", V08Config::v085_sound_sl2()),
-        "sound" | "v086-sound" | "v086" | "fast" => ("v086-sound", V08Config::v086_sound()),
-        "sound-sl2" | "v086-sound-sl2" => ("v086-sound-sl2", V08Config::v086_sound_sl2()),
+        "v086-sound" | "v086" => ("v086-sound", V08Config::v086_sound()),
+        "v086-sound-sl2" => ("v086-sound-sl2", V08Config::v086_sound_sl2()),
+        "sound" | "v087-sound" | "v087" | "fast" => ("v087-sound", V08Config::v087_sound()),
+        "sound-sl2" | "v087-sound-sl2" => ("v087-sound-sl2", V08Config::v087_sound_sl2()),
         "sound-uncond" => ("sound-uncond", V08Config::v08_sound_uncond()),
+        "audit-v087" => ("audit-v087", V08Config::audit_v087()),
+        "audit-lohrey" => ("audit-lohrey", V08Config::audit_lohrey()),
         "audit-v086" => (
             "audit-v086",
             V08Config {
@@ -1002,9 +1011,12 @@ fn run_cli() {
     let mut profile_v084 = false;
     let mut profile_v085 = false;
     let mut profile_v086 = false;
+    let mut profile_v087 = false;
     let mut bench_jumprope = false;
     let mut bench_detlc = false;
+    let mut bench_lohrey = false;
     let mut bench_shared_cant = false;
+    let mut bench_crucible_58 = false;
     let mut audit_v08 = false;
     let mut suite_only: Option<String> = None;
     let mut threads_arg: usize = 4;
@@ -1030,9 +1042,12 @@ fn run_cli() {
             "--profile-v084" => profile_v084 = true,
             "--profile-v085" => profile_v085 = true,
             "--profile-v086" => profile_v086 = true,
+            "--profile-v087" => profile_v087 = true,
             "--bench-jumprope" => bench_jumprope = true,
             "--bench-detlc" => bench_detlc = true,
+            "--bench-lohrey" => bench_lohrey = true,
             "--bench-shared-cant" => bench_shared_cant = true,
+            "--bench-crucible-58" => bench_crucible_58 = true,
             "--audit-v08" => audit_v08 = true,
             "--beta-free" => {
                 v08_mode_name = "beta-free";
@@ -1096,7 +1111,7 @@ fn run_cli() {
 
     let sz = struct_size_audit();
     println!(
-        "IN4IN-HW (in4in_gpu_slab_rs v0.8.6, lcp={:?}, sched={:?}, mode={}) Struct Sizes: FastL0Cell={}B, L0Slot={}B, L0BkSlot={}B, L1RopeSlot={}B, L1BitSlot={}B, L1BitAuxSlot={}B, BigLimbSlot={}B, ZEntrySlot={}B, BasePtSlot={}B, IOMsg={}B",
+        "IN4IN-HW (in4in_gpu_slab_rs v0.8.7, lcp={:?}, sched={:?}, mode={}) Struct Sizes: FastL0Cell={}B, L0Slot={}B, L0BkSlot={}B, L1RopeSlot={}B, L1BitSlot={}B, L1BitAuxSlot={}B, BigLimbSlot={}B, ZEntrySlot={}B, BasePtSlot={}B, IOMsg={}B",
         lcp_mode,
         sched_policy,
         v08_mode_name,
@@ -1151,13 +1166,532 @@ fn run_cli() {
         && !profile_v084
         && !profile_v085
         && !profile_v086
+        && !profile_v087
         && !bench_jumprope
         && !bench_detlc
+        && !bench_lohrey
         && !bench_shared_cant
+        && !bench_crucible_58
         && !audit_v08
     {
-        println!("Usage: in4in_gpu_slab_rs --bench-all|--bench-ladders|--bench-sched|--bench-conv-ladders|--bench-titans|--profile-ladders|--profile-v083|--profile-v084|--profile-v085|--profile-v086|--bench-jumprope|--bench-detlc|--bench-shared-cant|--audit-v08 [--v08-mode baseline|v08-sound|v081-sound|v082-sound|v083-sound|v084-sound|v085-sound|v086-sound|sound|audit-v086] [--lcp-mode off|lazy|always] [--sched-policy fifo|lifo|demand-prio|beta-first] [--comm4-cap S] [--json-out results.json]");
+        println!("Usage: in4in_gpu_slab_rs --bench-all|--bench-ladders|--bench-sched|--bench-conv-ladders|--bench-titans|--profile-ladders|--profile-v083|--profile-v084|--profile-v085|--profile-v086|--profile-v087|--bench-jumprope|--bench-detlc|--bench-lohrey|--bench-shared-cant|--bench-crucible-58|--audit-v08 [--v08-mode baseline|v08-sound|...|v087-sound|sound|audit-v087|audit-lohrey] [--lcp-mode off|lazy|always] [--sched-policy fifo|lifo|demand-prio|beta-first] [--comm4-cap S] [--json-out results.json]");
         println!("       in4in_gpu_slab_rs --suite tests_eal|tests|uni_tower2 [--v08-mode ...] [--threads 1|4] [--timeout S]");
+        return;
+    }
+
+    if bench_lohrey {
+        // Track 57C / 58C / 59F Safe-Rust Zero-Randomness Lohrey `CompWP(F_2)` Benchmark Suite!
+        // Section 1A: 100 random misaligned F_2 SLPs vs exact ref_reduce_f2 (`0` mismatches)
+        // Section 1B: 17 exponential F_2 SLP identities & 1-bit perturbations up to `> 2^{208}`
+        // Section 2 : Live closed-UTLC `W = *_o C_2 ↪ F_2 ⋊_σ C_2` verification (`0` mismatches, `a_∞=0`!)
+        let t_all = Instant::now();
+        let mut rng_st: u64 = 0x57C0_59F0_0870_5711;
+        let next_u64 = |st: &mut u64| -> u64 {
+            *st = st
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *st
+        };
+
+        let t1a = Instant::now();
+        let rand_slp_count = 100usize;
+        let mut rand_mismatches = 0usize;
+        for trial in 0..rand_slp_count {
+            let n_gates = 12 + (next_u64(&mut rng_st) % 19) as usize;
+            let mut gates: Vec<F2SlpGate> = (0u32..4).map(F2SlpGate::Lit).collect();
+            let mut est_len: Vec<usize> = vec![1, 1, 1, 1];
+            for _ in 0..n_gates {
+                let r = (next_u64(&mut rng_st) % 12) as u32;
+                let glen = gates.len();
+                if r < 5 {
+                    let l = (next_u64(&mut rng_st) as usize) % glen;
+                    let rr = (next_u64(&mut rng_st) as usize) % glen;
+                    if est_len[l] + est_len[rr] <= 25_000 {
+                        gates.push(F2SlpGate::Cat(l, rr));
+                        est_len.push(est_len[l] + est_len[rr]);
+                    } else {
+                        gates.push(F2SlpGate::Inv(l));
+                        est_len.push(est_len[l]);
+                    }
+                } else if r < 7 {
+                    let u = (next_u64(&mut rng_st) as usize) % glen;
+                    gates.push(F2SlpGate::Inv(u));
+                    est_len.push(est_len[u]);
+                } else if r < 9 {
+                    let u = (next_u64(&mut rng_st) as usize) % glen;
+                    gates.push(F2SlpGate::Sigma(u));
+                    est_len.push(est_len[u]);
+                } else {
+                    let u = (next_u64(&mut rng_st) as usize) % glen;
+                    if 2 * est_len[u] <= 25_000 {
+                        let inv_u = gates.len();
+                        gates.push(F2SlpGate::Inv(u));
+                        est_len.push(est_len[u]);
+                        gates.push(F2SlpGate::Cat(u, inv_u));
+                        est_len.push(2 * est_len[u]);
+                    }
+                }
+            }
+            if trial % 3 == 0 && 2 * est_len[est_len.len() - 1] <= 50_000 {
+                let last = gates.len() - 1;
+                gates.push(F2SlpGate::Inv(last));
+                gates.push(F2SlpGate::Cat(last, last + 1));
+            }
+            let exp_raw = eval_f2_slp_reference_expanded(&gates, 60_000).unwrap();
+            let ref_red = ref_reduce_f2(&exp_raw);
+            let (eng, vals) = reduce_f2_slp_with_opts(&gates, trial < 10, true);
+            let last = *vals.last().unwrap();
+            let got_red = eng.store.to_vec(last.fwd);
+            let ok = got_red == ref_red
+                && eng.is_trivial(last) == ref_red.is_empty()
+                && eng.store.to_vec(last.rev_inv) == ref_inv_f2(&ref_red)
+                && eng.store.to_vec(last.sigma) == ref_sigma_f2(&ref_red)
+                && eng.store.to_vec(last.sigma_rev_inv) == ref_sigma_f2(&ref_inv_f2(&ref_red));
+            if !ok {
+                rand_mismatches += 1;
+            }
+            if trial < 10 {
+                let (eq_self, _) = lohrey_comp_wp_f2_equal(&gates, &gates);
+                if !eq_self {
+                    rand_mismatches += 1;
+                }
+            }
+        }
+        let rand_ms = t1a.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[lohrey-1A] Random Misaligned F_2 SLPs: {}/{} EXACT bit-for-bit match (mismatches={}, wall={:.2}ms)",
+            rand_slp_count - rand_mismatches,
+            rand_slp_count,
+            rand_mismatches,
+            rand_ms
+        );
+        assert_eq!(rand_mismatches, 0);
+
+        let mut exp_json: Vec<String> = Vec::new();
+        let mut exp_mismatches = 0usize;
+        let mut run_exp = |name: &str,
+                           gates: &[F2SlpGate],
+                           exp_len: FlatLen,
+                           expect_triv: bool,
+                           expect_red_len: Option<FlatLen>,
+                           check_bs: bool| {
+            let tc = Instant::now();
+            let (mut eng, vals) = reduce_f2_slp(gates);
+            let wall_ms = tc.elapsed().as_secs_f64() * 1000.0;
+            let res = *vals.last().unwrap();
+            let got_triv = eng.is_trivial(res);
+            let red_len = eng.length(res);
+            let mut bs_str = "     ";
+            let mut bs_json = "null";
+            if check_bs {
+                if let F2SlpGate::Cat(la, lb) = *gates.last().unwrap() {
+                    let ra = vals[la];
+                    let rb = vals[lb];
+                    let (c_td, _) = eng.store.lcp_with_hops(ra.rev_inv, rb.fwd);
+                    let c_bs = eng.store.lcp_binsearch(ra.rev_inv, rb.fwd);
+                    if c_td == c_bs {
+                        bs_str = "bs=OK";
+                        bs_json = "true";
+                    } else {
+                        bs_str = "bs=NG";
+                        bs_json = "false";
+                        exp_mismatches += 1;
+                    }
+                }
+            }
+            let exact_red_ok = expect_red_len.map(|e| e == red_len).unwrap_or(true);
+            if got_triv != expect_triv || !exact_red_ok {
+                exp_mismatches += 1;
+            }
+            let log2_exp = exp_len.bit_len().saturating_sub(1);
+            let red_str = if red_len.bit_len() <= 40 {
+                red_len.to_decimal_string()
+            } else {
+                format!("~2^{} ({}b)", red_len.bit_len().saturating_sub(1), red_len.bit_len())
+            };
+            let ops = eng.ops();
+            let opg = (ops as f64) / (gates.len().max(1) as f64);
+            println!(
+                "[lohrey-1B] {:42} | |S|={:4} | len~2^{:3} | triv={:5} red={:16} (maxInt~2^{:3}) | ops={:8} ({:6.1}/g) nodes={:6} lvl={:3} {} | {:7.3}ms",
+                name,
+                gates.len(),
+                log2_exp,
+                got_triv,
+                red_str,
+                eng.max_reduced_len.bit_len(),
+                ops,
+                opg,
+                eng.store.node_count(),
+                eng.store.max_level(),
+                bs_str,
+                wall_ms
+            );
+            exp_json.push(format!(
+                "{{\"name\":\"{}\",\"slp_gates\":{},\"log2_expanded_len\":{},\"expect_trivial\":{},\"got_trivial\":{},\"reduced_len_str\":\"{}\",\"reduced_len_exact_match\":{},\"max_intermediate_red_len_bits\":{},\"detlc_nodes\":{},\"detlc_max_lvl\":{},\"total_ops\":{},\"ops_per_gate\":{:.2},\"lcp_calls\":{},\"lcp_hops_total\":{},\"binsearch_lcp_verified\":{},\"wall_ms\":{:.4}}}",
+                name,
+                gates.len(),
+                log2_exp,
+                expect_triv,
+                got_triv,
+                red_str,
+                exact_red_ok,
+                eng.max_reduced_len.bit_len(),
+                eng.store.node_count(),
+                eng.store.max_level(),
+                ops,
+                opg,
+                eng.lcp_calls,
+                eng.total_lcp_hops,
+                bs_json,
+                wall_ms
+            ));
+        };
+
+        for &(k, do_pt) in &[(50usize, false), (100, true), (200, true)] {
+            let (g_id, el_id) = build_thue_morse_f2_slp(k, false);
+            run_exp(
+                &format!("ThueMorse_Cancel(k={}, len=2^{})", k, k + 1),
+                &g_id,
+                el_id,
+                true,
+                Some(FlatLen::ZERO),
+                k == 100,
+            );
+            if do_pt {
+                let (g_pt, el_pt) = build_thue_morse_f2_slp(k, true);
+                let exp_red = FlatLen::pow2(k as u32).add_ref(&FlatLen::from_u64(2));
+                run_exp(
+                    &format!("ThueMorse_Perturb1Bit(k={}, pos=2^{})", k, k - 1),
+                    &g_pt,
+                    el_pt,
+                    false,
+                    Some(exp_red),
+                    k == 100,
+                );
+            }
+        }
+        let mut fib_exact: Vec<FlatLen> = Vec::with_capacity(306);
+        fib_exact.push(FlatLen::ONE);
+        fib_exact.push(FlatLen::ONE);
+        for _ in 0..304 {
+            let n = fib_exact.len();
+            let nxt = fib_exact[n - 1].add_ref(&fib_exact[n - 2]);
+            fib_exact.push(nxt);
+        }
+        for &(n, do_pt) in &[(150usize, true), (200, true), (300, true)] {
+            let (g_id, el_id) = build_fib_f2_slp(n, false);
+            run_exp(
+                &format!("FibWord_MisalignedCancel(n={})", n),
+                &g_id,
+                el_id,
+                true,
+                Some(FlatLen::ZERO),
+                n == 150,
+            );
+            if do_pt {
+                let (g_pt, el_pt) = build_fib_f2_slp(n, true);
+                let exp_red = fib_exact[n - 1]
+                    .add_ref(&fib_exact[n - 1])
+                    .add_ref(&FlatLen::from_u64(2));
+                run_exp(
+                    &format!("FibWord_Perturb1Bit(n={})", n),
+                    &g_pt,
+                    el_pt,
+                    false,
+                    Some(exp_red),
+                    n == 150,
+                );
+            }
+        }
+        for &d in &[40usize, 100] {
+            let (g_id, el_id) = build_nested_comm_f2_slp(d, false);
+            run_exp(
+                &format!("NestedComm_Cancel(d={})", d),
+                &g_id,
+                el_id,
+                true,
+                Some(FlatLen::ZERO),
+                d == 40,
+            );
+            let (g_pt, el_pt) = build_nested_comm_f2_slp(d, true);
+            run_exp(
+                &format!("NestedComm_Perturb1Bit(d={})", d),
+                &g_pt,
+                el_pt,
+                false,
+                None,
+                d == 40,
+            );
+        }
+        for &k in &[30usize, 60] {
+            let (g_id, el_id) = build_deep_cancel_ladder_slp(k, false);
+            run_exp(
+                &format!("DeepCancelLadder_Id(k={})", k),
+                &g_id,
+                el_id,
+                true,
+                Some(FlatLen::ZERO),
+                k == 30,
+            );
+            let (g_pt, el_pt) = build_deep_cancel_ladder_slp(k, true);
+            let exp_red = FlatLen::pow2((k + 2) as u32).sub_ref(&FlatLen::ONE);
+            run_exp(
+                &format!("DeepCancelLadder_Perturb1Bit(k={})", k),
+                &g_pt,
+                el_pt,
+                false,
+                Some(exp_red),
+                k == 30,
+            );
+        }
+        assert_eq!(exp_mismatches, 0);
+
+        // Section 2: Real Closed-UTLC `W = *_o C_2 ↪ F_2 ⋊_σ C_2` Verification via Live `IN4INHwMachine`!
+        let mut utlc_json: Vec<String> = Vec::new();
+        let mut utlc_mismatches = 0u64;
+        let mut utlc_ainf_viol = 0u64;
+        let mut utlc_total_pn = 0u64;
+        let mut utlc_max_bits = 0u32;
+
+        let mut run_utlc_lohrey =
+            |name: &str, arena: &TermArena, root: TermId, cfg: SlabConfig, max_u: u64| {
+                let mut m = IN4INHwMachine::new_v087(cfg, V08Config::audit_lohrey());
+                m.compile_term(arena, root);
+                m.run(ScheduleMode::Warp(32), max_u, 15.0);
+                let st = m.stats().clone();
+                let l1 = m.l1_stats().clone();
+                let (pn_q, conjs, gates_n, lops, nodes_n, max_lvl, max_f2_bits, max_f2_str, bs_chk, mis) = {
+                    let tr = m.lohrey_tracker().expect("audit_lohrey tracker");
+                    let mb = tr.eng.max_reduced_len.bit_len();
+                    let mstr = if mb <= 40 {
+                        tr.eng.max_reduced_len.to_decimal_string()
+                    } else {
+                        format!("~2^{} ({}b)", mb.saturating_sub(1), mb)
+                    };
+                    (
+                        tr.pn_queries,
+                        tr.comm_conjs,
+                        tr.slp_gates,
+                        tr.eng.ops(),
+                        tr.eng.store.node_count(),
+                        tr.eng.store.max_level(),
+                        mb,
+                        mstr,
+                        tr.binsearch_checks,
+                        tr.mismatches,
+                    )
+                };
+                let aud = m.teardown_and_audit();
+                assert!(aud.leak_free, "Lohrey UTLC {} leaked!", name);
+                assert_eq!(st.beta_queries, 0);
+                utlc_mismatches += mis;
+                utlc_ainf_viol += l1.same_orig_ainf_violations;
+                utlc_total_pn += pn_q;
+                if max_f2_bits > utlc_max_bits {
+                    utlc_max_bits = max_f2_bits;
+                }
+                let opg = (lops as f64) / (gates_n.max(1) as f64);
+                println!(
+                    "[lohrey-2 ] {:24} | u={:5} halt={:5} ANN={:4} COMM={:4} | |S|={:5} ops={:8} ({:5.1}/g) | max|F2|={:16} lvl={:3} | aInf_aud={:4} viol={} bs={} mis={} | {:7.2}ms",
+                    name,
+                    st.u_commits,
+                    st.halted,
+                    st.dup_ann,
+                    st.dup_comm,
+                    gates_n,
+                    lops,
+                    opg,
+                    max_f2_str,
+                    max_lvl,
+                    l1.same_orig_ainf_audited,
+                    l1.same_orig_ainf_violations,
+                    bs_chk,
+                    mis,
+                    st.wall_ms
+                );
+                utlc_json.push(format!(
+                    "{{\"name\":\"{}\",\"u_commits\":{},\"halted\":{},\"ann\":{},\"comm\":{},\"pn_queries\":{},\"comm_conjs\":{},\"slp_gates\":{},\"lohrey_ops\":{},\"ops_per_gate\":{:.2},\"detlc_nodes\":{},\"detlc_max_lvl\":{},\"max_reduced_f2_bits\":{},\"max_reduced_f2_str\":\"{}\",\"same_orig_ainf_audited\":{},\"same_orig_ainf_violations\":{},\"binsearch_checks\":{},\"mismatches\":{},\"beta_queries\":{},\"leak_free\":{},\"wall_ms\":{:.4}}}",
+                    name,
+                    st.u_commits,
+                    st.halted,
+                    st.dup_ann,
+                    st.dup_comm,
+                    pn_q,
+                    conjs,
+                    gates_n,
+                    lops,
+                    opg,
+                    nodes_n,
+                    max_lvl,
+                    max_f2_bits,
+                    max_f2_str,
+                    l1.same_orig_ainf_audited,
+                    l1.same_orig_ainf_violations,
+                    bs_chk,
+                    mis,
+                    st.beta_queries,
+                    aud.leak_free,
+                    st.wall_ms
+                ));
+            };
+
+        {
+            let mut a = TermArena::new();
+            let r = make_ut_nest_lk4d5e1(&mut a);
+            run_utlc_lohrey("utNestLK4D5E1", &a, r, SlabConfig::default(), 1_000);
+        }
+        for k in 1..=6usize {
+            let mut a = TermArena::new();
+            let r = make_shared_nest_cant_ua(&mut a, k);
+            run_utlc_lohrey(
+                &format!("SharedNestCant_UA_k{}", k),
+                &a,
+                r,
+                SlabConfig::default(),
+                50_000,
+            );
+        }
+        for d in 1..=3usize {
+            let mut a = TermArena::new();
+            let r = make_comm4_sq(&mut a, d);
+            let cfg = if d >= 3 { SlabConfig::large() } else { SlabConfig::default() };
+            run_utlc_lohrey(&format!("Comm4_Sq({})", d), &a, r, cfg, 1_500);
+        }
+        for d in 1..=5usize {
+            let mut a = TermArena::new();
+            let r = make_sq_alt_f0f1(&mut a, d);
+            let cfg = if d >= 4 { SlabConfig::large() } else { SlabConfig::default() };
+            run_utlc_lohrey(&format!("SqAltF0F1({})", d), &a, r, cfg, 1_500);
+        }
+        for m_val in 1..=8usize {
+            let mut a = TermArena::new();
+            let r = make_double_conj_m(&mut a, m_val);
+            let cfg = if m_val >= 5 { SlabConfig::large() } else { SlabConfig::default() };
+            run_utlc_lohrey(&format!("DoubleConj_m({})", m_val), &a, r, cfg, 2_500);
+        }
+        for m_val in 1..=6usize {
+            let mut a = TermArena::new();
+            let r = make_d_alt_s1(&mut a, m_val);
+            let cfg = if m_val >= 5 { SlabConfig::large() } else { SlabConfig::default() };
+            run_utlc_lohrey(&format!("D(AltS1({}))", m_val), &a, r, cfg, 1_500);
+        }
+        for &k in &[4usize, 6, 8, 10, 12, 16, 20] {
+            let mut a = TermArena::new();
+            let r = make_rc2_dsh1(&mut a, k);
+            run_utlc_lohrey(&format!("RC2_Dsh1({})", k), &a, r, SlabConfig::default(), 500);
+        }
+
+        assert_eq!(utlc_mismatches, 0);
+        assert_eq!(utlc_ainf_viol, 0);
+        let total_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[lohrey] SUMMARY: ALL_CHECKS_PASSED | zero_randomness=true zero_hashing=true | rand=100/100 exp_mm=0 | UTLC terms={} PN={} max_F2_bits={} a_inf_viol=0 mis=0 | total={:.2}ms",
+            utlc_json.len(),
+            utlc_total_pn,
+            utlc_max_bits,
+            total_ms
+        );
+        if let Some(out_p) = json_out {
+            let payload = format!(
+                "{{\"engine\":\"in4in_gpu_slab_rs\",\"version\":\"0.8.7\",\"suite\":\"lohrey_compwp_f2_57c_58c\",\"zero_randomness\":true,\"zero_hashing\":true,\"random_slps_verified\":{},\"random_slp_mismatches\":{},\"random_ms\":{:.3},\"exponential_mismatches\":{},\"exponential_cases\":[\n  {}\n],\"utlc_term_count\":{},\"utlc_total_pn\":{},\"utlc_max_f2_bits\":{},\"utlc_mismatches\":{},\"utlc_ainf_violations\":{},\"utlc_cases\":[\n  {}\n],\"total_wall_ms\":{:.3}}}\n",
+                rand_slp_count,
+                rand_mismatches,
+                rand_ms,
+                exp_mismatches,
+                exp_json.join(",\n  "),
+                utlc_json.len(),
+                utlc_total_pn,
+                utlc_max_bits,
+                utlc_mismatches,
+                utlc_ainf_viol,
+                utlc_json.join(",\n  "),
+                total_ms
+            );
+            fs::write(&out_p, payload).expect("write lohrey json");
+        }
+        return;
+    }
+
+    if bench_crucible_58 {
+        // Sprint 58B / 58D Adversarial Crucible Benchmark & Audit Runner!
+        let sound_cfg = V08Config::v087_sound();
+        let audit_cfg = V08Config::audit_v087();
+        let mut json_rows: Vec<String> = Vec::new();
+        let mut run_c58 = |name: &str, arena: &TermArena, root: TermId, cfg: SlabConfig, max_u: u64| {
+            let bs = run_one(name, arena, root, cfg, ScheduleMode::Warp(32), SchedPolicy::Fifo, lcp_mode, sound_cfg, max_u, 30.0);
+            let ba = run_one(name, arena, root, cfg, ScheduleMode::Warp(32), SchedPolicy::Fifo, lcp_mode, audit_cfg, max_u, 30.0);
+            println!(
+                "[c58] {:24} | ast={:4} wall={:7.2}ms u={:6} comm={:4} bQ={} pkB={:5} gc=({:5}/{:3}) op={:6} fb={} | audit_mm={} halt={} leak={}",
+                name, arena.ast_size(root), bs.wall_ms, bs.u_commits, bs.dup_comm, bs.beta_queries, bs.peak_bits,
+                bs.gramcut_ann_hits, bs.gramcut_comm_hits, bs.gramcut_ops, bs.gramcut_fallbacks,
+                ba.orig_comm_audit_mismatches, bs.halted && ba.halted, bs.leak_free && ba.leak_free
+            );
+            json_rows.push(format!(
+                "{{\"name\":\"{}\",\"ast_size\":{},\"wall_ms\":{:.4},\"audit_wall_ms\":{:.4},\"u_commits\":{},\"dup_comm\":{},\"beta_queries\":{},\"peak_bits\":{},\"peak_ropes\":{},\"gramcut_ann_hits\":{},\"gramcut_comm_hits\":{},\"gramcut_ops\":{},\"gramcut_fallbacks\":{},\"orig_comm_audit_mismatches\":{},\"halted\":{},\"leak_free\":{},\"zero_heap_alloc_during_run\":{}}}",
+                name, arena.ast_size(root), bs.wall_ms, ba.wall_ms, bs.u_commits, bs.dup_comm, bs.beta_queries, bs.peak_bits, bs.peak_ropes,
+                bs.gramcut_ann_hits, bs.gramcut_comm_hits, bs.gramcut_ops, bs.gramcut_fallbacks,
+                ba.orig_comm_audit_mismatches, bs.halted && ba.halted, bs.leak_free && ba.leak_free,
+                bs.zero_heap_alloc_during_run
+            ));
+        };
+        for &(k, s) in &[(1usize, 1usize), (3, 1), (3, 3), (6, 6)] {
+            let mut a = TermArena::new();
+            let r = make_sq_c2_on_cant(&mut a, k, s);
+            run_c58(&format!("SqC2_Cant({},{})", k, s), &a, r, SlabConfig::large(), 5_000_000);
+        }
+        for &(k, s) in &[(2usize, 2usize), (3, 3)] {
+            let mut a = TermArena::new();
+            let r = make_cant_then_sq_box(&mut a, k, s);
+            run_c58(&format!("CantThenSqBox({},{})", k, s), &a, r, SlabConfig::large(), 5_000_000);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_ho_cant_sq(&mut a, 3, 1);
+            run_c58("HO_CantSq(3,1)", &a, r, SlabConfig::large(), 5_000_000);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_veri_sq(&mut a, 2, 3, 2);
+            run_c58("VerI_Sq(2,3,2)", &a, r, SlabConfig::default(), 5_000_000);
+        }
+        for k in 3..=5usize {
+            let mut a = TermArena::new();
+            let r = make_ut_eq_exp_h2(&mut a, k);
+            run_c58(&format!("utEqExp_H2({})", k), &a, r, SlabConfig::default(), 5_000_000);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_ut_eq_exp_h2_comm3(&mut a);
+            run_c58("utEqExp_H2_comm3", &a, r, SlabConfig::default(), 5_000_000);
+        }
+        for (lbl, pref) in [
+            ("T_EQ_TQBF(E_x0)", "E"),
+            ("T_EQ_TQBF(A_x0)", "A"),
+            ("T_EQ_TQBF(AE_x0)", "AE"),
+            ("T_EQ_TQBF(EA_x0)", "EA"),
+        ] {
+            let mut a = TermArena::new();
+            let (r, _, _) = make_t_eq_tqbf(&mut a, pref, &QbfMatrix::Var(0));
+            run_c58(lbl, &a, r, SlabConfig::large(), 5_000_000);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_ut_m1(&mut a);
+            // `utM1` is a divergent multi-COMM `j = 0` half-barrier witness: run bounded `u = 500`!
+            run_c58("utM1(u=500)", &a, r, SlabConfig::default(), 500);
+        }
+        for val in [true, false] {
+            let mut a = TermArena::new();
+            let r = make_read_pn(&mut a, val);
+            run_c58(&format!("ReadPN({})", val), &a, r, SlabConfig::default(), 5_000_000);
+        }
+        if let Some(out_p) = json_out {
+            let payload = format!(
+                "{{\"engine\":\"in4in_gpu_slab_rs\",\"version\":\"0.8.7\",\"suite\":\"crucible_58b_58d\",\"rows\":[\n  {}\n]}}\n",
+                json_rows.join(",\n  ")
+            );
+            fs::write(&out_p, payload).expect("write crucible58 json");
+        }
         return;
     }
 
@@ -1969,9 +2503,11 @@ fn run_cli() {
         return;
     }
 
-    if profile_v084 || profile_v085 || profile_v086 {
+    if profile_v084 || profile_v085 || profile_v086 || profile_v087 {
         let mut out_rows: Vec<BenchRow> = Vec::new();
-        let tag = if profile_v086 {
+        let tag = if profile_v087 {
+            "v087"
+        } else if profile_v086 {
             "v086"
         } else if profile_v085 {
             "v085"
@@ -2068,7 +2604,7 @@ fn run_cli() {
         if let Some(out_p) = json_out {
             let bj: Vec<String> = out_rows.iter().map(|b| b.to_json()).collect();
             let payload = format!(
-                "{{\"engine\":\"in4in_gpu_slab_rs\",\"version\":\"0.8.6\",\"v08_mode\":\"{}\",\"benchmarks\":[\n  {}\n]}}\n",
+                "{{\"engine\":\"in4in_gpu_slab_rs\",\"version\":\"0.8.7\",\"v08_mode\":\"{}\",\"benchmarks\":[\n  {}\n]}}\n",
                 v08_mode_name,
                 bj.join(",\n  ")
             );
@@ -2719,7 +3255,7 @@ fn run_cli() {
             concat!(
                 "{{\n",
                 "  \"engine\": \"in4in_gpu_slab_rs\",\n",
-                "  \"version\": \"0.8.6\",\n",
+                "  \"version\": \"0.8.7\",\n",
                 "  \"v08_mode\": \"{}\",\n",
                 "  \"struct_sizes\": {{\"FastL0Cell\":{},\"L0Slot\":{},\"L0BkSlot\":{},\"L1RopeSlot\":{},\"L1BitSlot\":{},\"L1BitAuxSlot\":{},\"BigLimbSlot\":{},\"ZEntrySlot\":{},\"BasePtSlot\":{},\"IOMsg\":{}}},\n",
                 "  \"suites\": [\n    {}\n  ],\n",

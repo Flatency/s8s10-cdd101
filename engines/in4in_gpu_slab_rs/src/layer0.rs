@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::bigint::{mix64, FlatLen, FxHashMap, FxHashSet};
 use crate::bits::{LocalL1Stats, PassIdx, BIT_EMPTY};
+use crate::det_lc::OnlineLohreyReflTracker;
 use crate::fast_layer0::{
     AccelConfig, Layer0Net, Placement, RootDemand, Schedule as FastSchedule,
 };
@@ -687,6 +688,9 @@ pub struct V08Config {
     pub exp_l1a_key_ann: bool,
     /// Diagnostic audit: when `exp_l1a_key_ann` fires in `DemandWalk`, cross-check against exact L1!
     pub audit_exp_l1a: bool,
+    /// Diagnostic audit (`57C`/`58C`): run exact zero-randomness Lohrey `CompWP(F_2)` reflection-key
+    /// tracker (`W = *_o C_2 ↪ F_2 ⋊_σ C_2`) + `58C` `oa = ob => a_∞ = 0` check on every live `PN`!
+    pub audit_lohrey_w: bool,
 }
 
 /// Alias for `v0.8.1` configuration preset clarity.
@@ -701,6 +705,8 @@ pub type V084Config = V08Config;
 pub type V085Config = V08Config;
 /// Alias for `v0.8.6` flagship configuration preset clarity (`56C` Full Multi-Level Iterative DetLC + `56F` Zero-Atomic ERA + Zero-IO 4T Prologue + Single-Pass RangeTable_DAG).
 pub type V086Config = V08Config;
+/// Alias for `v0.8.7` flagship configuration preset clarity (`58F` Adaptive Cut64 Depth-Gate + Direct zero_eval_memo Fast-Path + `57C`/`58C` Zero-Randomness Lohrey CompWP(F_2) + `58B`/`58D` Adversarial Crucible).
+pub type V087Config = V08Config;
 
 impl V08Config {
     pub const fn v07_baseline() -> Self {
@@ -716,6 +722,7 @@ impl V08Config {
             audit_orig_comm: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
+            audit_lohrey_w: false,
         }
     }
 
@@ -733,6 +740,7 @@ impl V08Config {
             audit_orig_comm: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
+            audit_lohrey_w: false,
         }
     }
 
@@ -750,6 +758,7 @@ impl V08Config {
             audit_orig_comm: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
+            audit_lohrey_w: false,
         }
     }
 
@@ -767,6 +776,7 @@ impl V08Config {
             audit_orig_comm: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
+            audit_lohrey_w: false,
         }
     }
 
@@ -784,6 +794,7 @@ impl V08Config {
             audit_orig_comm: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
+            audit_lohrey_w: false,
         }
     }
 
@@ -801,6 +812,7 @@ impl V08Config {
             audit_orig_comm: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
+            audit_lohrey_w: false,
         }
     }
 
@@ -821,6 +833,7 @@ impl V08Config {
             audit_orig_comm: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
+            audit_lohrey_w: false,
         }
     }
 
@@ -838,6 +851,7 @@ impl V08Config {
             audit_orig_comm: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
+            audit_lohrey_w: false,
         }
     }
 
@@ -877,6 +891,35 @@ impl V08Config {
         Self::v085_sound_sl2()
     }
 
+    /// Flagship `v0.8.7` 100% proved-sound preset (`58F` Adaptive `Cut64` Depth-Gate + Direct
+    /// `zero_eval_memo` Fast-Path + `57C`/`58C` Zero-Randomness Lohrey `CompWP(F_2)` +
+    /// `58B`/`58D` Adversarial Crucible; `BetaQuery = 0`, `0` `unsafe`, ZERO unproved heuristics!).
+    pub const fn v087_sound() -> Self {
+        Self::v086_sound()
+    }
+
+    /// Proved-sound `v0.8.7` + `SL_2(F_65521)` same-origin COMM kills (for `Omega(200k)` workloads).
+    pub const fn v087_sound_sl2() -> Self {
+        Self::v086_sound_sl2()
+    }
+
+    /// Diagnostic `v0.8.7` full 3-way audit (`audit_rank_gramcut` + `audit_orig_comm` + `58C` `oa=ob => a_∞=0`).
+    pub const fn audit_v087() -> Self {
+        Self {
+            audit_rank_gramcut: true,
+            audit_orig_comm: true,
+            ..Self::v087_sound()
+        }
+    }
+
+    /// Diagnostic `v0.8.7` live Lohrey `W = *_o C_2 ↪ F_2 ⋊_σ C_2` reflection-key audit + `58C` `a_∞=0`!
+    pub const fn audit_lohrey() -> Self {
+        Self {
+            audit_lohrey_w: true,
+            ..Self::v087_sound()
+        }
+    }
+
     pub const fn v08_sound_uncond() -> Self {
         Self {
             beta_free: BetaFreeMode::Unconditional,
@@ -890,6 +933,7 @@ impl V08Config {
             audit_orig_comm: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
+            audit_lohrey_w: false,
         }
     }
 
@@ -906,6 +950,7 @@ impl V08Config {
             audit_orig_comm: false,
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
+            audit_lohrey_w: false,
         }
     }
 
@@ -922,12 +967,18 @@ impl V08Config {
             audit_orig_comm: false,
             exp_l1a_key_ann: true,
             audit_exp_l1a: false,
+            audit_lohrey_w: false,
         }
     }
 
     #[inline(always)]
     pub const fn tracks_sl2(&self) -> bool {
         self.sl2_comm_fast || self.exp_l1a_key_ann
+    }
+
+    #[inline(always)]
+    pub const fn tracks_keys(&self) -> bool {
+        self.sl2_comm_fast || self.exp_l1a_key_ann || self.audit_lohrey_w
     }
 }
 
@@ -1067,6 +1118,8 @@ pub struct L0CoreState {
     pub lcp_scratch: LcpScratch,
     audit_era: Option<FlatEraRing>,
     audit_lcp: Option<LcpScratch>,
+    /// `v0.8.7` (`57C`/`58C`) optional zero-randomness Lohrey `W = *_o C_2` tracker (boxed -> 8B when `None`!).
+    pub lohrey_tracker: Option<Box<OnlineLohreyReflTracker>>,
     pub l1_stats: LocalL1Stats,
     pub l0_slots: Vec<L0Slot>,
     l0_free_head: u32,
@@ -1090,6 +1143,8 @@ pub struct L0CoreState {
     rw_tainted: bool,
     /// Hot-path single-byte cache of `v08.rank_gramcut_fast && !rw_tainted && allocated && !saturated`.
     rw_active: bool,
+    /// Hot-path single-byte cache of `v08.audit_orig_comm || v08.audit_lohrey_w` (keeps cold audit code out-of-line!).
+    has_cold_audit: bool,
     next_orig_id: u32,
     pub root_mate: u32,
     active_ring: FlatPairRing,
@@ -1130,6 +1185,7 @@ impl L0CoreState {
             lcp_scratch: LcpScratch::new(lcp_cap),
             audit_era: None,
             audit_lcp: None,
+            lohrey_tracker: None,
             l1_stats: LocalL1Stats::default(),
             l0_slots: vec![L0Slot::default(); l0_cap],
             l0_free_head: u32::MAX,
@@ -1146,6 +1202,7 @@ impl L0CoreState {
             rank_gramcut: RankGramCutEngine::new_empty(),
             rw_tainted: false,
             rw_active: false,
+            has_cold_audit: false,
             next_orig_id: 1,
             root_mate: EP_UNLINKED,
             active_ring: FlatPairRing::new(cfg.active_ring_cap),
@@ -1214,6 +1271,9 @@ impl L0CoreState {
         self.boxable.clear();
         self.lcp_scratch.reset();
         self.rank_gramcut.reset();
+        if let Some(ref mut lt) = self.lohrey_tracker {
+            lt.reset();
+        }
         self.rw_tainted = false;
         self.sync_rw_active();
         self.stats = HwStats::default();
@@ -1226,6 +1286,102 @@ impl L0CoreState {
             && !self.rw_tainted
             && self.rank_gramcut.is_allocated()
             && !self.rank_gramcut.is_saturated();
+        self.has_cold_audit = self.v08.audit_orig_comm || self.v08.audit_lohrey_w;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn audit_dup_ann_cold(
+        &mut self,
+        shared: &L1SharedHost,
+        a_traj: u32,
+        b_traj: u32,
+        a_orig: u32,
+        b_orig: u32,
+        a_key: u64,
+        b_key: u64,
+        w_ab: u32,
+        from_wait: bool,
+    ) {
+        if self.v08.audit_orig_comm {
+            self.l1_stats.orig_comm_audited += 1;
+            if a_orig != 0 && b_orig != 0 && a_orig != b_orig {
+                self.l1_stats.orig_comm_audit_mismatches += 1;
+                panic!(
+                    "54A {} DUP_ANN SAME-ORIGIN INVARIANT VIOLATION! u={} orig=({},{}) dup_lapp={}",
+                    if from_wait { "WAIT_PAIR" } else { "INLINE" },
+                    self.stats.u_commits,
+                    a_orig,
+                    b_orig,
+                    self.stats.dup_lapp
+                );
+            }
+        }
+        if a_orig != 0 && a_orig == b_orig {
+            self.l1_stats.same_orig_ainf_audited += 1;
+            if shared.store.sh_inf_pair_nonzero(a_traj, w_ab, b_traj) {
+                self.l1_stats.same_orig_ainf_violations += 1;
+                panic!(
+                    "58C {} DUP_ANN SAME-ORIGIN a_inf != 0 VIOLATION! u={} orig={} dup_lapp={}",
+                    if from_wait { "WAIT_PAIR" } else { "INLINE" },
+                    self.stats.u_commits,
+                    a_orig,
+                    self.stats.dup_lapp
+                );
+            }
+        }
+        if self.v08.audit_lohrey_w {
+            if let Some(ref mut lt) = self.lohrey_tracker {
+                lt.audit_pn_query(a_orig, a_key, b_orig, b_key, true);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn audit_dup_comm_cold(
+        &mut self,
+        shared: &L1SharedHost,
+        a_traj: u32,
+        b_traj: u32,
+        a_orig: u32,
+        b_orig: u32,
+        w_ab: u32,
+        from_wait: bool,
+    ) {
+        if a_orig != 0 && a_orig == b_orig {
+            self.l1_stats.same_orig_ainf_audited += 1;
+            if shared.store.sh_inf_pair_nonzero(a_traj, w_ab, b_traj) {
+                self.l1_stats.same_orig_ainf_violations += 1;
+                panic!(
+                    "58C {} DUP_COMM SAME-ORIGIN a_inf != 0 VIOLATION! u={} orig={} dup_lapp={}",
+                    if from_wait { "WAIT_PAIR" } else { "INLINE" },
+                    self.stats.u_commits,
+                    a_orig,
+                    self.stats.dup_lapp
+                );
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compute_comm_keys_cold(
+        &mut self,
+        a_orig: u32,
+        a_key: u64,
+        b_orig: u32,
+        b_key: u64,
+        ord: i8,
+    ) -> (u64, u64, u64, u64) {
+        if self.v08.audit_lohrey_w {
+            if let Some(ref mut lt) = self.lohrey_tracker {
+                lt.audit_pn_query(a_orig, a_key, b_orig, b_key, false);
+                return lt.comm_children(a_orig, a_key, b_orig, b_key, ord);
+            }
+            return (SL2_UNKNOWN, SL2_UNKNOWN, SL2_UNKNOWN, SL2_UNKNOWN);
+        }
+        sl2_comm_children(a_orig, a_key, b_orig, b_key, ord)
     }
 
     /// `v0.8.5`: when `RangeTable_DAG` (`rangetable_dag_fast`) is active and `SL_2` keys aren't
@@ -1234,12 +1390,16 @@ impl L0CoreState {
     /// `v0.7.0`..`v0.8.2` telemetry bit-for-bit!
     #[inline(always)]
     fn skip_eager_bp_in_rt_dag(&self) -> bool {
-        self.rw_active && self.v08.rangetable_dag_fast && !self.v08.tracks_sl2()
+        self.rw_active && self.v08.rangetable_dag_fast && !self.v08.tracks_keys()
     }
 
     /// Preallocates parallel `RankWord` side-tables & `RankGramCutEngine` BEFORE `run()` starts
     /// so `zero_heap_alloc_during_run == true` holds strictly with `0` extra POD bytes!
     fn ensure_rank_gramcut_allocated(&mut self) {
+        self.has_cold_audit = self.v08.audit_orig_comm || self.v08.audit_lohrey_w;
+        if self.v08.audit_lohrey_w && self.lohrey_tracker.is_none() {
+            self.lohrey_tracker = Some(Box::new(OnlineLohreyReflTracker::new()));
+        }
         if self.v08.audit_orig_comm || self.v08.audit_rank_gramcut {
             if self.audit_era.is_none() {
                 self.audit_era = Some(FlatEraRing::new(65_536));
@@ -1726,7 +1886,7 @@ impl L0CoreState {
         } else {
             0
         };
-        let mut eff_key = if tag.is_dup() && self.v08.tracks_sl2() {
+        let mut eff_key = if tag.is_dup() && self.v08.tracks_keys() {
             sl2_key
         } else {
             SL2_UNKNOWN
@@ -1740,7 +1900,7 @@ impl L0CoreState {
             self.taint_rw();
         }
         let mut need_bk_for_key = eff_key != SL2_UNKNOWN && eff_key != SL2_ID;
-        if need_bk_for_key && !has_acc {
+        if need_bk_for_key && !has_acc && !self.v08.audit_lohrey_w {
             // Preserve 75% L0BkSlot slab headroom for mandatory accumulator / Wait slots
             // (e.g. tests[884] peaks at 1.22M mandatory L0BkSlots out of 2.10M):
             // above 25% occupancy, gracefully degrade key-only slots to SL2_UNKNOWN (100% sound!).
@@ -2808,7 +2968,7 @@ impl L0CoreState {
         wait_id: u32,
         lane: u32,
     ) {
-        let need_ord = self.v08.tracks_sl2();
+        let need_ord = self.v08.tracks_keys();
         self.in_flight_queries += 1;
         self.io_epoch = self.io_epoch.wrapping_add(1);
         let mut msg = IOMsg::pair_req(wait_id, p_ja, p_b, self.io_epoch, lane);
@@ -2880,15 +3040,10 @@ impl L0CoreState {
             }
             SlotTag::WaitPair => {
                 if ans {
-                    if self.v08.audit_orig_comm {
-                        self.l1_stats.orig_comm_audited += 1;
-                        if orig_a != 0 && orig_b != 0 && orig_a != orig_b {
-                            self.l1_stats.orig_comm_audit_mismatches += 1;
-                            panic!(
-                                "54A WAIT_PAIR DUP_ANN SAME-ORIGIN VIOLATION! u={} orig=({},{})",
-                                self.stats.u_commits, orig_a, orig_b
-                            );
-                        }
+                    if self.has_cold_audit {
+                        self.audit_dup_ann_cold(
+                            shared, traj_a, traj_b, orig_a, orig_b, a_key, b_key, w_ab, true,
+                        );
                     }
                     self.stats.dup_ann += 1;
                     if orig_a != 0 && orig_a == orig_b {
@@ -2939,8 +3094,11 @@ impl L0CoreState {
                     if orig_b != 0 {
                         self.mark_orig_dirty(orig_b);
                     }
-                    let (c0_k, c1_k, f0_k, f1_k) = if self.v08.tracks_sl2() {
-                        sl2_comm_children(orig_a, a_key, orig_b, b_key, code)
+                    if self.has_cold_audit {
+                        self.audit_dup_comm_cold(shared, traj_a, traj_b, orig_a, orig_b, w_ab, true);
+                    }
+                    let (c0_k, c1_k, f0_k, f1_k) = if self.v08.tracks_keys() {
+                        self.compute_comm_keys_cold(orig_a, a_key, orig_b, b_key, code)
                     } else {
                         (SL2_UNKNOWN, SL2_UNKNOWN, SL2_UNKNOWN, SL2_UNKNOWN)
                     };
@@ -3574,7 +3732,7 @@ impl L0CoreState {
         p_b: u32,
         worker: &mut L1Worker<'_>,
     ) -> i8 {
-        let need_ord = self.v08.tracks_sl2() || self.v08.audit_rank_gramcut;
+        let need_ord = self.v08.tracks_keys() || self.v08.audit_rank_gramcut;
         if let Some(ord) = self.try_resolve_pair_fast_inline(shared, p_ja, p_b, need_ord) {
             return ord;
         }
@@ -3692,19 +3850,16 @@ impl L0CoreState {
         b_traj: u32,
         a_orig: u32,
         b_orig: u32,
+        a_key: u64,
+        b_key: u64,
         w_ab: u32,
         w_ab_rw: i32,
         born: &mut u64,
     ) {
-        if self.v08.audit_orig_comm {
-            self.l1_stats.orig_comm_audited += 1;
-            if a_orig != 0 && b_orig != 0 && a_orig != b_orig {
-                self.l1_stats.orig_comm_audit_mismatches += 1;
-                panic!(
-                    "54A DUP_ANN SAME-ORIGIN INVARIANT VIOLATION! u={} orig=({},{}) dup_lapp={}",
-                    self.stats.u_commits, a_orig, b_orig, self.stats.dup_lapp
-                );
-            }
+        if self.has_cold_audit {
+            self.audit_dup_ann_cold(
+                shared, a_traj, b_traj, a_orig, b_orig, a_key, b_key, w_ab, false,
+            );
         }
         self.stats.dup_ann += 1;
         if a_orig != 0 && a_orig == b_orig {
@@ -3787,13 +3942,16 @@ impl L0CoreState {
                 self.stats.pair_same_orig_comm += 1;
             }
         }
-        let (c0_k, c1_k, f0_k, f1_k) = if self.v08.tracks_sl2() {
-            sl2_comm_children(a_orig, a_key, b_orig, b_key, ord)
+        if self.has_cold_audit {
+            self.audit_dup_comm_cold(shared, a_traj, b_traj, a_orig, b_orig, w_ab, false);
+        }
+        let (c0_k, c1_k, f0_k, f1_k) = if self.v08.tracks_keys() {
+            self.compute_comm_keys_cold(a_orig, a_key, b_orig, b_key, ord)
         } else {
             (SL2_UNKNOWN, SL2_UNKNOWN, SL2_UNKNOWN, SL2_UNKNOWN)
         };
         let skip_eager_bp = self.skip_eager_bp_in_rt_dag()
-            || (!self.v08.tracks_sl2()
+            || (!self.v08.tracks_keys()
                 && self.v08.rangetable_dag_fast
                 && count_bp_shortcuts
                 && pre_opt_ja.is_none());
@@ -4468,7 +4626,7 @@ impl L0CoreState {
                             self.commit_dup_ann(
                                 shared, &mut buf, aa0, aa1, ba0, ba1,
                                 aa0_rw, aa1_rw, ba0_rw, ba1_rw,
-                                a_traj, b_traj, a_orig, b_orig,
+                                a_traj, b_traj, a_orig, b_orig, a_key, b_key,
                                 ROPE_ID, RW_ID, &mut born,
                             );
                             self.end_contract(&buf);
@@ -4509,7 +4667,7 @@ impl L0CoreState {
                             self.commit_dup_ann(
                                 shared, &mut buf, aa0, aa1, ba0, ba1,
                                 aa0_rw, aa1_rw, ba0_rw, ba1_rw,
-                                a_traj, b_traj, a_orig, b_orig,
+                                a_traj, b_traj, a_orig, b_orig, a_key, b_key,
                                 w_ab, w_ab_rw, &mut born,
                             );
                             self.end_contract(&buf);
@@ -4534,7 +4692,7 @@ impl L0CoreState {
 
                             let mut fast_comm_committed = false;
                             if is_orig_kill || is_sl2_kill || is_sh_kill {
-                                let (ord, pre_opt_ja) = if self.v08.tracks_sl2()
+                                let (ord, pre_opt_ja) = if self.v08.tracks_keys()
                                     && a_key != SL2_UNKNOWN
                                     && b_key != SL2_UNKNOWN
                                 {
@@ -4545,7 +4703,7 @@ impl L0CoreState {
                                 } else {
                                     (0, None)
                                 };
-                                if ord != 0 || !self.v08.exp_l1a_key_ann {
+                                if ord != 0 || (!self.v08.exp_l1a_key_ann && !self.v08.audit_lohrey_w) {
                                     if is_orig_kill && self.v08.audit_orig_comm {
                                         let exact_ord = self.audit_exact_pair_ord(
                                             shared, a_traj, w_ab, b_traj,
@@ -4609,10 +4767,10 @@ impl L0CoreState {
                                     self.l1_stats.query_pair_steps += 1;
                                     self.stats.io_inline_fast += 1;
                                     self.stats.l0_no_io_hits += 1;
-                                    self.commit_dup_ann(
+                                     self.commit_dup_ann(
                                         shared, &mut buf, aa0, aa1, ba0, ba1,
                                         aa0_rw, aa1_rw, ba0_rw, ba1_rw,
-                                        a_traj, b_traj, a_orig, b_orig,
+                                        a_traj, b_traj, a_orig, b_orig, a_key, b_key,
                                         w_ab, w_ab_rw, &mut born,
                                     );
                                     self.end_contract(&buf);
@@ -4640,7 +4798,7 @@ impl L0CoreState {
                                         if let (Some((s_ja, b_ja)), Some((sb, bb, _))) =
                                             (opt_ja_owned, opt_pt_b)
                                         {
-                                            if self.v08.tracks_sl2() {
+                                            if self.v08.tracks_keys() {
                                                 shared
                                                     .store
                                                     .compare_base_pts_fast_ord(s_ja, b_ja, sb, bb)
@@ -4673,7 +4831,7 @@ impl L0CoreState {
                                             self.commit_dup_ann(
                                                 shared, &mut buf, aa0, aa1, ba0, ba1,
                                                 aa0_rw, aa1_rw, ba0_rw, ba1_rw,
-                                                a_traj, b_traj, a_orig, b_orig,
+                                                a_traj, b_traj, a_orig, b_orig, a_key, b_key,
                                                 w_ab, w_ab_rw, &mut born,
                                             );
                                         } else {
@@ -4714,7 +4872,7 @@ impl L0CoreState {
                                                 self.commit_dup_ann(
                                                     shared, &mut buf, aa0, aa1, ba0, ba1,
                                                     aa0_rw, aa1_rw, ba0_rw, ba1_rw,
-                                                    a_traj, b_traj, a_orig, b_orig,
+                                                    a_traj, b_traj, a_orig, b_orig, a_key, b_key,
                                                     w_ab, w_ab_rw, &mut born,
                                                 );
                                             } else {
@@ -4787,15 +4945,17 @@ impl L0CoreState {
                                                     self.commit_dup_ann(
                                                         shared, &mut buf, aa0, aa1, ba0, ba1,
                                                         aa0_rw, aa1_rw, ba0_rw, ba1_rw,
-                                                        a_traj, b_traj, a_orig, b_orig,
+                                                        a_traj, b_traj, a_orig, b_orig, a_key, b_key,
                                                         w_ab, w_ab_rw, &mut born,
                                                     );
                                                 } else {
                                                     self.l1_stats.gramcut_comm_hits += 1;
-                                                    if let Some((sid_ja, ex_ja)) = p_ja_hint {
-                                                        let p_ja_seed = self.rw_cat(a_traj_rw, w_ab_rw);
-                                                        self.rank_gramcut
-                                                            .seed_from_zero(p_ja_seed, sid_ja, ex_ja);
+                                                    if w_ab_rw != RW_ID {
+                                                        if let Some((sid_ja, ex_ja)) = p_ja_hint {
+                                                            let p_ja_seed = self.rw_cat(a_traj_rw, w_ab_rw);
+                                                            self.rank_gramcut
+                                                                .seed_from_zero(p_ja_seed, sid_ja, ex_ja);
+                                                        }
                                                     }
                                                     self.commit_dup_comm(
                                                         shared, &mut buf, aa0, aa1, ba0, ba1,
@@ -4834,7 +4994,7 @@ impl L0CoreState {
                                                         self.commit_dup_ann(
                                                             shared, &mut buf, aa0, aa1, ba0, ba1,
                                                             aa0_rw, aa1_rw, ba0_rw, ba1_rw,
-                                                            a_traj, b_traj, a_orig, b_orig,
+                                                            a_traj, b_traj, a_orig, b_orig, a_key, b_key,
                                                             w_ab, w_ab_rw, &mut born,
                                                         );
                                                     } else {
@@ -4855,7 +5015,7 @@ impl L0CoreState {
                                                         0,
                                                     );
                                                     let pb_for_q = shared.store.retain_rope(b_traj);
-                                                    let need_ord = self.v08.tracks_sl2();
+                                                    let need_ord = self.v08.tracks_keys();
                                                     if let Some(ord) = self.try_resolve_pair_fast_inline(
                                                         shared, p_ja, pb_for_q, need_ord,
                                                     ) {
@@ -4866,7 +5026,7 @@ impl L0CoreState {
                                                             self.commit_dup_ann(
                                                                 shared, &mut buf, aa0, aa1, ba0, ba1,
                                                                 aa0_rw, aa1_rw, ba0_rw, ba1_rw,
-                                                                a_traj, b_traj, a_orig, b_orig,
+                                                                a_traj, b_traj, a_orig, b_orig, a_key, b_key,
                                                                 w_ab, w_ab_rw, &mut born,
                                                             );
                                                         } else {
@@ -4881,7 +5041,7 @@ impl L0CoreState {
                                                         self.end_contract(&buf);
                                                     } else {
                                                         is_wait_spawn = true;
-                                                        let (ak_s, bk_s) = if self.v08.tracks_sl2() {
+                                                        let (ak_s, bk_s) = if self.v08.tracks_keys() {
                                                             (a_key, b_key)
                                                         } else {
                                                             (SL2_UNKNOWN, SL2_UNKNOWN)
@@ -5727,6 +5887,10 @@ impl IN4INHwMachine {
         Self::new_v08(cfg, v086)
     }
 
+    pub fn new_v087(cfg: SlabConfig, v087: V087Config) -> Self {
+        Self::new_v08(cfg, v087)
+    }
+
     pub fn set_v08_config(&mut self, v08: V08Config) {
         self.l0.v08 = v08;
         self.l0.ensure_rank_gramcut_allocated();
@@ -5754,6 +5918,14 @@ impl IN4INHwMachine {
 
     pub fn set_v086_config(&mut self, v086: V086Config) {
         self.set_v08_config(v086);
+    }
+
+    pub fn set_v087_config(&mut self, v087: V087Config) {
+        self.set_v08_config(v087);
+    }
+
+    pub fn lohrey_tracker(&self) -> Option<&OnlineLohreyReflTracker> {
+        self.l0.lohrey_tracker.as_deref()
     }
 
     pub fn v08_config(&self) -> V08Config {
@@ -5832,6 +6004,14 @@ impl IN4INHwMachine {
         accel: AccelConfig,
     ) -> usize {
         assert!(arena.is_closed(root), "IN4INHwMachine requires a closed lambda-term");
+        struct StGuard<'a>(&'a L1SlabStore);
+        impl Drop for StGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set_single_thread(false);
+            }
+        }
+        self.shared.store.set_single_thread(true);
+        let _st_guard = StGuard(&self.shared.store);
         self.l0.ensure_rank_gramcut_allocated();
         self.l0.placement = placement;
         self.l0.accel = accel;
@@ -5895,6 +6075,14 @@ impl IN4INHwMachine {
         all_lapp: bool,
     ) -> usize {
         assert!(arena.is_closed(root), "IN4INHwMachine requires a closed lambda-term");
+        struct StGuard<'a>(&'a L1SlabStore);
+        impl Drop for StGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set_single_thread(false);
+            }
+        }
+        self.shared.store.set_single_thread(true);
+        let _st_guard = StGuard(&self.shared.store);
         self.l0.ensure_rank_gramcut_allocated();
 
         #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
@@ -6226,6 +6414,14 @@ impl IN4INHwMachine {
     }
 
     fn run_1t_loop(&mut self, warp_width: usize, max_commits: u64, max_wall_s: f64, t0: Instant) {
+        struct StGuard<'a>(&'a L1SlabStore);
+        impl Drop for StGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set_single_thread(false);
+            }
+        }
+        self.shared.store.set_single_thread(true);
+        let _st_guard = StGuard(&self.shared.store);
         let mut tick = 0u64;
         // v0.8.6 lazy L1Worker allocation: ZERO 1..4MB FlatEraRing/LcpScratch zero-fill overhead
         // on zero-IO workloads resolved 100% by L0 + orig_fast_comm + Cut64 + RangeTable_DAG!
@@ -6314,14 +6510,20 @@ impl IN4INHwMachine {
         max_wall_s: f64,
         t0: Instant,
     ) {
+        struct StGuard<'a>(&'a L1SlabStore);
+        impl Drop for StGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set_single_thread(false);
+            }
+        }
         let shared = &self.shared;
         let l0 = &mut self.l0;
 
-        // v0.8.6 Zero-IO Fast Prologue: run Thread 0 directly BEFORE allocating worker ERA rings
-        // or spawning 32 MiB-stack worker threads while `l0.in_flight_queries == 0`!
-        // Completely eliminates thread-spawn and busy-spin turbo contention on zero-IO workloads
-        // (`SqAltF0F1(5)` 4T, `Comm4_Sq(2)` 4T, `SharedNestCant_UA`) while seamlessly escalating
-        // to full multi-core L1 worker pool on the very first `in_flight_queries > 0`!
+        // v0.8.6 Zero-IO Fast Prologue + v0.8.7 Zero-Atomic Single-Thread Guard:
+        // runs Thread 0 directly with ZERO `LOCK` barriers while `l0.in_flight_queries == 0`,
+        // then drops `_st_guard` (`Release`) strictly BEFORE spawning `std::thread::scope`!
+        shared.store.set_single_thread(true);
+        let st_guard = StGuard(&shared.store);
         let mut tick = 0u64;
         while (l0.has_active_l0() || !l0.ready_waits.is_empty())
             && l0.in_flight_queries == 0
@@ -6364,6 +6566,8 @@ impl IN4INHwMachine {
         {
             return;
         }
+        // Strictly restore multi-threaded atomic mode BEFORE spawning any L1 worker threads!
+        drop(st_guard);
 
         let num_workers = num_threads - 1;
         let shutdown = AtomicBool::new(false);
@@ -6576,6 +6780,14 @@ impl IN4INHwMachine {
     }
 
     pub fn teardown_and_audit(&mut self) -> SlabTeardownAudit {
+        struct StGuard<'a>(&'a L1SlabStore);
+        impl Drop for StGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set_single_thread(false);
+            }
+        }
+        self.shared.store.set_single_thread(true);
+        let _st_guard = StGuard(&self.shared.store);
         while let Some(msg) = self.shared.req_ring.try_pop() {
             match msg.op_flags {
                 IO_OP_PAIR_REQ => {
@@ -7449,6 +7661,13 @@ impl ConvergedHwConfig {
     pub fn v086_sound() -> Self {
         Self {
             v08: V086Config::v086_sound(),
+            ..Self::default()
+        }
+    }
+
+    pub fn v087_sound() -> Self {
+        Self {
+            v08: V087Config::v087_sound(),
             ..Self::default()
         }
     }

@@ -887,6 +887,9 @@ impl ZEntrySlab {
 // Shared Lock-Free Layer-1 Flat-Slab Store (`L1SlabStore`)
 // =============================================================================
 
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
 pub struct L1SlabStore {
     pub ropes: Vec<L1RopeSlot>,
     pub rope_uids: Vec<AtomicU64>,
@@ -901,8 +904,8 @@ pub struct L1SlabStore {
     pub base_pts: BasePtSlab,
     pub zentries: ZEntrySlab,
     pub bits: BitSlabStore,
-    rope_free_head: AtomicU64,
-    rope_bump: AtomicU32,
+    rope_free_head: CachePadded<AtomicU64>,
+    rope_bump: CachePadded<AtomicU32>,
     next_rope_uid: AtomicU64,
     pub rope_allocated: AtomicU64,
     pub rope_reclaimed: AtomicU64,
@@ -911,6 +914,7 @@ pub struct L1SlabStore {
     pub lcp_mode: AtomicU32,
     pub deep_lcp_active: AtomicBool,
     pub exp_bit_regime: AtomicBool,
+    pub single_thread: AtomicBool,
 }
 
 impl L1SlabStore {
@@ -983,8 +987,8 @@ impl L1SlabStore {
                 cfg.trans_cap,
                 cfg.drop_cache_cap,
             ),
-            rope_free_head: AtomicU64::new(0),
-            rope_bump: AtomicU32::new(3), // 0 = Id, 1 = X0, 2 = DEL0_FWD
+            rope_free_head: CachePadded(AtomicU64::new(0)),
+            rope_bump: CachePadded(AtomicU32::new(3)), // 0 = Id, 1 = X0, 2 = DEL0_FWD
             next_rope_uid: AtomicU64::new(3),
             rope_allocated: AtomicU64::new(0),
             rope_reclaimed: AtomicU64::new(0),
@@ -993,7 +997,17 @@ impl L1SlabStore {
             lcp_mode: AtomicU32::new(LcpMode::Lazy as u32),
             deep_lcp_active: AtomicBool::new(false),
             exp_bit_regime: AtomicBool::new(false),
+            single_thread: AtomicBool::new(false),
         }
+    }
+
+    /// `v0.8.7` (`59F`): toggle exclusive single-thread zero-atomic fast-path on `L1SlabStore`,
+    /// `rope_memo`, and `BitSlabStore` (100% safe Rust; ONLY enabled while zero L1 worker threads exist!).
+    #[inline(always)]
+    pub fn set_single_thread(&self, enable: bool) {
+        self.single_thread.store(enable, Ordering::Release);
+        self.rope_memo.set_single_thread(enable);
+        self.bits.set_single_thread(enable);
     }
 
     #[inline(always)]
@@ -1052,8 +1066,8 @@ impl L1SlabStore {
 
     pub fn reset_if_empty(&self, clear_memo: bool) {
         debug_assert_eq!(self.rope_live.load(Ordering::Relaxed), 0);
-        self.rope_free_head.store(0, Ordering::Relaxed);
-        self.rope_bump.store(3, Ordering::Relaxed);
+        self.rope_free_head.0.store(0, Ordering::Relaxed);
+        self.rope_bump.0.store(3, Ordering::Relaxed);
         self.rope_allocated.store(0, Ordering::Relaxed);
         self.rope_reclaimed.store(0, Ordering::Relaxed);
         self.rope_peak.store(0, Ordering::Relaxed);
@@ -1119,11 +1133,47 @@ impl L1SlabStore {
     }
 
     fn alloc_rope_raw(&self) -> u32 {
+        if self.single_thread.load(Ordering::Relaxed) {
+            let head = self.rope_free_head.0.load(Ordering::Relaxed);
+            let idx = head as u32;
+            let out = if idx == 0 {
+                let fresh = self.rope_bump.0.load(Ordering::Relaxed);
+                self.rope_bump.0.store(fresh + 1, Ordering::Relaxed);
+                assert!(
+                    (fresh as usize) < self.ropes.len(),
+                    "RopeSlab exhausted (cap={})",
+                    self.ropes.len()
+                );
+                fresh
+            } else {
+                let tag = (head >> 32) as u32;
+                let next = self.ropes[idx as usize].left_idx.load(Ordering::Relaxed);
+                let nh = ((tag.wrapping_add(1) as u64) << 32) | (next as u64);
+                self.rope_free_head.0.store(nh, Ordering::Relaxed);
+                idx
+            };
+            self.rope_allocated.store(
+                self.rope_allocated.load(Ordering::Relaxed) + 1,
+                Ordering::Relaxed,
+            );
+            let lv = self.rope_live.load(Ordering::Relaxed) + 1;
+            self.rope_live.store(lv, Ordering::Relaxed);
+            if idx == 0 && lv == 16_385 && self.lcp_mode() == LcpMode::Lazy {
+                self.deep_lcp_active.store(false, Ordering::Relaxed);
+            }
+            let uid = self.next_rope_uid.load(Ordering::Relaxed);
+            self.next_rope_uid.store(uid + 1, Ordering::Relaxed);
+            self.rope_uids[out as usize].store(uid, Ordering::Relaxed);
+            if lv > self.rope_peak.load(Ordering::Relaxed) {
+                self.rope_peak.store(lv, Ordering::Relaxed);
+            }
+            return out;
+        }
         loop {
-            let head = self.rope_free_head.load(Ordering::Acquire);
+            let head = self.rope_free_head.0.load(Ordering::Acquire);
             let idx = head as u32;
             if idx == 0 {
-                let fresh = self.rope_bump.fetch_add(1, Ordering::Relaxed);
+                let fresh = self.rope_bump.0.fetch_add(1, Ordering::Relaxed);
                 assert!(
                     (fresh as usize) < self.ropes.len(),
                     "RopeSlab exhausted (cap={})",
@@ -1144,6 +1194,7 @@ impl L1SlabStore {
             let nh = ((tag.wrapping_add(1) as u64) << 32) | (next as u64);
             if self
                 .rope_free_head
+                .0
                 .compare_exchange_weak(head, nh, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
@@ -1159,16 +1210,32 @@ impl L1SlabStore {
 
     fn free_rope_raw(&self, idx: u32) {
         debug_assert!(idx >= 3);
+        if self.single_thread.load(Ordering::Relaxed) {
+            self.rope_reclaimed.store(
+                self.rope_reclaimed.load(Ordering::Relaxed) + 1,
+                Ordering::Relaxed,
+            );
+            self.rope_live
+                .store(self.rope_live.load(Ordering::Relaxed) - 1, Ordering::Relaxed);
+            let head = self.rope_free_head.0.load(Ordering::Relaxed);
+            let old = head as u32;
+            let tag = (head >> 32) as u32;
+            self.ropes[idx as usize].left_idx.store(old, Ordering::Relaxed);
+            let nh = ((tag.wrapping_add(1) as u64) << 32) | (idx as u64);
+            self.rope_free_head.0.store(nh, Ordering::Relaxed);
+            return;
+        }
         self.rope_reclaimed.fetch_add(1, Ordering::Relaxed);
         self.rope_live.fetch_sub(1, Ordering::Relaxed);
         loop {
-            let head = self.rope_free_head.load(Ordering::Acquire);
+            let head = self.rope_free_head.0.load(Ordering::Acquire);
             let old = head as u32;
             let tag = (head >> 32) as u32;
             self.ropes[idx as usize].left_idx.store(old, Ordering::Relaxed);
             let nh = ((tag.wrapping_add(1) as u64) << 32) | (idx as u64);
             if self
                 .rope_free_head
+                .0
                 .compare_exchange_weak(head, nh, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
@@ -1180,8 +1247,15 @@ impl L1SlabStore {
     #[inline(always)]
     pub fn retain_rope(&self, idx: u32) -> u32 {
         if idx >= 3 {
-            let prev = self.ropes[idx as usize].rc.fetch_add(1, Ordering::Relaxed);
-            debug_assert!(prev >= 1, "retain_rope on dead slot {}", idx);
+            if self.single_thread.load(Ordering::Relaxed) {
+                let rc = &self.ropes[idx as usize].rc;
+                let prev = rc.load(Ordering::Relaxed);
+                debug_assert!(prev >= 1, "retain_rope on dead slot {}", idx);
+                rc.store(prev + 1, Ordering::Relaxed);
+            } else {
+                let prev = self.ropes[idx as usize].rc.fetch_add(1, Ordering::Relaxed);
+                debug_assert!(prev >= 1, "retain_rope on dead slot {}", idx);
+            }
         }
         idx
     }
@@ -1192,6 +1266,14 @@ impl L1SlabStore {
             return true;
         }
         let rc = &self.ropes[idx as usize].rc;
+        if self.single_thread.load(Ordering::Relaxed) {
+            let cur = rc.load(Ordering::Relaxed);
+            if cur == 0 {
+                return false;
+            }
+            rc.store(cur + 1, Ordering::Relaxed);
+            return true;
+        }
         let mut cur = rc.load(Ordering::Acquire);
         loop {
             if cur == 0 {
@@ -1226,8 +1308,16 @@ impl L1SlabStore {
             return;
         }
         let s = &self.ropes[idx as usize];
-        let prev = s.rc.fetch_sub(1, Ordering::AcqRel);
-        debug_assert!(prev >= 1, "era_release_rope_one underflow on {}", idx);
+        let prev = if self.single_thread.load(Ordering::Relaxed) {
+            let cur = s.rc.load(Ordering::Relaxed);
+            debug_assert!(cur >= 1, "era_release_rope_one underflow on {}", idx);
+            s.rc.store(cur - 1, Ordering::Relaxed);
+            cur
+        } else {
+            let p = s.rc.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(p >= 1, "era_release_rope_one underflow on {}", idx);
+            p
+        };
         if prev != 1 {
             return;
         }
@@ -1804,9 +1894,23 @@ impl L1SlabStore {
         }
     }
 
-    /// `v0.8.1` (`47F` `L1B`) 100% stackless zero-allocation register-only Thompson-`F` `Cut64` evaluator.
-    /// Propagates an exact/sound 64-bit interval `c` through `rope^rev` within `budget` ops
-    /// using a fixed `[Cut64Task; 48]` register stack (ZERO recursion, ZERO heap allocations!).
+    /// `v0.8.7` (`58F`) Adaptive `Cut64` depth-gate: when `base_pt_idx` is unpopulated
+    /// (e.g. `RangeTable_DAG` zero-`BitSlp` mode), deep ropes (`depth > 60`) exceed the
+    /// 48-slot stack / 64-step budget and would thrash L1/L2 cache before falling through
+    /// to `RangeTable_DAG`'s `O(1)` `zero_eval_memo`. Shallow & medium ropes (`depth <= 60`)
+    /// and cached `base_pt_idx >= 2` retain 100% of `Cut64` hits!
+    #[inline(always)]
+    pub fn cut64_depth_gated(&self, rope: u32) -> bool {
+        rope >= 3
+            && self.depth(rope) > 60
+            && self.ropes[rope as usize]
+                .base_pt_idx
+                .load(Ordering::Relaxed)
+                < 2
+    }
+
+    /// `v0.8.1` (`47F` `L1B`) + `v0.8.7` (`58F` adaptive depth-gate) 100% stackless zero-allocation
+    /// register-only Thompson-`F` `Cut64` evaluator.
     pub fn eval_cut64_stackless(
         &self,
         root_rope: u32,
@@ -1814,6 +1918,17 @@ impl L1SlabStore {
         mut c: Cut64,
         budget: &mut u32,
     ) -> Option<Cut64> {
+        if root_rope == ROPE_ID {
+            return Some(c);
+        }
+        if root_rope >= 3 {
+            let slot = &self.ropes[root_rope as usize];
+            if ((slot.kind_depth.load(Ordering::Relaxed) >> 8) & ROPE_DEPTH_MASK) > 60
+                && slot.base_pt_idx.load(Ordering::Relaxed) < 2
+            {
+                return None;
+            }
+        }
         #[derive(Copy, Clone)]
         enum Cut64Task {
             Eval { rope: u32, rev: bool },
@@ -2021,8 +2136,8 @@ impl L1SlabStore {
         self.eval_cut64_stackless(rope, rev, c, budget)
     }
 
-    /// `v0.8.1` (`47F` `L1B`) zero-allocation 3-way `Cut64` comparison of `(a_traj · w_ab)(1)` vs `b_traj(1)`
-    /// BEFORE allocating `p_ja = mk_cat(a_traj, w_ab)`!
+    /// `v0.8.1` (`47F` `L1B`) + `v0.8.7` (`58F` adaptive depth-gate inside `eval_cut64_stackless`)
+    /// zero-allocation 3-way `Cut64` comparison of `(a_traj · w_ab)(1)` vs `b_traj(1)` BEFORE allocating `p_ja = mk_cat(a_traj, w_ab)`!
     #[inline]
     pub fn cut64_apply_two_decide(
         &self,
@@ -2032,14 +2147,26 @@ impl L1SlabStore {
         budget_each: u32,
     ) -> Option<core::cmp::Ordering> {
         let mut b1 = budget_each;
-        let ca0 = self.eval_cut64_stackless(a_traj, false, Cut64::ONE, &mut b1)?;
-        let ca = self.eval_cut64_stackless(w_ab, false, ca0, &mut b1)?;
+        let ca0 = if a_traj == ROPE_ID {
+            Cut64::ONE
+        } else {
+            self.eval_cut64_stackless(a_traj, false, Cut64::ONE, &mut b1)?
+        };
+        let ca = if w_ab == ROPE_ID {
+            ca0
+        } else {
+            self.eval_cut64_stackless(w_ab, false, ca0, &mut b1)?
+        };
         let mut b2 = budget_each;
-        let cb = self.eval_cut64_stackless(b_traj, false, Cut64::ONE, &mut b2)?;
+        let cb = if b_traj == ROPE_ID {
+            Cut64::ONE
+        } else {
+            self.eval_cut64_stackless(b_traj, false, Cut64::ONE, &mut b2)?
+        };
         ca.cmp_disjoint(&cb)
     }
 
-    /// `v0.8.0`/`v0.8.1` (`L1B`) zero-allocation 3-way `Cut64` comparison of `p_ja(1)` vs `p_b(1)`.
+    /// `v0.8.0`/`v0.8.1` (`L1B`) + `v0.8.7` (`58F` depth-gate inside `eval_cut64_stackless`) zero-allocation 3-way `Cut64` comparison of `p_ja(1)` vs `p_b(1)`.
     #[inline]
     pub fn cut64_pair_decide(
         &self,
@@ -2048,9 +2175,17 @@ impl L1SlabStore {
         budget_each: u32,
     ) -> Option<core::cmp::Ordering> {
         let mut b1 = budget_each;
-        let ca = self.eval_cut64_stackless(p_ja, false, Cut64::ONE, &mut b1)?;
+        let ca = if p_ja == ROPE_ID {
+            Cut64::ONE
+        } else {
+            self.eval_cut64_stackless(p_ja, false, Cut64::ONE, &mut b1)?
+        };
         let mut b2 = budget_each;
-        let cb = self.eval_cut64_stackless(p_b, false, Cut64::ONE, &mut b2)?;
+        let cb = if p_b == ROPE_ID {
+            Cut64::ONE
+        } else {
+            self.eval_cut64_stackless(p_b, false, Cut64::ONE, &mut b2)?
+        };
         ca.cmp_disjoint(&cb)
     }
 

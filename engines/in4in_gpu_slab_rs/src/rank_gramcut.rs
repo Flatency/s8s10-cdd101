@@ -3711,7 +3711,8 @@ impl RankGramCutEngine {
         (None, total_ops, 0)
     }
 
-    /// Flagship `v0.8.3` `RangeTable_DAG` Pair Decider (`50C` + `51F`) with `O(1)` pool soft-clear!
+    /// Flagship `v0.8.3..v0.8.7` `RangeTable_DAG` Pair Decider (`50C` + `51F` + `58F`) with
+    /// direct `zero_eval_memo` `O(1)` fast-path (zero duplicate probes on miss!) & `O(1)` pool soft-clear!
     fn decide_pair_ord_rt(
         &mut self,
         a_traj: i32,
@@ -3719,57 +3720,99 @@ impl RankGramCutEngine {
         b_traj: i32,
         verify_both_sides: bool,
     ) -> (Option<Ordering>, u64, u8, Option<(u32, bool)>) {
+        // v0.8.7 (58F) Direct `zero_eval_memo` O(1) fast-path when `w_ab == RW_ID`:
+        // retires cached `eval(a_traj, [0])` vs `eval(b_traj, [0])` with ZERO `dag.node_info`
+        // loads, ZERO `eval_at` overhead, and ZERO duplicate probes when only one side hits!
+        let mut pre_za: Option<u32> = None;
+        let mut pre_zb: Option<u32> = None;
+        if w_ab == RW_ID && !verify_both_sides {
+            pre_za = if a_traj == RW_ID {
+                Some(DAG_RID_ZERO)
+            } else {
+                self.rt_dag.zero_memo_get(a_traj)
+            };
+            pre_zb = if b_traj == RW_ID {
+                Some(DAG_RID_ZERO)
+            } else {
+                self.rt_dag.zero_memo_get(b_traj)
+            };
+            if let (Some(za), Some(zb)) = (pre_za, pre_zb) {
+                let zm_ops = u64::from(a_traj != RW_ID) + u64::from(b_traj != RW_ID);
+                self.rt_dag.diag_zero_memo_hits += zm_ops;
+                self.total_ops += zm_ops;
+                if self.max_total_ops > 0 && self.total_ops >= self.max_total_ops {
+                    self.saturated = true;
+                }
+                if za == zb {
+                    self.diag_rope_hits += 1;
+                    return (Some(Ordering::Equal), zm_ops, 1, None);
+                }
+                if let Ok(ord) = self.rt_dag.cmp_stacks(za, zb) {
+                    self.diag_rope_hits += 1;
+                    return (Some(ord), zm_ops, 1, None);
+                }
+            }
+        }
+
         let mut total_ops = 0u64;
         let mut p_ja_hint: Option<(u32, bool)> = None;
 
-        for _attempt in 0..2 {
+        for attempt in 0..2 {
             let mut pool_full = false;
-            let ja_res = match self
-                .rt_dag
-                .eval_at(&self.dag, a_traj, DAG_RID_ZERO, DEFAULT_EVAL_BUDGET)
-            {
-                Ok((rid_a, op1)) => {
-                    total_ops += op1;
-                    if w_ab == RW_ID {
-                        Some(rid_a)
-                    } else {
-                        match self
-                            .rt_dag
-                            .eval_at(&self.dag, w_ab, rid_a, DEFAULT_EVAL_BUDGET)
-                        {
-                            Ok((rid_ja, op2)) => {
-                                total_ops += op2;
-                                Some(rid_ja)
-                            }
-                            Err(CutErr::PoolFull) => {
-                                pool_full = true;
-                                None
-                            }
-                            Err(CutErr::Budget) => {
-                                total_ops += DEFAULT_EVAL_BUDGET;
-                                self.budget_fails += 1;
-                                if self.budget_fails >= MAX_BUDGET_FAILS_BEFORE_SATURATE {
-                                    self.saturated = true;
+            let ja_res = if attempt == 0 && pre_za.is_some() {
+                if a_traj != RW_ID {
+                    total_ops += 1;
+                    self.rt_dag.diag_zero_memo_hits += 1;
+                }
+                pre_za
+            } else {
+                match self
+                    .rt_dag
+                    .eval_at(&self.dag, a_traj, DAG_RID_ZERO, DEFAULT_EVAL_BUDGET)
+                {
+                    Ok((rid_a, op1)) => {
+                        total_ops += op1;
+                        if w_ab == RW_ID {
+                            Some(rid_a)
+                        } else {
+                            match self
+                                .rt_dag
+                                .eval_at(&self.dag, w_ab, rid_a, DEFAULT_EVAL_BUDGET)
+                            {
+                                Ok((rid_ja, op2)) => {
+                                    total_ops += op2;
+                                    Some(rid_ja)
                                 }
-                                None
+                                Err(CutErr::PoolFull) => {
+                                    pool_full = true;
+                                    None
+                                }
+                                Err(CutErr::Budget) => {
+                                    total_ops += DEFAULT_EVAL_BUDGET;
+                                    self.budget_fails += 1;
+                                    if self.budget_fails >= MAX_BUDGET_FAILS_BEFORE_SATURATE {
+                                        self.saturated = true;
+                                    }
+                                    None
+                                }
+                                Err(_) => None,
                             }
-                            Err(_) => None,
                         }
                     }
-                }
-                Err(CutErr::PoolFull) => {
-                    pool_full = true;
-                    None
-                }
-                Err(CutErr::Budget) => {
-                    total_ops += DEFAULT_EVAL_BUDGET;
-                    self.budget_fails += 1;
-                    if self.budget_fails >= MAX_BUDGET_FAILS_BEFORE_SATURATE {
-                        self.saturated = true;
+                    Err(CutErr::PoolFull) => {
+                        pool_full = true;
+                        None
                     }
-                    None
+                    Err(CutErr::Budget) => {
+                        total_ops += DEFAULT_EVAL_BUDGET;
+                        self.budget_fails += 1;
+                        if self.budget_fails >= MAX_BUDGET_FAILS_BEFORE_SATURATE {
+                            self.saturated = true;
+                        }
+                        None
+                    }
+                    Err(_) => None,
                 }
-                Err(_) => None,
             };
 
             if pool_full {
@@ -3783,14 +3826,22 @@ impl RankGramCutEngine {
                 break;
             }
 
-            if let Some(rid_ja) = ja_res {
-                if rid_ja != DAG_RID_EMPTY {
-                    p_ja_hint = Some((rid_ja, true));
+            if w_ab != RW_ID {
+                if let Some(rid_ja) = ja_res {
+                    if rid_ja != DAG_RID_EMPTY {
+                        p_ja_hint = Some((rid_ja, true));
+                    }
                 }
             }
 
             let b_res = if self.saturated {
                 None
+            } else if attempt == 0 && pre_zb.is_some() {
+                if b_traj != RW_ID {
+                    total_ops += 1;
+                    self.rt_dag.diag_zero_memo_hits += 1;
+                }
+                pre_zb
             } else {
                 match self
                     .rt_dag
@@ -3832,10 +3883,10 @@ impl RankGramCutEngine {
                 if self.max_total_ops > 0 && self.total_ops >= self.max_total_ops {
                     self.saturated = true;
                 }
-                let peak_h = self
-                    .rt_dag
-                    .rope_height(rid_ja)
-                    .max(self.rt_dag.rope_height(rid_b));
+                if !verify_both_sides && rid_ja == rid_b {
+                    self.diag_rope_hits += 1;
+                    return (Some(Ordering::Equal), total_ops, 1, p_ja_hint);
+                }
                 if let Ok(ord) = self.rt_dag.cmp_stacks(rid_ja, rid_b) {
                     if verify_both_sides {
                         let rev = self.rt_dag.cmp_stacks(rid_b, rid_ja).ok();
@@ -3845,6 +3896,10 @@ impl RankGramCutEngine {
                             "RangeTable_DAG cmp_stacks antisymmetry violation!"
                         );
                     }
+                    let peak_h = self
+                        .rt_dag
+                        .rope_height(rid_ja)
+                        .max(self.rt_dag.rope_height(rid_b));
                     self.diag_rope_hits += 1;
                     return (Some(ord), total_ops, peak_h.max(1), p_ja_hint);
                 }

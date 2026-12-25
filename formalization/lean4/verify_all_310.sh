@@ -303,6 +303,12 @@ MODULES=(
   LivePNSATCrucibleAndRightmostId
   CplH7jK1ExactRNFAClosure
   CplH7jK1N4E2SideBClosure
+  FanDepthConverseAndTreeSheet
+  PostCommStaircaseAndOrbitHierarchy
+  RLEStackTopSignAndS4bHunt
+  OperationalHalfBarrierAndH1Siege
+  DblH7N4E1N4E2SideBClosure
+  Cpl3WayExactRankClosure
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)

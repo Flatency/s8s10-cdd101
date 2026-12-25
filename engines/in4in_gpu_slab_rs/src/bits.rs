@@ -10,7 +10,7 @@
 //!   (`p1`, `p2`, `lz`, `lo`, `tz`, `to`, `big_mask`, `memo_bucket`, monotonic `uid`).
 //! - `BigLimbSlab` (`#[repr(C)]`, 64B): arbitrary-precision `> 128`-bit limb chains up to `> 10^{182}`+ bits!
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::bigint::{
     add_mod_p1, add_mod_p2, geom_sum_mod_p1_len, geom_sum_mod_p2_len, inline_hashes_msb,
@@ -256,6 +256,8 @@ pub struct LocalL1Stats {
     pub orig_fast_comm: u64,
     pub orig_comm_audited: u64,
     pub orig_comm_audit_mismatches: u64,
+    pub same_orig_ainf_audited: u64,
+    pub same_orig_ainf_violations: u64,
     pub sl2_comm_kills: u64,
     pub l1a_key_ann_hits: u64,
     pub rw_id_ann_hits: u64,
@@ -368,6 +370,8 @@ impl LocalL1Stats {
         self.orig_fast_comm += other.orig_fast_comm;
         self.orig_comm_audited += other.orig_comm_audited;
         self.orig_comm_audit_mismatches += other.orig_comm_audit_mismatches;
+        self.same_orig_ainf_audited += other.same_orig_ainf_audited;
+        self.same_orig_ainf_violations += other.same_orig_ainf_violations;
         self.sl2_comm_kills += other.sl2_comm_kills;
         self.l1a_key_ann_hits += other.l1a_key_ann_hits;
         self.rw_id_ann_hits += other.rw_id_ann_hits;
@@ -582,6 +586,9 @@ impl JumpBlockSlab {
 // Lock-Free Flat `BitSlabStore`
 // =============================================================================
 
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
 pub struct BitSlabStore {
     pub hot: Vec<L1BitSlot>,
     pub aux: Vec<L1BitAuxSlot>,
@@ -591,13 +598,14 @@ pub struct BitSlabStore {
     pub memo: CtlMemoTable,
     pub trans: CtlTransTable,
     pub drop_cache: CtlDropCache,
-    free_head: AtomicU64,
-    bump: AtomicU32,
+    free_head: CachePadded<AtomicU64>,
+    bump: CachePadded<AtomicU32>,
     next_uid: AtomicU64,
     pub allocated: AtomicU64,
     pub reclaimed: AtomicU64,
     pub live: AtomicUsize,
     pub peak: AtomicUsize,
+    single_thread: AtomicBool,
 }
 
 impl BitSlabStore {
@@ -627,14 +635,21 @@ impl BitSlabStore {
             memo: CtlMemoTable::new(memo_cap),
             trans: CtlTransTable::new(trans_cap),
             drop_cache: CtlDropCache::new(drop_cap),
-            free_head: AtomicU64::new(0),
-            bump: AtomicU32::new(3), // 0 = Empty, 1 = Zero, 2 = One
+            free_head: CachePadded(AtomicU64::new(0)),
+            bump: CachePadded(AtomicU32::new(3)), // 0 = Empty, 1 = Zero, 2 = One
             next_uid: AtomicU64::new(3),
             allocated: AtomicU64::new(0),
             reclaimed: AtomicU64::new(0),
             live: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
+            single_thread: AtomicBool::new(false),
         }
+    }
+
+    #[inline(always)]
+    pub fn set_single_thread(&self, enable: bool) {
+        self.single_thread.store(enable, Ordering::Release);
+        self.memo.set_single_thread(enable);
     }
 
     #[inline]
@@ -662,8 +677,8 @@ impl BitSlabStore {
 
     pub fn reset_if_empty(&self, clear_memo: bool) {
         debug_assert_eq!(self.live.load(Ordering::Relaxed), 0);
-        self.free_head.store(0, Ordering::Relaxed);
-        self.bump.store(3, Ordering::Relaxed);
+        self.free_head.0.store(0, Ordering::Relaxed);
+        self.bump.0.store(3, Ordering::Relaxed);
         self.allocated.store(0, Ordering::Relaxed);
         self.reclaimed.store(0, Ordering::Relaxed);
         self.peak.store(0, Ordering::Relaxed);
@@ -689,11 +704,39 @@ impl BitSlabStore {
     }
 
     fn alloc_raw(&self) -> u32 {
+        if self.single_thread.load(Ordering::Relaxed) {
+            let head = self.free_head.0.load(Ordering::Relaxed);
+            let idx = head as u32;
+            let out = if idx == 0 {
+                let fresh = self.bump.0.load(Ordering::Relaxed);
+                self.bump.0.store(fresh + 1, Ordering::Relaxed);
+                assert!(
+                    (fresh as usize) < self.hot.len(),
+                    "BitSlabStore exhausted (cap={})",
+                    self.hot.len()
+                );
+                fresh
+            } else {
+                let tag = (head >> 32) as u32;
+                let next = self.hot[idx as usize].left_idx.load(Ordering::Relaxed);
+                let new_head = ((tag.wrapping_add(1) as u64) << 32) | (next as u64);
+                self.free_head.0.store(new_head, Ordering::Relaxed);
+                idx
+            };
+            self.allocated
+                .store(self.allocated.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+            let lv = self.live.load(Ordering::Relaxed) + 1;
+            self.live.store(lv, Ordering::Relaxed);
+            if lv > self.peak.load(Ordering::Relaxed) {
+                self.peak.store(lv, Ordering::Relaxed);
+            }
+            return out;
+        }
         loop {
-            let head = self.free_head.load(Ordering::Acquire);
+            let head = self.free_head.0.load(Ordering::Acquire);
             let idx = head as u32;
             if idx == 0 {
-                let fresh = self.bump.fetch_add(1, Ordering::Relaxed);
+                let fresh = self.bump.0.fetch_add(1, Ordering::Relaxed);
                 assert!(
                     (fresh as usize) < self.hot.len(),
                     "BitSlabStore exhausted (cap={})",
@@ -709,6 +752,7 @@ impl BitSlabStore {
             let new_head = ((tag.wrapping_add(1) as u64) << 32) | (next as u64);
             if self
                 .free_head
+                .0
                 .compare_exchange_weak(head, new_head, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
@@ -722,10 +766,25 @@ impl BitSlabStore {
 
     fn free_raw(&self, idx: u32) {
         debug_assert!(idx >= 3);
+        if self.single_thread.load(Ordering::Relaxed) {
+            self.reclaimed
+                .store(self.reclaimed.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+            self.live
+                .store(self.live.load(Ordering::Relaxed) - 1, Ordering::Relaxed);
+            let head = self.free_head.0.load(Ordering::Relaxed);
+            let old_idx = head as u32;
+            let tag = (head >> 32) as u32;
+            self.hot[idx as usize]
+                .left_idx
+                .store(old_idx, Ordering::Relaxed);
+            let new_head = ((tag.wrapping_add(1) as u64) << 32) | (idx as u64);
+            self.free_head.0.store(new_head, Ordering::Relaxed);
+            return;
+        }
         self.reclaimed.fetch_add(1, Ordering::Relaxed);
         self.live.fetch_sub(1, Ordering::Relaxed);
         loop {
-            let head = self.free_head.load(Ordering::Acquire);
+            let head = self.free_head.0.load(Ordering::Acquire);
             let old_idx = head as u32;
             let tag = (head >> 32) as u32;
             self.hot[idx as usize]
@@ -734,6 +793,7 @@ impl BitSlabStore {
             let new_head = ((tag.wrapping_add(1) as u64) << 32) | (idx as u64);
             if self
                 .free_head
+                .0
                 .compare_exchange_weak(head, new_head, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
@@ -745,8 +805,15 @@ impl BitSlabStore {
     #[inline(always)]
     pub fn retain(&self, idx: u32) -> u32 {
         if idx >= 3 {
-            let prev = self.hot[idx as usize].rc.fetch_add(1, Ordering::Relaxed);
-            debug_assert!(prev >= 1, "BitSlabStore::retain on dead slot {}", idx);
+            if self.single_thread.load(Ordering::Relaxed) {
+                let rc = &self.hot[idx as usize].rc;
+                let prev = rc.load(Ordering::Relaxed);
+                debug_assert!(prev >= 1, "BitSlabStore::retain on dead slot {}", idx);
+                rc.store(prev + 1, Ordering::Relaxed);
+            } else {
+                let prev = self.hot[idx as usize].rc.fetch_add(1, Ordering::Relaxed);
+                debug_assert!(prev >= 1, "BitSlabStore::retain on dead slot {}", idx);
+            }
         }
         idx
     }
@@ -757,6 +824,14 @@ impl BitSlabStore {
             return true;
         }
         let rc = &self.hot[idx as usize].rc;
+        if self.single_thread.load(Ordering::Relaxed) {
+            let cur = rc.load(Ordering::Relaxed);
+            if cur == 0 {
+                return false;
+            }
+            rc.store(cur + 1, Ordering::Relaxed);
+            return true;
+        }
         let mut cur = rc.load(Ordering::Acquire);
         loop {
             if cur == 0 {
@@ -776,8 +851,16 @@ impl BitSlabStore {
             return;
         }
         let slot = &self.hot[idx as usize];
-        let prev = slot.rc.fetch_sub(1, Ordering::AcqRel);
-        debug_assert!(prev >= 1, "BitSlabStore::era_release_one underflow on {}", idx);
+        let prev = if self.single_thread.load(Ordering::Relaxed) {
+            let cur = slot.rc.load(Ordering::Relaxed);
+            debug_assert!(cur >= 1, "BitSlabStore::era_release_one underflow on {}", idx);
+            slot.rc.store(cur - 1, Ordering::Relaxed);
+            cur
+        } else {
+            let p = slot.rc.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(p >= 1, "BitSlabStore::era_release_one underflow on {}", idx);
+            p
+        };
         if prev != 1 {
             return;
         }

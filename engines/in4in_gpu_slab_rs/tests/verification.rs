@@ -1,4 +1,4 @@
-﻿//! Comprehensive Verification Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.8.6`).
+//! Comprehensive Verification Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.8.7`).
 //!
 //! Verifies:
 //! 1. Hardware struct widths (`FastL0Cell == 32B`, `L0Slot == 32B`, `L0BkSlot == 32B`, `L1RopeSlot == 64B`, `L1BitSlot == 64B`, `L1BitAuxSlot == 64B`, `BigLimbSlot == 64B`, `ZEntrySlot == 32B`, `BasePtSlot == 8B`, `IOMsg == 32B`).
@@ -17,25 +17,31 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 
 use in4in_gpu_slab_rs::benchmarks::{
-    make_alt_b68_b0101_s1, make_comm4_sq, make_ct_arg_loop, make_ct_t2, make_d_alt_s1,
-    make_dead_fan, make_dist_k, make_distinct_g6, make_double_conj_m, make_fc_4step,
-    make_min_b68f0_lin, make_nest_l_k3_d4, make_omega, make_rc2_not_c2g, make_shared_nest_cant_ua,
-    make_shared_nest_sq_ua, make_sq_alt_f0f1, make_sqpow_ff, make_t_bf, make_t_dual_tqbf,
-    make_t_nb, make_t_swap, make_t_topsign_qbf, make_tm11_lams, make_tm_ua_ub,
-    make_unsafe_ls_btree, make_ut_d5r_dkeep1, make_ut_direct_ua3_ki3, make_ut_g_hybrid,
-    make_ut_g_mini, make_ut_s284, make_ut_s509, make_ut_tower_b2sol, make_ut_ua, make_w_fc_below1,
+    make_alt_b68_b0101_s1, make_cant_then_sq_box, make_comm4_sq, make_ct_arg_loop, make_ct_t2,
+    make_d_alt_s1, make_dead_fan, make_dist_k, make_distinct_g6, make_double_conj_m, make_fc_4step,
+    make_ho_cant_sq, make_min_b68f0_lin, make_nest_l_k3_d4, make_omega, make_rc2_dsh1,
+    make_rc2_not_c2g, make_read_pn, make_shared_nest_cant_ua, make_shared_nest_sq_ua,
+    make_sq_alt_f0f1, make_sq_c2_on_cant, make_sqpow_ff, make_t_bf, make_t_dual_tqbf,
+    make_t_eq_tqbf, make_t_nb, make_t_swap, make_t_topsign_qbf, make_tm11_lams, make_tm_ua_ub,
+    make_unsafe_ls_btree, make_ut_d5r_dkeep1, make_ut_direct_ua3_ki3, make_ut_eq_exp_h2,
+    make_ut_eq_exp_h2_comm3, make_ut_g_hybrid, make_ut_g_mini, make_ut_m1, make_ut_nest_lk4d5e1,
+    make_ut_s284, make_ut_s509, make_ut_tower_b2sol, make_ut_ua, make_veri_sq, make_w_fc_below1,
     QbfMatrix,
 };
 use in4in_gpu_slab_rs::bigint::FlatLen;
 use in4in_gpu_slab_rs::bits::{BitCtx, BitSlabStore, LocalL1Stats, PassIdx, BIT_EMPTY, BIT_ONE, BIT_ZERO};
 use in4in_gpu_slab_rs::det_lc::{
-    detlc_lcp_bit_ropes, multi_det_lc_concat, multi_det_lc_lcp, multi_det_lc_root_id,
-    multi_det_lc_split, CatTree, ExactMultiLevelDetLC, NaiveJumpCatRope, TurboDetLC,
+    build_deep_cancel_ladder_slp, build_fib_f2_slp, build_nested_comm_f2_slp,
+    build_thue_morse_f2_slp, detlc_f2_mul, detlc_lcp_bit_ropes, eval_f2_slp_reference_expanded,
+    lohrey_comp_wp_f2_equal, lohrey_comp_wp_f2_trivial, multi_det_lc_concat, multi_det_lc_lcp,
+    multi_det_lc_root_id, multi_det_lc_split, reduce_f2_slp, reduce_f2_slp_with_opts, ref_inv_f2,
+    ref_reduce_f2, ref_sigma_f2, CatTree, ExactMultiLevelDetLC, F2SlpGate, LohreyDetLCF2Engine,
+    NaiveJumpCatRope, TurboDetLC, F2_LIT_A, F2_LIT_B,
 };
 use in4in_gpu_slab_rs::layer0::{
     reduce_converged_hw, reduce_converged_hw_reusable, BetaFreeMode, ConvergedHwConfig,
     IN4INHwMachine, SchedPolicy, ScheduleMode, V081Config, V082Config, V083Config, V084Config,
-    V085Config, V086Config, V08Config,
+    V085Config, V086Config, V087Config, V08Config,
 };
 use in4in_gpu_slab_rs::layer1::{
     compose_lead0, pack_lead0, pow_lead0, unpack_lead0, Cut64, DyadBound, DyadEnd, L1SlabStore,
@@ -7199,4 +7205,761 @@ fn test_v086_reusable_arena_and_alllapp_shared_cant_audit_zero_mismatches() {
     }
     assert!(total_dup_lapp > 0, "Expected AllLapp dup_lapp > 0");
     assert!(total_orig_fast_comm > 0, "Expected AllLapp orig_fast_comm > 0");
+}
+
+// =============================================================================
+// Track 59F (`in4in_gpu_slab_rs v0.8.7`):
+// 58F Adaptive Cut64 Depth-Gate + Direct zero_eval_memo Fast-Path +
+// 57C/58C Zero-Randomness Lohrey `CompWP(F_2)` up to `2^{208}` + `W = *_o C_2` +
+// 58C `oa = ob => a_∞ = 0` Audit + 58B/58D Adversarial Crucible (`78/78` Gate!)
+// =============================================================================
+
+#[test]
+fn test_v087_57c_lohrey_compwp_f2_random_and_exponential_2pow208_zero_randomness() {
+    // 1. Direct API smoke: `detlc_f2_mul`, `nielsen_atom`, `semi_conj`, `lohrey_comp_wp_f2_equal`
+    {
+        let mut eng = LohreyDetLCF2Engine::new(true);
+        let a = eng.single(F2_LIT_A);
+        let b = eng.single(F2_LIT_B);
+        let ab = detlc_f2_mul(&mut eng, a, b);
+        let ba_inv = ab.rev_inv();
+        let prod = detlc_f2_mul(&mut eng, ab, ba_inv);
+        assert!(eng.is_trivial(prod));
+        // Nielsen reflection involution: (s_o, 1)^2 = (s_o * sigma(s_o), 1) == (1, 0)!
+        for o in 0u64..8 {
+            let s_o = eng.nielsen_atom(o);
+            let s_o_sig = eng.sigma(s_o);
+            let sq = detlc_f2_mul(&mut eng, s_o, s_o_sig);
+            assert!(eng.is_trivial(sq), "Nielsen atom s_{} not an involution!", o);
+            let conj_self = eng.semi_conj(s_o, s_o);
+            assert!(eng.eq(conj_self, s_o), "s_{}^s_{} != s_{}", o, o, o);
+        }
+    }
+
+    // 2. 100 random misaligned F_2 SLPs verified bit-for-bit against exact `ref_reduce_f2`!
+    let mut rng_st: u64 = 0x57C0_59F0_0870_1234;
+    let next_u64 = |st: &mut u64| -> u64 {
+        *st = st
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *st
+    };
+    for trial in 0..100usize {
+        let n_gates = 12 + (next_u64(&mut rng_st) % 19) as usize;
+        let mut gates: Vec<F2SlpGate> = (0u32..4).map(F2SlpGate::Lit).collect();
+        let mut est_len: Vec<usize> = vec![1, 1, 1, 1];
+        for _ in 0..n_gates {
+            let r = (next_u64(&mut rng_st) % 12) as u32;
+            let glen = gates.len();
+            if r < 5 {
+                let l = (next_u64(&mut rng_st) as usize) % glen;
+                let rr = (next_u64(&mut rng_st) as usize) % glen;
+                if est_len[l] + est_len[rr] <= 25_000 {
+                    gates.push(F2SlpGate::Cat(l, rr));
+                    est_len.push(est_len[l] + est_len[rr]);
+                } else {
+                    gates.push(F2SlpGate::Inv(l));
+                    est_len.push(est_len[l]);
+                }
+            } else if r < 7 {
+                let u = (next_u64(&mut rng_st) as usize) % glen;
+                gates.push(F2SlpGate::Inv(u));
+                est_len.push(est_len[u]);
+            } else if r < 9 {
+                let u = (next_u64(&mut rng_st) as usize) % glen;
+                gates.push(F2SlpGate::Sigma(u));
+                est_len.push(est_len[u]);
+            } else {
+                let u = (next_u64(&mut rng_st) as usize) % glen;
+                if 2 * est_len[u] <= 25_000 {
+                    let inv_u = gates.len();
+                    gates.push(F2SlpGate::Inv(u));
+                    est_len.push(est_len[u]);
+                    gates.push(F2SlpGate::Cat(u, inv_u));
+                    est_len.push(2 * est_len[u]);
+                }
+            }
+        }
+        if trial % 3 == 0 && 2 * est_len[est_len.len() - 1] <= 50_000 {
+            let last = gates.len() - 1;
+            gates.push(F2SlpGate::Inv(last));
+            gates.push(F2SlpGate::Cat(last, last + 1));
+        }
+        let ref_raw = eval_f2_slp_reference_expanded(&gates, 60_000).unwrap();
+        let ref_red = ref_reduce_f2(&ref_raw);
+        let (eng, vals) = reduce_f2_slp_with_opts(&gates, trial < 10, true);
+        let last = *vals.last().unwrap();
+        assert_eq!(eng.store.to_vec(last.fwd), ref_red, "random F2 SLP {} fwd mismatch", trial);
+        assert_eq!(eng.is_trivial(last), ref_red.is_empty());
+        assert_eq!(eng.store.to_vec(last.rev_inv), ref_inv_f2(&ref_red));
+        assert_eq!(eng.store.to_vec(last.sigma), ref_sigma_f2(&ref_red));
+        assert_eq!(
+            eng.store.to_vec(last.sigma_rev_inv),
+            ref_sigma_f2(&ref_inv_f2(&ref_red))
+        );
+    }
+
+    // 3. Exponential `F_2` SLP cancellation identities + 1-bit perturbations up to `> 2^{208}`!
+    for &(k, do_pt) in &[(50usize, false), (100, true), (200, true)] {
+        let (g_id, el_id) = build_thue_morse_f2_slp(k, false);
+        assert_eq!(el_id.bit_len() - 1, (k + 1) as u32);
+        let (triv, red_len, _) = lohrey_comp_wp_f2_trivial(&g_id);
+        assert!(triv && red_len.is_zero(), "ThueMorse_Cancel(k={}) failed!", k);
+        let (eq_empty, _) = lohrey_comp_wp_f2_equal(&g_id, &[F2SlpGate::Empty]);
+        assert!(eq_empty, "ThueMorse_Cancel(k={}) != Empty!", k);
+        if do_pt {
+            let (g_pt, _) = build_thue_morse_f2_slp(k, true);
+            let (mut eng, vals) = reduce_f2_slp(&g_pt);
+            let res = *vals.last().unwrap();
+            let exp_red = FlatLen::pow2(k as u32).add_ref(&FlatLen::from_u64(2));
+            assert!(!eng.is_trivial(res));
+            assert_eq!(eng.length(res), exp_red, "ThueMorse_Perturb1Bit(k={}) len mismatch", k);
+            if k == 100 {
+                if let F2SlpGate::Cat(la, lb) = *g_pt.last().unwrap() {
+                    let (c_td, _) = eng.store.lcp_with_hops(vals[la].rev_inv, vals[lb].fwd);
+                    let c_bs = eng.store.lcp_binsearch(vals[la].rev_inv, vals[lb].fwd);
+                    assert_eq!(c_td, c_bs, "ThueMorse(100) binsearch LCP mismatch");
+                }
+            }
+        }
+    }
+
+    let mut fib_exact = vec![FlatLen::ONE, FlatLen::ONE];
+    for _ in 0..304 {
+        let n = fib_exact.len();
+        let nxt = fib_exact[n - 1].add_ref(&fib_exact[n - 2]);
+        fib_exact.push(nxt);
+    }
+    for &n in &[150usize, 200, 300] {
+        let (g_id, el_id) = build_fib_f2_slp(n, false);
+        if n == 300 {
+            assert!(
+                el_id.bit_len() - 1 >= 208,
+                "FibWord(300) expected expanded length >= 2^208, got 2^{}",
+                el_id.bit_len() - 1
+            );
+        }
+        let (triv, red_len, _) = lohrey_comp_wp_f2_trivial(&g_id);
+        assert!(triv && red_len.is_zero(), "FibWord_MisalignedCancel(n={}) failed!", n);
+        let (g_pt, _) = build_fib_f2_slp(n, true);
+        let (mut eng, vals) = reduce_f2_slp(&g_pt);
+        let res = *vals.last().unwrap();
+        let exp_red = fib_exact[n - 1]
+            .add_ref(&fib_exact[n - 1])
+            .add_ref(&FlatLen::from_u64(2));
+        assert!(!eng.is_trivial(res));
+        assert_eq!(eng.length(res), exp_red, "FibWord_Perturb1Bit(n={}) len mismatch", n);
+        if n == 150 {
+            if let F2SlpGate::Cat(la, lb) = *g_pt.last().unwrap() {
+                let (c_td, _) = eng.store.lcp_with_hops(vals[la].rev_inv, vals[lb].fwd);
+                let c_bs = eng.store.lcp_binsearch(vals[la].rev_inv, vals[lb].fwd);
+                assert_eq!(c_td, c_bs, "FibWord(150) binsearch LCP mismatch");
+            }
+        }
+    }
+
+    for &d in &[40usize, 100] {
+        let (g_id, _) = build_nested_comm_f2_slp(d, false);
+        let (triv, red_len, _) = lohrey_comp_wp_f2_trivial(&g_id);
+        assert!(triv && red_len.is_zero(), "NestedComm_Cancel(d={}) failed!", d);
+        let (g_pt, _) = build_nested_comm_f2_slp(d, true);
+        let (triv_p, _, _) = lohrey_comp_wp_f2_trivial(&g_pt);
+        assert!(!triv_p, "NestedComm_Perturb1Bit(d={}) falsely trivial!", d);
+    }
+
+    for &k in &[30usize, 60] {
+        let (g_id, _) = build_deep_cancel_ladder_slp(k, false);
+        let (triv, red_len, _) = lohrey_comp_wp_f2_trivial(&g_id);
+        assert!(triv && red_len.is_zero(), "DeepCancelLadder_Id(k={}) failed!", k);
+        let (g_pt, _) = build_deep_cancel_ladder_slp(k, true);
+        let (triv_p, red_p, _) = lohrey_comp_wp_f2_trivial(&g_pt);
+        let exp_red = FlatLen::pow2((k + 2) as u32).sub_ref(&FlatLen::ONE);
+        assert!(!triv_p && red_p == exp_red, "DeepCancelLadder_Perturb1Bit(k={}) mismatch!", k);
+    }
+}
+
+#[test]
+fn test_v087_57c_58c_real_utlc_lohrey_w_and_same_origin_ainf_zero_audit() {
+    let mut cases: Vec<(String, TermArena, TermId, SlabConfig, u64)> = Vec::new();
+    {
+        let mut a = TermArena::new();
+        let r = make_ut_nest_lk4d5e1(&mut a);
+        cases.push(("utNestLK4D5E1".into(), a, r, SlabConfig::default(), 1_000));
+    }
+    for k in 1..=6usize {
+        let mut a = TermArena::new();
+        let r = make_shared_nest_cant_ua(&mut a, k);
+        cases.push((
+            format!("SharedNestCant_UA_k{}", k),
+            a,
+            r,
+            SlabConfig::default(),
+            50_000,
+        ));
+    }
+    for d in 1..=2usize {
+        let mut a = TermArena::new();
+        let r = make_comm4_sq(&mut a, d);
+        cases.push((format!("Comm4_Sq({})", d), a, r, SlabConfig::default(), 1_500));
+    }
+    for d in 1..=4usize {
+        let mut a = TermArena::new();
+        let r = make_sq_alt_f0f1(&mut a, d);
+        let cfg = if d >= 4 { SlabConfig::large() } else { SlabConfig::default() };
+        cases.push((format!("SqAltF0F1({})", d), a, r, cfg, 1_500));
+    }
+    for m_val in 1..=6usize {
+        let mut a = TermArena::new();
+        let r = make_double_conj_m(&mut a, m_val);
+        let cfg = if m_val >= 5 { SlabConfig::large() } else { SlabConfig::default() };
+        cases.push((format!("DoubleConj_m({})", m_val), a, r, cfg, 2_000));
+    }
+    for m_val in 1..=5usize {
+        let mut a = TermArena::new();
+        let r = make_d_alt_s1(&mut a, m_val);
+        let cfg = if m_val >= 5 { SlabConfig::large() } else { SlabConfig::default() };
+        cases.push((format!("D(AltS1({}))", m_val), a, r, cfg, 1_500));
+    }
+    for &k in &[4usize, 8, 12, 20] {
+        let mut a = TermArena::new();
+        let r = make_rc2_dsh1(&mut a, k);
+        cases.push((format!("RC2_Dsh1({})", k), a, r, SlabConfig::default(), 500));
+    }
+
+    let mut total_pn = 0u64;
+    let mut total_ainf_aud = 0u64;
+    let mut nest_max_bits = 0u32;
+
+    for (name, arena, root, cfg, max_u) in &cases {
+        let mut m = IN4INHwMachine::new_v087(*cfg, V08Config::audit_lohrey());
+        m.compile_term(arena, *root);
+        m.run(ScheduleMode::Warp(32), *max_u, 15.0);
+        assert_eq!(m.stats().beta_queries, 0, "{} BetaQuery != 0", name);
+        assert_eq!(m.stats().cert_violations, 0, "{} cert violation", name);
+        assert_eq!(
+            m.l1_stats().same_orig_ainf_violations,
+            0,
+            "{} 58C oa=ob => a_inf=0 violation!",
+            name
+        );
+        total_ainf_aud += m.l1_stats().same_orig_ainf_audited;
+        {
+            let tr = m.lohrey_tracker().expect("lohrey tracker active");
+            assert_eq!(tr.mismatches, 0, "{} Lohrey mismatch!", name);
+            assert_eq!(tr.o1_eq_mismatches, 0, "{} Lohrey O(1) mismatch!", name);
+            assert_eq!(tr.mul_inv_mismatches, 0, "{} Lohrey mul-inv mismatch!", name);
+            assert_eq!(tr.binsearch_mismatches, 0, "{} Lohrey binsearch mismatch!", name);
+            total_pn += tr.pn_queries;
+            if name == "utNestLK4D5E1" {
+                nest_max_bits = tr.eng.max_reduced_len.bit_len();
+            }
+        }
+        let aud = m.teardown_and_audit();
+        assert!(aud.leak_free, "{} leaked!", name);
+    }
+
+    assert!(total_pn > 500, "Expected > 500 live Lohrey PN queries, got {}", total_pn);
+    assert!(total_ainf_aud > 500, "Expected > 500 live 58C a_inf=0 audits, got {}", total_ainf_aud);
+    assert!(
+        nest_max_bits >= 100,
+        "Expected utNestLK4D5E1 exponential F_2 length >= 2^100, got {}b",
+        nest_max_bits
+    );
+}
+
+#[test]
+fn test_v087_58b_sqc2_cant_6x6_and_cant_then_sq_box_exact_parity() {
+    let v087 = V087Config::v087_sound();
+    let audit_cfg = V08Config::audit_v087();
+
+    // 1. Full 6 x 6 grid `SqC2_Cant(k, s)` for `k = 1..=6, s = 1..=6` (36 adversarial terms!)
+    for k in 1..=6usize {
+        for s in 1..=6usize {
+            let mut a = TermArena::new();
+            let r = make_sq_c2_on_cant(&mut a, k, s);
+            let cfg = if k + s >= 8 { SlabConfig::large() } else { SlabConfig::default() };
+
+            let mut m1 = IN4INHwMachine::new_v087(cfg, v087);
+            m1.compile_term(&a, r);
+            m1.run(ScheduleMode::Warp(32), 5_000_000, 20.0);
+            assert!(m1.stats().halted, "SqC2_Cant({},{}) did not halt", k, s);
+            assert_eq!(m1.stats().beta_queries, 0);
+            assert_eq!(m1.stats().cert_violations, 0);
+            assert!(m1.stats().zero_heap_alloc_during_run);
+            let (ra1, rr1) = m1.readback(500_000).unwrap();
+            let nf1 = ra1.to_blc(rr1);
+            let was_tainted = m1.rw_tainted();
+            let aud1 = m1.teardown_and_audit();
+            assert!(aud1.leak_free, "SqC2_Cant({},{}) leaked", k, s);
+            if !was_tainted {
+                assert_eq!(aud1.peak_bits, 0, "SqC2_Cant({},{}) allocated BitSlps without rw_tainted!", k, s);
+            }
+            if matches!((k, s), (1, 1) | (3, 3) | (6, 6)) {
+                assert!(!was_tainted && aud1.peak_bits == 0, "SqC2_Cant({},{}) expected pkB == 0!", k, s);
+            }
+
+            // 3-way exact oracle audit on diagonal + boundaries + corners!
+            if k == s || k == 6 || s == 6 {
+                let mut ma = IN4INHwMachine::new_v087(cfg, audit_cfg);
+                ma.compile_term(&a, r);
+                ma.run(ScheduleMode::Warp(32), 5_000_000, 20.0);
+                assert!(ma.stats().halted, "SqC2_Cant({},{}) audit did not halt", k, s);
+                assert_eq!(ma.l1_stats().orig_comm_audit_mismatches, 0);
+                assert_eq!(ma.l1_stats().same_orig_ainf_violations, 0);
+                let (raa, rra) = ma.readback(500_000).unwrap();
+                assert_eq!(nf1, raa.to_blc(rra), "SqC2_Cant({},{}) audit NF mismatch", k, s);
+                assert!(ma.teardown_and_audit().leak_free);
+            }
+            if k <= 2 && s <= 2 {
+                let mut m0 = IN4INHwMachine::new_v08(cfg, V08Config::v07_baseline());
+                m0.compile_term(&a, r);
+                m0.run(ScheduleMode::Warp(32), 5_000_000, 20.0);
+                assert!(m0.stats().halted);
+                let (ra0, rr0) = m0.readback(500_000).unwrap();
+                assert_eq!(nf1, ra0.to_blc(rr0), "SqC2_Cant({},{}) baseline NF mismatch", k, s);
+                assert!(m0.teardown_and_audit().leak_free);
+            }
+        }
+    }
+
+    // 2. `CantThenSqBox(k, s)` for `k = 1..=3, s = 1..=3` (9 adversarial terms!)
+    for k in 1..=3usize {
+        for s in 1..=3usize {
+            let mut a = TermArena::new();
+            let r = make_cant_then_sq_box(&mut a, k, s);
+            let cfg = if k + s >= 5 { SlabConfig::large() } else { SlabConfig::default() };
+
+            let mut m1 = IN4INHwMachine::new_v087(cfg, v087);
+            m1.compile_term(&a, r);
+            m1.run(ScheduleMode::Warp(32), 5_000_000, 20.0);
+            assert!(m1.stats().halted, "CantThenSqBox({},{}) did not halt", k, s);
+            assert_eq!(m1.stats().beta_queries, 0);
+            assert_eq!(m1.stats().cert_violations, 0);
+            assert!(m1.stats().zero_heap_alloc_during_run);
+            let (ra1, rr1) = m1.readback(500_000).unwrap();
+            let nf1 = ra1.to_blc(rr1);
+            let aud1 = m1.teardown_and_audit();
+            assert!(aud1.leak_free, "CantThenSqBox({},{}) leaked", k, s);
+            assert_eq!(aud1.peak_bits, 0, "CantThenSqBox({},{}) allocated BitSlps!", k, s);
+
+            let mut ma = IN4INHwMachine::new_v087(cfg, audit_cfg);
+            ma.compile_term(&a, r);
+            ma.run(ScheduleMode::Warp(32), 5_000_000, 20.0);
+            assert!(ma.stats().halted);
+            assert_eq!(ma.l1_stats().orig_comm_audit_mismatches, 0);
+            assert_eq!(ma.l1_stats().same_orig_ainf_violations, 0);
+            let (raa, rra) = ma.readback(500_000).unwrap();
+            assert_eq!(nf1, raa.to_blc(rra), "CantThenSqBox({},{}) audit NF mismatch", k, s);
+            assert!(ma.teardown_and_audit().leak_free);
+        }
+    }
+}
+
+#[test]
+fn test_v087_58b_ho_cant_sq_3_1_and_veri_sq_exact_parity() {
+    let v087 = V087Config::v087_sound();
+    let audit_cfg = V08Config::audit_v087();
+
+    // 1. `HO_CantSq(1..=3, 1)` (at k=3, s=1: 7.84 x 10^{45} naive ops — zero-BitSlp exact parity!)
+    for k in 1..=3usize {
+        let mut a = TermArena::new();
+        let r = make_ho_cant_sq(&mut a, k, 1);
+        let cfg = if k >= 3 { SlabConfig::large() } else { SlabConfig::default() };
+
+        let mut m1 = IN4INHwMachine::new_v087(cfg, v087);
+        m1.compile_term(&a, r);
+        m1.run(ScheduleMode::Warp(32), 5_000_000, 30.0);
+        assert!(m1.stats().halted, "HO_CantSq({},1) v0.8.7 did not halt", k);
+        assert_eq!(m1.stats().beta_queries, 0);
+        assert_eq!(m1.stats().cert_violations, 0);
+        assert!(m1.stats().zero_heap_alloc_during_run);
+        let (ra1, rr1) = m1.readback(500_000).unwrap();
+        let nf1 = ra1.to_blc(rr1);
+        let aud1 = m1.teardown_and_audit();
+        assert!(aud1.leak_free, "HO_CantSq({},1) leaked", k);
+
+        let mut ma = IN4INHwMachine::new_v087(cfg, audit_cfg);
+        ma.compile_term(&a, r);
+        ma.run(ScheduleMode::Warp(32), 5_000_000, 30.0);
+        assert!(ma.stats().halted, "HO_CantSq({},1) audit did not halt", k);
+        assert_eq!(ma.l1_stats().orig_comm_audit_mismatches, 0);
+        assert_eq!(ma.l1_stats().same_orig_ainf_violations, 0);
+        let (raa, rra) = ma.readback(500_000).unwrap();
+        assert_eq!(nf1, raa.to_blc(rra), "HO_CantSq({},1) audit NF mismatch!", k);
+        assert!(ma.teardown_and_audit().leak_free);
+
+        if k <= 2 {
+            let mut m0 = IN4INHwMachine::new_v08(cfg, V08Config::v07_baseline());
+            m0.compile_term(&a, r);
+            m0.run(ScheduleMode::Warp(32), 5_000_000, 20.0);
+            assert!(m0.stats().halted);
+            let (ra0, rr0) = m0.readback(500_000).unwrap();
+            assert_eq!(nf1, ra0.to_blc(rr0), "HO_CantSq({},1) baseline NF mismatch", k);
+            assert!(m0.teardown_and_audit().leak_free);
+        }
+    }
+
+    // 2. `VerI_Sq(j, m, s)` (`0`-COMM high-`W_ext` let-squared ladder!)
+    for &(j, m_val, s) in &[(1usize, 2usize, 1usize), (2, 2, 2), (2, 3, 2)] {
+        let mut a = TermArena::new();
+        let r = make_veri_sq(&mut a, j, m_val, s);
+
+        let mut m0 = IN4INHwMachine::new_v08(SlabConfig::default(), V08Config::v07_baseline());
+        m0.compile_term(&a, r);
+        m0.run(ScheduleMode::Warp(32), 1_000_000, 20.0);
+        assert!(m0.stats().halted, "VerI_Sq({},{},{}) baseline did not halt", j, m_val, s);
+        assert_eq!(m0.stats().dup_comm, 0, "VerI_Sq({},{},{}) baseline had COMM", j, m_val, s);
+        let (ra0, rr0) = m0.readback(500_000).unwrap();
+        let nf0 = ra0.to_blc(rr0);
+        assert!(m0.teardown_and_audit().leak_free);
+
+        let mut m1 = IN4INHwMachine::new_v087(SlabConfig::default(), audit_cfg);
+        m1.compile_term(&a, r);
+        m1.run(ScheduleMode::Warp(32), 1_000_000, 20.0);
+        assert!(m1.stats().halted, "VerI_Sq({},{},{}) v0.8.7 did not halt", j, m_val, s);
+        assert_eq!(m1.stats().dup_comm, 0);
+        assert_eq!(m1.stats().beta_queries, 0);
+        assert_eq!(m1.l1_stats().orig_comm_audit_mismatches, 0);
+        assert_eq!(m1.l1_stats().same_orig_ainf_violations, 0);
+        assert!(m1.stats().zero_heap_alloc_during_run);
+        let (ra1, rr1) = m1.readback(500_000).unwrap();
+        assert_eq!(nf0, ra1.to_blc(rr1), "VerI_Sq({},{},{}) NF mismatch!", j, m_val, s);
+        assert!(m1.teardown_and_audit().leak_free);
+    }
+}
+
+#[test]
+fn test_v087_58d_h2_refutation_ut_eq_exp_h2_3_to_5_and_t_eq_tqbf_exact_parity() {
+    let audit_cfg = V08Config::audit_v087();
+
+    // 1. Parametric `(H2)` refutation family `utEqExp_H2(3..=5)` (`0` COMM, `ast(3) == 95`) + `utEqExp_H2_comm3` (`3` COMM)!
+    for k in 3..=5usize {
+        let mut a = TermArena::new();
+        let r = make_ut_eq_exp_h2(&mut a, k);
+        if k == 3 {
+            assert_eq!(a.ast_size(r), 95, "utEqExp_H2(3) expected exact 58D ast_size == 95");
+        }
+        let mut m0 = IN4INHwMachine::new_v08(SlabConfig::default(), V08Config::v07_baseline());
+        m0.compile_term(&a, r);
+        m0.run(ScheduleMode::Warp(32), 500_000, 15.0);
+        assert!(m0.stats().halted, "utEqExp_H2({}) baseline did not halt", k);
+        assert_eq!(m0.stats().dup_comm, 0, "utEqExp_H2({}) baseline had COMM", k);
+        let (ra0, rr0) = m0.readback(500_000).unwrap();
+        let nf0 = ra0.to_blc(rr0);
+        assert_eq!(nf0, "0010", "utEqExp_H2({}) expected NF == I (0010)", k);
+        assert!(m0.teardown_and_audit().leak_free);
+
+        let mut m1 = IN4INHwMachine::new_v087(SlabConfig::default(), audit_cfg);
+        m1.compile_term(&a, r);
+        m1.run(ScheduleMode::Warp(32), 500_000, 15.0);
+        assert!(m1.stats().halted, "utEqExp_H2({}) v0.8.7 did not halt", k);
+        assert_eq!(m1.stats().dup_comm, 0);
+        assert_eq!(m1.stats().beta_queries, 0);
+        assert_eq!(m1.l1_stats().orig_comm_audit_mismatches, 0);
+        assert_eq!(m1.l1_stats().same_orig_ainf_violations, 0);
+        assert!(m1.stats().zero_heap_alloc_during_run);
+        let (ra1, rr1) = m1.readback(500_000).unwrap();
+        assert_eq!(nf0, ra1.to_blc(rr1), "utEqExp_H2({}) NF mismatch!", k);
+        assert!(m1.teardown_and_audit().leak_free);
+    }
+
+    {
+        let mut a = TermArena::new();
+        let r = make_ut_eq_exp_h2_comm3(&mut a);
+        let mut m0 = IN4INHwMachine::new_v08(SlabConfig::default(), V08Config::v07_baseline());
+        m0.compile_term(&a, r);
+        m0.run(ScheduleMode::Warp(32), 500_000, 15.0);
+        assert!(m0.stats().halted);
+        assert_eq!(m0.stats().dup_comm, 3, "utEqExp_H2_comm3 expected exact 3 COMMs");
+        let (ra0, rr0) = m0.readback(500_000).unwrap();
+        let nf0 = ra0.to_blc(rr0);
+        assert!(m0.teardown_and_audit().leak_free);
+
+        let mut m1 = IN4INHwMachine::new_v087(SlabConfig::default(), audit_cfg);
+        m1.compile_term(&a, r);
+        m1.run(ScheduleMode::Warp(32), 500_000, 15.0);
+        assert!(m1.stats().halted);
+        assert_eq!(m1.stats().dup_comm, 3);
+        assert_eq!(m1.stats().beta_queries, 0);
+        assert_eq!(m1.l1_stats().orig_comm_audit_mismatches, 0);
+        assert_eq!(m1.l1_stats().same_orig_ainf_violations, 0);
+        let (ra1, rr1) = m1.readback(500_000).unwrap();
+        assert_eq!(nf0, ra1.to_blc(rr1));
+        assert!(m1.teardown_and_audit().leak_free);
+    }
+
+    // 2. Globally `w_NB = w_BF` `0`-COMM PSPACE-Complete `T_EQ_TQBF(Phi)` across 6 QBF instances!
+    let qbf_cases: [(&str, &str, QbfMatrix); 6] = [
+        ("exists_x0", "E", QbfMatrix::Var(0)),
+        ("forall_x0", "A", QbfMatrix::Var(0)),
+        ("exists_not_x0", "E", QbfMatrix::Not(Box::new(QbfMatrix::Var(0)))),
+        ("forall_not_x0", "A", QbfMatrix::Not(Box::new(QbfMatrix::Var(0)))),
+        ("forall_x1_exists_x0_x0", "AE", QbfMatrix::Var(0)),
+        ("exists_x1_forall_x0_x0", "EA", QbfMatrix::Var(0)),
+    ];
+    for (label, pref, mat) in &qbf_cases {
+        let mut a = TermArena::new();
+        let (r, depth, gates) = make_t_eq_tqbf(&mut a, pref, mat);
+        assert!(depth > 0 && gates > 0);
+
+        let mut m0 = IN4INHwMachine::new_v08(SlabConfig::large(), V08Config::v07_baseline());
+        m0.compile_term(&a, r);
+        m0.run(ScheduleMode::Warp(32), 2_000_000, 20.0);
+        assert!(m0.stats().halted, "T_EQ_TQBF({}) baseline did not halt", label);
+        assert_eq!(m0.stats().dup_comm, 0, "T_EQ_TQBF({}) baseline had COMM", label);
+        let (ra0, rr0) = m0.readback(500_000).unwrap();
+        let nf0 = ra0.to_blc(rr0);
+        assert!(m0.teardown_and_audit().leak_free);
+
+        let mut m1 = IN4INHwMachine::new_v087(SlabConfig::large(), audit_cfg);
+        m1.compile_term(&a, r);
+        m1.run(ScheduleMode::Warp(32), 2_000_000, 20.0);
+        assert!(m1.stats().halted, "T_EQ_TQBF({}) v0.8.7 did not halt", label);
+        assert_eq!(m1.stats().dup_comm, 0, "T_EQ_TQBF({}) v0.8.7 had COMM", label);
+        assert_eq!(m1.stats().beta_queries, 0);
+        assert_eq!(m1.stats().cert_violations, 0);
+        assert_eq!(m1.l1_stats().orig_comm_audit_mismatches, 0);
+        assert_eq!(m1.l1_stats().same_orig_ainf_violations, 0);
+        assert!(m1.stats().zero_heap_alloc_during_run);
+        let (ra1, rr1) = m1.readback(500_000).unwrap();
+        assert_eq!(nf0, ra1.to_blc(rr1), "T_EQ_TQBF({}) NF mismatch!", label);
+        assert!(m1.teardown_and_audit().leak_free);
+    }
+}
+
+#[test]
+fn test_v087_58d_ut_m1_half_barrier_and_read_pn_true_false_live_flip() {
+    let v087 = V087Config::v087_sound();
+    let audit_cfg = V08Config::audit_v087();
+    let lohrey_cfg = V08Config::audit_lohrey();
+
+    // 1. `utM1` (`ast == 15`, divergent `j = 0` half-barrier witness): exact step-for-step parity at `u = 500`!
+    {
+        let mut a = TermArena::new();
+        let r = make_ut_m1(&mut a);
+        assert_eq!(a.ast_size(r), 15, "utM1 expected exact 58D ast_size == 15");
+
+        let mut m0 = IN4INHwMachine::new_v08(SlabConfig::default(), V08Config::v07_baseline());
+        m0.compile_term(&a, r);
+        m0.run(ScheduleMode::Sequential, 500, 10.0);
+        let st0 = m0.stats().clone();
+        assert_eq!(st0.u_commits, 500, "utM1 baseline expected 500 commits");
+        assert!(st0.dup_comm > 0, "utM1 expected COMM > 0");
+        assert!(m0.teardown_and_audit().leak_free);
+
+        let mut mv = IN4INHwMachine::new_v087(SlabConfig::default(), v087);
+        mv.compile_term(&a, r);
+        mv.run(ScheduleMode::Sequential, 500, 10.0);
+        let st_v = mv.stats().clone();
+        assert_eq!(st_v.u_commits, 500, "utM1 v087 expected 500 commits");
+        assert!(st_v.dup_comm > 0, "utM1 v087 expected COMM > 0");
+        assert_eq!(st_v.beta_queries, 0);
+        assert!(mv.teardown_and_audit().leak_free);
+
+        for (tag, cfg) in [("audit", audit_cfg), ("lohrey", lohrey_cfg)] {
+            let mut m = IN4INHwMachine::new_v087(SlabConfig::default(), cfg);
+            m.compile_term(&a, r);
+            m.run(ScheduleMode::Sequential, 500, 10.0);
+            assert_eq!(m.stats().u_commits, st_v.u_commits, "utM1 ({}) u_commits mismatch", tag);
+            assert_eq!(m.stats().dup_comm, st_v.dup_comm, "utM1 ({}) dup_comm mismatch", tag);
+            assert_eq!(m.stats().dup_ann, st_v.dup_ann, "utM1 ({}) dup_ann mismatch", tag);
+            assert_eq!(m.stats().beta_queries, 0);
+            assert_eq!(m.l1_stats().orig_comm_audit_mismatches, 0);
+            assert_eq!(m.l1_stats().same_orig_ainf_violations, 0);
+            if let Some(tr) = m.lohrey_tracker() {
+                assert_eq!(tr.mismatches, 0);
+            }
+            assert!(m.teardown_and_audit().leak_free);
+        }
+    }
+
+    // 2. `ReadPN(True)` (`COMM=1, ANN=2`) vs `ReadPN(False)` (`COMM=0, ANN=1`), exact `ast == 23`!
+    for (val, exp_comm, exp_ann) in [(true, 1u64, 2u64), (false, 0u64, 1u64)] {
+        let mut a = TermArena::new();
+        let r = make_read_pn(&mut a, val);
+        assert_eq!(a.ast_size(r), 23, "ReadPN({}) expected exact 58D ast_size == 23", val);
+
+        let mut m0 = IN4INHwMachine::new_v08(SlabConfig::default(), V08Config::v07_baseline());
+        m0.compile_term(&a, r);
+        m0.run(ScheduleMode::Sequential, 100_000, 10.0);
+        assert!(m0.stats().halted);
+        assert_eq!(m0.stats().dup_comm, exp_comm, "ReadPN({}) baseline COMM mismatch", val);
+        assert_eq!(m0.stats().dup_ann, exp_ann, "ReadPN({}) baseline ANN mismatch", val);
+        let (ra0, rr0) = m0.readback(100_000).unwrap();
+        let nf0 = ra0.to_blc(rr0);
+        assert!(m0.teardown_and_audit().leak_free);
+
+        for (tag, cfg) in [("v087", v087), ("audit", audit_cfg), ("lohrey", lohrey_cfg)] {
+            let mut m = IN4INHwMachine::new_v087(SlabConfig::default(), cfg);
+            m.compile_term(&a, r);
+            m.run(ScheduleMode::Sequential, 100_000, 10.0);
+            assert!(m.stats().halted, "ReadPN({}) ({}) did not halt", val, tag);
+            assert_eq!(m.stats().dup_comm, exp_comm, "ReadPN({}) ({}) COMM mismatch", val, tag);
+            assert_eq!(m.stats().dup_ann, exp_ann, "ReadPN({}) ({}) ANN mismatch", val, tag);
+            assert_eq!(m.stats().beta_queries, 0);
+            assert_eq!(m.l1_stats().orig_comm_audit_mismatches, 0);
+            assert_eq!(m.l1_stats().same_orig_ainf_violations, 0);
+            if let Some(tr) = m.lohrey_tracker() {
+                assert_eq!(tr.mismatches, 0);
+            }
+            let (ra, rr) = m.readback(100_000).unwrap();
+            assert_eq!(nf0, ra.to_blc(rr), "ReadPN({}) ({}) NF mismatch", val, tag);
+            assert!(m.teardown_and_audit().leak_free);
+        }
+
+        let res = reduce_converged_hw(&a, r, ConvergedHwConfig::v087_sound(), 100_000, 10.0, true)
+            .unwrap();
+        assert!(res.stats.halted);
+        assert_eq!(res.stats.beta_queries, 0);
+        assert!(res.audit.leak_free);
+        let (rc, rrc) = res.readback.unwrap();
+        assert_eq!(nf0, rc.to_blc(rrc), "ReadPN({}) DemandWalk NF mismatch", val);
+    }
+}
+
+#[test]
+fn test_v087_58f_cut64_depth_gate_zero_eval_memo_pod_sizes_and_zero_leak() {
+    // 1. All 10 GPU/ASIC POD struct sizes bit-for-bit unchanged (+0B!)
+    let sz = struct_size_audit();
+    assert_eq!(sz.fast_l0_cell, 32);
+    assert_eq!(sz.l0_slot, 32);
+    assert_eq!(sz.l0_bk_slot, 32);
+    assert_eq!(sz.l1_rope_slot, 64);
+    assert_eq!(sz.l1_bit_slot, 64);
+    assert_eq!(sz.l1_bit_aux_slot, 64);
+    assert_eq!(sz.big_limb_slot, 64);
+    assert_eq!(sz.z_entry_slot, 32);
+    assert_eq!(sz.base_pt_slot, 8);
+    assert_eq!(sz.io_msg, 32);
+    assert_eq!(RangeTableDagEngine::rt_head_size(), 8);
+    assert_eq!(RangeTableDagEngine::rt_rec_slot_size(), 32);
+    assert_eq!(RangeTableDagEngine::dag_rope_node_size(), 64);
+    assert_eq!(RangeTableDagEngine::dag_jump_node_size(), 32);
+
+    // 2. Verify 58F adaptive `Cut64` depth-gate (`depth > 44 && base_pt_idx < 2` exits immediately)!
+    {
+        let store = L1SlabStore::new(SlabConfig::default());
+        let mut w = L1Worker::new(&store, 8192);
+        let deep_rope = {
+            let mut ctx = w.ctx();
+            let mut a = ctx.mk_bshift(0, 1, false);
+            let mut b = ctx.mk_bshift(1, 1, true);
+            for i in 2..=50i32 {
+                let sep = ctx.mk_bshift(i, 1, (i & 1) != 0);
+                let r = ctx.mk_cat(PassIdx::Move(sep), PassIdx::Share(b), 0);
+                let nxt = ctx.mk_cat(PassIdx::Share(a), PassIdx::Move(r), 0);
+                ctx.era.push_rope(a);
+                a = b;
+                b = nxt;
+            }
+            ctx.era.push_rope(a);
+            b
+        };
+        assert!(store.depth(deep_rope) > 60, "Expected deep rope depth > 60, got {}", store.depth(deep_rope));
+        let mut budget = 64u32;
+        assert!(
+            store.eval_cut64_rec(deep_rope, false, Cut64::ONE, &mut budget).is_none(),
+            "58F Cut64 depth-gate should skip uncached depth > 60 rope"
+        );
+        assert_eq!(budget, 64, "58F Cut64 depth-gate must spend 0 budget hops on skip!");
+        // Shallow rope (`ROPE_X0`) still resolves in O(1)!
+        let mut b2 = 64u32;
+        assert!(store.eval_cut64_rec(ROPE_X0, false, Cut64::ONE, &mut b2).is_some());
+        w.era.push_rope(deep_rope);
+        w.drain_era();
+        assert_eq!(store.rope_live.load(Ordering::Relaxed), 0);
+        assert_eq!(store.bits.live.load(Ordering::Relaxed), 0);
+    }
+
+    // 3. Verify `SqAltF0F1(5)` 1T/4T & `Comm4_Sq(2)` 1T/4T retain exact `sc=0, fb=0, pkB=0, BetaQuery=0`!
+    let v087 = V087Config::v087_sound();
+    for (name, arena, root, cfg) in [
+        {
+            let mut a = TermArena::new();
+            let r = make_sq_alt_f0f1(&mut a, 5);
+            ("SqAltF0F1(5)", a, r, SlabConfig::large())
+        },
+        {
+            let mut a = TermArena::new();
+            let r = make_comm4_sq(&mut a, 2);
+            ("Comm4_Sq(2)", a, r, SlabConfig::default())
+        },
+    ] {
+        for (tag, smode) in [
+            ("1T", ScheduleMode::Warp(32)),
+            (
+                "4T",
+                ScheduleMode::MultiCoreWarp {
+                    threads: 4,
+                    warp_width: 32,
+                },
+            ),
+        ] {
+            let mut m = IN4INHwMachine::new_v087(cfg, v087);
+            m.compile_term(&arena, root);
+            m.run(smode, 5_000_000, 30.0);
+            assert!(m.stats().halted, "{} {} did not halt", name, tag);
+            assert_eq!(m.stats().beta_queries, 0);
+            assert_eq!(m.stats().io_msgs_sent, 0);
+            assert_eq!(m.l1_stats().rt_dag_soft_clears, 0, "{} {} expected 0 soft clears", name, tag);
+            assert_eq!(m.l1_stats().gramcut_fallbacks, 0, "{} {} expected 0 fallbacks", name, tag);
+            assert!(m.l0.rank_gramcut.rt_dag.diag_zero_memo_hits > 0, "{} {} expected direct zero_eval_memo hits", name, tag);
+            let aud = m.teardown_and_audit();
+            assert_eq!(aud.peak_bits, 0, "{} {} expected 0 BitSlps", name, tag);
+            assert!(aud.zero_heap_alloc_during_run);
+            assert!(aud.leak_free);
+        }
+    }
+}
+
+#[test]
+fn test_v087_58c_same_origin_ainf_zero_audit_across_all_suites() {
+    let audit_cfg = V08Config::audit_v087();
+    let mut cases: Vec<(String, TermArena, TermId, SlabConfig, bool)> = Vec::new();
+    for d in 1..=4usize {
+        let mut a = TermArena::new();
+        let r = make_sq_alt_f0f1(&mut a, d);
+        let cfg = if d >= 4 { SlabConfig::large() } else { SlabConfig::default() };
+        cases.push((format!("SqAltF0F1({})", d), a, r, cfg, false));
+    }
+    for d in 1..=2usize {
+        let mut a = TermArena::new();
+        let r = make_comm4_sq(&mut a, d);
+        cases.push((format!("Comm4_Sq({})", d), a, r, SlabConfig::default(), false));
+    }
+    for m_val in 1..=5usize {
+        let mut a = TermArena::new();
+        let r = make_double_conj_m(&mut a, m_val);
+        let cfg = if m_val >= 5 { SlabConfig::large() } else { SlabConfig::default() };
+        cases.push((format!("DoubleConj_m({})", m_val), a, r, cfg, false));
+    }
+    for k in 1..=4usize {
+        let mut a = TermArena::new();
+        let r = make_shared_nest_cant_ua(&mut a, k);
+        cases.push((format!("SharedNestCant_UA_k{}", k), a, r, SlabConfig::default(), false));
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_sq_alt_f0f1(&mut a, 2);
+        cases.push(("SqAltF0F1(2)_AllLapp".into(), a, r, SlabConfig::default(), true));
+    }
+
+    let mut total_ainf_aud = 0u64;
+    let mut total_orig_aud = 0u64;
+    for (name, arena, root, cfg, all_lapp) in &cases {
+        let mut m = IN4INHwMachine::new_v087(*cfg, audit_cfg);
+        m.compile_term_with_placement(arena, *root, *all_lapp);
+        m.run(ScheduleMode::Warp(32), 5_000_000, 20.0);
+        assert!(m.stats().halted, "{} did not halt", name);
+        assert_eq!(m.stats().beta_queries, 0);
+        assert_eq!(m.l1_stats().orig_comm_audit_mismatches, 0, "{} 54A mismatch!", name);
+        assert_eq!(m.l1_stats().same_orig_ainf_violations, 0, "{} 58C a_inf != 0 violation!", name);
+        total_ainf_aud += m.l1_stats().same_orig_ainf_audited;
+        total_orig_aud += m.l1_stats().orig_comm_audited;
+        let aud = m.teardown_and_audit();
+        assert!(aud.leak_free, "{} leaked!", name);
+        assert!(aud.zero_heap_alloc_during_run);
+    }
+    assert!(total_ainf_aud > 1_000, "Expected > 1000 58C a_inf=0 audits, got {}", total_ainf_aud);
+    assert!(total_orig_aud > 1_000, "Expected > 1000 54A orig audits, got {}", total_orig_aud);
 }

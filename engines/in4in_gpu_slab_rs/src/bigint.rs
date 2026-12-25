@@ -451,6 +451,27 @@ impl FlatLen {
         out
     }
 
+    /// Construct exact power of two `2^k` (`k < FLAT_MAX_LIMBS * 64 = 1024`) with zero heap allocation.
+    #[inline]
+    pub const fn pow2(k: u32) -> Self {
+        let limb_idx = (k / 64) as usize;
+        let bit_idx = k % 64;
+        if limb_idx >= FLAT_MAX_LIMBS {
+            let mut l = [u64::MAX; FLAT_MAX_LIMBS];
+            l[FLAT_MAX_LIMBS - 1] = u64::MAX;
+            return Self {
+                len: FLAT_MAX_LIMBS as u8,
+                limbs: l,
+            };
+        }
+        let mut l = [0u64; FLAT_MAX_LIMBS];
+        l[limb_idx] = 1u64 << bit_idx;
+        Self {
+            len: (limb_idx + 1) as u8,
+            limbs: l,
+        }
+    }
+
     #[inline(always)]
     pub const fn is_zero(&self) -> bool {
         self.len == 0

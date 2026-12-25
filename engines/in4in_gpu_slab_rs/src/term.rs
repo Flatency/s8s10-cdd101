@@ -84,6 +84,24 @@ impl TermArena {
         true
     }
 
+    /// Exact reachable AST tree size (matching Python `ast_size`: `Var = 1`, `Lam = 1 + size(b)`, `App = 1 + size(f) + size(a)`).
+    pub fn ast_size(&self, root: TermId) -> usize {
+        let mut stack = vec![root];
+        let mut count = 0usize;
+        while let Some(id) = stack.pop() {
+            count += 1;
+            match self.get(id) {
+                TermNode::Var(_) => {}
+                TermNode::Lam(b) => stack.push(b),
+                TermNode::App(f, a) => {
+                    stack.push(a);
+                    stack.push(f);
+                }
+            }
+        }
+        count
+    }
+
     pub fn parse_blc(bits: &str) -> Result<(Self, TermId), String> {
         let bytes = bits.as_bytes();
         let n = bytes.len();

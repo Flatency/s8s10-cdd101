@@ -403,8 +403,8 @@ const DETLC_KIND_SYM: u8 = 0;
 const DETLC_KIND_RUN: u8 = 1;
 const DETLC_KIND_BLK: u8 = 2;
 
-const KEEP_BLK_L: usize = 4;
-const KEEP_BLK_R: usize = 2;
+const KEEP_BLK_L: usize = 6;
+const KEEP_BLK_R: usize = 3;
 const CTX_L: usize = 2;
 const CTX_R: usize = 6;
 
@@ -428,6 +428,7 @@ pub struct TurboDetLC {
     intern_blk: BTreeMap<(i32, Vec<u32>), u32>,
     concat_memo: BTreeMap<(u32, u32), u32>,
     max_level: i32,
+    ops: u64,
 }
 
 impl Default for TurboDetLC {
@@ -452,7 +453,18 @@ impl TurboDetLC {
             intern_blk: BTreeMap::new(),
             concat_memo: BTreeMap::new(),
             max_level: 0,
+            ops: 0,
         }
+    }
+
+    #[inline(always)]
+    pub fn total_ops(&self) -> u64 {
+        self.ops
+    }
+
+    #[inline(always)]
+    pub fn reset_ops(&mut self) {
+        self.ops = 0;
     }
 
     #[inline(always)]
@@ -499,6 +511,7 @@ impl TurboDetLC {
     }
 
     fn mk_sym(&mut self, sym: u32) -> u32 {
+        self.ops += 1;
         if let Some(&nid) = self.intern_sym.get(&sym) {
             return nid;
         }
@@ -517,6 +530,7 @@ impl TurboDetLC {
 
     fn mk_run_lvl(&mut self, lvl: i32, child: u32, cnt: FlatLen) -> u32 {
         debug_assert!(!cnt.is_zero());
+        self.ops += 1;
         let key = (lvl, child, cnt);
         if let Some(&nid) = self.intern_run.get(&key) {
             return nid;
@@ -547,6 +561,7 @@ impl TurboDetLC {
 
     fn mk_blk_lvl(&mut self, lvl: i32, children: Vec<u32>) -> u32 {
         debug_assert!(!children.is_empty());
+        self.ops += 1;
         let key = (lvl, children);
         if let Some(&nid) = self.intern_blk.get(&key) {
             return nid;
@@ -923,6 +938,7 @@ impl TurboDetLC {
 
                 let blocks =
                     partition_lmin_window(&full_seq, ctx_l_len, ctx_l_len + clean_len, has_l2, has_r2);
+                self.ops += full_seq.len() as u64;
                 let nxt_lvl = lvl + 1;
                 let mut next_mid = Vec::with_capacity(blocks.len());
                 for (s, e) in blocks {
@@ -1000,25 +1016,19 @@ impl TurboDetLC {
         res
     }
 
-    /// Deterministic `O(log M)` canonical split `split(u, pos) -> (left_root, right_root)`!
-    ///
-    /// Satisfies `left_root == from_seq_scratch(s[..pos])`, `right_root == from_seq_scratch(s[pos..])`,
-    /// and `concat(left_root, right_root) == u` identically with ZERO flattening and arbitrary 1024-bit `pos`!
-    pub fn split(&mut self, u: u32, pos: FlatLen) -> (u32, u32) {
-        if u == 0 || pos.is_zero() {
-            return (0, u);
-        }
-        let total_len = self.length[u as usize];
-        if pos >= total_len {
-            return (u, 0);
-        }
-        let top = self.level[u as usize] as usize;
-        let mut left_by: Vec<Vec<u32>> = vec![Vec::new(); top + 6];
-        let mut right_by: Vec<Vec<u32>> = vec![Vec::new(); top + 6];
-
+    /// Decompose `u` at `0 <= pos <= length(u)` into level-bucketed left-prefix forest `left_by`
+    /// and/or right-suffix forest `right_by` without flattening.
+    fn split_into_forests(
+        &mut self,
+        u: u32,
+        pos: FlatLen,
+        mut left_by: Option<&mut Vec<Vec<u32>>>,
+        mut right_by: Option<&mut Vec<Vec<u32>>>,
+    ) {
         let mut cur = u;
         let mut rem = pos;
         while cur != 0 && !rem.is_zero() {
+            self.ops += 1;
             let ci = cur as usize;
             let lv = self.level[ci] as usize;
             if self.kind[ci] == DETLC_KIND_RUN {
@@ -1027,22 +1037,28 @@ impl TurboDetLC {
                 let clen = self.length[c as usize];
                 let (q, r) = rem.div_rem(&clen);
                 if !q.is_zero() {
-                    let lrun = self.mk_run_lvl(lv as i32, c, q);
-                    left_by[lv].push(lrun);
+                    if let Some(ref mut lb) = left_by {
+                        let lrun = self.mk_run_lvl(lv as i32, c, q);
+                        lb[lv].push(lrun);
+                    }
                 }
                 if r.is_zero() {
-                    let right_cnt = cnt.sub_ref(&q);
-                    if !right_cnt.is_zero() {
-                        let rrun = self.mk_run_lvl(lv as i32, c, right_cnt);
-                        right_by[lv].push(rrun);
+                    if let Some(ref mut rb) = right_by {
+                        let right_cnt = cnt.sub_ref(&q);
+                        if !right_cnt.is_zero() {
+                            let rrun = self.mk_run_lvl(lv as i32, c, right_cnt);
+                            rb[lv].push(rrun);
+                        }
                     }
                     break;
                 } else {
-                    let used = q.add_ref(&FlatLen::ONE);
-                    let right_cnt = cnt.sub_ref(&used);
-                    if !right_cnt.is_zero() {
-                        let rrun = self.mk_run_lvl(lv as i32, c, right_cnt);
-                        right_by[lv].push(rrun);
+                    if let Some(ref mut rb) = right_by {
+                        let used = q.add_ref(&FlatLen::ONE);
+                        let right_cnt = cnt.sub_ref(&used);
+                        if !right_cnt.is_zero() {
+                            let rrun = self.mk_run_lvl(lv as i32, c, right_cnt);
+                            rb[lv].push(rrun);
+                        }
                     }
                     cur = c;
                     rem = r;
@@ -1063,30 +1079,150 @@ impl TurboDetLC {
                     acc = nxt;
                 }
                 debug_assert!(found_idx < children.len());
-                for &c_left in &children[..found_idx] {
-                    left_by[lv - 1].push(c_left);
+                if let Some(ref mut lb) = left_by {
+                    for &c_left in &children[..found_idx] {
+                        lb[lv - 1].push(c_left);
+                    }
                 }
                 let mid_child = children[found_idx];
                 if rem == self.length[mid_child as usize] {
-                    left_by[lv - 1].push(mid_child);
-                    for &c_right in children[(found_idx + 1)..].iter().rev() {
-                        right_by[lv - 1].push(c_right);
+                    if let Some(ref mut lb) = left_by {
+                        lb[lv - 1].push(mid_child);
+                    }
+                    if let Some(ref mut rb) = right_by {
+                        for &c_right in children[(found_idx + 1)..].iter().rev() {
+                            rb[lv - 1].push(c_right);
+                        }
                     }
                     break;
                 } else {
-                    for &c_right in children[(found_idx + 1)..].iter().rev() {
-                        right_by[lv - 1].push(c_right);
+                    if let Some(ref mut rb) = right_by {
+                        for &c_right in children[(found_idx + 1)..].iter().rev() {
+                            rb[lv - 1].push(c_right);
+                        }
                     }
                     cur = mid_child;
                 }
             }
         }
+    }
+
+    /// Deterministic `O(log M)` canonical split `split(u, pos) -> (left_root, right_root)`!
+    ///
+    /// Satisfies `left_root == from_seq_scratch(s[..pos])`, `right_root == from_seq_scratch(s[pos..])`,
+    /// and `concat(left_root, right_root) == u` identically with ZERO flattening and arbitrary 1024-bit `pos`!
+    pub fn split(&mut self, u: u32, pos: FlatLen) -> (u32, u32) {
+        if u == 0 || pos.is_zero() {
+            return (0, u);
+        }
+        let total_len = self.length[u as usize];
+        if pos >= total_len {
+            return (u, 0);
+        }
+        let top = self.level[u as usize] as usize;
+        let mut left_by: Vec<Vec<u32>> = vec![Vec::new(); top + 6];
+        let mut right_by: Vec<Vec<u32>> = vec![Vec::new(); top + 6];
+        self.split_into_forests(u, pos, Some(&mut left_by), Some(&mut right_by));
 
         let empty_r: Vec<Vec<u32>> = vec![Vec::new(); top + 6];
         let left_root = self.assemble_canonical_forest(left_by, empty_r, top);
         let empty_l: Vec<Vec<u32>> = vec![Vec::new(); top + 6];
         let right_root = self.assemble_canonical_forest(empty_l, right_by, top);
         (left_root, right_root)
+    }
+
+    /// Deterministic `O(log M)` canonical prefix `u[..pos]` (single forest reparse!).
+    pub fn prefix(&mut self, u: u32, pos: FlatLen) -> u32 {
+        if u == 0 || pos.is_zero() {
+            return 0;
+        }
+        if pos >= self.length[u as usize] {
+            return u;
+        }
+        let top = self.level[u as usize] as usize;
+        let mut left_by: Vec<Vec<u32>> = vec![Vec::new(); top + 6];
+        self.split_into_forests(u, pos, Some(&mut left_by), None);
+        let empty_r: Vec<Vec<u32>> = vec![Vec::new(); top + 6];
+        self.assemble_canonical_forest(left_by, empty_r, top)
+    }
+
+    /// Deterministic `O(log M)` canonical suffix `u[pos..]` (single forest reparse!).
+    pub fn suffix(&mut self, u: u32, pos: FlatLen) -> u32 {
+        if u == 0 || pos >= self.length[u as usize] {
+            return 0;
+        }
+        if pos.is_zero() {
+            return u;
+        }
+        let top = self.level[u as usize] as usize;
+        let mut right_by: Vec<Vec<u32>> = vec![Vec::new(); top + 6];
+        self.split_into_forests(u, pos, None, Some(&mut right_by));
+        let empty_l: Vec<Vec<u32>> = vec![Vec::new(); top + 6];
+        self.assemble_canonical_forest(empty_l, right_by, top)
+    }
+
+    /// Sprint 57C fused `O(log M)` cut-and-concatenate `u[..k1] ++ v[k2..]` in a SINGLE
+    /// boundary-reparse pass (eliminates intermediate prefix/suffix root reassembly)!
+    pub fn cut_concat(&mut self, u: u32, k1: FlatLen, v: u32, k2: FlatLen) -> u32 {
+        let len_u = self.length[u as usize];
+        let len_v = self.length[v as usize];
+        if k1 >= len_u && k2.is_zero() {
+            return self.concat(u, v);
+        }
+        let has_u = u != 0 && !k1.is_zero();
+        let has_v = v != 0 && k2 < len_v;
+        if !has_u && !has_v {
+            return 0;
+        }
+        if !has_u {
+            return self.suffix(v, k2);
+        }
+        if !has_v {
+            return self.prefix(u, k1);
+        }
+        let top_u = self.level[u as usize].max(0) as usize;
+        let top_v = self.level[v as usize].max(0) as usize;
+        let cur_top = top_u.max(top_v);
+        let mut l_by: Vec<Vec<u32>> = vec![Vec::new(); cur_top + 6];
+        let mut r_by: Vec<Vec<u32>> = vec![Vec::new(); cur_top + 6];
+        if k1 >= len_u {
+            l_by[top_u].push(u);
+        } else {
+            self.split_into_forests(u, k1, Some(&mut l_by), None);
+        }
+        if k2.is_zero() {
+            r_by[top_v].push(v);
+        } else {
+            self.split_into_forests(v, k2, None, Some(&mut r_by));
+        }
+        self.assemble_canonical_forest(l_by, r_by, cur_top)
+    }
+
+    /// Sprint 57C Lean-mirrored exact binary-search LCP via `prefix(u, mid) == prefix(v, mid)`!
+    /// Cross-checks `lcp_with_hops` with 100% deterministic zero-randomness canonical prefix equality.
+    pub fn lcp_binsearch(&mut self, u: u32, v: u32) -> FlatLen {
+        if u == v {
+            return self.length[u as usize];
+        }
+        if u == 0 || v == 0 || self.first_sym[u as usize] != self.first_sym[v as usize] {
+            return FlatLen::ZERO;
+        }
+        let mut lo = FlatLen::ZERO;
+        let lu = self.length[u as usize];
+        let lv = self.length[v as usize];
+        let mut hi = if lu < lv { lu } else { lv };
+        while lo < hi {
+            let sum = lo.add_ref(&hi).add_ref(&FlatLen::ONE);
+            let mid = sum.shr_u32(1);
+            let pu = self.prefix(u, mid);
+            let pv = self.prefix(v, mid);
+            if pu == pv {
+                lo = mid;
+            } else {
+                hi = mid.sub_ref(&FlatLen::ONE);
+            }
+        }
+        lo
     }
 
     /// Build the unique canonical multi-level `DetLC` root directly from an arbitrary `CatTree`
@@ -1283,6 +1419,7 @@ impl TurboDetLC {
                 }
             }
         }
+        self.ops += hops;
         (lcp, hops)
     }
 
@@ -2182,5 +2319,793 @@ impl NaiveJumpCatRope {
             }
         }
         (lo, hops)
+    }
+}
+
+// =============================================================================
+// 5. Sprint 57C / 58C Exact Zero-Randomness Lohrey `CompWP(F_2)` Engine
+//    (`DetLCF2Rope` 4-Tuples, `detlc_f2_mul`, `reduce_f2_slp`, `lohrey_comp_wp_f2_equal`,
+//     Exponential `2^{208}` Adversarial SLPs, & Online Closed-UTLC `W = *_o C_2` Tracker)
+// =============================================================================
+
+/// Free group `F_2 = <a, b>` literal alphabet:
+/// - `0 = a`, `1 = a^{-1}`, `2 = b`, `3 = b^{-1}`
+/// - `f2_lit_inv(x)   = x ^ 1`
+/// - `f2_lit_sigma(x) = x` if `x < 2` else `x ^ 1` (`a^{±1} -> a^{±1}`, `b^{±1} -> b^{∓1}`).
+pub const F2_LIT_A: u32 = 0;
+pub const F2_LIT_AI: u32 = 1;
+pub const F2_LIT_B: u32 = 2;
+pub const F2_LIT_BI: u32 = 3;
+
+#[inline(always)]
+pub const fn f2_lit_inv(x: u32) -> u32 {
+    x ^ 1
+}
+
+#[inline(always)]
+pub const fn f2_lit_sigma(x: u32) -> u32 {
+    if x < 2 {
+        x
+    } else {
+        x ^ 1
+    }
+}
+
+/// Exact reference free-group reducer on explicit words (used solely for small-SLP ground-truth checks).
+pub fn ref_reduce_f2(word: &[u32]) -> Vec<u32> {
+    let mut st: Vec<u32> = Vec::with_capacity(word.len());
+    for &x in word {
+        if let Some(&top) = st.last() {
+            if top == (x ^ 1) {
+                st.pop();
+                continue;
+            }
+        }
+        st.push(x);
+    }
+    st
+}
+
+/// Exact reference free-group inverse on explicit words.
+pub fn ref_inv_f2(word: &[u32]) -> Vec<u32> {
+    word.iter().rev().map(|&x| f2_lit_inv(x)).collect()
+}
+
+/// Exact reference `F_2` automorphism `σ` (`a^{±1} -> a^{±1}`, `b^{±1} -> b^{∓1}`) on explicit words.
+pub fn ref_sigma_f2(word: &[u32]) -> Vec<u32> {
+    word.iter().map(|&x| f2_lit_sigma(x)).collect()
+}
+
+/// Sprint 57C Canonical `DetLC` 4-Tuple representing a freely-reduced word `w ∈ F_2`:
+/// `(fwd = w, rev_inv = w^{-1}, sigma = σ(w), sigma_rev_inv = σ(w^{-1}))`.
+///
+/// Both `rev_inv` and `sigma` are `O(1)` tuple permutations!
+/// Equality `a == b` and triviality `a.is_empty()` are `O(1)` integer comparisons!
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DetLCF2Rope {
+    pub fwd: u32,
+    pub rev_inv: u32,
+    pub sigma: u32,
+    pub sigma_rev_inv: u32,
+}
+
+impl DetLCF2Rope {
+    pub const EMPTY: Self = Self {
+        fwd: 0,
+        rev_inv: 0,
+        sigma: 0,
+        sigma_rev_inv: 0,
+    };
+
+    #[inline(always)]
+    pub const fn is_empty(self) -> bool {
+        self.fwd == 0
+    }
+
+    #[inline(always)]
+    pub const fn rev_inv(self) -> Self {
+        Self {
+            fwd: self.rev_inv,
+            rev_inv: self.fwd,
+            sigma: self.sigma_rev_inv,
+            sigma_rev_inv: self.sigma,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn sigma(self) -> Self {
+        Self {
+            fwd: self.sigma,
+            rev_inv: self.sigma_rev_inv,
+            sigma: self.fwd,
+            sigma_rev_inv: self.rev_inv,
+        }
+    }
+}
+
+/// Straight-Line Program (SLP) gate over `F_2` with involutions `Inv` and `Sigma`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum F2SlpGate {
+    Empty,
+    Lit(u32),
+    Cat(usize, usize),
+    Inv(usize),
+    Sigma(usize),
+}
+
+/// Exact reference expansion of small `F2SlpGate` circuits (errors cleanly if expanded length > `max_len`).
+pub fn eval_f2_slp_reference_expanded(
+    gates: &[F2SlpGate],
+    max_len: usize,
+) -> Result<Vec<u32>, String> {
+    let mut vals: Vec<Vec<u32>> = Vec::with_capacity(gates.len());
+    for &g in gates {
+        match g {
+            F2SlpGate::Empty => vals.push(Vec::new()),
+            F2SlpGate::Lit(x) => vals.push(vec![x]),
+            F2SlpGate::Cat(l, r) => {
+                let u = &vals[l];
+                let v = &vals[r];
+                if u.len() + v.len() > max_len {
+                    return Err("Reference F2 SLP expand overflow".into());
+                }
+                let mut out = Vec::with_capacity(u.len() + v.len());
+                out.extend_from_slice(u);
+                out.extend_from_slice(v);
+                vals.push(out);
+            }
+            F2SlpGate::Inv(u) => vals.push(ref_inv_f2(&vals[u])),
+            F2SlpGate::Sigma(u) => vals.push(ref_sigma_f2(&vals[u])),
+        }
+    }
+    Ok(vals.pop().unwrap_or_default())
+}
+
+/// Sprint 57C / 58C **100%-Deterministic, Zero-Randomness, Zero-Hashing Lohrey `CompWP(F_2)` Engine**
+/// backed by `TurboDetLC` (`#![forbid(unsafe_code)]`, `0` external crates, `FlatLen` 1024-bit lengths!).
+///
+/// Supports:
+/// - `empty()` / `single(lit)` / `pow_lit(lit, cnt)` in `O(1)`
+/// - `rev_inv(r)` / `sigma(r)` in `O(1)` tuple permutation
+/// - `mul(a, b)` via exact `c = detLC_lcp(a.rev_inv, b.fwd)` + fused `cut_concat`
+/// - `is_trivial(r)` & `eq(a, b)` in `O(1)` integer comparison
+/// - `nielsen_atom(o)` & `semi_conj(h, l)` for exact closed-UTLC `W = *_o C_2 ↪ F_2 ⋊_σ C_2`!
+pub struct LohreyDetLCF2Engine {
+    pub store: TurboDetLC,
+    pub use_binsearch_lcp: bool,
+    pub track_sigma: bool,
+    pub lcp_calls: u64,
+    pub total_lcp_hops: u64,
+    pub mul_calls: u64,
+    pub max_reduced_len: FlatLen,
+}
+
+impl Default for LohreyDetLCF2Engine {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+impl LohreyDetLCF2Engine {
+    pub fn new(track_sigma: bool) -> Self {
+        Self::new_with_mode(false, track_sigma)
+    }
+
+    pub fn new_with_mode(use_binsearch_lcp: bool, track_sigma: bool) -> Self {
+        Self {
+            store: TurboDetLC::new(),
+            use_binsearch_lcp,
+            track_sigma,
+            lcp_calls: 0,
+            total_lcp_hops: 0,
+            mul_calls: 0,
+            max_reduced_len: FlatLen::ZERO,
+        }
+    }
+
+    #[inline(always)]
+    pub fn ops(&self) -> u64 {
+        self.store.total_ops()
+    }
+
+    #[inline(always)]
+    pub const fn empty(&self) -> DetLCF2Rope {
+        DetLCF2Rope::EMPTY
+    }
+
+    #[inline]
+    pub fn single(&mut self, lit: u32) -> DetLCF2Rope {
+        self.pow_lit_u64(lit, 1)
+    }
+
+    #[inline]
+    pub fn pow_lit_u64(&mut self, lit: u32, cnt: u64) -> DetLCF2Rope {
+        if cnt == 0 {
+            return DetLCF2Rope::EMPTY;
+        }
+        self.pow_lit(lit, FlatLen::from_u64(cnt))
+    }
+
+    pub fn pow_lit(&mut self, lit: u32, cnt: FlatLen) -> DetLCF2Rope {
+        if cnt.is_zero() {
+            return DetLCF2Rope::EMPTY;
+        }
+        let fwd = self.store.mk_run(lit, cnt);
+        let rev_inv = self.store.mk_run(f2_lit_inv(lit), cnt);
+        let (sigma, sigma_rev_inv) = if self.track_sigma {
+            (
+                self.store.mk_run(f2_lit_sigma(lit), cnt),
+                self.store.mk_run(f2_lit_sigma(f2_lit_inv(lit)), cnt),
+            )
+        } else {
+            (0, 0)
+        };
+        if cnt > self.max_reduced_len {
+            self.max_reduced_len = cnt;
+        }
+        DetLCF2Rope {
+            fwd,
+            rev_inv,
+            sigma,
+            sigma_rev_inv,
+        }
+    }
+
+    #[inline(always)]
+    pub fn length(&self, r: DetLCF2Rope) -> FlatLen {
+        self.store.length(r.fwd)
+    }
+
+    #[inline(always)]
+    pub const fn rev_inv(&self, r: DetLCF2Rope) -> DetLCF2Rope {
+        r.rev_inv()
+    }
+
+    #[inline(always)]
+    pub const fn sigma(&self, r: DetLCF2Rope) -> DetLCF2Rope {
+        debug_assert!(self.track_sigma);
+        r.sigma()
+    }
+
+    #[inline(always)]
+    pub const fn is_trivial(&self, r: DetLCF2Rope) -> bool {
+        r.fwd == 0
+    }
+
+    #[inline(always)]
+    pub const fn eq(&self, a: DetLCF2Rope, b: DetLCF2Rope) -> bool {
+        a.fwd == b.fwd
+    }
+
+    /// Exact Lohrey free-group multiplication `mul(a, b)`:
+    /// finds maximal cancellation length `c = lcp(a.rev_inv, b.fwd)` and splices via fused `cut_concat`!
+    pub fn mul(&mut self, a: DetLCF2Rope, b: DetLCF2Rope) -> DetLCF2Rope {
+        if a.fwd == 0 {
+            return b;
+        }
+        if b.fwd == 0 {
+            return a;
+        }
+        self.mul_calls += 1;
+        self.lcp_calls += 1;
+        let c = if self.use_binsearch_lcp {
+            self.store.lcp_binsearch(a.rev_inv, b.fwd)
+        } else {
+            let (lcp, hops) = self.store.lcp_with_hops(a.rev_inv, b.fwd);
+            self.total_lcp_hops += hops;
+            lcp
+        };
+        let n_a = self.store.length(a.fwd);
+        let n_b = self.store.length(b.fwd);
+        let keep_a = n_a.sub_ref(&c);
+        let keep_b = n_b.sub_ref(&c);
+        let w00 = self.store.cut_concat(a.fwd, keep_a, b.fwd, c);
+        let w01 = self.store.cut_concat(b.rev_inv, keep_b, a.rev_inv, c);
+        let (w10, w11) = if self.track_sigma {
+            (
+                self.store.cut_concat(a.sigma, keep_a, b.sigma, c),
+                self.store.cut_concat(b.sigma_rev_inv, keep_b, a.sigma_rev_inv, c),
+            )
+        } else {
+            (0, 0)
+        };
+        let ln = self.store.length(w00);
+        if ln > self.max_reduced_len {
+            self.max_reduced_len = ln;
+        }
+        DetLCF2Rope {
+            fwd: w00,
+            rev_inv: w01,
+            sigma: w10,
+            sigma_rev_inv: w11,
+        }
+    }
+
+    /// Exact Nielsen-Schreier image of reflection generator `s_o ∈ W = *_o C_2` inside `F_2 ⋊_σ C_2`:
+    /// `φ(s_o) = (a^o · b^{-1} · a^{-o}, 1)` (already freely reduced!).
+    pub fn nielsen_atom(&mut self, o: u64) -> DetLCF2Rope {
+        if o == 0 {
+            return self.single(F2_LIT_BI);
+        }
+        let ap = self.pow_lit_u64(F2_LIT_A, o);
+        let bi = self.single(F2_LIT_BI);
+        let am = self.pow_lit_u64(F2_LIT_AI, o);
+        let left = self.mul(ap, bi);
+        self.mul(left, am)
+    }
+
+    /// Exact semidirect reflection conjugation in `F_2 ⋊_σ C_2`:
+    /// `(h, 1) · (l, 1) · (h, 1) = (h · σ(l) · h, 1)`!
+    pub fn semi_conj(&mut self, h: DetLCF2Rope, l: DetLCF2Rope) -> DetLCF2Rope {
+        let sl = self.sigma(l);
+        let hl = self.mul(h, sl);
+        self.mul(hl, h)
+    }
+}
+
+/// Top-level `57C` free function: exact Lohrey `DetLC`-backed `F_2` free-group product `mul(a, b)`.
+#[inline]
+pub fn detlc_f2_mul(
+    eng: &mut LohreyDetLCF2Engine,
+    a: DetLCF2Rope,
+    b: DetLCF2Rope,
+) -> DetLCF2Rope {
+    eng.mul(a, b)
+}
+
+/// Top-level `57C` free function: reduce an arbitrary `F_2` SLP (with optional `Sigma` gates)
+/// to canonical freely-reduced `DetLCF2Rope`s with ZERO randomness and ZERO hashing!
+pub fn reduce_f2_slp_with_opts(
+    gates: &[F2SlpGate],
+    use_binsearch_lcp: bool,
+    track_sigma: bool,
+) -> (LohreyDetLCF2Engine, Vec<DetLCF2Rope>) {
+    let mut eng = LohreyDetLCF2Engine::new_with_mode(use_binsearch_lcp, track_sigma);
+    let mut vals = Vec::with_capacity(gates.len());
+    for &g in gates {
+        let v = match g {
+            F2SlpGate::Empty => eng.empty(),
+            F2SlpGate::Lit(x) => eng.single(x),
+            F2SlpGate::Cat(l, r) => detlc_f2_mul(&mut eng, vals[l], vals[r]),
+            F2SlpGate::Inv(u) => eng.rev_inv(vals[u]),
+            F2SlpGate::Sigma(u) => eng.sigma(vals[u]),
+        };
+        vals.push(v);
+    }
+    (eng, vals)
+}
+
+/// Top-level `57C` free function: reduce an `F_2` SLP with automatic `track_sigma` detection.
+pub fn reduce_f2_slp(gates: &[F2SlpGate]) -> (LohreyDetLCF2Engine, Vec<DetLCF2Rope>) {
+    let track_sigma = gates.iter().any(|g| matches!(g, F2SlpGate::Sigma(_)));
+    reduce_f2_slp_with_opts(gates, false, track_sigma)
+}
+
+/// Top-level `57C` free function: decide `CompWP(F_2)` (`eval(gates) == 1` in `F_2`) deterministically!
+pub fn lohrey_comp_wp_f2_trivial(gates: &[F2SlpGate]) -> (bool, FlatLen, LohreyDetLCF2Engine) {
+    let (eng, vals) = reduce_f2_slp(gates);
+    let last = vals.last().copied().unwrap_or(DetLCF2Rope::EMPTY);
+    let triv = eng.is_trivial(last);
+    let len = eng.length(last);
+    (triv, len, eng)
+}
+
+/// Top-level `57C` free function: decide `CompWP(F_2)` equality `eval(gates_a) == eval(gates_b)`
+/// in a single shared zero-randomness `LohreyDetLCF2Engine`, verifying BOTH `O(1)` canonical root
+/// equality `ra.fwd == rb.fwd` AND `is_trivial(detlc_f2_mul(ra, rb.rev_inv()))`!
+pub fn lohrey_comp_wp_f2_equal(
+    gates_a: &[F2SlpGate],
+    gates_b: &[F2SlpGate],
+) -> (bool, LohreyDetLCF2Engine) {
+    let track_sigma = gates_a
+        .iter()
+        .chain(gates_b.iter())
+        .any(|g| matches!(g, F2SlpGate::Sigma(_)));
+    let mut eng = LohreyDetLCF2Engine::new(track_sigma);
+    let eval_in = |eng: &mut LohreyDetLCF2Engine, gates: &[F2SlpGate]| -> DetLCF2Rope {
+        let mut vals = Vec::with_capacity(gates.len());
+        for &g in gates {
+            let v = match g {
+                F2SlpGate::Empty => eng.empty(),
+                F2SlpGate::Lit(x) => eng.single(x),
+                F2SlpGate::Cat(l, r) => detlc_f2_mul(eng, vals[l], vals[r]),
+                F2SlpGate::Inv(u) => eng.rev_inv(vals[u]),
+                F2SlpGate::Sigma(u) => eng.sigma(vals[u]),
+            };
+            vals.push(v);
+        }
+        vals.last().copied().unwrap_or(DetLCF2Rope::EMPTY)
+    };
+    let ra = eval_in(&mut eng, gates_a);
+    let rb = eval_in(&mut eng, gates_b);
+    let eq_o1 = eng.eq(ra, rb);
+    let prod = detlc_f2_mul(&mut eng, ra, rb.rev_inv());
+    let eq_mul = eng.is_trivial(prod);
+    debug_assert_eq!(eq_o1, eq_mul, "Lohrey O(1) root equality vs mul-inv mismatch!");
+    (eq_o1 && eq_mul, eng)
+}
+
+// =============================================================================
+// 5B. Sprint 57C Exponential `F_2` SLP Benchmarks (up to `> 2^{208}`)
+// =============================================================================
+
+/// Build Thue-Morse SLP `T_k · T_k^{-1}` over `{a, b}` of exact expanded length `2^{k+1}`.
+/// When `perturb_mid == true`, flips 1 letter at exact midpoint `2^{k-1}`, giving reduced length `2^k + 2`.
+pub fn build_thue_morse_f2_slp(k: usize, perturb_mid: bool) -> (Vec<F2SlpGate>, FlatLen) {
+    let mut gates = Vec::with_capacity(3 * k + 6);
+    gates.push(F2SlpGate::Lit(F2_LIT_A)); // 0: T_0
+    gates.push(F2SlpGate::Lit(F2_LIT_B)); // 1: B_0
+    let mut t_idx = Vec::with_capacity(k + 1);
+    let mut b_idx = Vec::with_capacity(k + 1);
+    t_idx.push(0usize);
+    b_idx.push(1usize);
+    for i in 1..=k {
+        let nt = gates.len();
+        gates.push(F2SlpGate::Cat(t_idx[i - 1], b_idx[i - 1]));
+        let nb = gates.len();
+        gates.push(F2SlpGate::Cat(b_idx[i - 1], t_idx[i - 1]));
+        t_idx.push(nt);
+        b_idx.push(nb);
+    }
+    let exp_len = FlatLen::pow2((k + 1) as u32);
+    if !perturb_mid {
+        let inv_tk = gates.len();
+        gates.push(F2SlpGate::Inv(t_idx[k]));
+        gates.push(F2SlpGate::Cat(t_idx[k], inv_tk));
+    } else {
+        let mut bp = 0usize; // B'_0 = a (flipped from b = B_0)
+        for j in 1..k {
+            let nxt = gates.len();
+            gates.push(F2SlpGate::Cat(bp, t_idx[j - 1]));
+            bp = nxt;
+        }
+        let t_prime = gates.len();
+        gates.push(F2SlpGate::Cat(t_idx[k - 1], bp));
+        let inv_tk = gates.len();
+        gates.push(F2SlpGate::Inv(t_idx[k]));
+        gates.push(F2SlpGate::Cat(t_prime, inv_tk));
+    }
+    (gates, exp_len)
+}
+
+/// Build Sturmian Fibonacci SLP `F_n · (F_{n-2}^{-1} · F_{n-1}^{-1})` (misaligned cancellation!).
+/// For `n = 300`, expanded length `2 · Fib(300) > 4.4 × 10^{62} > 2^{208}`!
+/// When `perturb_mid == true`, flips 1 letter at position `Fib(n-1)`, giving reduced length `2 · Fib(n-1) + 2`.
+pub fn build_fib_f2_slp(n: usize, perturb_mid: bool) -> (Vec<F2SlpGate>, FlatLen) {
+    assert!(n >= 4);
+    let mut gates = Vec::with_capacity(2 * n + 8);
+    gates.push(F2SlpGate::Lit(F2_LIT_A)); // 0: F_0
+    gates.push(F2SlpGate::Lit(F2_LIT_B)); // 1: F_1
+    let mut fib_idx = Vec::with_capacity(n + 1);
+    let mut flens = Vec::with_capacity(n + 1);
+    fib_idx.push(0usize);
+    fib_idx.push(1usize);
+    flens.push(FlatLen::ONE);
+    flens.push(FlatLen::ONE);
+    for i in 2..=n {
+        let idx = gates.len();
+        gates.push(F2SlpGate::Cat(fib_idx[i - 1], fib_idx[i - 2]));
+        fib_idx.push(idx);
+        let nl = flens[i - 1].add_ref(&flens[i - 2]);
+        flens.push(nl);
+    }
+    let exp_len = flens[n].add_ref(&flens[n]);
+    if !perturb_mid {
+        let inv_a = gates.len();
+        gates.push(F2SlpGate::Inv(fib_idx[n - 2]));
+        let inv_b = gates.len();
+        gates.push(F2SlpGate::Inv(fib_idx[n - 1]));
+        let rhs = gates.len();
+        gates.push(F2SlpGate::Cat(inv_a, inv_b));
+        gates.push(F2SlpGate::Cat(fib_idx[n], rhs));
+    } else {
+        let mut fp = gates.len();
+        gates.push(F2SlpGate::Cat(0, 0)); // F'_2 = a·a vs F_2 = b·a
+        for j in 3..(n - 1) {
+            let nxt = gates.len();
+            gates.push(F2SlpGate::Cat(fp, fib_idx[j - 2]));
+            fp = nxt;
+        }
+        let f_prime = gates.len();
+        gates.push(F2SlpGate::Cat(fib_idx[n - 1], fp));
+        let inv_fn = gates.len();
+        gates.push(F2SlpGate::Inv(fib_idx[n]));
+        gates.push(F2SlpGate::Cat(f_prime, inv_fn));
+    }
+    (gates, exp_len)
+}
+
+/// Build deep nested commutator SLP `[W_d, b] · [b, W_d]` (`= 1` if `!perturb`, `!= 1` if `perturb`).
+/// For `depth = 100`, expanded length `> 2^{103}`!
+pub fn build_nested_comm_f2_slp(depth: usize, perturb: bool) -> (Vec<F2SlpGate>, FlatLen) {
+    let mut gates = Vec::with_capacity(3 * depth + 16);
+    gates.push(F2SlpGate::Lit(F2_LIT_A)); // 0
+    gates.push(F2SlpGate::Lit(F2_LIT_B)); // 1
+    let mut w = 0usize;
+    let mut wlen = FlatLen::ONE;
+    let two = FlatLen::from_u64(2);
+    for i in 0..depth {
+        let sep1 = if (i & 1) == 0 { 0usize } else { 1usize };
+        let sep2 = 1 - sep1;
+        let g1 = gates.len();
+        gates.push(F2SlpGate::Cat(w, sep1));
+        let g2 = gates.len();
+        gates.push(F2SlpGate::Cat(g1, w));
+        let g3 = gates.len();
+        gates.push(F2SlpGate::Cat(g2, sep2));
+        w = g3;
+        wlen = wlen.add_ref(&wlen).add_ref(&two);
+    }
+    let wi = gates.len();
+    gates.push(F2SlpGate::Inv(w));
+    let bi = gates.len();
+    gates.push(F2SlpGate::Inv(1));
+    let c1 = gates.len();
+    gates.push(F2SlpGate::Cat(w, 1));
+    let c2 = gates.len();
+    gates.push(F2SlpGate::Cat(c1, wi));
+    let comm_wb = gates.len();
+    gates.push(F2SlpGate::Cat(c2, bi));
+
+    let four_w = wlen.add_ref(&wlen).add_ref(&wlen).add_ref(&wlen);
+    if !perturb {
+        let d1 = gates.len();
+        gates.push(F2SlpGate::Cat(1, w));
+        let d2 = gates.len();
+        gates.push(F2SlpGate::Cat(d1, bi));
+        let comm_bw = gates.len();
+        gates.push(F2SlpGate::Cat(d2, wi));
+        gates.push(F2SlpGate::Cat(comm_wb, comm_bw));
+        (gates, four_w.add_ref(&FlatLen::from_u64(4)))
+    } else {
+        let d1 = gates.len();
+        gates.push(F2SlpGate::Cat(1, w));
+        let d1p = gates.len();
+        gates.push(F2SlpGate::Cat(d1, 0));
+        let d2 = gates.len();
+        gates.push(F2SlpGate::Cat(d1p, bi));
+        let comm_bw_p = gates.len();
+        gates.push(F2SlpGate::Cat(d2, wi));
+        gates.push(F2SlpGate::Cat(comm_wb, comm_bw_p));
+        (gates, four_w.add_ref(&FlatLen::from_u64(5)))
+    }
+}
+
+/// Build multi-stage interior cancellation ladder (`U_{i+1} = U_i · V_i · V_i^{-1} · U_i · b`,
+/// `V_{i+1} = V_i · U_i · U_i^{-1} · V_i · a`, final query `U_k · U_k^{-1}` or `U_k · a · U_k^{-1}`).
+pub fn build_deep_cancel_ladder_slp(k: usize, perturb_pos: bool) -> (Vec<F2SlpGate>, FlatLen) {
+    let mut gates = Vec::with_capacity(10 * k + 8);
+    gates.push(F2SlpGate::Lit(F2_LIT_A)); // 0
+    gates.push(F2SlpGate::Lit(F2_LIT_B)); // 1
+    let mut u = 0usize;
+    let mut v = 1usize;
+    let mut ulen = FlatLen::ONE;
+    let mut vlen = FlatLen::ONE;
+    for _ in 0..k {
+        let vi = gates.len();
+        gates.push(F2SlpGate::Inv(v));
+        let ui = gates.len();
+        gates.push(F2SlpGate::Inv(u));
+        let a1 = gates.len();
+        gates.push(F2SlpGate::Cat(u, v));
+        let a2 = gates.len();
+        gates.push(F2SlpGate::Cat(vi, u));
+        let a3 = gates.len();
+        gates.push(F2SlpGate::Cat(a1, a2));
+        let nu = gates.len();
+        gates.push(F2SlpGate::Cat(a3, 1));
+
+        let b1 = gates.len();
+        gates.push(F2SlpGate::Cat(v, u));
+        let b2 = gates.len();
+        gates.push(F2SlpGate::Cat(ui, v));
+        let b3 = gates.len();
+        gates.push(F2SlpGate::Cat(b1, b2));
+        let nv = gates.len();
+        gates.push(F2SlpGate::Cat(b3, 0));
+
+        u = nu;
+        v = nv;
+        let next_len = ulen
+            .add_ref(&ulen)
+            .add_ref(&vlen)
+            .add_ref(&vlen)
+            .add_ref(&FlatLen::ONE);
+        ulen = next_len;
+        vlen = next_len;
+    }
+    let ui_fin = gates.len();
+    gates.push(F2SlpGate::Inv(u));
+    let two_u = ulen.add_ref(&ulen);
+    if !perturb_pos {
+        gates.push(F2SlpGate::Cat(u, ui_fin));
+        (gates, two_u)
+    } else {
+        let mid_p = gates.len();
+        gates.push(F2SlpGate::Cat(u, 0));
+        gates.push(F2SlpGate::Cat(mid_p, ui_fin));
+        (gates, two_u.add_ref(&FlatLen::ONE))
+    }
+}
+
+// =============================================================================
+// 5C. Online Closed-UTLC `W = *_o C_2 ↪ F_2 ⋊_σ C_2` Lohrey Audit Tracker
+// =============================================================================
+
+/// High-bit tag distinguishing a conjugated `OnlineLohreyReflTracker` rope handle inside
+/// `L0BkSlot.w[6..8]` (`u64`) from `SL2_UNKNOWN` (`0`) and `SL2_ID` (unconjugated origin atom).
+pub const LOHREY_KEY_TAG: u64 = 1u64 << 63;
+
+/// Exact online zero-randomness Lohrey `CompWP(F_2)` reflection-key tracker for live
+/// closed-UTLC `IN4INHwMachine` reductions (`W = *_o C_2 ↪ F_2 ⋊_σ C_2`, `57C`/`58C`)!
+///
+/// Activated ONLY when `V08Config::audit_lohrey_w == true` (ZERO overhead on default `v087_sound()`!).
+pub struct OnlineLohreyReflTracker {
+    pub eng: LohreyDetLCF2Engine,
+    origin_atom: BTreeMap<u32, DetLCF2Rope>,
+    next_rank: u64,
+    ropes: Vec<DetLCF2Rope>,
+    pub pn_queries: u64,
+    pub comm_conjs: u64,
+    pub slp_gates: u64,
+    pub mismatches: u64,
+    pub o1_eq_mismatches: u64,
+    pub mul_inv_mismatches: u64,
+    pub binsearch_checks: u64,
+    pub binsearch_mismatches: u64,
+    pub verify_mul_inv: bool,
+    pub max_binsearch_checks: u64,
+}
+
+impl Default for OnlineLohreyReflTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OnlineLohreyReflTracker {
+    pub fn new() -> Self {
+        Self {
+            eng: LohreyDetLCF2Engine::new(true),
+            origin_atom: BTreeMap::new(),
+            next_rank: 0,
+            ropes: Vec::new(),
+            pn_queries: 0,
+            comm_conjs: 0,
+            slp_gates: 0,
+            mismatches: 0,
+            o1_eq_mismatches: 0,
+            mul_inv_mismatches: 0,
+            binsearch_checks: 0,
+            binsearch_mismatches: 0,
+            verify_mul_inv: true,
+            max_binsearch_checks: 8,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.eng = LohreyDetLCF2Engine::new(true);
+        self.origin_atom.clear();
+        self.next_rank = 0;
+        self.ropes.clear();
+        self.pn_queries = 0;
+        self.comm_conjs = 0;
+        self.slp_gates = 0;
+        self.mismatches = 0;
+        self.o1_eq_mismatches = 0;
+        self.mul_inv_mismatches = 0;
+        self.binsearch_checks = 0;
+        self.binsearch_mismatches = 0;
+    }
+
+    fn atom_for_origin(&mut self, orig_id: u32) -> DetLCF2Rope {
+        if let Some(&r) = self.origin_atom.get(&orig_id) {
+            return r;
+        }
+        let rank = self.next_rank;
+        self.next_rank += 1;
+        let r = self.eng.nielsen_atom(rank);
+        let bits = (u64::BITS - (rank + 1).leading_zeros()).max(1) as u64;
+        self.slp_gates += 2 * bits + 3;
+        self.origin_atom.insert(orig_id, r);
+        r
+    }
+
+    #[inline]
+    pub fn resolve_key(&mut self, orig_id: u32, key: u64) -> Option<DetLCF2Rope> {
+        if key == 0 || orig_id == 0 {
+            return None;
+        }
+        if (key & LOHREY_KEY_TAG) != 0 {
+            let idx = (key & !LOHREY_KEY_TAG) as usize;
+            self.ropes.get(idx).copied()
+        } else {
+            // Unconjugated origin key (`SL2_ID`): exact Nielsen atom `a^r · b^{-1} · a^{-r}`!
+            Some(self.atom_for_origin(orig_id))
+        }
+    }
+
+    fn intern_handle(&mut self, r: DetLCF2Rope) -> u64 {
+        let idx = self.ropes.len() as u64;
+        self.ropes.push(r);
+        LOHREY_KEY_TAG | idx
+    }
+
+    /// Audit a live `DupPos >< DupNeg` (`PN`) query against the exact Lohrey `W = *_o C_2` verdict.
+    /// Checks BOTH `O(1)` canonical root equality `ra.fwd == rb.fwd` AND `is_trivial(mul(ra, rb^{-1}))`,
+    /// plus spot-checks `lcp_binsearch == lcp_with_hops`!
+    pub fn audit_pn_query(
+        &mut self,
+        a_orig: u32,
+        a_key: u64,
+        b_orig: u32,
+        b_key: u64,
+        true_is_ann: bool,
+    ) {
+        let (Some(ra), Some(rb)) = (
+            self.resolve_key(a_orig, a_key),
+            self.resolve_key(b_orig, b_key),
+        ) else {
+            self.mismatches += 1;
+            return;
+        };
+        self.pn_queries += 1;
+        let eq_o1 = self.eng.eq(ra, rb);
+        if eq_o1 != true_is_ann {
+            self.o1_eq_mismatches += 1;
+            self.mismatches += 1;
+        }
+        if self.verify_mul_inv {
+            let prod = detlc_f2_mul(&mut self.eng, ra, rb.rev_inv());
+            let eq_mul = self.eng.is_trivial(prod);
+            if eq_mul != true_is_ann {
+                self.mul_inv_mismatches += 1;
+                self.mismatches += 1;
+            }
+            if self.binsearch_checks < self.max_binsearch_checks && ra.fwd != 0 && rb.fwd != 0 {
+                self.binsearch_checks += 1;
+                let (c_td, _) = self.eng.store.lcp_with_hops(ra.rev_inv, rb.rev_inv);
+                let c_bs = self.eng.store.lcp_binsearch(ra.rev_inv, rb.rev_inv);
+                if c_td != c_bs {
+                    self.binsearch_mismatches += 1;
+                    self.mismatches += 1;
+                }
+            }
+        }
+    }
+
+    /// Compute the 4 child Lohrey key handles `(c0_k, c1_k, f0_k, f1_k)` after `COMM(a, b, ord)`:
+    /// - `ord > 0` (`a = DupPos` HIGH, `b = DupNeg` LOW): `(b_key, semi_conj(a, b), a_key, a_key)`
+    /// - `ord < 0` (`b = DupNeg` HIGH, `a = DupPos` LOW): `(b_key, b_key, a_key, semi_conj(b, a))`
+    pub fn comm_children(
+        &mut self,
+        a_orig: u32,
+        a_key: u64,
+        b_orig: u32,
+        b_key: u64,
+        ord: i8,
+    ) -> (u64, u64, u64, u64) {
+        if ord == 0 {
+            self.mismatches += 1;
+            return (0, 0, 0, 0);
+        }
+        let (Some(ra), Some(rb)) = (
+            self.resolve_key(a_orig, a_key),
+            self.resolve_key(b_orig, b_key),
+        ) else {
+            self.mismatches += 1;
+            return (0, 0, 0, 0);
+        };
+        self.comm_conjs += 1;
+        self.slp_gates += 4;
+        if ord > 0 {
+            let conj = self.eng.semi_conj(ra, rb);
+            let ck = self.intern_handle(conj);
+            (b_key, ck, a_key, a_key)
+        } else {
+            let conj = self.eng.semi_conj(rb, ra);
+            let ck = self.intern_handle(conj);
+            (b_key, b_key, a_key, ck)
+        }
     }
 }

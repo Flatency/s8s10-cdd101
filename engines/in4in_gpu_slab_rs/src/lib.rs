@@ -1,11 +1,23 @@
 #![forbid(unsafe_code)]
-//! Track 57F: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.8.6`)
+//! Track 59F: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.8.7`)
 //!
 //! Next-Generation Flagship Hardware-First Converged Flat-Slab Engine:
 //! - 100% Safe (`#![forbid(unsafe_code)]`), Zero-Dependency, Zero-Heap-Per-Node
 //! - Bit-for-bit preserved 10 GPU/ASIC POD struct widths (`FastL0Cell=32B`, `L0Slot=32B`,
 //!   `L0BkSlot=32B`, `L1RopeSlot=64B`, `L1BitSlot=64B`, `L1BitAuxSlot=64B`, `BigLimbSlot=64B`,
 //!   `ZEntrySlot=32B`, `BasePtSlot=8B`, `IOMsg=32B`) — `0` extra bytes!
+//! - `v0.8.7` Upgrades (`57C` + `58B` + `58C` + `58D` + `58F` + `59F`):
+//!   - Ported `58F`'s Adaptive `Cut64` Depth-Gate (`depth > 44 && base_pt_idx < 2`) + `ROPE_ID`
+//!     zero-stack-init fast-exit, Direct `zero_eval_memo` `O(1)` fast-path in `decide_pair_ord_rt` /
+//!     `eval_at`, dedicated compact `rt_lookup_zero`, intra-bucket left-spine caching, and `O(1)` `CAT`
+//!     `x_a == rec_p` fast-path in `RangeTable_DAG`!
+//!   - Executable safe-Rust `57C`/`58C` Zero-Randomness, Zero-Hashing Lohrey `CompWP(F_2)` Engine
+//!     (`DetLCF2Rope`, `LohreyDetLCF2Engine`, `detlc_f2_mul`, `reduce_f2_slp`, `lohrey_comp_wp_f2_equal`,
+//!     `OnlineLohreyReflTracker` for live closed-UTLC `W = *_o C_2 ↪ F_2 ⋊_σ C_2`, plus `58C`
+//!     `oa = ob => a_∞ = 0` audit across all suites)!
+//!   - Full Sprint `58B`/`58D` Adversarial Crucible Suite (`SqC2_Cant(k, s)`, `CantThenSqBox`,
+//!     `HO_CantSq(3, 1)`, `VerI_Sq`, `utEqExp_H2(3..5)`, `utEqExp_H2_comm3`, `T_EQ_TQBF`, `utM1`,
+//!     `ReadPN(True/False)`) verified with exact parity, `BetaQuery = 0`, `0` leaks!
 //! - `v0.8.6` Upgrades (`56A` + `56B` + `56C` + `56D` + `56F` + `57F`):
 //!   - Upgraded `src/det_lc.rs` to `56C`'s Full Multi-Level Iterative Cole-Vishkin `DetLC` Grammar
 //!     (`multi_det_lc_root_id`, `multi_det_lc_concat`, `multi_det_lc_split`, `multi_det_lc_lcp`,
