@@ -297,6 +297,12 @@ MODULES=(
   DynamicDetLCAndLohreyCompWP
   GeneralRightmostLeAndMultiCommDSep
   CplH7jK1ExactRankAndGap2Audit
+  MultiOriginBoxSheetAndBetaConverse
+  WextCrucibleAndMonotoneOrbits
+  OperationalHighway3AndTopSignKernel
+  LivePNSATCrucibleAndRightmostId
+  CplH7jK1ExactRNFAClosure
+  CplH7jK1N4E2SideBClosure
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)
