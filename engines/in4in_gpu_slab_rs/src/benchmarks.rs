@@ -3016,3 +3016,195 @@ pub fn make_dbl_zeroc_k4e1_k4e2(arena: &mut TermArena) -> TermId {
     debug_assert!(arena.is_closed(tm));
     tm
 }
+
+// =============================================================================
+// Sprint 64B / 64D / 64E Closed-UTLC World-Record & Crucible Constructors (`v0.9.0`)
+// =============================================================================
+
+/// Sprint 64B Boss-1 World Record `Cpl3(L^32(rk5 N4)_Sk, rk5 B3, 7, 3)` (`ast_size == 609`, `W_online = 37`!).
+pub fn make_cpl_3way_l32_rk5_n4_sk_rk5_b3(arena: &mut TermArena) -> TermId {
+    let rk5_a = make_exp_rocket(arena, 5);
+    let n4_e1 = make_kv_nested(arena, 4, 2, 1);
+    let rk5_n4 = arena.app(rk5_a, n4_e1);
+    let outer = make_sk_app(arena, 5, rk5_n4);
+    let rk5_b = make_exp_rocket(arena, 5);
+    let b3 = make_kv_nested(arena, 3, 2, 0);
+    let inner = arena.app(rk5_b, b3);
+    let tm = make_cpl_3way_custom(arena, outer, inner, 7, 3);
+    debug_assert!(arena.is_closed(tm));
+    debug_assert_eq!(arena.ast_size(tm), 609);
+    tm
+}
+
+/// Sprint 64B Tier-4 Thue-Morse Boss-1 Record `Cpl3(L^32(tmrk4 N4)_Sk, B3, 7, 3)` (`ast_size == 422`, `W = 34`!).
+pub fn make_cpl_3way_l32_tmrk4_n4_sk_b3(arena: &mut TermArena) -> TermId {
+    let tmrk4 = make_tm_exp_rocket(arena, 4);
+    let n4_e1 = make_kv_nested(arena, 4, 2, 1);
+    let tmrk4_n4 = arena.app(tmrk4, n4_e1);
+    let outer = make_sk_app(arena, 5, tmrk4_n4);
+    let b3 = make_kv_nested(arena, 3, 2, 0);
+    let tm = make_cpl_3way_custom(arena, outer, b3, 7, 3);
+    debug_assert!(arena.is_closed(tm));
+    debug_assert_eq!(arena.ast_size(tm), 422);
+    tm
+}
+
+/// Sprint 64B Pure `L^32` Record `Cpl3(L^32(N4)_Sk, B3, 7, 3)` (`ast_size == 123`, `W = 30`!).
+pub fn make_cpl_3way_l32_n4_sk_b3(arena: &mut TermArena) -> TermId {
+    let n4_e1 = make_kv_nested(arena, 4, 2, 1);
+    let outer = make_sk_app(arena, 5, n4_e1);
+    let b3 = make_kv_nested(arena, 3, 2, 0);
+    let tm = make_cpl_3way_custom(arena, outer, b3, 7, 3);
+    debug_assert!(arena.is_closed(tm));
+    debug_assert_eq!(arena.ast_size(tm), 123);
+    tm
+}
+
+/// Sprint 64B Compact `ast <= 90` Record `Cpl3(L^16(N4)_Sk, I, 5, 2)` (`ast_size == 89`, `W = 25`!).
+pub fn make_cpl_3way_l16_n4_sk_i_5_2(arena: &mut TermArena) -> TermId {
+    let n4_e1 = make_kv_nested(arena, 4, 2, 1);
+    let outer = make_sk_app(arena, 4, n4_e1);
+    let id = db_id(arena);
+    let tm = make_cpl_3way_custom(arena, outer, id, 5, 2);
+    debug_assert!(arena.is_closed(tm));
+    debug_assert_eq!(arena.ast_size(tm), 89);
+    tm
+}
+
+/// Sprint 64D Double-Parametric Nested Multi-`COMM` `(H1)` Witness `C_m (C_n D) (λx. K x I)`:
+/// emits `COMM = m * n - 1`, NB reaches exact `id` (`(H1)` holds), BF refutes `(H1)` (`1/2 ↦ 3/4`)!
+pub fn make_ut_cm_cn_d_kxi(arena: &mut TermArena, m: usize, n: usize) -> TermId {
+    let cm = arena.church(m);
+    let cn = arena.church(n);
+    let d = db_d(arena);
+    let cnd = arena.app(cn, d);
+    let cm_cnd = arena.app(cm, cnd);
+    let k = db_k(arena);
+    let v0 = arena.var(0);
+    let k0 = arena.app(k, v0);
+    let id = db_id(arena);
+    let k0i = arena.app(k0, id);
+    let lam_kxi = arena.lam(k0i);
+    let tm = arena.app(cm_cnd, lam_kxi);
+    debug_assert!(arena.is_closed(tm));
+    tm
+}
+
+/// Sprint 64D Zero-Axiom Kernel Witness #1: `utC2C3_D_KXI = C2 (C3 D) (λx. K x I)` (`ast == 32`, `53` steps, `COMM == 5`).
+pub fn make_ut_c2c3_d_kxi(arena: &mut TermArena) -> TermId {
+    let tm = make_ut_cm_cn_d_kxi(arena, 2, 3);
+    debug_assert_eq!(arena.ast_size(tm), 32);
+    tm
+}
+
+/// Sprint 64D Zero-Axiom Kernel Witness #2: `utC3C3_D_KXI = C3 (C3 D) (λx. K x I)` (`ast == 34`, `74` steps, `COMM == 8`).
+pub fn make_ut_c3c3_d_kxi(arena: &mut TermArena) -> TermId {
+    let tm = make_ut_cm_cn_d_kxi(arena, 3, 3);
+    debug_assert_eq!(arena.ast_size(tm), 34);
+    tm
+}
+
+/// Sprint 64D Zero-Axiom Kernel Witness #3: `utC2C2C2_D_KXI = C2 (C2 (C2 D)) (λx. K x I)` (`ast == 38`, `67` steps, `COMM == 7`).
+pub fn make_ut_c2c2c2_d_kxi(arena: &mut TermArena) -> TermId {
+    let c2a = arena.church(2);
+    let c2b = arena.church(2);
+    let c2c = arena.church(2);
+    let d = db_d(arena);
+    let inner = arena.app(c2c, d);
+    let mid = arena.app(c2b, inner);
+    let outer = arena.app(c2a, mid);
+    let k = db_k(arena);
+    let v0 = arena.var(0);
+    let k0 = arena.app(k, v0);
+    let id = db_id(arena);
+    let k0i = arena.app(k0, id);
+    let lam_kxi = arena.lam(k0i);
+    let tm = arena.app(outer, lam_kxi);
+    debug_assert!(arena.is_closed(tm));
+    debug_assert_eq!(arena.ast_size(tm), 38);
+    tm
+}
+
+/// Sprint 64D `HIGH_B_GAP` Boundary Discovery Witness `evo_325` (`ast_size == 23`):
+/// `I (λ (((λ ((λ 1) (λ ((0 I) (0 I))))) 0) I))` — triggers strict `eff.lo = 5/4 > 1 = fan.hi`
+/// `HighSlackIntv` gap at Step 5 (`NB`) with `0` `UnifiedSubIntvSlackCtxCert` violations!
+pub fn make_evo_325(arena: &mut TermArena) -> TermId {
+    let id_top = db_id(arena);
+    let v1 = arena.var(1);
+    let l1 = arena.lam(v1);
+    let v0a = arena.var(0);
+    let id_a = db_id(arena);
+    let a0 = arena.app(v0a, id_a);
+    let v0b = arena.var(0);
+    let id_b = db_id(arena);
+    let a1 = arena.app(v0b, id_b);
+    let a01 = arena.app(a0, a1);
+    let l_dup = arena.lam(a01);
+    let ap_in = arena.app(l1, l_dup);
+    let l_in = arena.lam(ap_in);
+    let v0_out = arena.var(0);
+    let ap1 = arena.app(l_in, v0_out);
+    let id_c = db_id(arena);
+    let ap2 = arena.app(ap1, id_c);
+    let l_out = arena.lam(ap2);
+    let tm = arena.app(id_top, l_out);
+    debug_assert!(arena.is_closed(tm));
+    debug_assert_eq!(arena.ast_size(tm), 23);
+    tm
+}
+
+/// Sprint 64E Atlas #21 (`e3` Mirror Twin Side A, dormant-`e3`, `ast == 76`, `62` S8Net cells):
+/// `(λ. (λ. (left_chain(6, 1) right_chain(4, 0))) utZeroC5E3Body) utZeroC4E1Body`.
+pub fn make_asym_l6r4_zc4e1_zc5e3(arena: &mut TermArena) -> TermId {
+    let lc6 = db_left_chain(arena, 6, 1);
+    let rc4 = db_right_chain(arena, 4, 0);
+    let core = arena.app(lc6, rc4);
+    let lam_in = arena.lam(core);
+    let zc5e3 = make_zeroc_body(arena, 5, 4);
+    let ap_in = arena.app(lam_in, zc5e3);
+    let lam_out = arena.lam(ap_in);
+    let zc4e1 = make_zeroc_body(arena, 4, 2);
+    let tm = arena.app(lam_out, zc4e1);
+    debug_assert!(arena.is_closed(tm));
+    debug_assert_eq!(arena.ast_size(tm), 76);
+    tm
+}
+
+/// Sprint 64E Atlas #22 (`e3` Mirror Twin Side B, active-`e3` `1^4`, `ast == 76`, `62` S8Net cells):
+/// `(λ. (λ. (right_chain(4, 1) left_chain(6, 0))) utZeroC5E3Body) utZeroC4E1Body`.
+pub fn make_asym_r4l6_zc4e1_zc5e3(arena: &mut TermArena) -> TermId {
+    let rc4 = db_right_chain(arena, 4, 1);
+    let lc6 = db_left_chain(arena, 6, 0);
+    let core = arena.app(rc4, lc6);
+    let lam_in = arena.lam(core);
+    let zc5e3 = make_zeroc_body(arena, 5, 4);
+    let ap_in = arena.app(lam_in, zc5e3);
+    let lam_out = arena.lam(ap_in);
+    let zc4e1 = make_zeroc_body(arena, 4, 2);
+    let tm = arena.app(lam_out, zc4e1);
+    debug_assert!(arena.is_closed(tm));
+    debug_assert_eq!(arena.ast_size(tm), 76);
+    tm
+}
+
+/// Sprint 64E Sharp `K_5` Cliff Witness `ZeroC_k5_d6_e1 = (λ. left_chain(6, 0)) utZeroC5E1Body` (`ast == 41`).
+pub fn make_zeroc_k5_d6_e1(arena: &mut TermArena) -> TermId {
+    let lc6 = db_left_chain(arena, 6, 0);
+    let lam_lc = arena.lam(lc6);
+    let zc5e1 = make_zeroc_body(arena, 5, 2);
+    let tm = arena.app(lam_lc, zc5e1);
+    debug_assert!(arena.is_closed(tm));
+    debug_assert_eq!(arena.ast_size(tm), 41);
+    tm
+}
+
+/// Sprint 64E Active-`e3` Delay Law Witness `ZeroC_k5_d6_e3 = (λ. left_chain(6, 0)) utZeroC5E3Body` (`ast == 41`).
+pub fn make_zeroc_k5_d6_e3(arena: &mut TermArena) -> TermId {
+    let lc6 = db_left_chain(arena, 6, 0);
+    let lam_lc = arena.lam(lc6);
+    let zc5e3 = make_zeroc_body(arena, 5, 4);
+    let tm = arena.app(lam_lc, zc5e3);
+    debug_assert!(arena.is_closed(tm));
+    debug_assert_eq!(arena.ast_size(tm), 41);
+    tm
+}

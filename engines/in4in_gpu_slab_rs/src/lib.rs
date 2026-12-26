@@ -1,11 +1,28 @@
 #![forbid(unsafe_code)]
-//! Track 63F: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.8.9`)
+//! Track 65F: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.9.0`)
 //!
 //! Next-Generation Flagship Hardware-First Converged Flat-Slab Engine:
 //! - 100% Safe (`#![forbid(unsafe_code)]`), Zero-Dependency, Zero-Heap-Per-Node
 //! - Bit-for-bit preserved 10 GPU/ASIC POD struct widths (`FastL0Cell=32B`, `L0Slot=32B`,
 //!   `L0BkSlot=32B`, `L1RopeSlot=64B`, `L1BitSlot=64B`, `L1BitAuxSlot=64B`, `BigLimbSlot=64B`,
-//!   `ZEntrySlot=32B`, `BasePtSlot=8B`, `IOMsg=32B`) — `0` extra bytes!
+//!   `ZEntrySlot=32B`, `BasePtSlot=8B`, `IOMsg=32B`) AND 4 `RangeTable_DAG` POD widths
+//!   (`RtHead=8B`, `RtRecSlot=32B`, `DagRopeNode=64B`, `DagJumpNode=32B`) — `+0B`!
+//! - `v0.9.0` Upgrades (`64B` + `64C` + `64D` + `64E` + `64F` + `65F`):
+//!   - Back-ported `64F` CUDA `v12`'s strictly-LIFO direct-bit `ctx` + flat `br_pool` demand-walk
+//!     + `1M`-DAG / `4M`-op `tower2` `RangeTable_DAG` sizing (**`70×` lower `uni_tower2` `peak_bits`:
+//!     `107,964 -> 1,537`**, `-57.1M` L1 steps, `8,826,053` `RangeTable_DAG` hits, `W = 29`, `50/50`
+//!     exact BLC parity, `BetaQuery = 0`, `0` leaks!), single-pass ST zero-atomic interning,
+//!     `BasePtSlab`/`ZEntrySlab` ST fast paths, 256-bit Wavefront Bloom filter, `end_contract`
+//!     no-socket fast-path, and exact `63B/63C` lazy-elided `RangeTable_DAG` conservation telemetry!
+//!   - Ported `64C` **Incremental `IncF2Inv`** (`O(1)` `inc_f2_decide_eq` + `inc_f2_add_gate` /
+//!     `inc_f2_append_comm_conj`, ZERO batch `reduce_f2_slp` re-scans!) + Balanced-BST `TurboDetLC`
+//!     height & RAM accounting (`H_tree`, `H_loglen`, `rb_ram_ops`, `log2_store`) + ordered
+//!     `GateIntervalTree` + `O(1)` `sq_info` squaring-tower table + `63B/63C` exact conservation
+//!     across `130` closed-UTLC titans + `8` separators + `CascadingSplitDAG(1..8)` vs `.bfBridge`!
+//!   - Full Sprint `64B`/`64D`/`64E` Verification Suite (`Cpl3(L^32(rk5 N4)_Sk, rk5 B3, 7,3)` `W=37`
+//!     world record, `Cpl3(L^16(N4)_Sk, I, 5,2)` `ast=89`, `HO_CantSq(4,2)`, `CascadingSplitDAG(4)`
+//!     vs `.bfBridge`, `utC2C3`/`utC3C3`/`utC2C2C2` nested multi-COMM `(H1)` vs `BF`, `evo_325`,
+//!     `Asym_L6R4`/`R4L6_zc4e1_zc5e3` `62`-cell `e3` twins, `ZeroC_k5_d6_e1`/`e3`), `102/102 PASS`!
 //! - `v0.8.9` Upgrades (`62B` + `62C` + `62D` + `62E` + `62F` + `63F`):
 //!   - Ported `62F`'s lock-free `O(1)` dual `lift_peel` (`peel_pair_rw` + `is_strict_lift_rw` in
 //!     `RankWordDAG`/`RangeTable_DAG`, plus `peel_l1_x0_lift1` & `lo >= 1` peeling in `Cut64`),

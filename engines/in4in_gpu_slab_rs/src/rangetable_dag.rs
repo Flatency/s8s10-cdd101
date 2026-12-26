@@ -302,6 +302,9 @@ pub struct RangeTableDagEngine {
     pair_e0_lut: [u32; DAG_SYM_LUT_LEN],
     // Direct `wid -> RangeRec` linked-list index (0 hashing, independent O(1) epoch flush!)
     rt_heads: Vec<RtHead>,
+    /// `v0.9.0` (`63B/63C` + `64F`) packed `epoch12 | misses20` side array for exact `W_online`
+    /// conservation telemetry (`+0B` on `RtHead` / `RtRecSlot` POD structs!).
+    rt_gate_misses: Vec<u32>,
     rt_recs: Vec<RtRecSlot>,
     rt_rec_len: usize,
     // Direct `eval(w, [0]) -> out_rid` 4-way cache
@@ -323,9 +326,16 @@ pub struct RangeTableDagEngine {
     pub diag_rt_hits: u64,
     pub diag_rt_misses: u64,
     pub diag_rt_inserts: u64,
+    pub diag_rt_merges: u64,
+    pub diag_rt_merge_misses: u64,
+    pub diag_rt_subsumed: u64,
+    pub diag_rt_chain_capped: u64,
     pub diag_rt_fast_rejects: u64,
     pub diag_dag_ljumps: u64,
     pub diag_rt_max_w: u32,
+    pub diag_rt_max_w_online: u32,
+    pub diag_rt_active_gates: u32,
+    pub diag_rt_peak_active_gates: u32,
     pub diag_rt_max_h: u32,
     pub diag_aff_top_hits: u64,
     pub diag_aff_z_hits: u64,
@@ -370,6 +380,7 @@ impl RangeTableDagEngine {
             pair_0e_lut: [0u32; DAG_SYM_LUT_LEN],
             pair_e0_lut: [0u32; DAG_SYM_LUT_LEN],
             rt_heads: vec![RtHead::default(); heads_cap],
+            rt_gate_misses: vec![0u32; heads_cap],
             rt_recs: vec![RtRecSlot::default(); recs_cap],
             rt_rec_len: 0,
             zero_eval_memo: vec![ZeroEvalSlot::default(); zm_cap],
@@ -386,9 +397,16 @@ impl RangeTableDagEngine {
             diag_rt_hits: 0,
             diag_rt_misses: 0,
             diag_rt_inserts: 0,
+            diag_rt_merges: 0,
+            diag_rt_merge_misses: 0,
+            diag_rt_subsumed: 0,
+            diag_rt_chain_capped: 0,
             diag_rt_fast_rejects: 0,
             diag_dag_ljumps: 0,
             diag_rt_max_w: 0,
+            diag_rt_max_w_online: 0,
+            diag_rt_active_gates: 0,
+            diag_rt_peak_active_gates: 0,
             diag_rt_max_h: 0,
             diag_aff_top_hits: 0,
             diag_aff_z_hits: 0,
@@ -421,6 +439,7 @@ impl RangeTableDagEngine {
             pair_0e_lut: [0u32; DAG_SYM_LUT_LEN],
             pair_e0_lut: [0u32; DAG_SYM_LUT_LEN],
             rt_heads: Vec::new(),
+            rt_gate_misses: Vec::new(),
             rt_recs: Vec::new(),
             rt_rec_len: 0,
             zero_eval_memo: Vec::new(),
@@ -437,9 +456,16 @@ impl RangeTableDagEngine {
             diag_rt_hits: 0,
             diag_rt_misses: 0,
             diag_rt_inserts: 0,
+            diag_rt_merges: 0,
+            diag_rt_merge_misses: 0,
+            diag_rt_subsumed: 0,
+            diag_rt_chain_capped: 0,
             diag_rt_fast_rejects: 0,
             diag_dag_ljumps: 0,
             diag_rt_max_w: 0,
+            diag_rt_max_w_online: 0,
+            diag_rt_active_gates: 0,
+            diag_rt_peak_active_gates: 0,
             diag_rt_max_h: 0,
             diag_aff_top_hits: 0,
             diag_aff_z_hits: 0,
@@ -504,11 +530,36 @@ impl RangeTableDagEngine {
             + self.rope_intern.capacity()
             + self.ljump_cache.capacity()
             + self.rt_heads.capacity()
+            + self.rt_gate_misses.capacity()
             + self.rt_recs.capacity()
             + self.zero_eval_memo.capacity()
             + self.eq_memo.capacity()
             + self.eval_stk.capacity()
             + self.eq_stk.capacity()
+    }
+
+    /// Exact `63B/63C` online miss/merge conservation invariant on `RangeTable_DAG`:
+    /// `merge_misses == inserts + merges + subsumed + chain_capped` and `max_w <= max_w_online`!
+    #[inline(always)]
+    pub fn conservation_ok(&self) -> bool {
+        self.diag_rt_merge_misses
+            == self.diag_rt_inserts
+                + self.diag_rt_merges
+                + self.diag_rt_subsumed
+                + self.diag_rt_chain_capped
+            && self.diag_rt_max_w <= self.diag_rt_max_w_online
+    }
+
+    /// Runtime audit of all 4 `RangeTable_DAG` POD struct sizes (`RtHead=8B`, `RtRecSlot=32B`,
+    /// `DagRopeNode=64B`, `DagJumpNode=32B` — strictly `+0B`!).
+    #[inline(always)]
+    pub const fn pod_sizes() -> (usize, usize, usize, usize) {
+        (
+            core::mem::size_of::<RtHead>(),
+            core::mem::size_of::<RtRecSlot>(),
+            core::mem::size_of::<DagRopeNode>(),
+            core::mem::size_of::<DagJumpNode>(),
+        )
     }
 
     fn init_base_ropes(&mut self) {
@@ -566,11 +617,13 @@ impl RangeTableDagEngine {
     fn flush_rt_table_only(&mut self) {
         if self.rt_table_epoch == RT_EPOCH12_MASK {
             self.rt_heads.fill(RtHead::default());
+            self.rt_gate_misses.fill(0);
             self.rt_table_epoch = 1;
         } else {
             self.rt_table_epoch += 1;
         }
         self.rt_rec_len = 0;
+        self.diag_rt_active_gates = 0;
         self.diag_table_flushes += 1;
     }
 
@@ -596,10 +649,12 @@ impl RangeTableDagEngine {
         }
         if self.rt_table_epoch == RT_EPOCH12_MASK {
             self.rt_heads.fill(RtHead::default());
+            self.rt_gate_misses.fill(0);
             self.rt_table_epoch = 1;
         } else {
             self.rt_table_epoch += 1;
         }
+        self.diag_rt_active_gates = 0;
         self.eval_stk.clear();
         self.eq_stk.clear();
         self.init_base_ropes();
@@ -627,6 +682,7 @@ impl RangeTableDagEngine {
         }
         if self.rt_table_epoch == RT_EPOCH12_MASK {
             self.rt_heads.fill(RtHead::default());
+            self.rt_gate_misses.fill(0);
             self.rt_table_epoch = 1;
         } else {
             self.rt_table_epoch += 1;
@@ -636,9 +692,16 @@ impl RangeTableDagEngine {
         self.diag_rt_hits = 0;
         self.diag_rt_misses = 0;
         self.diag_rt_inserts = 0;
+        self.diag_rt_merges = 0;
+        self.diag_rt_merge_misses = 0;
+        self.diag_rt_subsumed = 0;
+        self.diag_rt_chain_capped = 0;
         self.diag_rt_fast_rejects = 0;
         self.diag_dag_ljumps = 0;
         self.diag_rt_max_w = 0;
+        self.diag_rt_max_w_online = 0;
+        self.diag_rt_active_gates = 0;
+        self.diag_rt_peak_active_gates = 0;
         self.diag_rt_max_h = 0;
         self.diag_aff_top_hits = 0;
         self.diag_aff_z_hits = 0;
@@ -1007,6 +1070,24 @@ impl RangeTableDagEngine {
         self.mk_cat_raw(l, r)
     }
 
+    /// `v0.9.0` (`64F`) inline height-matched `join_disjoint_fast`: avoids recursion on the
+    /// common balanced (`|hu - hv| <= 1`) case!
+    #[inline(always)]
+    fn join_disjoint_fast(&mut self, u: u32, v: u32) -> Result<u32, CutErr> {
+        if u == DAG_RID_EMPTY {
+            return Ok(v);
+        }
+        if v == DAG_RID_EMPTY {
+            return Ok(u);
+        }
+        let hu = self.ropes[u as usize].height();
+        let hv = self.ropes[v as usize].height();
+        if hu <= hv + 1 && hv <= hu + 1 {
+            return self.mk_cat_raw(u, v);
+        }
+        self.join_disjoint(u, v)
+    }
+
     fn join_disjoint(&mut self, u: u32, v: u32) -> Result<u32, CutErr> {
         if u == DAG_RID_EMPTY {
             return Ok(v);
@@ -1078,8 +1159,11 @@ impl RangeTableDagEngine {
         if v == DAG_RID_EMPTY {
             return Ok(u);
         }
-        let u = self.find_canon(u);
-        let v = self.find_canon(v);
+        let (u, v) = if self.has_canon_unions {
+            (self.find_canon(u), self.find_canon(v))
+        } else {
+            (u, v)
+        };
         let (u_ls, u_lc, u_kind, u_fc) = {
             let nu = &self.ropes[u as usize];
             (nu.last_sym, nu.last_cnt, nu.kind(), nu.first_cnt)
@@ -1104,10 +1188,10 @@ impl RangeTableDagEngine {
             let mid = self.mk_run(sym, cnt)?;
             let u_rem = self.drop_right_run(u)?;
             let v_rem = self.drop_left_run(v)?;
-            let lm = self.join_disjoint(u_rem, mid)?;
-            return self.join_disjoint(lm, v_rem);
+            let lm = self.join_disjoint_fast(u_rem, mid)?;
+            return self.join_disjoint_fast(lm, v_rem);
         }
-        self.join_disjoint(u, v)
+        self.join_disjoint_fast(u, v)
     }
 
     #[inline]
@@ -1287,7 +1371,11 @@ impl RangeTableDagEngine {
         if head == DAG_RID_EMPTY {
             return self.drop_prefix(body, k);
         }
-        let body = self.find_canon(body);
+        let body = if self.has_canon_unions {
+            self.find_canon(body)
+        } else {
+            body
+        };
         let head = self.find_canon(head);
         let (blen, b_fc, b_fs) = {
             let nb = &self.ropes[body as usize];
@@ -2934,14 +3022,17 @@ impl RangeTableDagEngine {
         Ok(None)
     }
 
-    /// Inserts `rec` into `wid`'s chain with Sprint 52F 8B zero-load pre-filter + sound coalescing!
+    /// Inserts `rec` into `wid`'s chain with Sprint 52F 8B zero-load pre-filter, sound coalescing,
+    /// and `v0.9.0` (`63B/63C` + `64F`) exact `W_online` & merge conservation telemetry (`+0B` POD!).
     fn rt_insert(&mut self, wid: i32, mut rec: RtRecVal) -> Result<(), CutErr> {
         let slot = Self::wid_slot(wid);
         if slot >= self.rt_heads.len() {
             return Ok(());
         }
-        rec.p = self.find_canon(rec.p);
-        rec.q = self.find_canon(rec.q);
+        if self.has_canon_unions {
+            rec.p = self.find_canon(rec.p);
+            rec.q = self.find_canon(rec.q);
+        }
         let (p_first, p_len32, p_fc_kind) = if rec.p == DAG_RID_EMPTY {
             (DAG_SYM_INF, 0u32, 0u32)
         } else {
@@ -2966,11 +3057,36 @@ impl RangeTableDagEngine {
         };
         let rec_mask = Self::rt_rec_sym_mask(rec.p, p_first, rec.lo, rec.hi);
         let hd = self.rt_heads[slot];
-        let (mut old_head, mut old_mask) = if hd.epoch() == self.rt_table_epoch {
+        let mut tep = self.rt_table_epoch;
+        let (mut old_head, mut old_mask) = if hd.epoch() == tep {
             (hd.head(), hd.sym_mask())
         } else {
             (RT_HEAD_EMPTY20, 0u32)
         };
+
+        // 63B/63C + 64F Exact Online Miss & Width Conservation Telemetry (+0B POD!)
+        // Lazy 1st-miss elision: >80% of gates see only 1 miss (`old_head == RT_HEAD_EMPTY20`),
+        // so `rt_gate_misses[slot]` stores `(tep << 20) | (misses - 1)` ONLY on 2nd+ miss —
+        // zero extra cache-line traffic on first insert while staying 100% exact!
+        self.diag_rt_merge_misses += 1;
+        if old_head == RT_HEAD_EMPTY20 {
+            if self.diag_rt_max_w_online == 0 {
+                self.diag_rt_max_w_online = 1;
+            }
+        } else if slot < self.rt_gate_misses.len() {
+            let tep32 = tep as u32;
+            let raw_gm = self.rt_gate_misses[slot];
+            let extra = if (raw_gm >> 20) == tep32 {
+                ((raw_gm & RT_HEAD_EMPTY20) + 1).min(RT_HEAD_EMPTY20)
+            } else {
+                1u32
+            };
+            self.rt_gate_misses[slot] = (tep32 << 20) | extra;
+            let gcnt = (1 + extra).min(RT_HEAD_EMPTY20);
+            if gcnt > self.diag_rt_max_w_online {
+                self.diag_rt_max_w_online = gcnt;
+            }
+        }
 
         let mut chain_len = 0usize;
         let mut cur = old_head;
@@ -2987,12 +3103,14 @@ impl RangeTableDagEngine {
                     && (ex_lo as u64) <= (rec.hi as u64) + 1;
                 if touch && (ex_p == rec.p || self.rope_eq(ex_p, rec.p)?) {
                     if ex_lo <= rec.lo && rec.hi <= ex_hi {
+                        self.diag_rt_subsumed += 1;
                         return Ok(()); // Already subsumed!
                     }
                     if ex_q == rec.q || self.rope_eq(ex_q, rec.q)? {
                         self.rt_recs[cur as usize].lo = ex_lo.min(rec.lo);
                         self.rt_recs[cur as usize].hi = ex_hi.max(rec.hi);
                         self.rt_heads[slot].or_sym_mask(rec_mask);
+                        self.diag_rt_merges += 1;
                         return Ok(());
                     }
                 }
@@ -3000,14 +3118,19 @@ impl RangeTableDagEngine {
             cur = ex_next;
         }
         if chain_len >= DAG_MAX_CHAIN_LEN {
+            self.diag_rt_chain_capped += 1;
             return Ok(()); // Bounded per-node width safety cap (100% sound cache skip!)
         }
         if self.rt_rec_len >= self.rt_recs.len() {
             // Independent O(1) RangeTable flush (keeps ALL DagRopes intact, zero PoolFull!)
             self.flush_rt_table_only();
+            tep = self.rt_table_epoch;
             old_head = RT_HEAD_EMPTY20;
             old_mask = 0;
             chain_len = 0;
+            if self.diag_rt_max_w_online == 0 {
+                self.diag_rt_max_w_online = 1;
+            }
         }
         let new_idx = self.rt_rec_len as u32;
         self.rt_recs[self.rt_rec_len] = RtRecSlot {
@@ -3021,7 +3144,13 @@ impl RangeTableDagEngine {
             p_fc_kind,
         };
         self.rt_rec_len += 1;
-        self.rt_heads[slot] = RtHead::pack(self.rt_table_epoch, new_idx, old_mask | rec_mask);
+        self.rt_heads[slot] = RtHead::pack(tep, new_idx, old_mask | rec_mask);
+        if old_head == RT_HEAD_EMPTY20 {
+            self.diag_rt_active_gates += 1;
+            if self.diag_rt_active_gates > self.diag_rt_peak_active_gates {
+                self.diag_rt_peak_active_gates = self.diag_rt_active_gates;
+            }
+        }
         self.diag_rt_inserts += 1;
         let new_w = (chain_len + 1) as u32;
         if new_w > self.diag_rt_max_w {
@@ -3421,6 +3550,43 @@ impl RangeTableDagEngine {
 
     #[inline]
     fn compose_rec(&mut self, r1: RtRecVal, r2: RtRecVal) -> Result<RtRecVal, CutErr> {
+        if r1.q == DAG_RID_EMPTY {
+            if r2.p == DAG_RID_EMPTY {
+                let lo = r1.lo.max(r2.lo);
+                let hi = r1.hi.min(r2.hi);
+                debug_assert!(lo <= hi);
+                return Ok(RtRecVal {
+                    p: r1.p,
+                    q: r2.q,
+                    lo,
+                    hi,
+                });
+            }
+            let p = if r1.p == DAG_RID_EMPTY {
+                r2.p
+            } else {
+                self.concat(r1.p, r2.p)?
+            };
+            return Ok(RtRecVal {
+                p,
+                q: r2.q,
+                lo: r2.lo,
+                hi: r2.hi,
+            });
+        }
+        if r2.p == DAG_RID_EMPTY {
+            let q = if r2.q == DAG_RID_EMPTY {
+                r1.q
+            } else {
+                self.concat(r2.q, r1.q)?
+            };
+            return Ok(RtRecVal {
+                p: r1.p,
+                q,
+                lo: r1.lo,
+                hi: r1.hi,
+            });
+        }
         let lq1 = self.ropes[r1.q as usize].len();
         let lp2 = self.ropes[r2.p as usize].len();
         if lq1 == lp2 {

@@ -281,6 +281,12 @@ pub struct LocalL1Stats {
     pub rt_dag_fast_rejects: u64,
     pub rt_dag_ljumps: u64,
     pub rt_dag_lift_peels: u64,
+    pub rt_dag_merges: u64,
+    pub rt_dag_merge_misses: u64,
+    pub rt_dag_subsumed: u64,
+    pub rt_dag_chain_capped: u64,
+    pub rt_dag_max_w_online: u32,
+    pub rt_dag_peak_active_gates: u32,
     pub beta_xw_coalesced: u64,
     pub wait_pair_avoided: u64,
     pub max_bit_len: FlatLen,
@@ -402,6 +408,16 @@ impl LocalL1Stats {
         self.rt_dag_fast_rejects += other.rt_dag_fast_rejects;
         self.rt_dag_ljumps += other.rt_dag_ljumps;
         self.rt_dag_lift_peels += other.rt_dag_lift_peels;
+        self.rt_dag_merges += other.rt_dag_merges;
+        self.rt_dag_merge_misses += other.rt_dag_merge_misses;
+        self.rt_dag_subsumed += other.rt_dag_subsumed;
+        self.rt_dag_chain_capped += other.rt_dag_chain_capped;
+        if other.rt_dag_max_w_online > self.rt_dag_max_w_online {
+            self.rt_dag_max_w_online = other.rt_dag_max_w_online;
+        }
+        if other.rt_dag_peak_active_gates > self.rt_dag_peak_active_gates {
+            self.rt_dag_peak_active_gates = other.rt_dag_peak_active_gates;
+        }
         self.beta_xw_coalesced += other.beta_xw_coalesced;
         self.wait_pair_avoided += other.wait_pair_avoided;
         if other.max_bit_len > self.max_bit_len {
@@ -1429,6 +1445,7 @@ impl<'a> BitCtx<'a> {
         })
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn alloc_bit_interned(
         &mut self,
@@ -1457,11 +1474,36 @@ impl<'a> BitCtx<'a> {
             self.stats.max_bit_height = height;
         }
         let hash = BitSlabStore::key_hash(kind, left_idx, right_idx, key_val, buf_len, key_len_or_cnt);
-        if let Some(hit) = self.lookup_intern(hash, kind, left_idx, right_idx, key_val, buf_len, key_len_or_cnt) {
-            self.era.push_bit(left_idx);
-            self.era.push_bit(right_idx);
-            return hit;
-        }
+        let is_st = self.store.single_thread.load(Ordering::Relaxed);
+        let st_free_bucket = if is_st {
+            let store = self.store;
+            let era = &mut *self.era;
+            match store.memo.lookup_or_free_st(hash, |sidx| {
+                if !store.try_retain(sidx) {
+                    return MemoProbeMatch::Dead;
+                }
+                if store.slot_matches_key(sidx, kind, left_idx, right_idx, key_val, buf_len, key_len_or_cnt) {
+                    MemoProbeMatch::Hit(sidx)
+                } else {
+                    era.push_bit(sidx);
+                    MemoProbeMatch::Mismatch
+                }
+            }) {
+                Ok(hit) => {
+                    self.era.push_bit(left_idx);
+                    self.era.push_bit(right_idx);
+                    return hit;
+                }
+                Err(free_b) => free_b,
+            }
+        } else {
+            if let Some(hit) = self.lookup_intern(hash, kind, left_idx, right_idx, key_val, buf_len, key_len_or_cnt) {
+                self.era.push_bit(left_idx);
+                self.era.push_bit(right_idx);
+                return hit;
+            }
+            MEMO_UNINTERNED
+        };
 
         let idx = self.store.alloc_raw();
         let slot = &self.store.hot[idx as usize];
@@ -1538,10 +1580,23 @@ impl<'a> BitCtx<'a> {
         aux.big_mask
             .store(bm | ((ldepth as u32) << 16), Ordering::Relaxed);
         aux.memo_bucket.store(MEMO_UNINTERNED, Ordering::Relaxed);
-        let uid = self.store.next_uid.fetch_add(1, Ordering::Relaxed);
+        let uid = if is_st {
+            let u = self.store.next_uid.load(Ordering::Relaxed);
+            self.store.next_uid.store(u + 1, Ordering::Relaxed);
+            u
+        } else {
+            self.store.next_uid.fetch_add(1, Ordering::Relaxed)
+        };
         aux.uid.store(uid, Ordering::Relaxed);
         // v0.8.5: `spine_jumps` starts zeroed and is ALWAYS cleared to 0 before `free_raw`
         // whenever `(state_levels & 0xFF) != 0` — zero cold cache-line writes on allocation!
+
+        if is_st {
+            slot.rc.store(1, Ordering::Relaxed);
+            let bucket = self.store.memo.insert_direct_st(st_free_bucket, hash, idx);
+            aux.memo_bucket.store(bucket, Ordering::Relaxed);
+            return idx;
+        }
 
         // Publish slot with Release before exposing via CTL_MEMO!
         slot.rc.store(1, Ordering::Release);

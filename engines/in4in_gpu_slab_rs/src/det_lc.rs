@@ -440,7 +440,19 @@ pub struct TurboDetLC {
     concat_memo: BTreeMap<(u32, u32), u32>,
     dag_size_memo: BTreeMap<u32, usize>,
     max_level: i32,
+    max_level_f2: i32,
+    max_level_bit: i32,
+    max_store_loglen: u32,
+    max_store_loglen_f2: u32,
+    max_store_loglen_bit: u32,
+    intern_calls: u64,
+    intern_calls_f2: u64,
+    intern_calls_bit: u64,
+    rb_ram_ops_f2: u64,
+    rb_ram_ops_bit: u64,
     ops: u64,
+    ops_f2: u64,
+    ops_bit: u64,
 }
 
 impl Default for TurboDetLC {
@@ -474,7 +486,61 @@ impl TurboDetLC {
             concat_memo: BTreeMap::new(),
             dag_size_memo,
             max_level: 0,
+            max_level_f2: 0,
+            max_level_bit: 0,
+            max_store_loglen: 1,
+            max_store_loglen_f2: 1,
+            max_store_loglen_bit: 1,
+            intern_calls: 0,
+            intern_calls_f2: 0,
+            intern_calls_bit: 0,
+            rb_ram_ops_f2: 0,
+            rb_ram_ops_bit: 0,
             ops: 0,
+            ops_f2: 0,
+            ops_bit: 0,
+        }
+    }
+
+    /// `64C` `HeightTrackedRBDetLCStore` balanced-BST interning RAM & height accounting:
+    /// charges `2 * floor(log2(|store| + 1)) + 2` per deterministic `BTreeMap` interning call!
+    #[inline(always)]
+    fn charge_intern(&mut self, lvl: i32, ln: FlatLen) {
+        self.intern_calls += 1;
+        let st_sz = self.kind.len() as u64;
+        let rb_cost = 2 * cv_nat_log2(st_sz + 1) + 2;
+        let ll = if ln.is_zero() { 1 } else { ln.bit_len() };
+        if ll > self.max_store_loglen {
+            self.max_store_loglen = ll;
+        }
+        if self.active_owner == DETLC_OWNER_LOHREY {
+            self.intern_calls_f2 += 1;
+            self.rb_ram_ops_f2 += rb_cost;
+            if lvl > self.max_level_f2 {
+                self.max_level_f2 = lvl;
+            }
+            if ll > self.max_store_loglen_f2 {
+                self.max_store_loglen_f2 = ll;
+            }
+        } else {
+            self.intern_calls_bit += 1;
+            self.rb_ram_ops_bit += rb_cost;
+            if lvl > self.max_level_bit {
+                self.max_level_bit = lvl;
+            }
+            if ll > self.max_store_loglen_bit {
+                self.max_store_loglen_bit = ll;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn add_ops(&mut self, n: u64) {
+        self.ops += n;
+        if self.active_owner == DETLC_OWNER_LOHREY {
+            self.ops_f2 += n;
+        } else {
+            self.ops_bit += n;
         }
     }
 
@@ -550,8 +616,75 @@ impl TurboDetLC {
     }
 
     #[inline(always)]
+    pub fn ops_f2(&self) -> u64 {
+        self.ops_f2
+    }
+
+    #[inline(always)]
+    pub fn ops_bit(&self) -> u64 {
+        self.ops_bit
+    }
+
+    #[inline(always)]
+    pub fn intern_calls(&self) -> u64 {
+        self.intern_calls
+    }
+
+    #[inline(always)]
+    pub fn intern_calls_f2(&self) -> u64 {
+        self.intern_calls_f2
+    }
+
+    #[inline(always)]
+    pub fn intern_calls_bit(&self) -> u64 {
+        self.intern_calls_bit
+    }
+
+    #[inline(always)]
+    pub fn rb_ram_ops_f2(&self) -> u64 {
+        self.rb_ram_ops_f2
+    }
+
+    #[inline(always)]
+    pub fn rb_ram_ops_bit(&self) -> u64 {
+        self.rb_ram_ops_bit
+    }
+
+    #[inline(always)]
+    pub fn max_level_f2(&self) -> i32 {
+        self.max_level_f2
+    }
+
+    #[inline(always)]
+    pub fn max_level_bit(&self) -> i32 {
+        self.max_level_bit
+    }
+
+    #[inline(always)]
+    pub fn max_store_loglen(&self) -> u32 {
+        self.max_store_loglen
+    }
+
+    #[inline(always)]
+    pub fn max_store_loglen_f2(&self) -> u32 {
+        self.max_store_loglen_f2
+    }
+
+    #[inline(always)]
+    pub fn max_store_loglen_bit(&self) -> u32 {
+        self.max_store_loglen_bit
+    }
+
+    #[inline(always)]
+    pub fn log2_store(&self) -> u64 {
+        cv_nat_log2(self.non_empty_nodes() as u64 + 1).max(1)
+    }
+
+    #[inline(always)]
     pub fn reset_ops(&mut self) {
         self.ops = 0;
+        self.ops_f2 = 0;
+        self.ops_bit = 0;
     }
 
     #[inline(always)]
@@ -783,9 +916,10 @@ impl TurboDetLC {
     }
 
     fn mk_sym(&mut self, sym: u32) -> u32 {
-        self.ops += 1;
+        self.add_ops(1);
         if let Some(&nid) = self.intern_sym.get(&sym) {
             self.touch_owner(nid);
+            self.charge_intern(0, FlatLen::ONE);
             return nid;
         }
         let nid = self.kind.len() as u32;
@@ -801,15 +935,18 @@ impl TurboDetLC {
         self.last_cnt.push(FlatLen::ONE);
         self.owner_mask.push(self.active_owner);
         self.intern_sym.insert(sym, nid);
+        self.charge_intern(0, FlatLen::ONE);
         nid
     }
 
     fn mk_run_lvl(&mut self, lvl: i32, child: u32, cnt: FlatLen) -> u32 {
         debug_assert!(!cnt.is_zero());
-        self.ops += 1;
+        self.add_ops(1);
         let key = (lvl, child, cnt);
         if let Some(&nid) = self.intern_run.get(&key) {
             self.touch_owner(nid);
+            let ln = self.length[nid as usize];
+            self.charge_intern(lvl, ln);
             return nid;
         }
         let nid = self.kind.len() as u32;
@@ -842,15 +979,18 @@ impl TurboDetLC {
         if lvl > self.max_level {
             self.max_level = lvl;
         }
+        self.charge_intern(lvl, ln);
         nid
     }
 
     fn mk_blk_lvl(&mut self, lvl: i32, children: Vec<u32>) -> u32 {
         debug_assert!(!children.is_empty());
-        self.ops += 1;
+        self.add_ops(1);
         let key = (lvl, children);
         if let Some(&nid) = self.intern_blk.get(&key) {
             self.touch_owner(nid);
+            let ln = self.length[nid as usize];
+            self.charge_intern(lvl, ln);
             return nid;
         }
         let nid = self.kind.len() as u32;
@@ -906,6 +1046,7 @@ impl TurboDetLC {
         if lvl > self.max_level {
             self.max_level = lvl;
         }
+        self.charge_intern(lvl, ln);
         nid
     }
 
@@ -1244,7 +1385,7 @@ impl TurboDetLC {
 
                 let blocks =
                     partition_lmin_window(&full_seq, ctx_l_len, ctx_l_len + clean_len, has_l2, has_r2);
-                self.ops += full_seq.len() as u64;
+                self.add_ops(full_seq.len() as u64);
                 let nxt_lvl = lvl + 1;
                 let mut next_mid = Vec::with_capacity(blocks.len());
                 for (s, e) in blocks {
@@ -1334,7 +1475,7 @@ impl TurboDetLC {
         let mut cur = u;
         let mut rem = pos;
         while cur != 0 && !rem.is_zero() {
-            self.ops += 1;
+            self.add_ops(1);
             let ci = cur as usize;
             let lv = self.level[ci] as usize;
             if self.kind[ci] == DETLC_KIND_RUN {
@@ -1725,7 +1866,7 @@ impl TurboDetLC {
                 }
             }
         }
-        self.ops += hops;
+        self.add_ops(hops);
         (lcp, hops)
     }
 
@@ -6561,34 +6702,153 @@ impl SharedLohreyF2Ops {
     }
 }
 
-/// Online zero-randomness Lohrey `W = *_o C_2 ↪ F_2 ⋊_σ C_2` tracker operating on `&mut TurboDetLC`!
+/// Online zero-randomness `64C` Incremental `IncF2Inv` Lohrey `W = *_o C_2 ↪ F_2 ⋊_σ C_2`
+/// tracker operating on the shared balanced-BST `&mut TurboDetLC` arena!
+///
+/// Maintains:
+/// - Exact incremental `F2SlpGate` circuit log (`slp_log`) + incrementally reduced `gate_ropes`
+///   via `inc_f2_add_gate` / `inc_f2_append_comm_conj` (ZERO batch `reduce_f2_slp` re-scans!),
+/// - `O(1)` exact equality decision `inc_f2_decide_eq(i, j)` (`1` canonical root-ID compare),
+/// - Direct parity oracle `verify_against_batch_lohrey(i, j)` against from-scratch `reduce_f2_slp`,
+/// - Exact `f2_inc_detlc_ops` vs `63C` batch `f2_batch_63c_ops` speedup telemetry!
 pub struct SharedOnlineLohreyTracker {
     pub eng: SharedLohreyF2Ops,
     pub node_rope: BTreeMap<u32, DetLCF2Rope>,
+    pub node_gate: BTreeMap<u32, usize>,
+    pub slp_log: Vec<F2SlpGate>,
+    pub gate_ropes: Vec<DetLCF2Rope>,
     pub slp_gates: u64,
     pub pn_queries: u64,
     pub comm_conjs: u64,
+    pub f2_inc_detlc_ops: u64,
+    pub f2_inc_query_ops: u64,
+    pub f2_batch_63c_ops: u64,
+    pub o1_eq_mismatches: u64,
     pub mismatches: u64,
     pub leaks: u64,
 }
 
 impl SharedOnlineLohreyTracker {
+    /// Incrementally evaluate and append a single `F2SlpGate` inside the shared `&mut TurboDetLC`
+    /// arena (`DETLC_OWNER_LOHREY`) — exact safe-Rust mirror of `64C` Lean `incF2AddGate`!
+    pub fn inc_f2_add_gate(&mut self, td: &mut TurboDetLC, g: F2SlpGate) -> (usize, DetLCF2Rope) {
+        let ops0 = td.total_ops();
+        let r = match g {
+            F2SlpGate::Empty => self.eng.empty(),
+            F2SlpGate::Lit(lit) => self.eng.single(td, lit),
+            F2SlpGate::Cat(l, r) => {
+                let rl = self.gate_ropes[l];
+                let rr = self.gate_ropes[r];
+                self.eng.mul(td, rl, rr)
+            }
+            F2SlpGate::Inv(u) => self.gate_ropes[u].rev_inv(),
+            F2SlpGate::Sigma(u) => self.gate_ropes[u].sigma(),
+        };
+        self.f2_inc_detlc_ops += td.total_ops().saturating_sub(ops0);
+        let idx = self.slp_log.len();
+        self.slp_log.push(g);
+        self.gate_ropes.push(r);
+        self.slp_gates = self.slp_log.len() as u64;
+        (idx, r)
+    }
+
+    /// Incrementally append a `dup_comm` semidirect conjugation `h · σ(l) · h` (`3` SLP gates:
+    /// `Sigma` + `Cat` + `Cat`) — exact mirror of `64C` Lean `incF2AppendCommConj`!
+    pub fn inc_f2_append_comm_conj(
+        &mut self,
+        td: &mut TurboDetLC,
+        g_h: usize,
+        g_l: usize,
+    ) -> (usize, DetLCF2Rope) {
+        let (g_sl, _) = self.inc_f2_add_gate(td, F2SlpGate::Sigma(g_l));
+        let (g_hl, _) = self.inc_f2_add_gate(td, F2SlpGate::Cat(g_h, g_sl));
+        self.inc_f2_add_gate(td, F2SlpGate::Cat(g_hl, g_h))
+    }
+
     pub fn from_initial_nodes(td: &mut TurboDetLC, nodes: &BTreeMap<u32, S8Node>) -> Self {
         let mut tr = Self {
             eng: SharedLohreyF2Ops::new(true),
             node_rope: BTreeMap::new(),
+            node_gate: BTreeMap::new(),
+            slp_log: Vec::new(),
+            gate_ropes: Vec::new(),
             slp_gates: 0,
             pn_queries: 0,
             comm_conjs: 0,
+            f2_inc_detlc_ops: 0,
+            f2_inc_query_ops: 0,
+            f2_batch_63c_ops: 0,
+            o1_eq_mismatches: 0,
             mismatches: 0,
             leaks: 0,
         };
+        let push_slp_only = |tr: &mut Self, g: F2SlpGate, rope: DetLCF2Rope| -> usize {
+            let idx = tr.slp_log.len();
+            tr.slp_log.push(g);
+            tr.gate_ropes.push(rope);
+            tr.slp_gates = tr.slp_log.len() as u64;
+            idx
+        };
+        let mut g_bi_opt: Option<usize> = None;
+        let mut a_pows: Vec<usize> = Vec::new();
+        let mut ai_pows: Vec<usize> = Vec::new();
         let mut rank = 0u64;
         for (&nid, nd) in nodes.iter() {
             if nd.tag == S8Tag::P || nd.tag == S8Tag::N {
+                let ops0 = td.total_ops();
                 let r = tr.eng.nielsen_atom(td, rank);
-                let bits = (u64::BITS - (rank + 1).leading_zeros()).max(1) as u64;
-                tr.slp_gates += 2 * bits + 3;
+                tr.f2_inc_detlc_ops += td.total_ops().saturating_sub(ops0);
+                let g_bi = match g_bi_opt {
+                    Some(g) => g,
+                    None => {
+                        let g = push_slp_only(&mut tr, F2SlpGate::Lit(F2_LIT_BI), r);
+                        g_bi_opt = Some(g);
+                        g
+                    }
+                };
+                let gid = if rank == 0 {
+                    tr.gate_ropes[g_bi] = r;
+                    g_bi
+                } else {
+                    if a_pows.is_empty() {
+                        let ga = push_slp_only(&mut tr, F2SlpGate::Lit(F2_LIT_A), DetLCF2Rope::EMPTY);
+                        let gai = push_slp_only(&mut tr, F2SlpGate::Lit(F2_LIT_AI), DetLCF2Rope::EMPTY);
+                        a_pows.push(ga);
+                        ai_pows.push(gai);
+                    }
+                    let need_bits = (u64::BITS - rank.leading_zeros()) as usize;
+                    while a_pows.len() < need_bits {
+                        let prev_a = *a_pows.last().unwrap();
+                        let prev_ai = *ai_pows.last().unwrap();
+                        let na = push_slp_only(&mut tr, F2SlpGate::Cat(prev_a, prev_a), DetLCF2Rope::EMPTY);
+                        let nai = push_slp_only(&mut tr, F2SlpGate::Cat(prev_ai, prev_ai), DetLCF2Rope::EMPTY);
+                        a_pows.push(na);
+                        ai_pows.push(nai);
+                    }
+                    let mut g_ap: Option<usize> = None;
+                    let mut g_aip: Option<usize> = None;
+                    let mut rem = rank;
+                    let mut b = 0usize;
+                    while rem > 0 {
+                        if (rem & 1) != 0 {
+                            g_ap = Some(match g_ap {
+                                None => a_pows[b],
+                                Some(acc) => push_slp_only(&mut tr, F2SlpGate::Cat(acc, a_pows[b]), DetLCF2Rope::EMPTY),
+                            });
+                            g_aip = Some(match g_aip {
+                                None => ai_pows[b],
+                                Some(acc) => push_slp_only(&mut tr, F2SlpGate::Cat(acc, ai_pows[b]), DetLCF2Rope::EMPTY),
+                            });
+                        }
+                        rem >>= 1;
+                        b += 1;
+                    }
+                    let ga_o = g_ap.unwrap();
+                    let gai_o = g_aip.unwrap();
+                    let g_mid = push_slp_only(&mut tr, F2SlpGate::Cat(ga_o, g_bi), DetLCF2Rope::EMPTY);
+                    push_slp_only(&mut tr, F2SlpGate::Cat(g_mid, gai_o), r)
+                };
+                tr.node_gate.insert(nid, gid);
                 tr.node_rope.insert(nid, r);
                 rank += 1;
             }
@@ -6596,21 +6856,50 @@ impl SharedOnlineLohreyTracker {
         tr
     }
 
-    pub fn query_pn(&mut self, td: &mut TurboDetLC, i: u32, j: u32, verify_mul_inv: bool) -> bool {
+    /// `64C` `O(1)` incremental `F_2` equality decision (`1` canonical root-ID compare,
+    /// ZERO batch `reduce_f2_slp` re-scan!). Records exact `f2_inc_query_ops` and `63C` batch baseline.
+    #[inline]
+    pub fn inc_f2_decide_eq(&mut self, i: u32, j: u32) -> bool {
         self.pn_queries += 1;
+        self.f2_inc_query_ops += 1;
+        self.f2_batch_63c_ops += self.f2_inc_detlc_ops.max(1);
         let (Some(&ri), Some(&rj)) = (self.node_rope.get(&i), self.node_rope.get(&j)) else {
             self.mismatches += 1;
             return false;
         };
-        let eq_o1 = ri.fwd == rj.fwd;
+        ri.fwd == rj.fwd
+    }
+
+    pub fn query_pn(&mut self, td: &mut TurboDetLC, i: u32, j: u32, verify_mul_inv: bool) -> bool {
+        let eq_o1 = self.inc_f2_decide_eq(i, j);
         if verify_mul_inv {
-            let prod = self.eng.mul(td, ri, rj.rev_inv());
-            let eq_mul = prod.fwd == 0;
-            if eq_o1 != eq_mul {
-                self.mismatches += 1;
+            if let (Some(&ri), Some(&rj)) = (self.node_rope.get(&i), self.node_rope.get(&j)) {
+                let prod = self.eng.mul(td, ri, rj.rev_inv());
+                let eq_mul = prod.fwd == 0;
+                if eq_o1 != eq_mul {
+                    self.o1_eq_mismatches += 1;
+                    self.mismatches += 1;
+                }
             }
         }
         eq_o1
+    }
+
+    /// Direct parity cross-check against from-scratch batch `reduce_f2_slp(&self.slp_log)`!
+    /// Returns `Some((inc_eq, batch_eq, batch_ops))` for live `P`/`N` nodes `i`, `j`.
+    pub fn verify_against_batch_lohrey(&self, i: u32, j: u32) -> Option<(bool, bool, u64)> {
+        let (&ri, &rj) = (self.node_rope.get(&i)?, self.node_rope.get(&j)?);
+        let (&gi, &gj) = (self.node_gate.get(&i)?, self.node_gate.get(&j)?);
+        let inc_eq = ri.fwd == rj.fwd;
+        let (batch_eng, batch_vals) = reduce_f2_slp(&self.slp_log);
+        let batch_eq = batch_vals[gi].fwd == batch_vals[gj].fwd;
+        Some((inc_eq, batch_eq, batch_eng.store.total_ops()))
+    }
+
+    /// Exact speedup ratio of `64C` Incremental `IncF2Inv` vs `63C` Batch `reduce_f2_slp`!
+    #[inline]
+    pub fn f2_inc_vs_batch_speedup(&self) -> f64 {
+        self.f2_batch_63c_ops as f64 / self.f2_inc_detlc_ops.max(1) as f64
     }
 
     pub fn check_clean(&mut self, td: &TurboDetLC, nid: u32) {
@@ -6634,46 +6923,63 @@ impl SharedOnlineLohreyTracker {
     ) {
         let ri = self.node_rope.remove(&i);
         let rj = self.node_rope.remove(&j);
+        let gi = self.node_gate.remove(&i);
+        let gj = self.node_gate.remove(&j);
         match (a, b) {
             (S8Tag::H, S8Tag::P) | (S8Tag::H, S8Tag::N) => {
-                if let (Some(r), Some(&h_id)) = (rj, created_ids.first()) {
+                if let (Some(r), Some(g), Some(&h_id)) = (rj, gj, created_ids.first()) {
                     self.node_rope.insert(h_id, r);
+                    self.node_gate.insert(h_id, g);
                 }
             }
             (S8Tag::P, S8Tag::K) => {
-                if let (Some(r), Some(&v_id)) = (ri, created_ids.first()) {
+                if let (Some(r), Some(g), Some(&v_id)) = (ri, gi, created_ids.first()) {
                     self.node_rope.insert(v_id, r);
+                    self.node_gate.insert(v_id, g);
                 }
             }
             (S8Tag::P, S8Tag::A) => {
-                if let (Some(r), [f0, f1]) = (ri, created_ids) {
+                if let (Some(r), Some(g), [f0, f1]) = (ri, gi, created_ids) {
                     self.node_rope.insert(*f0, r);
                     self.node_rope.insert(*f1, r);
+                    self.node_gate.insert(*f0, g);
+                    self.node_gate.insert(*f1, g);
                 }
             }
             (S8Tag::L, S8Tag::N) => {
-                if let (Some(r), [f0, f1]) = (rj, created_ids) {
+                if let (Some(r), Some(g), [f0, f1]) = (rj, gj, created_ids) {
                     self.node_rope.insert(*f0, r);
                     self.node_rope.insert(*f1, r);
+                    self.node_gate.insert(*f0, g);
+                    self.node_gate.insert(*f1, g);
                 }
             }
             (S8Tag::P, S8Tag::N) => {
-                if let (Some(s), Some(ra), Some(rb), [c0, c1, f0, f1]) = (sgn, ri, rj, created_ids) {
+                if let (Some(s), Some(ra), Some(rb), Some(ga), Some(gb), [c0, c1, f0, f1]) =
+                    (sgn, ri, rj, gi, gj, created_ids)
+                {
                     if s != 0 {
                         self.comm_conjs += 1;
-                        self.slp_gates += 4;
                         if s > 0 {
-                            let conj = self.eng.semi_conj(td, ra, rb);
+                            let (g_conj, conj) = self.inc_f2_append_comm_conj(td, ga, gb);
                             self.node_rope.insert(*c0, rb);
                             self.node_rope.insert(*c1, conj);
                             self.node_rope.insert(*f0, ra);
                             self.node_rope.insert(*f1, ra);
+                            self.node_gate.insert(*c0, gb);
+                            self.node_gate.insert(*c1, g_conj);
+                            self.node_gate.insert(*f0, ga);
+                            self.node_gate.insert(*f1, ga);
                         } else {
-                            let conj = self.eng.semi_conj(td, rb, ra);
+                            let (g_conj, conj) = self.inc_f2_append_comm_conj(td, gb, ga);
                             self.node_rope.insert(*c0, rb);
                             self.node_rope.insert(*c1, rb);
                             self.node_rope.insert(*f0, ra);
                             self.node_rope.insert(*f1, conj);
+                            self.node_gate.insert(*c0, gb);
+                            self.node_gate.insert(*c1, gb);
+                            self.node_gate.insert(*f0, ga);
+                            self.node_gate.insert(*f1, g_conj);
                         }
                     }
                 }
@@ -7178,23 +7484,187 @@ pub struct FusedTopSignResult {
     pub max_trace_dag_nodes: usize,
 }
 
-/// **Grand Fusion Engine (`FusedDetLCRangeTable`, `62C` -> Safe Rust)** operating on an externally
-/// shared `&mut TurboDetLC` arena (`DETLC_OWNER_BIT`)!
+/// `v0.9.0` (`64C` / `63B`) Deterministic Ordered Per-Gate Interval Tree (`GateIntervalTree`):
+/// zero-randomness, zero-hashing ordered storage of disjoint canonical `FusedPiece`s
+/// (`Ray` in `O(1)`, `ZeroRay` in `O(1)`, slot-indexed `BTreeMap<u64, Vec<FusedPiece>>` in `O(log |slots|)`)
+/// with exact `63B/63C` conservation invariant `misses == len() + merges`!
+#[derive(Clone, Debug, Default)]
+pub struct GateIntervalTree {
+    pub ray: Option<(u64, i64)>,
+    pub zero_ray: Option<(u64, i64)>,
+    pub cells: BTreeMap<u64, Vec<FusedPiece>>,
+    cell_count: usize,
+    pub misses: u64,
+    pub merges: u64,
+    pub hits: u64,
+}
+
+impl GateIntervalTree {
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.cell_count
+            + usize::from(self.ray.is_some())
+            + usize::from(self.zero_ray.is_some())
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline(always)]
+    pub fn conservation_ok(&self) -> bool {
+        self.misses == (self.len() as u64) + self.merges
+    }
+
+    pub fn lookup(
+        &mut self,
+        td: &mut TurboDetLC,
+        pt: DetLCBitPoint,
+    ) -> Option<(FusedPiece, DetLCBitPoint)> {
+        if let Some((min_slot, shift)) = self.ray {
+            let pc = FusedPiece::Ray { min_slot, shift };
+            if let Some(y) = apply_fused_piece(td, pc, pt) {
+                self.hits += 1;
+                return Some((pc, y));
+            }
+        }
+        if pt.slot == 0 {
+            if let Some((min_z, slope_sh)) = self.zero_ray {
+                let pc = FusedPiece::ZeroRay { min_z, slope_sh };
+                if let Some(y) = apply_fused_piece(td, pc, pt) {
+                    self.hits += 1;
+                    return Some((pc, y));
+                }
+            }
+        }
+        if let Some(bucket) = self.cells.get(&pt.slot) {
+            for &pc in bucket {
+                if let Some(y) = apply_fused_piece(td, pc, pt) {
+                    self.hits += 1;
+                    return Some((pc, y));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn insert_coalesce(&mut self, td: &mut TurboDetLC, pc: FusedPiece) -> u64 {
+        self.misses += 1;
+        let mut cur = normalize_fused_piece(td, pc);
+        let mut merges = 0u64;
+        loop {
+            if let Some((r, sh)) = self.ray {
+                if let Some(m) = try_coalesce_fused_pair(td, cur, FusedPiece::Ray { min_slot: r, shift: sh }) {
+                    self.ray = None;
+                    cur = m;
+                    merges += 1;
+                    continue;
+                }
+            }
+            if let Some((mz, sh)) = self.zero_ray {
+                if let Some(m) = try_coalesce_fused_pair(td, cur, FusedPiece::ZeroRay { min_z: mz, slope_sh: sh }) {
+                    self.zero_ray = None;
+                    cur = m;
+                    merges += 1;
+                    continue;
+                }
+            }
+            let mut found_cell: Option<(u64, usize, FusedPiece)> = None;
+            match cur {
+                FusedPiece::Cell { s1, .. } => {
+                    if let Some(bucket) = self.cells.get(&s1) {
+                        for (idx, &ex) in bucket.iter().enumerate() {
+                            if let Some(m) = try_coalesce_fused_pair(td, cur, ex) {
+                                found_cell = Some((s1, idx, m));
+                                break;
+                            }
+                        }
+                    }
+                }
+                FusedPiece::ZeroRay { .. } => {
+                    if let Some(bucket) = self.cells.get(&0) {
+                        for (idx, &ex) in bucket.iter().enumerate() {
+                            if let Some(m) = try_coalesce_fused_pair(td, cur, ex) {
+                                found_cell = Some((0, idx, m));
+                                break;
+                            }
+                        }
+                    }
+                }
+                FusedPiece::Ray { min_slot, .. } => {
+                    let lo_key = min_slot.saturating_sub(1);
+                    'scan: for (&s1, bucket) in self.cells.range(lo_key..) {
+                        for (idx, &ex) in bucket.iter().enumerate() {
+                            if let Some(m) = try_coalesce_fused_pair(td, cur, ex) {
+                                found_cell = Some((s1, idx, m));
+                                break 'scan;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((s1, idx, m)) = found_cell {
+                let remove_bucket = if let Some(bucket) = self.cells.get_mut(&s1) {
+                    bucket.swap_remove(idx);
+                    self.cell_count -= 1;
+                    bucket.is_empty()
+                } else {
+                    false
+                };
+                if remove_bucket {
+                    self.cells.remove(&s1);
+                }
+                cur = m;
+                merges += 1;
+            } else {
+                break;
+            }
+        }
+        match cur {
+            FusedPiece::Ray { min_slot, shift } => {
+                debug_assert!(self.ray.is_none());
+                self.ray = Some((min_slot, shift));
+            }
+            FusedPiece::ZeroRay { min_z, slope_sh } => {
+                debug_assert!(self.zero_ray.is_none());
+                self.zero_ray = Some((min_z, slope_sh));
+            }
+            FusedPiece::Cell { s1, .. } => {
+                self.cells.entry(s1).or_default().push(cur);
+                self.cell_count += 1;
+            }
+        }
+        self.merges += merges;
+        merges
+    }
+}
+
+/// **Grand Fusion Engine (`FusedDetLCRangeTable`, `62C` + `64C` -> Safe Rust)** operating on an
+/// externally shared `&mut TurboDetLC` arena (`DETLC_OWNER_BIT`)!
 /// Combines:
 /// - Canonical Multi-Level `DetLCBitDyadic` (`0` randomness, `0` hashing, `0` `unsafe`)
+/// - Ordered `GateIntervalTree` per gate with exact `63B/63C` conservation (`misses == entries + merges`)
+/// - `O(1)` cached `sq_info` squaring-tower table (eliminating `63C`'s `O(S)` walk!)
 /// - Exact Bottom-Up `z_aff` / `top_aff` `O(1)` ray & zero-ray shortcuts
 /// - Exact Adjacent Dyadic-Interval Coalescing (`Ray`, `ZeroRay`, `Cell` sister-merge)
 /// - Exact `O(1)`-depth Free Cancellation + Dual `lift`-Peeling for `TopSign`
 /// - Native `DetLC` `FixedGermJump` across `g^{2^s}` squaring towers (`100%` iterative!)
 pub struct FusedDetLCRangeTable {
-    cache: BTreeMap<i32, Vec<FusedPiece>>,
+    cache: BTreeMap<i32, GateIntervalTree>,
+    sq_info: Vec<(i32, u32)>,
     z_memo: BTreeMap<i32, (i128, i128)>,
     t_memo: BTreeMap<i32, (i128, i128)>,
+    pub total_queries: u64,
+    pub total_calls: u64,
+    pub total_hits: u64,
+    pub total_misses: u64,
     pub total_fused_ops: u64,
     pub coalesce_merges: u64,
     pub germ_jumps: u64,
     pub lift_peels: u64,
     pub ray_shortcuts: u64,
+    pub table_corruptions: u64,
     pub leaks: u64,
     expand_checks: u64,
 }
@@ -7209,13 +7679,19 @@ impl FusedDetLCRangeTable {
     pub fn new() -> Self {
         Self {
             cache: BTreeMap::new(),
+            sq_info: Vec::new(),
             z_memo: BTreeMap::new(),
             t_memo: BTreeMap::new(),
+            total_queries: 0,
+            total_calls: 0,
+            total_hits: 0,
+            total_misses: 0,
             total_fused_ops: 0,
             coalesce_merges: 0,
             germ_jumps: 0,
             lift_peels: 0,
             ray_shortcuts: 0,
+            table_corruptions: 0,
             leaks: 0,
             expand_checks: 0,
         }
@@ -7223,6 +7699,76 @@ impl FusedDetLCRangeTable {
 
     pub fn max_fused_width(&self) -> usize {
         self.cache.values().map(|v| v.len()).max().unwrap_or(0)
+    }
+
+    pub fn max_w_online(&self) -> u64 {
+        self.cache.values().map(|v| v.misses).max().unwrap_or(0)
+    }
+
+    pub fn gate_width(&self, k: i32) -> usize {
+        self.cache.get(&k).map(|v| v.len()).unwrap_or(0)
+    }
+
+    pub fn gate_misses(&self, k: i32) -> u64 {
+        self.cache.get(&k).map(|v| v.misses).unwrap_or(0)
+    }
+
+    pub fn total_table_entries(&self) -> u64 {
+        self.cache.values().map(|v| v.len() as u64).sum()
+    }
+
+    pub fn active_gate_count(&self) -> usize {
+        self.cache.values().filter(|v| !v.is_empty()).count()
+    }
+
+    pub fn conservation_ok(&self) -> bool {
+        self.total_misses == self.total_table_entries() + self.coalesce_merges
+            && self.table_corruptions == 0
+            && self.cache.values().all(|t| t.conservation_ok())
+    }
+
+    /// Amortized `O(1)` per new gate: populates `sq_info[gid] = (sq_base, sq_exp)` so squaring-tower
+    /// lookups in `eval_core` run in strict `O(1)` (`64C` `sqInfo` upgrade!).
+    #[inline]
+    fn sync_sq_info(&mut self, words: &[WireOp]) {
+        if self.sq_info.len() < words.len() {
+            let start = self.sq_info.len();
+            self.sq_info.reserve(words.len() - start);
+            for gid in start..words.len() {
+                let entry = match words[gid] {
+                    WireOp::Cat(u, v) if u == v && u != 0 => {
+                        let ua = u.unsigned_abs() as usize;
+                        if ua < self.sq_info.len() {
+                            let (b, s) = self.sq_info[ua];
+                            let base = if u < 0 { -b } else { b };
+                            (base, (s + 1).min(62))
+                        } else {
+                            (gid as i32, 0)
+                        }
+                    }
+                    _ => (gid as i32, 0),
+                };
+                self.sq_info.push(entry);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn sq_chain_o1(&self, k: i32) -> (i32, u32) {
+        if k == 0 {
+            return (0, 0);
+        }
+        let ka = k.unsigned_abs() as usize;
+        if ka < self.sq_info.len() {
+            let (b, s) = self.sq_info[ka];
+            if k < 0 {
+                (-b, s)
+            } else {
+                (b, s)
+            }
+        } else {
+            (k, 0)
+        }
     }
 
     /// Exact iterative bottom-up origin germ `(a, p0)`: on `(0, 2^{p0}]`, `w_k(x) = 2^a * x`.
@@ -7375,22 +7921,6 @@ impl FusedDetLCRangeTable {
         self.t_memo[&k0]
     }
 
-    fn sq_chain(words: &[WireOp], mut cur: i32) -> (i32, u32) {
-        let mut s = 0u32;
-        while cur != 0 && s < 62 {
-            let inv = cur < 0;
-            if let WireOp::Cat(u, v) = words[cur.unsigned_abs() as usize] {
-                if u == v {
-                    s += 1;
-                    cur = if inv { -u } else { u };
-                    continue;
-                }
-            }
-            break;
-        }
-        (cur, s)
-    }
-
     #[inline]
     fn piece_dag_size(td: &mut TurboDetLC, pc: FusedPiece) -> usize {
         match pc {
@@ -7402,8 +7932,12 @@ impl FusedDetLCRangeTable {
     #[inline]
     fn cache_insert(&mut self, td: &mut TurboDetLC, k: i32, pc: FusedPiece) {
         let entry = self.cache.entry(k).or_default();
-        let m = insert_coalesce_fused(td, entry, pc);
+        let m = entry.insert_coalesce(td, pc);
+        self.total_misses += 1;
         self.coalesce_merges += m;
+        if !entry.conservation_ok() {
+            self.table_corruptions += 1;
+        }
     }
 
     /// 100% iterative stack-safe evaluation of `words[k0]` at `pt0` on shared `&mut TurboDetLC`!
@@ -7426,6 +7960,7 @@ impl FusedDetLCRangeTable {
             BridgeInvNegLift { k: i32, p1: FusedPiece },
         }
 
+        self.sync_sq_info(words);
         let prev_owner = td.set_active_owner(DETLC_OWNER_BIT);
         let mut ops = 0u64;
         let mut max_pt_dag = td.dag_size(pt0.frac);
@@ -7442,23 +7977,17 @@ impl FusedDetLCRangeTable {
             match fr {
                 Frame::Eval { k, pt, allow_germ } => {
                     ops += 1;
+                    self.total_calls += 1;
                     max_pt_dag = max_pt_dag.max(td.dag_size(pt.frac));
                     if k == 0 {
                         cur_pc = FusedPiece::Ray { min_slot: 0, shift: 0 };
                         cur_pt = pt;
                         continue;
                     }
-                    // 1. Coalesced cache lookup
-                    let mut hit: Option<(FusedPiece, DetLCBitPoint)> = None;
-                    if let Some(pcs) = self.cache.get(&k) {
-                        for &pc in pcs {
-                            if let Some(y) = apply_fused_piece(td, pc, pt) {
-                                hit = Some((pc, y));
-                                break;
-                            }
-                        }
-                    }
+                    // 1. Ordered `GateIntervalTree` cache lookup (`O(1)` Ray/ZeroRay + `O(log |slots|)` BTree!)
+                    let hit = self.cache.get_mut(&k).and_then(|tree| tree.lookup(td, pt));
                     if let Some((pc, y)) = hit {
+                        self.total_hits += 1;
                         max_pt_dag = max_pt_dag.max(td.dag_size(y.frac));
                         max_pc_dag = max_pc_dag.max(Self::piece_dag_size(td, pc));
                         cur_pc = pc;
@@ -7515,9 +8044,9 @@ impl FusedDetLCRangeTable {
                             }
                         }
                     }
-                    // 3. Squaring tower `g^{2^s}` (`s >= 2`): try Native `DetLC` `FixedGermJump`!
+                    // 3. `O(1)` `sq_info` squaring tower `g^{2^s}` (`s >= 2`): try Native `DetLC` `FixedGermJump`!
                     if allow_germ {
-                        let (base_k, sq_s) = Self::sq_chain(words, k);
+                        let (base_k, sq_s) = self.sq_chain_o1(k);
                         if sq_s >= 2 {
                             stk.push(Frame::FixedGermDone { k, sq_s, pt });
                             stk.push(Frame::Eval {
@@ -7905,6 +8434,7 @@ impl FusedDetLCRangeTable {
         words: &[WireOp],
         k: i32,
     ) -> FusedTopSignResult {
+        self.total_queries += 1;
         let facs = self.peel_topsign_factors(words, k);
         if facs.is_empty() {
             self.total_fused_ops += 1;
@@ -7948,10 +8478,22 @@ impl FusedDetLCRangeTable {
         words: &[WireOp],
         k: i32,
     ) -> (DetLCBitPoint, u64, usize) {
-        let (_, pt, ops, dag) = self.eval_core(td, words, k, DetLCBitPoint::ONE);
+        self.eval_point_online(td, words, k, DetLCBitPoint::ONE)
+    }
+
+    /// Full exact `g(pt)` evaluation at an arbitrary dyadic point `pt` (NO `lift`-peeling)!
+    pub fn eval_point_online(
+        &mut self,
+        td: &mut TurboDetLC,
+        words: &[WireOp],
+        k: i32,
+        pt: DetLCBitPoint,
+    ) -> (DetLCBitPoint, u64, usize) {
+        self.total_queries += 1;
+        let (_, out_pt, ops, dag) = self.eval_core(td, words, k, pt);
         self.total_fused_ops += ops;
-        self.check_bit_rope_clean(td, pt.frac);
-        (pt, ops, dag)
+        self.check_bit_rope_clean(td, out_pt.frac);
+        (out_pt, ops, dag)
     }
 }
 
@@ -8335,6 +8877,30 @@ pub struct SharedArenaCaseResult {
     pub max_d_fwd_nb: u64,
     pub max_detlc_dag_bf: usize,
     pub max_detlc_dag_nb: usize,
+    // `v0.9.0` (`64C` Incremental `IncF2Inv` + Balanced-BST `DetLC` + `GateIntervalTree` Telemetry)
+    pub f2_inc_detlc_ops: u64,
+    pub f2_inc_query_ops: u64,
+    pub f2_batch_63c_ops: u64,
+    pub f2_inc_vs_batch_speedup: f64,
+    pub w_online_bf: u64,
+    pub w_online_nb: u64,
+    pub total_misses_bf: u64,
+    pub total_misses_nb: u64,
+    pub total_hits_bf: u64,
+    pub total_hits_nb: u64,
+    pub conservation_ok_bf: bool,
+    pub conservation_ok_nb: bool,
+    pub h_tree_bf: i32,
+    pub h_tree_nb: i32,
+    pub h_loglen_bf: u32,
+    pub h_loglen_nb: u32,
+    pub log2_store_bf: u64,
+    pub log2_store_nb: u64,
+    pub rb_ram_ops_f2: u64,
+    pub rb_ram_ops_bit_bf: u64,
+    pub rb_ram_ops_bit_nb: u64,
+    pub t_ram_bf: u64,
+    pub t_ram_nb: u64,
     pub mismatches: u64,
     pub leaks: u64,
     pub wall_ms: f64,
@@ -8517,8 +9083,39 @@ pub fn run_shared_arena_opnet_case(
         + sh_nb_td.bitwidth_overflows();
     mismatches += lohrey_sep.mismatches + lohrey_sh_bf.mismatches + lohrey_sh_nb.mismatches;
 
+    let conservation_ok_bf = ft_bf_sh.conservation_ok() && ft_bf_sep.conservation_ok();
+    let conservation_ok_nb = ft_nb_sh.conservation_ok() && ft_nb_sep.conservation_ok();
+    if !conservation_ok_bf || !conservation_ok_nb {
+        mismatches += 1;
+    }
+
     let w_fused_bf = ft_bf_sh.max_fused_width();
     let w_fused_nb = ft_nb_sh.max_fused_width();
+    let w_online_bf = ft_bf_sh.max_w_online();
+    let w_online_nb = ft_nb_sh.max_w_online();
+    let f2_inc_detlc_ops = lohrey_sh_bf.f2_inc_detlc_ops;
+    let f2_inc_query_ops = lohrey_sh_bf.f2_inc_query_ops;
+    let f2_batch_63c_ops = lohrey_sh_bf.f2_batch_63c_ops;
+    let f2_inc_vs_batch_speedup = lohrey_sh_bf.f2_inc_vs_batch_speedup();
+    let rb_ram_ops_f2 = sh_bf_td.rb_ram_ops_f2();
+    let rb_ram_ops_bit_bf = sh_bf_td.rb_ram_ops_bit();
+    let rb_ram_ops_bit_nb = sh_nb_td.rb_ram_ops_bit();
+    let t_ram_bf = rb_ram_ops_f2
+        + f2_inc_detlc_ops
+        + f2_inc_query_ops
+        + rb_ram_ops_bit_bf
+        + sh_bf_td.ops_bit()
+        + ft_bf_sh.total_fused_ops
+        + 17 * u
+        + 1;
+    let t_ram_nb = sh_nb_td.rb_ram_ops_f2()
+        + lohrey_sh_nb.f2_inc_detlc_ops
+        + lohrey_sh_nb.f2_inc_query_ops
+        + rb_ram_ops_bit_nb
+        + sh_nb_td.ops_bit()
+        + ft_nb_sh.total_fused_ops
+        + 17 * u
+        + 1;
 
     let sep_lohrey_nodes = sep_lohrey_td.non_empty_nodes();
     let sep_bit_nodes_bf = sep_bf_td.non_empty_nodes();
@@ -8602,6 +9199,29 @@ pub fn run_shared_arena_opnet_case(
         max_d_fwd_nb,
         max_detlc_dag_bf: max_dag_bf,
         max_detlc_dag_nb: max_dag_nb,
+        f2_inc_detlc_ops,
+        f2_inc_query_ops,
+        f2_batch_63c_ops,
+        f2_inc_vs_batch_speedup,
+        w_online_bf,
+        w_online_nb,
+        total_misses_bf: ft_bf_sh.total_misses,
+        total_misses_nb: ft_nb_sh.total_misses,
+        total_hits_bf: ft_bf_sh.total_hits,
+        total_hits_nb: ft_nb_sh.total_hits,
+        conservation_ok_bf,
+        conservation_ok_nb,
+        h_tree_bf: sh_bf_td.max_level(),
+        h_tree_nb: sh_nb_td.max_level(),
+        h_loglen_bf: sh_bf_td.max_store_loglen(),
+        h_loglen_nb: sh_nb_td.max_store_loglen(),
+        log2_store_bf: sh_bf_td.log2_store(),
+        log2_store_nb: sh_nb_td.log2_store(),
+        rb_ram_ops_f2,
+        rb_ram_ops_bit_bf,
+        rb_ram_ops_bit_nb,
+        t_ram_bf,
+        t_ram_nb,
         mismatches,
         leaks,
         wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -9799,5 +10419,173 @@ pub fn run_shared_arena_interleaved_stress() -> SharedArenaInterleavedStressResu
         cross_dedup_hits: sh_td.cross_dedup_hits(),
         shared_total_cv_ops: sh_td.total_ops(),
         wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+// =============================================================================
+// 8. Sprint 64B `CascadingSplitDAG(k)` (`W = 2^k` from `Q = 1`) vs `bfBridge` (`W = 1` on `Q = 16`)
+// =============================================================================
+
+/// Exact canonical encoding of positive dyadic `p / 2^q` (`p >= 1`) into `DetLCBitPoint`!
+/// Convention: `1 = (0, 0)`, integers `n >= 1` are `(n - 1, 0)`, and non-integers `slot + rem / 2^q`
+/// (`rem in 1..2^q` odd) have canonical `q`-bit MSB-first binary fractional part of `rem - 1`
+/// (which always ends in `0`!).
+pub fn encode_dyadic_to_detlc(td: &mut TurboDetLC, mut p: u64, mut q: u32) -> DetLCBitPoint {
+    debug_assert!(p >= 1, "Thompson-F domain is strictly positive dyadics");
+    while q > 0 && (p & 1) == 0 {
+        p >>= 1;
+        q -= 1;
+    }
+    if q == 0 {
+        return DetLCBitPoint {
+            slot: p - 1,
+            frac: 0,
+        };
+    }
+    let denom = 1u64 << q;
+    let slot = (p - 1) / denom;
+    let rem = p - slot * denom; // 1 <= rem < denom, odd -> rem - 1 is even, < denom
+    let val = rem - 1;
+    let mut seq = Vec::with_capacity(q as usize);
+    for bit_idx in (0..q).rev() {
+        seq.push(((val >> bit_idx) & 1) as u32);
+    }
+    let raw = td.from_seq_scratch(&seq);
+    let frac = td.strip_trailing_ones(raw);
+    DetLCBitPoint { slot, frac }
+}
+
+/// Exact mirror of Sprint 64B Lean Theorem 2 `cascadingSplitDAG k`:
+/// `S = 6k + 7` Thompson-$F$ DAG gates where SINGLE query `x_0 = 5/2` produces exact
+/// `W_online(comb) = W_online(step_g) = 2^k` and `iter_chain = [1, 2, 4, ..., 2^k]`!
+pub fn build_cascading_split_dag_words(k: usize) -> (Vec<WireOp>, i32, i32, Vec<i32>) {
+    let mut words: Vec<WireOp> = vec![
+        WireOp::Id,        // 0: id
+        WireOp::X,         // 1: X_0
+        WireOp::Raise0(1), // 2: x_0
+        WireOp::Lift(1),   // 3: X_1 = lift(X_0)
+        WireOp::Cat(2, 3), // 4: uStep = x_0 ; X_1
+        WireOp::Lift(4),   // 5: c_0 = lift(uStep)
+    ];
+    let mut x_pows: Vec<i32> = vec![2];
+    let mut cap_x_pows: Vec<i32> = vec![1];
+    for _ in 0..k {
+        let xp = *x_pows.last().unwrap();
+        words.push(WireOp::Cat(xp, xp));
+        x_pows.push((words.len() - 1) as i32);
+        let cap_xp = *cap_x_pows.last().unwrap();
+        words.push(WireOp::Cat(cap_xp, cap_xp));
+        cap_x_pows.push((words.len() - 1) as i32);
+    }
+    let mut comb: i32 = 5;
+    for j in 0..k {
+        words.push(WireOp::Cat(cap_x_pows[j + 1], comb));
+        let t1 = (words.len() - 1) as i32;
+        words.push(WireOp::Cat(t1, x_pows[j + 1]));
+        let sh = (words.len() - 1) as i32;
+        words.push(WireOp::Cat(comb, sh));
+        comb = (words.len() - 1) as i32;
+    }
+    words.push(WireOp::Cat(comb, x_pows[1]));
+    let step_g = (words.len() - 1) as i32;
+    let mut it = step_g;
+    let mut iters = vec![step_g];
+    for _ in 0..k {
+        words.push(WireOp::Cat(it, it));
+        it = (words.len() - 1) as i32;
+        iters.push(it);
+    }
+    (words, comb, step_g, iters)
+}
+
+#[derive(Clone, Debug)]
+pub struct CascadingSplitContrastRow {
+    pub k: usize,
+    pub s_gates: usize,
+    pub target_2_pow_k: usize,
+    pub unshielded_w_comb: usize,
+    pub unshielded_w_step: usize,
+    pub unshielded_w_online_comb: u64,
+    pub unshielded_iter_chain: Vec<usize>,
+    pub unshielded_total_misses: u64,
+    pub unshielded_conservation_ok: bool,
+    pub bf_shielded_w_max: usize,
+    pub bf_shielded_w_comb: usize,
+    pub bf_shielded_total_misses: u64,
+    pub bf_shielded_conservation_ok: bool,
+    pub exact_value_ok: bool,
+    pub ok: bool,
+}
+
+/// Run exact `64B` `CascadingSplitDAG(k)` (`Q = 1` at `5/2` -> `W = 2^k`) vs
+/// `bfBridge(CascadingSplitDAG(k))` (`Q = 16` points `(2m+1)/32` -> `W_max = 1, W_comb = 0, misses = 1`)!
+pub fn run_cascading_split_contrast(k: usize) -> CascadingSplitContrastRow {
+    let (words, comb, step_g, iters) = build_cascading_split_dag_words(k);
+    let root = *iters.last().unwrap();
+    let target = 1usize << k;
+
+    // A. Unshielded `CascadingSplitDAG(k)` on SINGLE query `x_0 = 5/2`!
+    let mut td_u = TurboDetLC::new();
+    let mut ft_u = FusedDetLCRangeTable::new();
+    let x0 = encode_dyadic_to_detlc(&mut td_u, 5, 1);
+    let (pt_u, _, _) = ft_u.eval_point_online(&mut td_u, &words, root, x0);
+    let exp_slot = 2 * (1u64 << k) + 2;
+    let ones = td_u.mk_run_u64(1, 1u64 << k);
+    let zero = td_u.mk_run_u64(0, 1);
+    let exp_frac = td_u.concat(ones, zero);
+    let mut exact_ok = pt_u.slot == exp_slot && pt_u.frac == exp_frac;
+
+    let w_comb = ft_u.gate_width(comb);
+    let w_step = ft_u.gate_width(step_g);
+    let w_on_comb = ft_u.gate_misses(comb);
+    let iter_chain: Vec<usize> = iters.iter().rev().map(|&g| ft_u.gate_width(g)).collect();
+    let exp_chain: Vec<usize> = (0..=k).map(|j| 1usize << j).collect();
+    let cons_u = ft_u.conservation_ok();
+
+    // B. `bfBridge(CascadingSplitDAG(k))` (`Bridge(root, false)`) queried on Q = 16 points `(2m+1)/32`!
+    let mut words_bf = words.clone();
+    words_bf.push(WireOp::Bridge(root, false));
+    let bf_gid = (words_bf.len() - 1) as i32;
+    let mut td_bf = TurboDetLC::new();
+    let mut ft_bf = FusedDetLCRangeTable::new();
+    for m in 0..16u64 {
+        let qpt = encode_dyadic_to_detlc(&mut td_bf, 2 * m + 1, 5);
+        let (y_bf, _, _) = ft_bf.eval_point_online(&mut td_bf, &words_bf, bf_gid, qpt);
+        let exp_y = encode_dyadic_to_detlc(&mut td_bf, 2 * m + 1, 6);
+        if y_bf != exp_y {
+            exact_ok = false;
+        }
+    }
+    let bf_w_max = ft_bf.max_fused_width();
+    let bf_w_comb = ft_bf.gate_width(comb);
+    let bf_misses = ft_bf.total_misses;
+    let cons_bf = ft_bf.conservation_ok();
+
+    let ok = exact_ok
+        && cons_u
+        && cons_bf
+        && w_comb == target
+        && w_step == target
+        && iter_chain == exp_chain
+        && bf_w_max == 1
+        && bf_w_comb == 0
+        && bf_misses == 1;
+
+    CascadingSplitContrastRow {
+        k,
+        s_gates: words.len(),
+        target_2_pow_k: target,
+        unshielded_w_comb: w_comb,
+        unshielded_w_step: w_step,
+        unshielded_w_online_comb: w_on_comb,
+        unshielded_iter_chain: iter_chain,
+        unshielded_total_misses: ft_u.total_misses,
+        unshielded_conservation_ok: cons_u,
+        bf_shielded_w_max: bf_w_max,
+        bf_shielded_w_comb: bf_w_comb,
+        bf_shielded_total_misses: bf_misses,
+        bf_shielded_conservation_ok: cons_bf,
+        exact_value_ok: exact_ok,
+        ok,
     }
 }

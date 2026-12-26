@@ -478,6 +478,12 @@ enum L0EraTask {
     Solo(u32, u8, u32),
 }
 
+#[derive(Copy, Clone, Debug)]
+enum WhnfFrame {
+    Enter(u32, u32),
+    AfterChild(u32, u32, u32, u32),
+}
+
 struct FlatL0EraRing {
     buf: Vec<L0EraTask>,
     mask: usize,
@@ -709,8 +715,10 @@ pub type V086Config = V08Config;
 pub type V087Config = V08Config;
 /// Alias for `v0.8.8` flagship configuration preset clarity (`60F` Sector-0-First `ljump`-Guarded Hybrid `rt_lookup` + `60C` `DetLCBitDyadic` + `60B`/`60D`/`60E` Verification).
 pub type V088Config = V08Config;
-/// Alias for `v0.8.9` flagship configuration preset clarity (`62F` Dual `lift_peel` + `RangeTable`-Before-`Cut64` + Tight Left-Spine `eval_at` + `62C` Shared-Arena `F_2` Lohrey + `DetLCBitDyadic` + `62B`/`62D`/`62E` Verification).
+/// `v0.8.9` flagship configuration preset clarity (`62F` Dual `lift_peel` + `RangeTable`-Before-`Cut64` + Tight Left-Spine `eval_at` + `62C` Shared-Arena `F_2` Lohrey + `DetLCBitDyadic` + `62B`/`62D`/`62E` Verification).
 pub type V089Config = V08Config;
+/// `v0.9.0` flagship configuration preset clarity (`64F` LIFO Demand-Walk `69×` Peak-Bit Collapse + ST Zero-Atomic Demand-Walk/Intern + `RangeTable_DAG` `63B/63C` Conservation + `64C` Incremental `IncF2Inv` + Balanced-BST `DetLC` + Sprint 64 Crucibles).
+pub type V090Config = V08Config;
 
 impl V08Config {
     pub const fn v07_baseline() -> Self {
@@ -954,6 +962,28 @@ impl V08Config {
             audit_rank_gramcut: true,
             audit_orig_comm: true,
             ..Self::v089_sound()
+        }
+    }
+
+    /// Flagship `v0.9.0` 100% proved-sound preset (`64F` LIFO Demand-Walk `69×` Peak-Bit Collapse +
+    /// ST Zero-Atomic Demand-Walk/Readback + Single-Pass ST Interning + `BasePtSlab`/`ZEntrySlab` ST
+    /// + 256-bit Wavefront Bloom + `RangeTable_DAG` `63B/63C` Conservation + `64C` Incremental `IncF2Inv`;
+    /// `BetaQuery = 0`, `0` `unsafe`, `+0B` PODs, ZERO unproved heuristics!).
+    pub const fn v090_sound() -> Self {
+        Self::v089_sound()
+    }
+
+    /// Proved-sound `v0.9.0` + `SL_2(F_65521)` same-origin COMM kills (for `Omega(200k)` workloads).
+    pub const fn v090_sound_sl2() -> Self {
+        Self::v089_sound_sl2()
+    }
+
+    /// Diagnostic `v0.9.0` full 3-way audit (`audit_rank_gramcut` + `audit_orig_comm` + `58C` `oa=ob => a_∞=0`).
+    pub const fn audit_v090() -> Self {
+        Self {
+            audit_rank_gramcut: true,
+            audit_orig_comm: true,
+            ..Self::v090_sound()
         }
     }
 
@@ -1531,14 +1561,17 @@ impl L0CoreState {
                 self.rank_gramcut.has_legacy_gramrope()
             };
         if !alloc_ok {
-            let rw_cap = self.l0_bk.len().clamp(16_384, 524_288);
+            // `v0.9.0` (`64F` back-port): `suite_worker()` (`l0_bk_cap = 1 << 21 > 524,288`) uses
+            // `1M` `RankWordDAG` nodes + `1M` `DagRope`s + `256K` `RtRecSlot`s (matching CUDA `v12`
+            // `MachineCaps::tower2()`) so ALL `50/50` `uni_tower2` towers stay 100% inside
+            // `RangeTable_DAG` with ZERO `rw_cap` saturation, `0` table flushes, and `70x` lower `peak_bits`!
+            let rw_cap = if self.l0_bk.len() > 524_288 {
+                1_048_576
+            } else {
+                self.l0_bk.len().clamp(16_384, 524_288)
+            };
             if need_rt {
-                // `suite_worker()` uses `l0_bk_cap == 1 << 21` (> 524,288) for large EAL/L1 suite nets,
-                // while its `RangeTable_DAG` stays shallow (`H <= 12`): use `524K` ropes (`0` soft clears,
-                // `0` fallbacks on `tests` & `uni_tower2`!) at half the RAM of `v0.8.3`'s `102MB` titan slab!
-                let (rope_cap, rec_cap) = if self.l0_bk.len() > 524_288 {
-                    (524_288, 262_144)
-                } else if self.l0_bk.len() >= 262_144 {
+                let (rope_cap, rec_cap) = if self.l0_bk.len() >= 262_144 {
                     (1_048_576, 262_144)
                 } else if self.l0_bk.len() >= 32_768 {
                     (262_144, 131_072)
@@ -2540,6 +2573,7 @@ impl L0CoreState {
     fn end_contract(&mut self, buf: &ContractBuf) {
         let n = buf.num_socks;
         let mut sock_inner = [EP_UNLINKED; 4];
+        let mut has_sock_link = false;
         for i in 0..buf.pending_len {
             let (u, v) = buf.pending[i];
             if ep_is_sock(u) && ep_is_sock(v) {
@@ -2547,12 +2581,28 @@ impl L0CoreState {
                 let sv = ep_sock_id(v) as usize;
                 sock_inner[su] = v;
                 sock_inner[sv] = u;
+                has_sock_link = true;
             } else if ep_is_sock(u) {
                 sock_inner[ep_sock_id(u) as usize] = v;
             } else if ep_is_sock(v) {
                 sock_inner[ep_sock_id(v) as usize] = u;
             } else {
                 self.link(u, v);
+            }
+        }
+        if !has_sock_link {
+            let mut outer_has_sock = false;
+            for s in 0..n {
+                if ep_is_sock(buf.sock_outer[s]) {
+                    outer_has_sock = true;
+                    break;
+                }
+            }
+            if !outer_has_sock {
+                for s in 0..n {
+                    self.link(buf.sock_outer[s], sock_inner[s]);
+                }
+                return;
             }
         }
 
@@ -5441,6 +5491,7 @@ impl L0CoreState {
         let mut defer_len = 0usize;
         let mut touched = [0u32; 384];
         let mut touched_len = 0usize;
+        let mut bloom = [0u64; 4];
         let mut fp = [0u32; 6];
 
         let scan_budget = w * 2;
@@ -5462,10 +5513,13 @@ impl L0CoreState {
             let fp_len = self.pair_footprint(pair.0, pair.1, &mut fp);
             let mut conflict = false;
             'chk: for &id in &fp[..fp_len] {
-                for &t in &touched[..touched_len] {
-                    if t == id {
-                        conflict = true;
-                        break 'chk;
+                let bh = (id.wrapping_mul(0x9e37_79b1) >> 24) as usize;
+                if (bloom[(bh >> 6) & 3] & (1u64 << (bh & 63))) != 0 {
+                    for &t in &touched[..touched_len] {
+                        if t == id {
+                            conflict = true;
+                            break 'chk;
+                        }
                     }
                 }
             }
@@ -5476,6 +5530,8 @@ impl L0CoreState {
                 batch[batch_len] = pair;
                 batch_len += 1;
                 for &id in &fp[..fp_len] {
+                    let bh = (id.wrapping_mul(0x9e37_79b1) >> 24) as usize;
+                    bloom[(bh >> 6) & 3] |= 1u64 << (bh & 63);
                     touched[touched_len] = id;
                     touched_len += 1;
                 }
@@ -5756,12 +5812,9 @@ impl L0CoreState {
         deadline: Option<Instant>,
         worker: &mut L1Worker<'_>,
         src_arena: Option<&TermArena>,
+        whnf_stack: &mut Vec<WhnfFrame>,
     ) -> bool {
-        enum WhnfFrame {
-            Enter(u32, u32),
-            AfterChild(u32, u32, u32, u32),
-        }
-        let mut whnf_stack: Vec<WhnfFrame> = Vec::with_capacity(64);
+        whnf_stack.clear();
         whnf_stack.push(WhnfFrame::Enter(start_ep, start_gen));
 
         let mut whnf_ticks = 0u64;
@@ -5996,6 +6049,10 @@ impl IN4INHwMachine {
 
     pub fn new_v089(cfg: SlabConfig, v089: V089Config) -> Self {
         Self::new_v08(cfg, v089)
+    }
+
+    pub fn new_v090(cfg: SlabConfig, v090: V090Config) -> Self {
+        Self::new_v08(cfg, v090)
     }
 
     pub fn set_v08_config(&mut self, v08: V08Config) {
@@ -7010,6 +7067,8 @@ impl IN4INHwMachine {
     }
 
     pub fn readback(&mut self, fuel: usize) -> Result<(TermArena, TermId), String> {
+        self.shared.store.set_single_thread(true);
+
         type Ctx = Vec<((i32, u32), Vec<u8>)>;
 
         struct BitCanon {
@@ -7301,10 +7360,14 @@ impl IN4INHwMachine {
             fuel,
         );
         canon.release_all(self);
+        self.shared.store.set_single_thread(false);
         res.map(|root_id| (arena, root_id))
     }
 
     /// Flat-Slab Converged `DemandWalk` Reducer + Readback (zero `Wait` slots, zero `Arc`/`Mutex`).
+    /// `v0.9.0`: back-ports `64F` CUDA `v12`'s strictly-LIFO direct-bit `ctx` + flat `br_pool`
+    /// (`69×` lower `uni_tower2` `max_peak_bits`, immediate `BitSlp` release, empty-`ctx` rope-skip,
+    /// persistent `whnf_stack`, and exclusive `StGuard` single-thread zero-atomic execution!).
     pub fn run_and_readback_demand_walk(
         &mut self,
         src_arena: &TermArena,
@@ -7312,107 +7375,84 @@ impl IN4INHwMachine {
         fuel: usize,
         deadline: Option<Instant>,
     ) -> Result<Option<(TermArena, TermId)>, String> {
-        type ReadCtx = Vec<((i32, u32), Vec<u8>)>;
-
-        struct BitCanon {
-            reps: Vec<u32>,
-            buckets: FxHashMap<(FlatLen, u64, u64), Vec<u32>>,
+        struct StGuard<'a>(&'a L1SlabStore);
+        impl Drop for StGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set_single_thread(false);
+            }
         }
 
-        impl BitCanon {
-            fn new() -> Self {
-                let mut bc = Self {
-                    reps: Vec::new(),
-                    buckets: FxHashMap::default(),
-                };
-                bc.reps.push(BIT_EMPTY);
-                bc.buckets
-                    .entry((FlatLen::ZERO, 0, 0))
-                    .or_default()
-                    .push(0);
-                bc
-            }
+        #[derive(Copy, Clone)]
+        struct DwCtxEntry {
+            s: i32,
+            bit_id: u32,
+            br_head: u32,
+        }
 
-            fn intern(&mut self, worker: &mut L1Worker<'_>, b: u32) -> u32 {
-                if b == BIT_EMPTY {
-                    return 0;
+        #[derive(Copy, Clone)]
+        struct DwBrNode {
+            prev: u32,
+            branch: u8,
+        }
+
+        #[derive(Copy, Clone)]
+        struct DwEnvEntry {
+            nid: u32,
+            ctx_off: usize,
+            ctx_len: usize,
+            br_len: usize,
+        }
+
+        #[inline]
+        fn br_chain_eq(br_pool: &[DwBrNode], mut a: u32, mut b: u32) -> bool {
+            while a != b {
+                if a == 0 || b == 0 {
+                    return false;
                 }
-                let sig = (
-                    worker.store.bits.length(b),
-                    worker.store.bits.h1(b),
-                    worker.store.bits.h2(b),
-                );
-                if let Some(cands) = self.buckets.get(&sig) {
-                    for &cid in cands {
-                        let rep = self.reps[cid as usize];
-                        if worker.ctx().bits().bit_eq_sync(rep, b) {
-                            worker.era.push_bit(b);
-                            worker.drain_era();
-                            return cid;
-                        }
-                    }
+                let na = br_pool[a as usize];
+                let nb = br_pool[b as usize];
+                if na.branch != nb.branch {
+                    return false;
                 }
-                let id = self.reps.len() as u32;
-                self.reps.push(b);
-                self.buckets.entry(sig).or_default().push(id);
-                id
+                a = na.prev;
+                b = nb.prev;
             }
+            true
+        }
 
-            fn release_all(self, m: &mut IN4INHwMachine) {
-                for b in self.reps {
-                    m.l0.era.push_bit(b);
-                }
-                m.l0.drain_era(&m.shared);
+        #[inline]
+        fn bit_eq_dw(worker: &mut L1Worker<'_>, a: u32, b: u32) -> bool {
+            if a == b {
+                return true;
+            }
+            let st = worker.store;
+            if st.bits.length(a) != st.bits.length(b)
+                || st.bits.h1(a) != st.bits.h1(b)
+                || st.bits.h2(a) != st.bits.h2(b)
+            {
+                return false;
+            }
+            worker.ctx().bits().bit_eq_sync(a, b)
+        }
+
+        #[inline]
+        fn transport_cur_ctx(worker: &mut L1Worker<'_>, cur_ctx: &mut [DwCtxEntry], w: u32) {
+            if cur_ctx.is_empty() || w == ROPE_ID {
+                return;
+            }
+            for e in cur_ctx.iter_mut() {
+                let (s2, b2) = worker.eval_point_sync(w, e.s, e.bit_id);
+                worker.era.push_bit(e.bit_id);
+                e.s = s2;
+                e.bit_id = b2;
+            }
+            if worker.era.len() >= 128 {
+                worker.drain_era();
             }
         }
 
-        fn transport_ctx(
-            worker: &mut L1Worker<'_>,
-            canon: &mut BitCanon,
-            rb_cache: &mut FxHashMap<(u32, i32, u32), (i32, u32)>,
-            ctx: &ReadCtx,
-            w: u32,
-        ) -> ReadCtx {
-            if ctx.is_empty() || w == ROPE_ID {
-                return ctx.clone();
-            }
-            let mut out: ReadCtx = Vec::with_capacity(ctx.len());
-            for ((slot, bid), stk) in ctx {
-                let ckey = (w, *slot, *bid);
-                let hit = if let Some(&h) = rb_cache.get(&ckey) {
-                    h
-                } else {
-                    let b_in = canon.reps[*bid as usize];
-                    let (s2, b2) = worker.eval_point_sync(w, *slot, b_in);
-                    let bid2 = canon.intern(worker, b2);
-                    let pair = (s2, bid2);
-                    rb_cache.insert(ckey, pair);
-                    pair
-                };
-                out.push((hit, stk.clone()));
-            }
-            out.sort_by(|a, b| a.0.cmp(&b.0));
-            out
-        }
-
-        fn iv_key(
-            worker: &mut L1Worker<'_>,
-            canon: &mut BitCanon,
-            rb_cache: &mut FxHashMap<(u32, i32, u32), (i32, u32)>,
-            traj: u32,
-        ) -> (i32, u32) {
-            let ckey = (traj, 0, 0);
-            if let Some(&h) = rb_cache.get(&ckey) {
-                return h;
-            }
-            let (s2, b2) = worker.eval_point_sync(traj, 0, BIT_EMPTY);
-            let bid2 = canon.intern(worker, b2);
-            let pair = (s2, bid2);
-            rb_cache.insert(ckey, pair);
-            pair
-        }
-
-        fn step_out_rope(l0: &L0CoreState, shared: &L1SharedHost, ep: u32) -> u32 {
+        #[inline(always)]
+        fn step_out_rope_raw(l0: &L0CoreState, ep: u32) -> u32 {
             if !ep_is_port(ep) {
                 return ROPE_ID;
             }
@@ -7422,25 +7462,44 @@ impl IN4INHwMachine {
             if !slot.tag().is_core() || slot.bk_handle == 0 {
                 return ROPE_ID;
             }
-            let r = l0.l0_bk[slot.bk_handle as usize].w[s as usize];
-            shared.store.retain_rope(r)
+            l0.l0_bk[slot.bk_handle as usize].w[s as usize]
         }
 
         let cap_before = self.capacity_snapshot();
         let t0 = Instant::now();
         self.l0.use_demand_walk = true;
+        if self.l0.v08.rangetable_dag_fast {
+            self.l0.rank_gramcut.set_max_total_ops(4_000_000);
+        }
 
         let mut arena = TermArena::new();
-        let mut canon = BitCanon::new();
-        let mut rb_cache: FxHashMap<(u32, i32, u32), (i32, u32)> = FxHashMap::default();
         enum Frame {
-            Enter(u32, u32, ReadCtx),
+            Enter {
+                ep: u32,
+                eg: u32,
+                ctx_off: usize,
+                ctx_len: usize,
+                br_len: usize,
+            },
             ExitLam,
             BuildApp,
         }
-        let mut env: Vec<(u32, ReadCtx)> = Vec::new();
-        let mut stack: Vec<Frame> = vec![Frame::Enter(EP_ROOT, 0, Vec::new())];
-        let mut results: Vec<TermId> = Vec::new();
+        let mut cur_ctx: Vec<DwCtxEntry> = Vec::with_capacity(64);
+        let mut app_ctx_pool: Vec<DwCtxEntry> = Vec::with_capacity(256);
+        let mut env_ctx_pool: Vec<DwCtxEntry> = Vec::with_capacity(256);
+        let mut br_pool: Vec<DwBrNode> = Vec::with_capacity(256);
+        br_pool.push(DwBrNode { prev: 0, branch: 0 }); // sentinel 0 = empty stack
+        let mut env: Vec<DwEnvEntry> = Vec::with_capacity(64);
+        let mut stack: Vec<Frame> = Vec::with_capacity(128);
+        stack.push(Frame::Enter {
+            ep: EP_ROOT,
+            eg: 0,
+            ctx_off: 0,
+            ctx_len: 0,
+            br_len: 1,
+        });
+        let mut whnf_stack: Vec<WhnfFrame> = Vec::with_capacity(256);
+        let mut results: Vec<TermId> = Vec::with_capacity(128);
         let mut steps = 0u64;
         let mut rem = fuel;
         let mut out_res: Result<Option<(TermArena, TermId)>, String> = Ok(None);
@@ -7449,13 +7508,23 @@ impl IN4INHwMachine {
         {
             let shared = &self.shared;
             let l0 = &mut self.l0;
+            shared.store.set_single_thread(true);
+            let _st_guard = StGuard(&shared.store);
             let mut worker = L1Worker::new(&shared.store, l0.era_cap);
             worker.deadline = deadline;
 
             'outer: while let Some(frame) = stack.pop() {
                 match frame {
                     Frame::ExitLam => {
-                        env.pop();
+                        let ev = env.pop().unwrap();
+                        debug_assert_eq!(ev.ctx_off + ev.ctx_len, env_ctx_pool.len());
+                        for e in env_ctx_pool.drain(ev.ctx_off..) {
+                            worker.era.push_bit(e.bit_id);
+                        }
+                        br_pool.truncate(ev.br_len);
+                        if worker.era.len() >= 128 {
+                            worker.drain_era();
+                        }
                         let body = results.pop().unwrap();
                         results.push(arena.lam(body));
                     }
@@ -7464,209 +7533,331 @@ impl IN4INHwMachine {
                         let func = results.pop().unwrap();
                         results.push(arena.app(func, arg));
                     }
-                    Frame::Enter(mut ep, mut eg, mut ctx) => loop {
-                        if rem == 0 {
-                            out_res = Err("IN4INHw demand-walk readback fuel exhausted".into());
-                            finished = false;
-                            break 'outer;
-                        }
-                        rem -= 1;
-                        if !l0.whnf_port(
-                            shared,
-                            ep,
-                            eg,
-                            &mut steps,
-                            max_steps,
-                            deadline,
-                            &mut worker,
-                            Some(src_arena),
-                        ) {
-                            finished = false;
-                            out_res = Ok(None);
-                            break 'outer;
-                        }
-
-                        // Peek past any passive Mgr chain to detect ClosedBox BEFORE transporting `ctx`!
-                        let mut peek = l0.get_mate(ep);
-                        while ep_is_port(peek) {
-                            let mid = ep_node(peek);
-                            let ms = ep_slot(peek);
-                            if l0.l0_slots[mid as usize].tag().is_mgr() {
-                                peek = l0.get_mate(ep_port(mid, if ms == 0 { 1 } else { 0 }));
-                            } else {
-                                break;
-                            }
-                        }
-                        if ep_is_port(peek)
-                            && ep_slot(peek) == 0
-                            && l0.l0_slots[ep_node(peek) as usize].tag() == SlotTag::ClosedBox
-                        {
-                            l0.unbox_closed_box(shared, src_arena, ep_node(peek), false);
-                            continue;
-                        }
-
-                        let w_out = step_out_rope(l0, shared, ep);
-                        let mut ctx1 = transport_ctx(&mut worker, &mut canon, &mut rb_cache, &ctx, w_out);
-                        l0.era.push_rope(w_out);
-                        l0.drain_era(shared);
-
-                        let mut nxt = l0.get_mate(ep);
-                        while ep_is_port(nxt) {
-                            let nid = ep_node(nxt);
-                            let s_in = ep_slot(nxt);
-                            let sl = l0.l0_slots[nid as usize];
-                            if sl.tag().is_mgr() {
-                                let fwd = shared.store.retain_rope(sl.aux);
-                                let bwd = shared.store.retain_rope(sl.aux2);
-                                let wm = if s_in == 1 {
-                                    l0.ctx(shared)
-                                        .mk_cat(PassIdx::Move(bwd), PassIdx::Move(fwd), 0)
-                                } else {
-                                    let mut c = l0.ctx(shared);
-                                    let rf = c.mk_rev(PassIdx::Move(fwd));
-                                    let rb = c.mk_rev(PassIdx::Move(bwd));
-                                    c.mk_cat(PassIdx::Move(rf), PassIdx::Move(rb), 0)
-                                };
-                                ctx1 = transport_ctx(&mut worker, &mut canon, &mut rb_cache, &ctx1, wm);
-                                l0.era.push_rope(wm);
-                                l0.drain_era(shared);
-                                nxt = l0.get_mate(ep_port(nid, if s_in == 1 { 0 } else { 1 }));
-                            } else {
-                                break;
-                            }
-                        }
-
-                        if !ep_is_port(nxt) {
-                            out_res = Err(format!("IN4INHw demand-walk hit non-port {}", nxt));
-                            finished = false;
-                            break 'outer;
-                        }
-                        let nid = ep_node(nxt);
-                        let slot_num = ep_slot(nxt);
-                        let w_out_in = step_out_rope(l0, shared, nxt);
-                        let w_in = l0.ctx(shared).mk_rev(PassIdx::Move(w_out_in));
-                        let ctx2 = transport_ctx(&mut worker, &mut canon, &mut rb_cache, &ctx1, w_in);
-                        l0.era.push_rope(w_in);
-                        l0.drain_era(shared);
-
-                        let slot_cell = l0.l0_slots[nid as usize];
-                        let ng = slot_cell.meta;
-                        let tag = slot_cell.tag();
-                        let traj = if tag.is_dup() {
-                            if slot_cell.bk_handle != 0 {
-                                shared
-                                    .store
-                                    .retain_rope(l0.l0_bk[slot_cell.bk_handle as usize].w[3])
-                            } else {
-                                shared.store.retain_rope(slot_cell.aux)
-                            }
-                        } else {
-                            ROPE_ID
-                        };
-
-                        match (tag, slot_num) {
-                            (SlotTag::NfrcPos | SlotTag::NfrcNeg | SlotTag::Frc, s) => {
-                                ctx = ctx2;
-                                ep = ep_port(nid, if s == 0 { 1 } else { 0 });
-                                eg = ng;
-                            }
-                            (SlotTag::Lam, 0) => {
-                                let inner_ctx: ReadCtx = ctx2
-                                    .iter()
-                                    .map(|((s, bid), stk)| ((*s + 1, *bid), stk.clone()))
-                                    .collect();
-                                env.push((nid, ctx2));
-                                stack.push(Frame::ExitLam);
-                                ctx = inner_ctx;
-                                ep = ep_port(nid, 2);
-                                eg = ng;
-                            }
-                            (SlotTag::Lam, 1) => {
-                                let outer: ReadCtx = ctx2
-                                    .iter()
-                                    .filter(|((s, _), _)| *s >= 1)
-                                    .map(|((s, bid), stk)| ((*s - 1, *bid), stk.clone()))
-                                    .collect();
-                                let found = env
-                                    .iter()
-                                    .rev()
-                                    .position(|(bnid, bctx)| *bnid == nid && *bctx == outer);
-                                match found {
-                                    Some(rev_i) => {
-                                        results.push(arena.var(rev_i as u32));
-                                        l0.era.push_rope(traj);
-                                        l0.drain_era(shared);
-                                        break;
-                                    }
-                                    None => {
-                                        l0.era.push_rope(traj);
-                                        l0.drain_era(shared);
-                                        out_res = Err(format!("Unbound lam {} in IN4INHw demand-walk", nid));
-                                        finished = false;
-                                        break 'outer;
-                                    }
-                                }
-                            }
-                            (SlotTag::App, 2) => {
-                                stack.push(Frame::BuildApp);
-                                stack.push(Frame::Enter(ep_port(nid, 1), ng, ctx2.clone()));
-                                ctx = ctx2;
-                                ep = ep_port(nid, 0);
-                                eg = ng;
-                            }
-                            (SlotTag::DupNeg | SlotTag::DupPos, 1 | 2) => {
-                                let k = iv_key(&mut worker, &mut canon, &mut rb_cache, traj);
-                                let mut next_ctx = ctx2;
-                                if let Some((_, stk)) = next_ctx.iter_mut().find(|(ek, _)| *ek == k) {
-                                    stk.push(slot_num);
-                                } else {
-                                    next_ctx.push((k, vec![slot_num]));
-                                    next_ctx.sort_by(|a, b| a.0.cmp(&b.0));
-                                }
-                                ctx = next_ctx;
-                                ep = ep_port(nid, 0);
-                                eg = ng;
-                            }
-                            (SlotTag::DupNeg | SlotTag::DupPos, 0) => {
-                                let k = iv_key(&mut worker, &mut canon, &mut rb_cache, traj);
-                                let mut next_ctx = ctx2;
-                                let pos = match next_ctx.iter().position(|(ek, _)| *ek == k) {
-                                    Some(p) => p,
-                                    None => {
-                                        l0.era.push_rope(traj);
-                                        l0.drain_era(shared);
-                                        out_res = Err("Missing dup stack key in IN4INHw demand-walk".into());
-                                        finished = false;
-                                        break 'outer;
-                                    }
-                                };
-                                let branch = next_ctx[pos].1.pop().unwrap();
-                                if next_ctx[pos].1.is_empty() {
-                                    next_ctx.remove(pos);
-                                }
-                                ctx = next_ctx;
-                                ep = ep_port(nid, branch);
-                                eg = ng;
-                            }
-                            (t, s) => {
-                                l0.era.push_rope(traj);
-                                l0.drain_era(shared);
-                                out_res = Err(format!("IN4INHw demand-walk stuck at {:?} slot {}", t, s));
+                    Frame::Enter {
+                        mut ep,
+                        mut eg,
+                        ctx_off,
+                        ctx_len,
+                        br_len,
+                    } => {
+                        debug_assert_eq!(ctx_off + ctx_len, app_ctx_pool.len());
+                        cur_ctx.clear();
+                        cur_ctx.extend(app_ctx_pool.drain(ctx_off..));
+                        br_pool.truncate(br_len);
+                        loop {
+                            if rem == 0 {
+                                out_res = Err("IN4INHw demand-walk readback fuel exhausted".into());
                                 finished = false;
                                 break 'outer;
                             }
+                            rem -= 1;
+                            if !l0.whnf_port(
+                                shared,
+                                ep,
+                                eg,
+                                &mut steps,
+                                max_steps,
+                                deadline,
+                                &mut worker,
+                                Some(src_arena),
+                                &mut whnf_stack,
+                            ) {
+                                finished = false;
+                                out_res = Ok(None);
+                                break 'outer;
+                            }
+
+                            // Peek past any passive Mgr chain to detect ClosedBox / LApp BEFORE transporting `cur_ctx`!
+                            let mut peek = l0.get_mate(ep);
+                            while ep_is_port(peek) {
+                                let mid = ep_node(peek);
+                                let ms = ep_slot(peek);
+                                if l0.l0_slots[mid as usize].tag().is_mgr() {
+                                    peek = l0.get_mate(ep_port(mid, if ms == 0 { 1 } else { 0 }));
+                                } else {
+                                    break;
+                                }
+                            }
+                            if ep_is_port(peek) && ep_slot(peek) == 0 {
+                                let ptag = l0.l0_slots[ep_node(peek) as usize].tag();
+                                if ptag == SlotTag::ClosedBox {
+                                    l0.unbox_closed_box(shared, src_arena, ep_node(peek), false);
+                                    continue;
+                                }
+                                if ptag == SlotTag::LApp {
+                                    l0.force_lapp_in_place(ep_node(peek));
+                                    continue;
+                                }
+                            }
+
+                            if !cur_ctx.is_empty() {
+                                let w_out = step_out_rope_raw(l0, ep);
+                                transport_cur_ctx(&mut worker, &mut cur_ctx, w_out);
+                            }
+
+                            let mut nxt = l0.get_mate(ep);
+                            while ep_is_port(nxt) {
+                                let nid = ep_node(nxt);
+                                let s_in = ep_slot(nxt);
+                                let sl = l0.l0_slots[nid as usize];
+                                if sl.tag().is_mgr() {
+                                    if !cur_ctx.is_empty() {
+                                        let fwd = shared.store.retain_rope(sl.aux);
+                                        let bwd = shared.store.retain_rope(sl.aux2);
+                                        let wm = if s_in == 1 {
+                                            l0.ctx(shared)
+                                                .mk_cat(PassIdx::Move(bwd), PassIdx::Move(fwd), 0)
+                                        } else {
+                                            let mut c = l0.ctx(shared);
+                                            let rf = c.mk_rev(PassIdx::Move(fwd));
+                                            let rb = c.mk_rev(PassIdx::Move(bwd));
+                                            c.mk_cat(PassIdx::Move(rf), PassIdx::Move(rb), 0)
+                                        };
+                                        transport_cur_ctx(&mut worker, &mut cur_ctx, wm);
+                                        l0.era.push_rope(wm);
+                                        if l0.era.len() >= 128 {
+                                            l0.drain_era(shared);
+                                        }
+                                    }
+                                    nxt = l0.get_mate(ep_port(nid, if s_in == 1 { 0 } else { 1 }));
+                                } else {
+                                    break;
+                                }
+                            }
+
+                            if !ep_is_port(nxt) {
+                                out_res = Err(format!("IN4INHw demand-walk hit non-port {}", nxt));
+                                finished = false;
+                                break 'outer;
+                            }
+                            if !cur_ctx.is_empty() {
+                                let w_out_in = step_out_rope_raw(l0, nxt);
+                                if w_out_in != ROPE_ID {
+                                    let w_in = l0
+                                        .ctx(shared)
+                                        .mk_rev(PassIdx::Share(w_out_in));
+                                    transport_cur_ctx(&mut worker, &mut cur_ctx, w_in);
+                                    l0.era.push_rope(w_in);
+                                    if l0.era.len() >= 128 {
+                                        l0.drain_era(shared);
+                                    }
+                                }
+                            }
+
+                            let nid = ep_node(nxt);
+                            let slot_num = ep_slot(nxt);
+                            let slot_cell = l0.l0_slots[nid as usize];
+                            let ng = slot_cell.meta;
+                            let tag = slot_cell.tag();
+
+                            match (tag, slot_num) {
+                                (SlotTag::NfrcPos | SlotTag::NfrcNeg | SlotTag::Frc, s) => {
+                                    ep = ep_port(nid, if s == 0 { 1 } else { 0 });
+                                    eg = ng;
+                                }
+                                (SlotTag::Lam, 0) => {
+                                    let ev_off = env_ctx_pool.len();
+                                    let ev_len = cur_ctx.len();
+                                    for e in &cur_ctx {
+                                        env_ctx_pool.push(DwCtxEntry {
+                                            s: e.s,
+                                            bit_id: shared.store.bits.retain(e.bit_id),
+                                            br_head: e.br_head,
+                                        });
+                                    }
+                                    env.push(DwEnvEntry {
+                                        nid,
+                                        ctx_off: ev_off,
+                                        ctx_len: ev_len,
+                                        br_len: br_pool.len(),
+                                    });
+                                    stack.push(Frame::ExitLam);
+                                    for e in &mut cur_ctx {
+                                        e.s += 1;
+                                    }
+                                    ep = ep_port(nid, 2);
+                                    eg = ng;
+                                }
+                                (SlotTag::Lam, 1) => {
+                                    let outer_cnt = cur_ctx.iter().filter(|e| e.s >= 1).count();
+                                    let mut found = None;
+                                    for (rev_i, ev) in env.iter().rev().enumerate() {
+                                        if ev.nid != nid || ev.ctx_len != outer_cnt {
+                                            continue;
+                                        }
+                                        let bctx = &env_ctx_pool[ev.ctx_off..ev.ctx_off + ev.ctx_len];
+                                        let mut all_match = true;
+                                        for e in &cur_ctx {
+                                            if e.s < 1 {
+                                                continue;
+                                            }
+                                            let tgt_s = e.s - 1;
+                                            let mut hit = false;
+                                            for b in bctx {
+                                                if b.s == tgt_s
+                                                    && br_chain_eq(&br_pool, e.br_head, b.br_head)
+                                                    && bit_eq_dw(&mut worker, e.bit_id, b.bit_id)
+                                                {
+                                                    hit = true;
+                                                    break;
+                                                }
+                                            }
+                                            if !hit {
+                                                all_match = false;
+                                                break;
+                                            }
+                                        }
+                                        if all_match {
+                                            found = Some(rev_i);
+                                            break;
+                                        }
+                                    }
+                                    match found {
+                                        Some(rev_i) => {
+                                            results.push(arena.var(rev_i as u32));
+                                            for e in cur_ctx.drain(..) {
+                                                worker.era.push_bit(e.bit_id);
+                                            }
+                                            if worker.era.len() >= 128 {
+                                                worker.drain_era();
+                                            }
+                                            break;
+                                        }
+                                        None => {
+                                            out_res = Err(format!(
+                                                "Unbound lam {} in IN4INHw demand-walk",
+                                                nid
+                                            ));
+                                            finished = false;
+                                            break 'outer;
+                                        }
+                                    }
+                                }
+                                (SlotTag::App, 2) => {
+                                    stack.push(Frame::BuildApp);
+                                    let a_off = app_ctx_pool.len();
+                                    let a_len = cur_ctx.len();
+                                    for e in &cur_ctx {
+                                        app_ctx_pool.push(DwCtxEntry {
+                                            s: e.s,
+                                            bit_id: shared.store.bits.retain(e.bit_id),
+                                            br_head: e.br_head,
+                                        });
+                                    }
+                                    stack.push(Frame::Enter {
+                                        ep: ep_port(nid, 1),
+                                        eg: ng,
+                                        ctx_off: a_off,
+                                        ctx_len: a_len,
+                                        br_len: br_pool.len(),
+                                    });
+                                    ep = ep_port(nid, 0);
+                                    eg = ng;
+                                }
+                                (SlotTag::DupNeg | SlotTag::DupPos, 1 | 2) => {
+                                    let traj = if slot_cell.bk_handle != 0 {
+                                        l0.l0_bk[slot_cell.bk_handle as usize].w[3]
+                                    } else {
+                                        slot_cell.aux
+                                    };
+                                    let (ks, kb) = worker.eval_point_sync(traj, 0, BIT_EMPTY);
+                                    let mut found = None;
+                                    for (i, e) in cur_ctx.iter().enumerate() {
+                                        if e.s == ks && bit_eq_dw(&mut worker, e.bit_id, kb) {
+                                            found = Some(i);
+                                            break;
+                                        }
+                                    }
+                                    if let Some(idx) = found {
+                                        worker.era.push_bit(kb);
+                                        let bn = br_pool.len() as u32;
+                                        br_pool.push(DwBrNode {
+                                            prev: cur_ctx[idx].br_head,
+                                            branch: slot_num,
+                                        });
+                                        cur_ctx[idx].br_head = bn;
+                                    } else {
+                                        let bn = br_pool.len() as u32;
+                                        br_pool.push(DwBrNode {
+                                            prev: 0,
+                                            branch: slot_num,
+                                        });
+                                        cur_ctx.push(DwCtxEntry {
+                                            s: ks,
+                                            bit_id: kb,
+                                            br_head: bn,
+                                        });
+                                    }
+                                    if worker.era.len() >= 128 {
+                                        worker.drain_era();
+                                    }
+                                    ep = ep_port(nid, 0);
+                                    eg = ng;
+                                }
+                                (SlotTag::DupNeg | SlotTag::DupPos, 0) => {
+                                    let traj = if slot_cell.bk_handle != 0 {
+                                        l0.l0_bk[slot_cell.bk_handle as usize].w[3]
+                                    } else {
+                                        slot_cell.aux
+                                    };
+                                    let (ks, kb) = worker.eval_point_sync(traj, 0, BIT_EMPTY);
+                                    let mut found = None;
+                                    for (i, e) in cur_ctx.iter().enumerate() {
+                                        if e.s == ks && bit_eq_dw(&mut worker, e.bit_id, kb) {
+                                            found = Some(i);
+                                            break;
+                                        }
+                                    }
+                                    worker.era.push_bit(kb);
+                                    let Some(pos) = found else {
+                                        out_res = Err(
+                                            "Missing dup stack key in IN4INHw demand-walk".into(),
+                                        );
+                                        finished = false;
+                                        break 'outer;
+                                    };
+                                    let bn = cur_ctx[pos].br_head;
+                                    debug_assert!(bn != 0);
+                                    let node = br_pool[bn as usize];
+                                    cur_ctx[pos].br_head = node.prev;
+                                    if cur_ctx[pos].br_head == 0 {
+                                        let dead_b = cur_ctx[pos].bit_id;
+                                        cur_ctx.swap_remove(pos);
+                                        worker.era.push_bit(dead_b);
+                                    }
+                                    if worker.era.len() >= 128 {
+                                        worker.drain_era();
+                                    }
+                                    ep = ep_port(nid, node.branch);
+                                    eg = ng;
+                                }
+                                (t, s) => {
+                                    out_res = Err(format!(
+                                        "IN4INHw demand-walk stuck at {:?} slot {}",
+                                        t, s
+                                    ));
+                                    finished = false;
+                                    break 'outer;
+                                }
+                            }
                         }
-                        l0.era.push_rope(traj);
-                        l0.drain_era(shared);
-                    },
+                    }
                 }
             }
+            for e in cur_ctx.drain(..) {
+                worker.era.push_bit(e.bit_id);
+            }
+            for e in app_ctx_pool.drain(..) {
+                worker.era.push_bit(e.bit_id);
+            }
+            for e in env_ctx_pool.drain(..) {
+                worker.era.push_bit(e.bit_id);
+            }
             worker.drain_era();
+            l0.drain_era(shared);
             l0.l1_stats.merge_from(&worker.stats);
         }
 
-        canon.release_all(self);
-        self.l0.drain_era(&self.shared);
         self.sync_rank_gramcut_stats();
         let cap_after = self.capacity_snapshot();
         self.l0.stats.zero_heap_alloc_during_run = cap_before == cap_after;
@@ -7689,7 +7880,14 @@ impl IN4INHwMachine {
         self.l0.l1_stats.rt_dag_hits = self.l0.rank_gramcut.rt_dag.diag_rt_hits;
         self.l0.l1_stats.rt_dag_misses = self.l0.rank_gramcut.rt_dag.diag_rt_misses;
         self.l0.l1_stats.rt_dag_inserts = self.l0.rank_gramcut.rt_dag.diag_rt_inserts;
+        self.l0.l1_stats.rt_dag_merges = self.l0.rank_gramcut.rt_dag.diag_rt_merges;
+        self.l0.l1_stats.rt_dag_merge_misses = self.l0.rank_gramcut.rt_dag.diag_rt_merge_misses;
+        self.l0.l1_stats.rt_dag_subsumed = self.l0.rank_gramcut.rt_dag.diag_rt_subsumed;
+        self.l0.l1_stats.rt_dag_chain_capped = self.l0.rank_gramcut.rt_dag.diag_rt_chain_capped;
         self.l0.l1_stats.rt_dag_max_w = self.l0.rank_gramcut.rt_dag.diag_rt_max_w;
+        self.l0.l1_stats.rt_dag_max_w_online = self.l0.rank_gramcut.rt_dag.diag_rt_max_w_online;
+        self.l0.l1_stats.rt_dag_peak_active_gates =
+            self.l0.rank_gramcut.rt_dag.diag_rt_peak_active_gates;
         self.l0.l1_stats.rt_dag_max_h = self.l0.rank_gramcut.rt_dag.diag_rt_max_h;
         self.l0.l1_stats.rt_dag_soft_clears = self.l0.rank_gramcut.rt_dag.diag_soft_clears;
         self.l0.l1_stats.rt_dag_fast_rejects = self.l0.rank_gramcut.rt_dag.diag_rt_fast_rejects;
@@ -7798,6 +7996,13 @@ impl ConvergedHwConfig {
     pub fn v089_sound() -> Self {
         Self {
             v08: V089Config::v089_sound(),
+            ..Self::default()
+        }
+    }
+
+    pub fn v090_sound() -> Self {
+        Self {
+            v08: V090Config::v090_sound(),
             ..Self::default()
         }
     }

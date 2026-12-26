@@ -339,6 +339,13 @@ MODULES=(
   All9UnifiedSubIntvAndNestedMultiCommH1
   Atlas21SideAClosure
   Atlas22SideBClosure
+  BetaVirtualHighTailAndOriginSplitDAG
+  Boss1EffectiveSplitDepthAndLiftShielding
+  SubQuarticAndBinarySearchOnlineOpNet
+  ArbDepthNestedMultiCommH1AndChainedRegimeB
+  Atlas23SideAClosure
+  Atlas24SideBClosure
+  ZeroC5K5CliffClosure
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)

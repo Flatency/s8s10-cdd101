@@ -684,6 +684,7 @@ pub struct BasePtSlab {
     bump: AtomicU32,
     pub live: AtomicUsize,
     pub peak: AtomicUsize,
+    single_thread: AtomicBool,
 }
 
 impl BasePtSlab {
@@ -699,7 +700,13 @@ impl BasePtSlab {
             bump: AtomicU32::new(1),
             live: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
+            single_thread: AtomicBool::new(false),
         }
+    }
+
+    #[inline(always)]
+    pub fn set_single_thread(&self, enable: bool) {
+        self.single_thread.store(enable, Ordering::Release);
     }
 
     #[inline]
@@ -716,6 +723,32 @@ impl BasePtSlab {
 
     pub fn try_alloc(&self, s_out: i32, bit_idx: u32) -> Option<u32> {
         let cap = self.slots.len() as u32;
+        if self.single_thread.load(Ordering::Relaxed) {
+            let head = self.free_head.load(Ordering::Relaxed);
+            let cur = head as u32;
+            let idx = if cur == 0 {
+                let cur_b = self.bump.load(Ordering::Relaxed);
+                if cur_b >= cap {
+                    return None;
+                }
+                self.bump.store(cur_b + 1, Ordering::Relaxed);
+                cur_b
+            } else {
+                let tag = (head >> 32) as u32;
+                let next = self.slots[cur as usize].bit_idx.load(Ordering::Relaxed);
+                let nh = ((tag.wrapping_add(1) as u64) << 32) | (next as u64);
+                self.free_head.store(nh, Ordering::Relaxed);
+                cur
+            };
+            self.slots[idx as usize].s_out.store(s_out, Ordering::Relaxed);
+            self.slots[idx as usize].bit_idx.store(bit_idx, Ordering::Relaxed);
+            let lv = self.live.load(Ordering::Relaxed) + 1;
+            self.live.store(lv, Ordering::Relaxed);
+            if lv > self.peak.load(Ordering::Relaxed) {
+                self.peak.store(lv, Ordering::Relaxed);
+            }
+            return Some(idx);
+        }
         let idx = loop {
             let head = self.free_head.load(Ordering::Acquire);
             let cur = head as u32;
@@ -772,6 +805,16 @@ impl BasePtSlab {
 
     pub fn free(&self, idx: u32) {
         debug_assert!(idx != 0);
+        if self.single_thread.load(Ordering::Relaxed) {
+            self.live.store(self.live.load(Ordering::Relaxed) - 1, Ordering::Relaxed);
+            let head = self.free_head.load(Ordering::Relaxed);
+            let old = head as u32;
+            let tag = (head >> 32) as u32;
+            self.slots[idx as usize].bit_idx.store(old, Ordering::Relaxed);
+            let nh = ((tag.wrapping_add(1) as u64) << 32) | (idx as u64);
+            self.free_head.store(nh, Ordering::Relaxed);
+            return;
+        }
         self.live.fetch_sub(1, Ordering::Relaxed);
         loop {
             let head = self.free_head.load(Ordering::Acquire);
@@ -796,6 +839,7 @@ pub struct ZEntrySlab {
     bump: AtomicU32,
     pub live: AtomicUsize,
     pub peak: AtomicUsize,
+    single_thread: AtomicBool,
 }
 
 impl ZEntrySlab {
@@ -811,7 +855,13 @@ impl ZEntrySlab {
             bump: AtomicU32::new(1),
             live: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
+            single_thread: AtomicBool::new(false),
         }
+    }
+
+    #[inline(always)]
+    pub fn set_single_thread(&self, enable: bool) {
+        self.single_thread.store(enable, Ordering::Release);
     }
 
     #[inline]
@@ -827,6 +877,30 @@ impl ZEntrySlab {
     }
 
     pub fn alloc(&self) -> Option<u32> {
+        if self.single_thread.load(Ordering::Relaxed) {
+            let head = self.free_head.load(Ordering::Relaxed);
+            let cur = head as u32;
+            let idx = if cur == 0 {
+                let fresh = self.bump.load(Ordering::Relaxed);
+                if (fresh as usize) >= self.slots.len() {
+                    return None;
+                }
+                self.bump.store(fresh + 1, Ordering::Relaxed);
+                fresh
+            } else {
+                let tag = (head >> 32) as u32;
+                let next = self.slots[cur as usize].next_idx.load(Ordering::Relaxed);
+                let nh = ((tag.wrapping_add(1) as u64) << 32) | (next as u64);
+                self.free_head.store(nh, Ordering::Relaxed);
+                cur
+            };
+            let lv = self.live.load(Ordering::Relaxed) + 1;
+            self.live.store(lv, Ordering::Relaxed);
+            if lv > self.peak.load(Ordering::Relaxed) {
+                self.peak.store(lv, Ordering::Relaxed);
+            }
+            return Some(idx);
+        }
         let idx = loop {
             let head = self.free_head.load(Ordering::Acquire);
             let cur = head as u32;
@@ -865,6 +939,16 @@ impl ZEntrySlab {
 
     pub fn free(&self, idx: u32) {
         debug_assert!(idx != 0);
+        if self.single_thread.load(Ordering::Relaxed) {
+            self.live.store(self.live.load(Ordering::Relaxed) - 1, Ordering::Relaxed);
+            let head = self.free_head.load(Ordering::Relaxed);
+            let old = head as u32;
+            let tag = (head >> 32) as u32;
+            self.slots[idx as usize].next_idx.store(old, Ordering::Relaxed);
+            let nh = ((tag.wrapping_add(1) as u64) << 32) | (idx as u64);
+            self.free_head.store(nh, Ordering::Relaxed);
+            return;
+        }
         self.live.fetch_sub(1, Ordering::Relaxed);
         loop {
             let head = self.free_head.load(Ordering::Acquire);
@@ -1007,6 +1091,8 @@ impl L1SlabStore {
     pub fn set_single_thread(&self, enable: bool) {
         self.single_thread.store(enable, Ordering::Release);
         self.rope_memo.set_single_thread(enable);
+        self.base_pts.set_single_thread(enable);
+        self.zentries.set_single_thread(enable);
         self.bits.set_single_thread(enable);
     }
 
@@ -2604,6 +2690,7 @@ impl<'a> RopeCtx<'a> {
         }
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn alloc_rope_interned(
         &mut self,
@@ -2647,21 +2734,46 @@ impl<'a> RopeCtx<'a> {
         };
 
         let store = self.store;
-        if let Some(hit) = store.rope_memo.lookup(hash, |sidx| {
-            if !store.try_retain_rope(sidx) {
-                return MemoProbeMatch::Dead;
+        let is_st = store.single_thread.load(Ordering::Relaxed);
+        let st_free_slot = if is_st {
+            match store.rope_memo.lookup_or_free_st(hash, |sidx| {
+                let rc = &store.ropes[sidx as usize].rc;
+                let cur = rc.load(Ordering::Relaxed);
+                if cur == 0 {
+                    return MemoProbeMatch::Dead;
+                }
+                if matches(sidx) {
+                    rc.store(cur + 1, Ordering::Relaxed);
+                    MemoProbeMatch::Hit(sidx)
+                } else {
+                    MemoProbeMatch::Mismatch
+                }
+            }) {
+                Ok(hit) => {
+                    self.era.push_rope(left_idx);
+                    self.era.push_rope(right_idx);
+                    return hit;
+                }
+                Err(slot_opt) => slot_opt,
             }
-            if matches(sidx) {
-                MemoProbeMatch::Hit(sidx)
-            } else {
-                self.era.push_rope(sidx);
-                MemoProbeMatch::Mismatch
+        } else {
+            if let Some(hit) = store.rope_memo.lookup(hash, |sidx| {
+                if !store.try_retain_rope(sidx) {
+                    return MemoProbeMatch::Dead;
+                }
+                if matches(sidx) {
+                    MemoProbeMatch::Hit(sidx)
+                } else {
+                    self.era.push_rope(sidx);
+                    MemoProbeMatch::Mismatch
+                }
+            }) {
+                self.era.push_rope(left_idx);
+                self.era.push_rope(right_idx);
+                return hit;
             }
-        }) {
-            self.era.push_rope(left_idx);
-            self.era.push_rope(right_idx);
-            return hit;
-        }
+            MEMO_UNINTERNED
+        };
 
         let idx = store.alloc_rope_raw();
         let s = &store.ropes[idx as usize];
@@ -2682,8 +2794,14 @@ impl<'a> RopeCtx<'a> {
         s.shortcut_idx.store(0, Ordering::Relaxed);
         s.base_pt_idx.store(0, Ordering::Relaxed);
         s.memo_head.store(0, Ordering::Relaxed);
-        s.memo_bucket.store(MEMO_UNINTERNED, Ordering::Relaxed);
         s.hash.store(hash, Ordering::Relaxed);
+        if is_st {
+            s.rc.store(1, Ordering::Relaxed);
+            let bucket = store.rope_memo.insert_direct_st(st_free_slot, hash, idx);
+            s.memo_bucket.store(bucket, Ordering::Relaxed);
+            return idx;
+        }
+        s.memo_bucket.store(MEMO_UNINTERNED, Ordering::Relaxed);
         s.rc.store(1, Ordering::Release);
 
         match store.rope_memo.insert_or_get(hash, idx, |sidx| {

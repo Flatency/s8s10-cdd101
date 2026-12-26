@@ -372,6 +372,63 @@ impl CtlMemoTable {
         None
     }
 
+    /// `v0.9.0` single-pass exclusive single-thread lookup-or-reserve:
+    /// returns `Ok(hit_slot_idx)` on hit, or `Err(free_bucket_u32)` (`MEMO_UNINTERNED` if full)
+    /// so single-thread allocations NEVER re-probe the hash table a second time on miss!
+    #[inline]
+    pub fn lookup_or_free_st<F>(&self, hash: u64, mut check_slot: F) -> Result<u32, u32>
+    where
+        F: FnMut(u32) -> MemoProbeMatch,
+    {
+        debug_assert!(self.single_thread.load(Ordering::Relaxed));
+        let start = (hash as usize) & self.mask;
+        let fp = Self::entry_fp(hash);
+        let mut first_free: u32 = MEMO_UNINTERNED;
+        for step in 0..MEMO_MAX_PROBE {
+            let bidx = (start + step) & self.mask;
+            let raw = self.buckets[bidx].load(Ordering::Relaxed);
+            if raw == MEMO_EMPTY {
+                return Err(if first_free != MEMO_UNINTERNED {
+                    first_free
+                } else {
+                    bidx as u32
+                });
+            }
+            if raw == MEMO_TOMB {
+                if first_free == MEMO_UNINTERNED {
+                    first_free = bidx as u32;
+                }
+                continue;
+            }
+            let rfp = (raw >> 32) as u32;
+            if rfp != fp {
+                continue;
+            }
+            let sidx = raw as u32;
+            match check_slot(sidx) {
+                MemoProbeMatch::Hit(hit) => return Ok(hit),
+                MemoProbeMatch::Dead => {
+                    self.buckets[bidx].store(MEMO_TOMB, Ordering::Relaxed);
+                    if first_free == MEMO_UNINTERNED {
+                        first_free = bidx as u32;
+                    }
+                }
+                MemoProbeMatch::Mismatch => {}
+            }
+        }
+        Err(first_free)
+    }
+
+    /// `v0.9.0` O(1) direct single-thread insert into a bucket returned by `lookup_or_free_st`.
+    #[inline(always)]
+    pub fn insert_direct_st(&self, bucket: u32, hash: u64, new_slot_idx: u32) -> u32 {
+        debug_assert!(self.single_thread.load(Ordering::Relaxed));
+        if bucket != MEMO_UNINTERNED {
+            self.buckets[bucket as usize].store(Self::pack_entry(hash, new_slot_idx), Ordering::Relaxed);
+        }
+        bucket
+    }
+
     /// Lock-free CAS insert of freshly initialized `new_slot_idx` (`rc == 1`).
     /// Returns `Ok(bucket_idx)` if inserted (or `Ok(MEMO_UNINTERNED)` if probe window saturated),
     /// or `Err(existing_retained_idx)` if another thread concurrently interned an identical key.
