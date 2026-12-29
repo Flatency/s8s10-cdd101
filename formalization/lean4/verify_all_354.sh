@@ -346,6 +346,13 @@ MODULES=(
   Atlas23SideAClosure
   Atlas24SideBClosure
   ZeroC5K5CliffClosure
+  InductiveExactVirtualAndCausalComm
+  Boss1SamePieceDiamondAnd1QCross
+  CubicAndTopDownLCPOnlineOpNet
+  FullLowDl0AndInductiveNBH1Grammar
+  Atlas25SideAClosure
+  Atlas26SideBClosure
+  UniversalKmCliffClosure
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)
