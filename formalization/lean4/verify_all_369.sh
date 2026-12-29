@@ -353,6 +353,21 @@ MODULES=(
   Atlas25SideAClosure
   Atlas26SideBClosure
   UniversalKmCliffClosure
+  CausalCostPruningAndSealedForest
+  FreeGroupConjugationIndependence
+  PostCommFrontierF2Faithful
+  Strahler1QCallTreePolyWidth
+  DyadicStrahlerConservation
+  CoalesceFreeMissEquality
+  PowCompressedDetLCHeight
+  AmortizedTotalMissOnlineOpNet
+  PowHeightVsAperiodicBoundary
+  Atlas27SideAClosure
+  Atlas28SideBClosure
+  E5K4OvertakeClosure
+  DynamicCellProbeOpNetBridge
+  GlobalSubIntvReachDischarge
+  UniversalPureFPlusRefBisim
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)

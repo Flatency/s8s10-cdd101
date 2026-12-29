@@ -3208,3 +3208,168 @@ pub fn make_zeroc_k5_d6_e3(arena: &mut TermArena) -> TermId {
     debug_assert_eq!(arena.ast_size(tm), 41);
     tm
 }
+
+// =============================================================================
+// Sprint 65B / 66A / 66B / 66D / 66E Closed-UTLC Crucible Constructors (`v0.9.1`)
+// =============================================================================
+
+/// Sprint 65B/66B 4-way coupled driver:
+/// `(λ. (λ. ((left_chain(a, 1) right_chain(b, 1)) (left_chain(c, 0) 1))) (lift t_inner 1)) t_outer`.
+pub fn make_cpl_4way_custom(
+    arena: &mut TermArena,
+    t_outer: TermId,
+    t_inner: TermId,
+    a: usize,
+    b: usize,
+    c: usize,
+) -> TermId {
+    let lca = db_left_chain(arena, a, 1);
+    let rcb = db_right_chain(arena, b, 1);
+    let lcc = db_left_chain(arena, c, 0);
+    let v1 = arena.var(1);
+    let rhs = arena.app(lcc, v1);
+    let lhs = arena.app(lca, rcb);
+    let core = arena.app(lhs, rhs);
+    let lam_in = arena.lam(core);
+    let lifted_in = db_lift(arena, t_inner, 1);
+    let ap_in = arena.app(lam_in, lifted_in);
+    let lam_out = arena.lam(ap_in);
+    let tm = arena.app(lam_out, t_outer);
+    debug_assert!(arena.is_closed(tm));
+    tm
+}
+
+/// Sprint 65B/66B/66C Titan `Cpl4(L^64(rk6 N4), rk6 B3, 7, 4, 3)` (`ast_size == 650`).
+pub fn make_cpl_4_l64_rk6_n4_rk6_b3_743(arena: &mut TermArena) -> TermId {
+    let rk6_a = make_exp_rocket(arena, 6);
+    let n4_e1 = make_kv_nested(arena, 4, 2, 1);
+    let rk6_n4 = arena.app(rk6_a, n4_e1);
+    let l64 = make_sk_app(arena, 6, rk6_n4);
+    let rk6_b = make_exp_rocket(arena, 6);
+    let b3 = make_kv_nested(arena, 3, 2, 0);
+    let rk6_b3 = arena.app(rk6_b, b3);
+    let tm = make_cpl_4way_custom(arena, l64, rk6_b3, 7, 4, 3);
+    debug_assert!(arena.is_closed(tm));
+    tm
+}
+
+/// Sprint 66A Deep Multi-`COMM` Refutation of `65A`'s `synthGenSplitCertV2` (`adv_deep_comm_B`):
+/// `(λx. (λy. y (x y)) (x D)) C2` (12 `dup_comm` steps under `dup_first`, passes `66A` SCC-separated `V3`!).
+pub fn make_adv_deep_comm_b(arena: &mut TermArena) -> TermId {
+    let v0a = arena.var(0);
+    let v1 = arena.var(1);
+    let v0b = arena.var(0);
+    let xy = arena.app(v1, v0b);
+    let y_xy = arena.app(v0a, xy);
+    let lam_y = arena.lam(y_xy);
+    let v0c = arena.var(0);
+    let d = db_d(arena);
+    let x_d = arena.app(v0c, d);
+    let body = arena.app(lam_y, x_d);
+    let lam_x = arena.lam(body);
+    let c2 = arena.church(2);
+    let tm = arena.app(lam_x, c2);
+    debug_assert!(arena.is_closed(tm));
+    tm
+}
+
+/// Sprint 66D `inOut_has_lam` Pure-Kernel Witness #1 (`utDInOutHasLam`, `ast == 16`):
+/// `D ((λx. (λy. x) x) (I I))`.
+pub fn make_ut_d_inout_has_lam(arena: &mut TermArena) -> TermId {
+    let d = db_d(arena);
+    let v1 = arena.var(1);
+    let lam_y = arena.lam(v1);
+    let v0 = arena.var(0);
+    let ap_in = arena.app(lam_y, v0);
+    let lam_x = arena.lam(ap_in);
+    let i1 = db_id(arena);
+    let i2 = db_id(arena);
+    let ii = arena.app(i1, i2);
+    let mid = arena.app(lam_x, ii);
+    let tm = arena.app(d, mid);
+    debug_assert!(arena.is_closed(tm));
+    debug_assert_eq!(arena.ast_size(tm), 16);
+    tm
+}
+
+/// Sprint 66D Simultaneous `inOut_has_lam + inArg_has_fan` Witness #2 (`utInOutHasLamArgFan`, `ast == 13`):
+/// `(λx. (λy. x) x) (I D)`.
+pub fn make_ut_inout_has_lam_arg_fan(arena: &mut TermArena) -> TermId {
+    let v1 = arena.var(1);
+    let lam_y = arena.lam(v1);
+    let v0 = arena.var(0);
+    let ap_in = arena.app(lam_y, v0);
+    let lam_x = arena.lam(ap_in);
+    let id = db_id(arena);
+    let d = db_d(arena);
+    let id_d = arena.app(id, d);
+    let tm = arena.app(lam_x, id_d);
+    debug_assert!(arena.is_closed(tm));
+    debug_assert_eq!(arena.ast_size(tm), 13);
+    tm
+}
+
+/// Sprint 66D Flagship Heterogeneous `NBH1Program` (`utHetProgComm16`, `ast == 61`, `135` steps, `COMM == 16`):
+/// `C2 (C3 (seq (C2 D) (seq KXI D))) KXI` where `seq p1 p2 = λx. p1 (p2 x)` and `KXI = λx. K x I`.
+/// NB obeys `(H1)` (`root == id`, `loop == id`); BF refutes `(H1)` (`loop: 1/2 ↦ 3/4`).
+pub fn make_ut_het_prog_comm16(arena: &mut TermArena) -> TermId {
+    let mk_kxi = |arena: &mut TermArena| -> TermId {
+        let k = db_k(arena);
+        let v0 = arena.var(0);
+        let k0 = arena.app(k, v0);
+        let id = db_id(arena);
+        let k0i = arena.app(k0, id);
+        arena.lam(k0i)
+    };
+    let mk_seq_closed = |arena: &mut TermArena, p1: TermId, p2: TermId| -> TermId {
+        let v0 = arena.var(0);
+        let p2_0 = arena.app(p2, v0);
+        let p1_p2_0 = arena.app(p1, p2_0);
+        arena.lam(p1_p2_0)
+    };
+    let kxi1 = mk_kxi(arena);
+    let d1 = db_d(arena);
+    let seq_kxi_d = mk_seq_closed(arena, kxi1, d1);
+    let c2_in = arena.church(2);
+    let d2 = db_d(arena);
+    let c2_d = arena.app(c2_in, d2);
+    let seq_outer = mk_seq_closed(arena, c2_d, seq_kxi_d);
+    let c3 = arena.church(3);
+    let c3_blk = arena.app(c3, seq_outer);
+    let c2_out = arena.church(2);
+    let c2_c3_blk = arena.app(c2_out, c3_blk);
+    let kxi2 = mk_kxi(arena);
+    let tm = arena.app(c2_c3_blk, kxi2);
+    debug_assert!(arena.is_closed(tm));
+    debug_assert_eq!(arena.ast_size(tm), 61);
+    tm
+}
+
+/// Sprint 66E Atlas #25 (`e5`-Containing Dormant-`e5` Side-A Sharp Onset, `ast == 86`):
+/// `(λ. (λ. (left_chain(8, 1) right_chain(4, 0))) utZc7E5Body) utZc4E1Body`.
+pub fn make_asym_l8r4_zc4e1_zc7e5(arena: &mut TermArena) -> TermId {
+    let lc8 = db_left_chain(arena, 8, 1);
+    let rc4 = db_right_chain(arena, 4, 0);
+    let core = arena.app(lc8, rc4);
+    let lam_in = arena.lam(core);
+    let zc7e5 = make_zeroc_body(arena, 7, 6);
+    let ap_in = arena.app(lam_in, zc7e5);
+    let lam_out = arena.lam(ap_in);
+    let zc4e1 = make_zeroc_body(arena, 4, 2);
+    let tm = arena.app(lam_out, zc4e1);
+    debug_assert!(arena.is_closed(tm));
+    debug_assert_eq!(arena.ast_size(tm), 86);
+    tm
+}
+
+/// Sprint 66E Pillar 1/3 Second Closed-UTLC Pure-Kernel `K_5` Cliff Witness (`NestL_k5_d6_e2`, `ast == 44`):
+/// `(λ. left_chain(6, 0)) (make_kv_nested(5, 2, 2))` (`W = 1,645` at `step = 4,926`).
+pub fn make_nestl_k5_d6_e2(arena: &mut TermArena) -> TermId {
+    let lc6 = db_left_chain(arena, 6, 0);
+    let lam_lc = arena.lam(lc6);
+    let body = make_kv_nested(arena, 5, 2, 2);
+    let tm = arena.app(lam_lc, body);
+    debug_assert!(arena.is_closed(tm));
+    debug_assert_eq!(arena.ast_size(tm), 44);
+    tm
+}

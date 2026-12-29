@@ -1,0 +1,258 @@
+{
+  "sprint": "67E1",
+  "track": "NestL_k5_d6_e2 W=1,190 Basin-Jump & Global K_5-Free UNSAT Hunter (nfa4_cdcl_v9)",
+  "pillar1_exact_perm1_theorem": {
+    "total_4x4_matrices": 65536,
+    "hall4_clauses": 56,
+    "no_two_perms_clauses": 240,
+    "no_two_perms_len_hist": {
+      "7": 96,
+      "6": 72,
+      "8": 72
+    },
+    "total_clauses_per_letter": 296,
+    "hall4_valid_matrices": 37823,
+    "perm_eq_1_valid_matrices": 13032,
+    "pruning_factor_over_hall4": 2.9023,
+    "exhaustive_mismatches": 0,
+    "nestl_w1189_fool4_letters_verified_perm1": "19/19"
+  },
+  "pillar2_nestl_1190_siege": {
+    "family": "NestL_k5_d6_e2",
+    "cells": 36,
+    "ast_size": 42,
+    "rational_net_fifo_diffs": 0,
+    "W1189_sat_baseline": {
+      "W": 1189,
+      "step": 3692,
+      "words_2W": 2378,
+      "pos_err": 0,
+      "neg_err": 0,
+      "M_neg47": [
+        1,
+        6,
+        4,
+        8
+      ]
+    },
+    "W1190_transition": {
+      "W": 1190,
+      "step": 3693,
+      "new_letters": 0,
+      "len_W1189": 290,
+      "old_basin_err": "1/2380 (W[1189] only)"
+    },
+    "attack_A_new_basin2_w642_trigger": {
+      "W_count": 645,
+      "B_count": 643,
+      "pos_err": 0,
+      "neg_err": 0,
+      "includes": [
+        "W[0..641]",
+        "W[910]",
+        "W[961]",
+        "W[1189]",
+        "B[533]",
+        "B[633]",
+        "all -47 FOOL4 blocks"
+      ],
+      "M_neg47": [
+        1,
+        2,
+        8,
+        5
+      ],
+      "M_pos47": [
+        1,
+        4,
+        8,
+        6
+      ],
+      "next_wall": "B[642] (W[55] vs W[1189] twin of B[533])"
+    },
+    "attack_A_new_basin3_c4_wb70_core": {
+      "W_count": 36,
+      "B_count": 50,
+      "pos_err": 0,
+      "neg_err": 0,
+      "init": 1,
+      "acc": 3,
+      "M_neg27": [
+        2,
+        4,
+        8,
+        1
+      ],
+      "M_neg47": [
+        1,
+        2,
+        4,
+        8
+      ],
+      "solve_time_s": 0.006,
+      "sound_baseline_conflicts_without_c4": 3107840,
+      "includes": [
+        "W[70]",
+        "B[70]",
+        "W[1189]",
+        "B[533]",
+        "B[633]",
+        "B[642]",
+        "all 19 FOOL4",
+        "H7 K_4"
+      ]
+    },
+    "attack_B_open_window_status": {
+      "window": "W in [1,190, 1,644]",
+      "epistemic_status": "OPEN (neither full-prefix NFA4 SAT nor sound GLOBAL_UNSAT proved)",
+      "pre_K5_W1644_graph": {
+        "W": 1644,
+        "twin_reps": 3980,
+        "has_K4": true,
+        "has_K5": false,
+        "k5_verts": null,
+        "is_3col": false,
+        "is_4col": true
+      },
+      "sound_only_W1644_telemetry": {
+        "conflicts": 2739200,
+        "propagations": 1740000000,
+        "wall_s": 45.4,
+        "verdict": "TIMEOUT"
+      },
+      "sound_only_W1190_telemetry": {
+        "conflicts": 462634,
+        "propagations": 326098219,
+        "wall_s": 38.8,
+        "verdict": "TIMEOUT"
+      }
+    },
+    "K5_W1645_live_v9_rup": {
+      "W": 1645,
+      "step": 4926,
+      "k5_verts": [
+        0,
+        178,
+        2126,
+        3575,
+        4488
+      ],
+      "verdict": "GLOBAL_UNSAT",
+      "sound_only": true,
+      "builtin_rup_verified": true,
+      "elapsed_s": 0.0124,
+      "total_conflicts": 0,
+      "total_propagations": 9732,
+      "directed_k5_edges": 10,
+      "rup_lines": 40854
+    }
+  },
+  "pillar3_other_traces_and_3rd_K5": {
+    "ZeroC_k5_d6_e2": {
+      "cells": 34,
+      "ast_size": 41,
+      "rational_net_fifo_diffs": 0,
+      "new_sat_record": {
+        "W": 1187,
+        "step": 3687,
+        "words_2W": 2374,
+        "gain_over_sprint64": "+87W (+174 words)",
+        "pos_err": 0,
+        "neg_err": 0
+      },
+      "twin_cliff_W1188": {
+        "W": 1188,
+        "step": 3688,
+        "new_letters": 0,
+        "len_W1187": 276
+      },
+      "pre_K5_W1649_graph": {
+        "W": 1649,
+        "twin_reps": 3547,
+        "has_K4": true,
+        "has_K5": false,
+        "k5_verts": null,
+        "is_3col": false,
+        "is_4col": true
+      },
+      "NEW_3rd_closed_utlc_K5_W1650": {
+        "W": 1650,
+        "step": 4934,
+        "words_2W": 3300,
+        "k5_verts": [
+          0,
+          159,
+          1973,
+          3336,
+          4025
+        ],
+        "verdict": "GLOBAL_UNSAT",
+        "sound_only": true,
+        "builtin_rup_verified": true,
+        "elapsed_s": 0.0131,
+        "total_conflicts": 0,
+        "total_propagations": 9092,
+        "directed_k5_edges": 10,
+        "rup_lines": 38878
+      }
+    },
+    "ZeroC_k5_d6_e1_K5_W829": {
+      "cells": 34,
+      "ast_size": 41,
+      "W": 829,
+      "step": 2761,
+      "k5_verts": [
+        0,
+        39,
+        653,
+        1875,
+        2111
+      ],
+      "verdict": "GLOBAL_UNSAT",
+      "sound_only": true,
+      "builtin_rup_verified": true,
+      "elapsed_s": 0.0089,
+      "total_conflicts": 0,
+      "total_propagations": 1252,
+      "directed_k5_edges": 10,
+      "rup_lines": 29487
+    },
+    "Cpl_H7jK1_n5e1": {
+      "cells": 42,
+      "ast_size": 50,
+      "W": 1101,
+      "step": 3408,
+      "words_2W": 2202,
+      "pos_err": 0,
+      "neg_err": 0
+    },
+    "ZeroC_k5_d6_e3": {
+      "cells": 34,
+      "ast_size": 41,
+      "W": 1568,
+      "step": 6125,
+      "words_2W": 3136,
+      "gain_over_sprint65": "+168W (+336 words)",
+      "pos_err": 0,
+      "neg_err": 0,
+      "first_fool4_birth_W": 1569
+    }
+  },
+  "pillar4_solver_hygiene": {
+    "source": "nfa4_cdcl_v9.rs",
+    "lines": 6087,
+    "binary": "nfa4_cdcl_v9.exe",
+    "binary_bytes": 1074176,
+    "external_crates": 0,
+    "compiler_warnings": 0,
+    "v9_upgrades": [
+      "Upgrade 22: 100% sound global zero-aux 296-clause exact perm(M)==1 (Unitriangular4) CNF on all FOOL4 letters + 0-word-bloat decoupling",
+      "Upgrade 23: FOOL4-anchored diverse assignment seeding (--anchor-letter/--anchor-mat/--anchor-soft) + parallel band_sm/mag55/mag70/f4_prot I_4-safe pools (--exclude-id)",
+      "Upgrade 24: Reverse-Freeze Warm-LNS (--lns-freeze-above K, lns_mode=9/10) keeping |a|<=K + FOOL4 + EAGER_W 100% free",
+      "Upgrade 25: Cold & Partial-Wipe ProbSAT/PAWS basin-jump + Hybrid Core-Free ILNS + unified v8 WalkSAT/CoOcc/MagLNS warm-chaining",
+      "Upgrade 26: Built-in zero-dependency independent linear-time RUP proof verifier (verify_rup_proof_mem) + 16-worker --sound-only 1 artillery"
+    ]
+  },
+  "elapsed_s": 36.197,
+  "all_checks_passed": true
+}

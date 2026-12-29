@@ -372,7 +372,22 @@ $modules = @(
     "FullLowDl0AndInductiveNBH1Grammar",
     "Atlas25SideAClosure",
     "Atlas26SideBClosure",
-    "UniversalKmCliffClosure"
+    "UniversalKmCliffClosure",
+    "CausalCostPruningAndSealedForest",
+    "FreeGroupConjugationIndependence",
+    "PostCommFrontierF2Faithful",
+    "Strahler1QCallTreePolyWidth",
+    "DyadicStrahlerConservation",
+    "CoalesceFreeMissEquality",
+    "PowCompressedDetLCHeight",
+    "AmortizedTotalMissOnlineOpNet",
+    "PowHeightVsAperiodicBoundary",
+    "Atlas27SideAClosure",
+    "Atlas28SideBClosure",
+    "E5K4OvertakeClosure",
+    "DynamicCellProbeOpNetBridge",
+    "GlobalSubIntvReachDischarge",
+    "UniversalPureFPlusRefBisim"
 )
 if ($includeBridge) {
     $modules += "RAMCostCertificate"
@@ -411,11 +426,11 @@ if ($includeLampingBridge) {
 $leanVer = (& $LeanExe --version 2>&1 | Out-String).Trim()
 Write-Host "Lean compiler: $leanVer"
 if ($includeLampingBridge) {
-    Write-Host "=== Compiling ALL 354/354 Lean 4 modules (325 standalone + 29 upstream bridges) ==="
+    Write-Host "=== Compiling ALL 369/369 Lean 4 modules (340 standalone + 29 upstream bridges) ==="
 } elseif ($includeBridge) {
-    Write-Host "=== Compiling 327/354 Lean 4 modules (325 standalone + 2 S8S10 bridges; pass -UpstreamLampingLib for 354/354) ==="
+    Write-Host "=== Compiling 342/369 Lean 4 modules (340 standalone + 2 S8S10 bridges; pass -UpstreamLampingLib for 369/369) ==="
 } else {
-    Write-Host "=== Compiling 325/354 standalone Lean 4 modules (pass -UpstreamS8S10Lib <path> for all 354/354) ==="
+    Write-Host "=== Compiling 340/369 standalone Lean 4 modules (pass -UpstreamS8S10Lib <path> for all 369/369) ==="
 }
 
 $totalLines = 0

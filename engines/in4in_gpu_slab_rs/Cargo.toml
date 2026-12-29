@@ -1,8 +1,8 @@
 [package]
 name = "in4in_gpu_slab_rs"
-version = "0.9.0"
+version = "0.9.1"
 edition = "2021"
-description = "Track 65F: Flagship Pure-Rust Flat-Slab Engine IN4IN-HW v0.9.0 (64F 69.4x uni_tower2 Peak-Bit Collapse + Single-Pass ST Interning + RangeTable_DAG Conservation & Hot-Path + 64C Incremental IncF2Inv Shared Arena + 64B/64D/64E Verification + BetaQuery=0)"
+description = "Track 67F1: Flagship Pure-Rust Flat-Slab Engine IN4IN-HW v0.9.1 (66C Zero-Alloc Top-Down O(H) det_lc_lcp_top_down + PR #9 Sec.4 Coalescing-ON/OFF & Top-Level/Recursive Telemetry + 66F Cold-Rule Outlining & Hot-Path Wins + Sprint 66A/B/C/D/E Crucibles + BetaQuery=0)"
 
 [dependencies]
 

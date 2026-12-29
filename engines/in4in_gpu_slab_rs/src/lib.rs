@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Track 65F: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.9.0`)
+//! Track 67F1: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.9.1`)
 //!
 //! Next-Generation Flagship Hardware-First Converged Flat-Slab Engine:
 //! - 100% Safe (`#![forbid(unsafe_code)]`), Zero-Dependency, Zero-Heap-Per-Node
@@ -7,6 +7,22 @@
 //!   `L0BkSlot=32B`, `L1RopeSlot=64B`, `L1BitSlot=64B`, `L1BitAuxSlot=64B`, `BigLimbSlot=64B`,
 //!   `ZEntrySlot=32B`, `BasePtSlot=8B`, `IOMsg=32B`) AND 4 `RangeTable_DAG` POD widths
 //!   (`RtHead=8B`, `RtRecSlot=32B`, `DagRopeNode=64B`, `DagJumpNode=32B`) — `+0B`!
+//! - `v0.9.1` Upgrades (`66A` + `66B` + `66C` + `66D` + `66E` + `66F` + PR #9 §4 + `67F1`):
+//!   - Ported `66C`'s **Zero-Allocation Top-Down Synchronized Stack-Machine `det_lc_lcp_top_down`**
+//!     (`&self`, `0` store allocations per LCP call, `O(H · cvRounds B)`!), plus zero-alloc
+//!     `cmp_lex_top_down` & `rope_char_at` (`O(H)`), shattering the `H^2` binary-search LCP wall
+//!     across `2^4..2^{30}`-bit ropes, all 8 abstract separators, and `137` closed-UTLC titans
+//!     (including `W = 41` `Cpl3(L^32(rk5 N4)_Sk, rk5 B3)` at `u = 35,000`)!
+//!   - Added **PR #9 §4 Full Telemetry** (`Pr9Sec4Telemetry`) reporting BOTH coalescing-ON AND
+//!     coalescing-OFF `(max_g |T_g^final|, max_g J_g, max_g M_g)` + argmax gates + top-level vs
+//!     recursive query accounting (`∀ g: M_g = |T_g^final| + J_g`, `J_g = 0` when coalescing OFF,
+//!     `+0B` POD bloat!).
+//!   - Ported `66F` hot-path cleanups (`step_pair_inner` cold-only auxiliary rule outlining,
+//!     `step_wavefront_l0` first-pair skip + small-batch register scan, batched `EraBuf` drains)
+//!     AND added `+8` Sprint 66 verification tests (`110 / 110 PASS`): `66C` zero-alloc LCP,
+//!     `66B` `SamePieceMergedDiamond` & `D_strahler^{1Q} <= 2`, `66A` `ctArgLoop` & `adv_deep_comm_B`,
+//!     `66D` `inOut_has_lam` & `utHetProgComm16` (`COMM = 16`), `66E` `Asym_L8R4_zc4e1_zc7e5`
+//!     (dormant-`e5`), `ZeroC_k5_d6_e3`, `NestL_k5_d6_e2` (`W = 1,645`), and PR #9 §4 conservation!
 //! - `v0.9.0` Upgrades (`64B` + `64C` + `64D` + `64E` + `64F` + `65F`):
 //!   - Back-ported `64F` CUDA `v12`'s strictly-LIFO direct-bit `ctx` + flat `br_pool` demand-walk
 //!     + `1M`-DAG / `4M`-op `tower2` `RangeTable_DAG` sizing (**`70×` lower `uni_tower2` `peak_bits`:

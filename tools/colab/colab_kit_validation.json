@@ -1,0 +1,159 @@
+{
+  "timestamp_utc": "2026-12-29T13:07:49.618105+00:00",
+  "kit_files": [
+    "cdd101_colab_lean424_and_cdcl_runner.ipynb",
+    "README_COLAB.md",
+    "validate_colab_kit.py"
+  ],
+  "checks": {
+    "nbformat4_schema": {
+      "pass": true,
+      "nbformat": "4.5",
+      "total_cells": 11,
+      "markdown_cells": 6,
+      "code_cells": 5,
+      "code_cell_ids": [
+        "cell1-env",
+        "cell2-toolchains",
+        "cell3-lean-verify",
+        "cell4-rust-cdcl",
+        "cell5-cuda-v13"
+      ],
+      "notebook_bytes": 76810,
+      "errors": []
+    },
+    "python_ast": {
+      "pass": true,
+      "cells": [
+        {
+          "cell_id": "cell1-env",
+          "lines": 146,
+          "pass": true,
+          "error": null
+        },
+        {
+          "cell_id": "cell2-toolchains",
+          "lines": 129,
+          "pass": true,
+          "error": null
+        },
+        {
+          "cell_id": "cell3-lean-verify",
+          "lines": 424,
+          "pass": true,
+          "error": null
+        },
+        {
+          "cell_id": "cell4-rust-cdcl",
+          "lines": 417,
+          "pass": true,
+          "error": null
+        },
+        {
+          "cell_id": "cell5-cuda-v13",
+          "lines": 224,
+          "pass": true,
+          "error": null
+        }
+      ]
+    },
+    "embedded_bash_syntax": {
+      "pass": true,
+      "posix_bash_n_available": false,
+      "scripts_checked": 7,
+      "scripts": [
+        {
+          "name": "cell1-env:ENV_PROBE_SH",
+          "lines": 21,
+          "bytes": 683,
+          "pass": true,
+          "errors": []
+        },
+        {
+          "name": "cell2-toolchains:INSTALL_TOOLCHAINS_SH",
+          "lines": 43,
+          "bytes": 1546,
+          "pass": true,
+          "errors": []
+        },
+        {
+          "name": "cell3-lean-verify:SYNC_REPO_SH",
+          "lines": 23,
+          "bytes": 787,
+          "pass": true,
+          "errors": []
+        },
+        {
+          "name": "cell3-lean-verify:LEAN_WAVE_WORKER_SH",
+          "lines": 37,
+          "bytes": 1177,
+          "pass": true,
+          "errors": []
+        },
+        {
+          "name": "cell3-lean-verify:LEAN_WAVE_DRIVER_SH",
+          "lines": 8,
+          "bytes": 208,
+          "pass": true,
+          "errors": []
+        },
+        {
+          "name": "cell4-rust-cdcl:BUILD_CDCL_SH",
+          "lines": 10,
+          "bytes": 300,
+          "pass": true,
+          "errors": []
+        },
+        {
+          "name": "cell5-cuda-v13:BUILD_AND_RUN_CUDA_SH",
+          "lines": 22,
+          "bytes": 722,
+          "pass": true,
+          "errors": []
+        }
+      ]
+    },
+    "functional_coverage": {
+      "pass": true,
+      "missing": []
+    },
+    "zero_secrets_and_zero_windows_paths": {
+      "pass": true,
+      "files_scanned": [
+        "cdd101_colab_lean424_and_cdcl_runner.ipynb",
+        "README_COLAB.md",
+        "validate_colab_kit.py"
+      ],
+      "hits": []
+    },
+    "s8s10_cdd101_cross_references": {
+      "pass": true,
+      "details": {
+        "verify_scripts_found": [
+          "verify_all_354.sh"
+        ],
+        "repo_paths": {
+          "formalization/lean4/lean_pkg": true,
+          "formalization/lean4/TRACK_A_UNIFIED_MANIFEST.md": true,
+          "engines/in4in_cuda_v13/main.cu": true,
+          "formalization/lean4/verify_all_*.sh": true
+        },
+        "lean_pkg_module_count": 354,
+        "sprint66_7_present_in_lean_pkg": true,
+        "lean_424_manifest_match": true,
+        "cuda_v13_cli_flags_verified": true,
+        "cdcl_v8_cli_flags_verified": true,
+        "rawForb_16_exact_parity": true
+      },
+      "errors": []
+    },
+    "readme_completeness": {
+      "pass": true,
+      "errors": []
+    }
+  },
+  "elapsed_s": 0.1268,
+  "overall_pass": true,
+  "failure_count": 0,
+  "failures": []
+}
