@@ -726,6 +726,8 @@ pub type V090Config = V08Config;
 pub type V091Config = V08Config;
 /// `v0.9.2` flagship configuration preset clarity (`68B3` Highway #4 `CombOrbitJump` + `68B2` Certified `FixesGeOne` Single-`L` Gauge Erasure + `68C1` Heavy-Path Binary-Lifting Boundary-Hop Accelerator + `CascUTLC_BF(k=1..20)` Suite).
 pub type V092Config = V08Config;
+/// `v0.9.3` flagship configuration preset clarity (`69B4` Highway #5 `PieceSLP` Multi-Nonterminal Affine-Shift Grammar Solver + `68C2` Unified `JumpPowDetLC` `Pow` + 4-Way Heavy-Path Binary-Lifting Tables).
+pub type V093Config = V08Config;
 
 impl V08Config {
     pub const fn v07_baseline() -> Self {
@@ -1050,6 +1052,27 @@ impl V08Config {
             audit_orig_comm: true,
             ..Self::v092_sound()
         }
+    }
+
+    /// Flagship `v0.9.3` 100% proved-sound preset (`69B4` Highway #5 `PieceSLP` + `68C2` Unified
+    /// `JumpPowDetLC` + Highway #4 + `FixesGeOne` opt-in; `BetaQuery = 0`, `0` `unsafe`, `+0B` PODs!).
+    pub const fn v093_sound() -> Self {
+        Self::v092_sound()
+    }
+
+    /// Proved-sound `v0.9.3` with opt-in certified `FixesGeOne` single-`Lam` self-loop gauge erasure.
+    pub const fn v093_sound_gauge_erasure() -> Self {
+        Self::v092_sound_gauge_erasure()
+    }
+
+    /// Proved-sound `v0.9.3` + `SL_2(F_65521)` same-origin COMM kills.
+    pub const fn v093_sound_sl2() -> Self {
+        Self::v092_sound_sl2()
+    }
+
+    /// Diagnostic `v0.9.3` full 3-way audit (`audit_rank_gramcut` + `audit_orig_comm` + `58C` `oa=ob => a_∞=0`).
+    pub const fn audit_v093() -> Self {
+        Self::audit_v092()
     }
 
     /// Diagnostic `v0.8.7` live Lohrey `W = *_o C_2 ↪ F_2 ⋊_σ C_2` reflection-key audit + `58C` `a_∞=0`!
@@ -6276,6 +6299,10 @@ impl IN4INHwMachine {
         Self::new_v08(cfg, v092)
     }
 
+    pub fn new_v093(cfg: SlabConfig, v093: V093Config) -> Self {
+        Self::new_v08(cfg, v093)
+    }
+
     pub fn set_v08_config(&mut self, v08: V08Config) {
         self.l0.v08 = v08;
         self.l0.ensure_rank_gramcut_allocated();
@@ -8245,6 +8272,20 @@ impl ConvergedHwConfig {
     pub fn v092_sound_gauge_erasure() -> Self {
         Self {
             v08: V092Config::v092_sound_gauge_erasure(),
+            ..Self::default()
+        }
+    }
+
+    pub fn v093_sound() -> Self {
+        Self {
+            v08: V093Config::v093_sound(),
+            ..Self::default()
+        }
+    }
+
+    pub fn v093_sound_gauge_erasure() -> Self {
+        Self {
+            v08: V093Config::v093_sound_gauge_erasure(),
             ..Self::default()
         }
     }

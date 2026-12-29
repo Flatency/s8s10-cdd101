@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Track 68F2: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.9.2`)
+//! Track 69F1: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.9.3`)
 //!
 //! Next-Generation Flagship Hardware-First Converged Flat-Slab Engine:
 //! - 100% Safe (`#![forbid(unsafe_code)]`), Zero-Dependency, Zero-Heap-Per-Node
@@ -7,6 +7,22 @@
 //!   `L0BkSlot=32B`, `L1RopeSlot=64B`, `L1BitSlot=64B`, `L1BitAuxSlot=64B`, `BigLimbSlot=64B`,
 //!   `ZEntrySlot=32B`, `BasePtSlot=8B`, `IOMsg=32B`) AND 4 `RangeTable_DAG` POD widths
 //!   (`RtHead=8B`, `RtRecSlot=32B`, `DagRopeNode=64B`, `DagJumpNode=32B`) — `+0B`!
+//! - `v0.9.3` Upgrades (`69B4` + `68C2` + `69F1`):
+//!   - **Highway #5 (`69B4`) `PieceSLP` Multi-Nonterminal Affine-Shift Grammar Solver (`src/highway5.rs`)**:
+//!     Zero-randomness, zero-hashing exact Conjugate-Shift Support decomposition (`SlpNode` / `SlpStepDesc`)
+//!     + `O(1)` signed/inverted nonterminals (`-X`) + single-shift `O(depth)` disjoint-support leaf
+//!     routing + canonical DAG-memoized hierarchical block-transfer orbit automaton (`traverse_slp_nt`),
+//!     crushing ALL 5 `69B1`/`69B4` Highway-#4 breakers (`TinyChurchMixed_v0(k8,s8)[LIFO]`,
+//!     `BFLW_SignedComb_v1(k=2..8)[FIFO]`, `ThueMorseComb_BF(k=2..10)[FIFO]`, `SS_AltCasc(n=4..7)[FIFO]`,
+//!     `FibComb_BF(k=3..12)[FIFO]` skipping `86,741+` steps!) AND `k = 1..50` symbolic multi-nonterminal
+//!     `ThueMorseCombDAG`, `FibCombDAG`, and `SignedBflwCombDAG` (`> 10^{15}` bumps in `< 1 ms`)!
+//!   - **`68C2` Unified `JumpPowDetLC` (`Pow` + 4-Way Heavy-Path Binary-Lifting Tables, `src/heavy_jump.rs` + `src/bits.rs`)**:
+//!     Exact `JumpPowStore` with 2048-bit stack-allocated `JpLen`, `JpGate::{Leaf, Cat, Pow}`,
+//!     `O(|D| log |D|)` 4-way tables (`|D|*(4*log2|D|+9)` entries), `jp_left_spine`, `jp_right_spine`,
+//!     `jp_strip_trailing_ones`, `jp_pop_front(k <= 21)`, `jp_heavy_char_at`, `jp_heavy_split`,
+//!     `O(1)` `jp_same_base_pow_lcp`, and unified `jp_top_down_lcp` (`PowExpTower(10)` `2^{1024}` bits
+//!     in `<= 5` hops, `Fib(100) ++ 0 ++ 1^{2^{64}}` dropping `2^{64}` trailing ones in `<= 9` hops,
+//!     `SameBasePow(2^{64}, 2^{64}-1)` LCP in `<= 3` steps) + `BitSlabStore` `O(1)` same-base `Rep` LCP!
 //! - `v0.9.2` Upgrades (`68B2` + `68B3` + `68C1` + `68F2`):
 //!   - **Highway #4 Symbolic `CombOrbitJump` & Zero-Ray Conjugate Normalization (`src/highway4.rs`)**:
 //!     Zero-randomness, zero-hashing `ExactFGCanonStore` (with exact associative `z_aff` monoid on
@@ -147,6 +163,7 @@ pub mod det_lc;
 pub mod fast_layer0;
 pub mod heavy_jump;
 pub mod highway4;
+pub mod highway5;
 pub mod layer0;
 pub mod layer1;
 pub mod rangetable_dag;

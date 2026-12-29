@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! CLI Benchmark & Hardware Telemetry Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.9.2`).
+//! CLI Benchmark & Hardware Telemetry Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.9.3`).
 
 use std::env;
 use std::fs;
@@ -9,22 +9,24 @@ use std::time::Instant;
 
 use in4in_gpu_slab_rs::benchmarks::{
     make_adv_deep_comm_b, make_alt_b68_b0101_s1, make_asym_l6r4_zc4e1_zc5e3,
-    make_asym_l8r4_zc4e1_zc7e5, make_asym_r4l6_zc4e1_zc5e3, make_cant_then_sq_box,
-    make_casc_utlc_bf, make_comm4_sq, make_cpl_3way_l16_n4_sk_b3, make_cpl_3way_l16_n4_sk_i_5_2,
-    make_cpl_3way_l32_n4_sk_b3, make_cpl_3way_l32_rk5_n4_sk_rk5_b3,
+    make_asym_l8r4_zc4e1_zc7e5, make_asym_r4l6_zc4e1_zc5e3, make_bflw_comm_comb_casc,
+    make_cant_then_sq_box, make_casc_utlc_bf, make_comm4_sq, make_cpl_3way_l16_n4_sk_b3,
+    make_cpl_3way_l16_n4_sk_i_5_2, make_cpl_3way_l32_n4_sk_b3, make_cpl_3way_l32_rk5_n4_sk_rk5_b3,
     make_cpl_3way_l32_tmrk4_n4_sk_b3, make_cpl_3way_l5r3, make_cpl_4_l64_rk6_n4_rk6_b3_743,
     make_cpl_h7_nke, make_cpl_h7jk1_zeroc4e1, make_cpl_h7jk1_zeroc4e2, make_ct_arg_loop,
     make_ct_t2, make_d_alt_s1, make_dbl_zeroc_k4e1_k4e2, make_dbl_zeroc_k4e1_k5e1,
     make_dbl_zeroc_k5e1_k4e2, make_dead_fan, make_double_conj_m, make_evo_325, make_exp_rocket,
-    make_fc_4step, make_ho_cant_sq, make_min_b68f0_lin, make_nb_s509_casc, make_nestl_k5_d6_e2,
-    make_omega, make_rc2_dsh1, make_rc2_not_c2g, make_read_pn, make_shared_fib_core_ua_ub,
-    make_shared_nest_cant_ua, make_shared_nest_sq_ua, make_shared_tm_core_ua_ub,
-    make_sq_alt_f0f1, make_sq_c2_on_cant, make_sub_bump_bf_k2s4, make_t_dual_tqbf, make_t_eq_tqbf,
-    make_tiny_church_bf, make_tm_exp_rocket, make_tm_ua_ub, make_ut_c2_d_kxi, make_ut_c2c2c2_d_kxi,
-    make_ut_c2c3_d_kxi, make_ut_c3_d_i, make_ut_c3c3_d_kxi, make_ut_comm3_kret, make_ut_d_di,
-    make_ut_d_inout_has_lam, make_ut_direct_ua3_ki3, make_ut_eq_exp_h2, make_ut_eq_exp_h2_comm3,
-    make_ut_g_hybrid, make_ut_g_mini, make_ut_het_prog_comm16, make_ut_inout_has_lam_arg_fan,
-    make_ut_m1, make_ut_nest_lk4d5e1, make_ut_tower_b2sol, make_veri_sq, make_zeroc_k5_d6_e1,
+    make_fc_4step, make_fib_comb_casc, make_ho_cant_sq, make_min_b68f0_lin, make_nb_s509_casc,
+    make_nestl_k5_d6_e2, make_omega, make_rc2_dsh1, make_rc2_not_c2g, make_read_pn,
+    make_shared_fib_core_ua_ub, make_shared_nest_cant_ua, make_shared_nest_sq_ua,
+    make_shared_tm_core_ua_ub, make_sq_alt_f0f1, make_sq_c2_on_cant, make_sub_bump_bf_k2s4,
+    make_subset_sum_casc, make_t_dual_tqbf, make_t_eq_tqbf, make_thue_morse_comb_casc,
+    make_tiny_church_bf, make_tiny_church_mixed, make_tm_exp_rocket, make_tm_ua_ub,
+    make_ut_c2_d_kxi, make_ut_c2c2c2_d_kxi, make_ut_c2c3_d_kxi, make_ut_c3_d_i,
+    make_ut_c3c3_d_kxi, make_ut_comm3_kret, make_ut_d_di, make_ut_d_inout_has_lam,
+    make_ut_direct_ua3_ki3, make_ut_eq_exp_h2, make_ut_eq_exp_h2_comm3, make_ut_g_hybrid,
+    make_ut_g_mini, make_ut_het_prog_comm16, make_ut_inout_has_lam_arg_fan, make_ut_m1,
+    make_ut_nest_lk4d5e1, make_ut_tower_b2sol, make_veri_sq, make_zeroc_k5_d6_e1,
     make_zeroc_k5_d6_e3, QbfMatrix,
 };
 use in4in_gpu_slab_rs::bigint::FlatLen;
@@ -45,10 +47,17 @@ use in4in_gpu_slab_rs::det_lc::{
     SharedArenaCaseResult, SharedArenaLcpH2HRow, TurboDetLC,
 };
 use in4in_gpu_slab_rs::heavy_jump::{
-    audit_heavy_jump_dag_root, build_fib_dag, build_tm_dag, convert_detlc_to_heavy_jump_dag,
+    audit_heavy_jump_dag_root, audit_jump_pow_store_root, build_fib100_unified_jp_store,
+    build_fib_dag, build_fib_jp_store, build_pow_exp_tower_jp_store,
+    build_same_base_pow_pair_jp_store, build_tm_dag, build_tm_jp_store,
+    convert_detlc_to_heavy_jump_dag, convert_detlc_to_jump_pow_store, JpLen,
 };
 use in4in_gpu_slab_rs::highway4::{
     run_gauge_erasure_closed_utlc_case, run_highway4_closed_utlc_case, run_symbolic_fslp_case,
+};
+use in4in_gpu_slab_rs::highway5::{
+    run_highway5_closed_utlc_case, run_symbolic_fib_comb_dag, run_symbolic_signed_bflw_comb_dag,
+    run_symbolic_thue_morse_comb_dag, H5Sched,
 };
 use in4in_gpu_slab_rs::layer0::{
     reduce_converged_hw, reduce_converged_hw_reusable, BetaFreeMode, ConvergedHwConfig,
@@ -987,13 +996,20 @@ fn parse_v08_mode(s: &str) -> (&'static str, V08Config) {
         "v090-sound-sl2" => ("v090-sound-sl2", V08Config::v090_sound_sl2()),
         "v091-sound" | "v091" => ("v091-sound", V08Config::v091_sound()),
         "v091-sound-sl2" => ("v091-sound-sl2", V08Config::v091_sound_sl2()),
-        "sound" | "v092-sound" | "v092" | "fast" => ("v092-sound", V08Config::v092_sound()),
-        "sound-erase" | "v092-sound-erase" | "v092-erase" => (
+        "v092-sound" | "v092" => ("v092-sound", V08Config::v092_sound()),
+        "v092-sound-erase" | "v092-erase" => (
             "v092-sound-erase",
             V08Config::v092_sound_gauge_erasure(),
         ),
-        "sound-sl2" | "v092-sound-sl2" => ("v092-sound-sl2", V08Config::v092_sound_sl2()),
+        "v092-sound-sl2" => ("v092-sound-sl2", V08Config::v092_sound_sl2()),
+        "sound" | "v093-sound" | "v093" | "fast" => ("v093-sound", V08Config::v093_sound()),
+        "sound-erase" | "v093-sound-erase" | "v093-erase" => (
+            "v093-sound-erase",
+            V08Config::v093_sound_gauge_erasure(),
+        ),
+        "sound-sl2" | "v093-sound-sl2" => ("v093-sound-sl2", V08Config::v093_sound_sl2()),
         "sound-uncond" => ("sound-uncond", V08Config::v08_sound_uncond()),
+        "audit-v093" => ("audit-v093", V08Config::audit_v093()),
         "audit-v092" => ("audit-v092", V08Config::audit_v092()),
         "audit-v091" => ("audit-v091", V08Config::audit_v091()),
         "audit-v090" => ("audit-v090", V08Config::audit_v090()),
@@ -1072,7 +1088,9 @@ fn run_cli() {
     let mut profile_v090 = false;
     let mut profile_v091 = false;
     let mut profile_v092 = false;
+    let mut profile_v093 = false;
     let mut bench_highway4 = false;
+    let mut bench_highway5 = false;
     let mut bench_jumprope = false;
     let mut bench_detlc = false;
     let mut bench_detlc_bit = false;
@@ -1111,7 +1129,9 @@ fn run_cli() {
             "--profile-v090" => profile_v090 = true,
             "--profile-v091" => profile_v091 = true,
             "--profile-v092" => profile_v092 = true,
+            "--profile-v093" => profile_v093 = true,
             "--bench-highway4" => bench_highway4 = true,
+            "--bench-highway5" => bench_highway5 = true,
             "--bench-jumprope" => bench_jumprope = true,
             "--bench-detlc" => bench_detlc = true,
             "--bench-detlc-bit" => bench_detlc_bit = true,
@@ -1182,7 +1202,7 @@ fn run_cli() {
 
     let sz = struct_size_audit();
     println!(
-        "IN4IN-HW (in4in_gpu_slab_rs v0.9.2, lcp={:?}, sched={:?}, mode={}) Struct Sizes: FastL0Cell={}B, L0Slot={}B, L0BkSlot={}B, L1RopeSlot={}B, L1BitSlot={}B, L1BitAuxSlot={}B, BigLimbSlot={}B, ZEntrySlot={}B, BasePtSlot={}B, IOMsg={}B",
+        "IN4IN-HW (in4in_gpu_slab_rs v0.9.3, lcp={:?}, sched={:?}, mode={}) Struct Sizes: FastL0Cell={}B, L0Slot={}B, L0BkSlot={}B, L1RopeSlot={}B, L1BitSlot={}B, L1BitAuxSlot={}B, BigLimbSlot={}B, ZEntrySlot={}B, BasePtSlot={}B, IOMsg={}B",
         lcp_mode,
         sched_policy,
         v08_mode_name,
@@ -1243,7 +1263,9 @@ fn run_cli() {
         && !profile_v090
         && !profile_v091
         && !profile_v092
+        && !profile_v093
         && !bench_highway4
+        && !bench_highway5
         && !bench_jumprope
         && !bench_detlc
         && !bench_detlc_bit
@@ -1255,6 +1277,382 @@ fn run_cli() {
     {
         println!("Usage: in4in_gpu_slab_rs --bench-all|--bench-ladders|--bench-sched|--bench-conv-ladders|--bench-titans|--profile-ladders|--profile-v083|--profile-v084|--profile-v085|--profile-v086|--profile-v087|--profile-v088|--profile-v089|--profile-v090|--profile-v091|--bench-jumprope|--bench-detlc|--bench-detlc-bit|--bench-shared-arena|--bench-lohrey|--bench-shared-cant|--bench-crucible-58|--audit-v08 [--v08-mode baseline|v08-sound|...|v090-sound|v091-sound|sound|audit-v091|audit-lohrey] [--lcp-mode off|lazy|always] [--sched-policy fifo|lifo|demand-prio|beta-first] [--comm4-cap S] [--json-out results.json]");
         println!("       in4in_gpu_slab_rs --suite tests_eal|tests|uni_tower2 [--v08-mode ...] [--threads 1|4] [--timeout S]");
+        return;
+    }
+
+    if bench_highway5 {
+        // Track 69F1 (`v0.9.3`): Highway #5 (`PieceSLP` Multi-Nonterminal Affine-Shift Grammar
+        // Solver) + `68C2` Unified `JumpPowDetLC` (`Pow` + 4-Way Heavy-Path Binary-Lifting Tables)!
+        let t_all = Instant::now();
+        println!("========================================================================================================================");
+        println!("IN4IN-HW v0.9.3 — HIGHWAY #5 (PieceSLP Multi-Nonterminal Solver) + 68C2 UNIFIED JumpPowDetLC");
+        println!("========================================================================================================================");
+
+        let mut h5_total_mm = 0u64;
+        let mut h5_total_leaks = 0u64;
+        let mut breakers_json: Vec<String> = Vec::new();
+        let mut sym_json: Vec<String> = Vec::new();
+        let mut jp_json: Vec<String> = Vec::new();
+
+        println!("\n[SUITE A] Closed-UTLC 5 Highway-#4 Breakers Crushed by Highway #5 (`PieceSLP`) + Regression:");
+        let mut breaker_specs: Vec<(String, TermArena, TermId, H5Sched, u64, u64)> = Vec::new();
+        // 1. TinyChurchMixed_v0 (k4 & k8, LIFO & se_dpn)
+        for &(nm, km, sm, sc, ms, fl_st) in &[
+            ("TinyChurchMixed_v0(k4,s4)[lifo]", 4u8, 4u8, H5Sched::Lifo, 700u64, 700u64),
+            ("TinyChurchMixed_v0(k8,s8)[lifo]", 8, 8, H5Sched::Lifo, 750, 750),
+            ("TinyChurchMixed_v0(k8,s8)[se_dpn]", 8, 8, H5Sched::SeDpn, 750, 750),
+        ] {
+            let mut a = TermArena::new();
+            let r = make_tiny_church_mixed(&mut a, km, sm, 0);
+            breaker_specs.push((nm.to_string(), a, r, sc, ms, fl_st));
+        }
+        // 2. BFLW_SignedComb_v1(k=2..8)[FIFO]
+        for &(k, ms, fl_st) in &[
+            (2usize, 300u64, 300u64),
+            (4, 440, 440),
+            (6, 560, 560),
+            (7, 650, 650),
+            (8, 720, 720),
+        ] {
+            let mut a = TermArena::new();
+            let r = make_bflw_comm_comb_casc(&mut a, k, k, 1);
+            breaker_specs.push((format!("BFLW_SignedComb_v1(k={})[fifo]", k), a, r, H5Sched::Fifo, ms, fl_st));
+        }
+        // 3. ThueMorseComb_BF(k=2..10)[FIFO] (up to 1,024 bumps!)
+        for &(k, ms, fl_st) in &[
+            (2usize, 260u64, 260u64),
+            (4, 380, 380),
+            (6, 520, 520),
+            (8, 680, 680),
+            (10, 850, 0),
+        ] {
+            let mut a = TermArena::new();
+            let r = make_thue_morse_comb_casc(&mut a, k, k, 2, 2);
+            breaker_specs.push((format!("ThueMorseComb_BF(k={})[fifo]", k), a, r, H5Sched::Fifo, ms, fl_st));
+        }
+        // 4. SS_AltCasc(n=4..7)[FIFO]
+        for &(nm, ws, s_it, ms, fl_st) in &[
+            ("SS_AltCasc(n=4)[fifo]", &[1usize, 3, 7, 17][..], 4usize, 480u64, 480u64),
+            ("SS_AltCasc(n=5)[fifo]", &[1, 3, 7, 17, 37][..], 5, 540, 540),
+            ("SS_AltCasc(n=6)[fifo]", &[1, 3, 7, 17, 37, 81][..], 6, 620, 620),
+            ("SS_AltCasc(n=7)[fifo]", &[1, 3, 7, 17, 37, 81, 167][..], 7, 700, 0),
+        ] {
+            let mut a = TermArena::new();
+            let r = make_subset_sum_casc(&mut a, ws, s_it, 2, true);
+            breaker_specs.push((nm.to_string(), a, r, H5Sched::Fifo, ms, fl_st));
+        }
+        // 5. FibComb_BF(k=3..12)[FIFO] + high-k `FibComb_BF(k=16, s=16)[FIFO]` (> 100,000 steps skipped in ms!)
+        for &(k, s_it, ms, fl_st) in &[
+            (3usize, 3usize, 320u64, 320u64),
+            (6, 6, 480, 480),
+            (9, 7, 650, 650),
+            (11, 8, 800, 0),
+            (12, 9, 900, 0),
+            (16, 16, 1250, 0),
+        ] {
+            let mut a = TermArena::new();
+            let r = make_fib_comb_casc(&mut a, k, s_it, 2);
+            breaker_specs.push((format!("FibComb_BF(k={})[fifo]", k), a, r, H5Sched::Fifo, ms, fl_st));
+        }
+        // 6. Regression: CascUTLC_BF(k=8)[LIFO] & CascUTLC_BF(k=10)[LIFO]
+        for &(k, ms, fl_st) in &[(8usize, 800u64, 800u64), (10, 900, 0)] {
+            let mut a = TermArena::new();
+            let r = make_casc_utlc_bf(&mut a, k);
+            breaker_specs.push((format!("CascUTLC_BF(k={})[lifo]", k), a, r, H5Sched::Lifo, ms, fl_st));
+        }
+
+        for (nm, a, r, sc, ms, fl_st) in breaker_specs {
+            let res = run_highway5_closed_utlc_case(&nm, &a, r, sc, ms, true, fl_st);
+            h5_total_mm += res.mismatches;
+            h5_total_leaks += res.leaks;
+            let fl_str = match (res.w_flat, res.wall_flat_ms) {
+                (Some(wf), Some(wm)) => format!("W={:4} ({:7.2}ms) eq={}", wf, wm, res.flat_parity_exact.unwrap_or(false)),
+                _ => "skipped (exp)     ".to_string(),
+            };
+            println!(
+                "  {:34} ast={:3} u={:3} | Flat: {} | H5: W={:3} ops={:6} slpN={:2} trav={:3} skip={:6} ({:6.2}ms) | mm={}",
+                res.name, res.ast_size, res.steps, fl_str, res.w_highway5, res.ops_highway5,
+                res.slp_nodes_recognized, res.slp_trav_cache_hits, res.steps_skipped, res.wall_h5_ms, res.mismatches
+            );
+            breakers_json.push(format!(
+                "{{\"name\":\"{}\",\"sched\":\"{}\",\"ast_size\":{},\"steps\":{},\"pn_queries\":{},\"ann\":{},\"comm\":{},\"w_h5\":{},\"ops_h5\":{},\"wall_h5_ms\":{:.3},\"slp_nodes\":{},\"slp_route_hits\":{},\"slp_bypass_hits\":{},\"slp_trav_hits\":{},\"slp_gap_skips\":{},\"comb_orbit_jumps\":{},\"steps_skipped\":{},\"w_flat\":{},\"ops_flat\":{},\"wall_flat_ms\":{},\"flat_parity_exact\":{},\"mismatches\":{},\"leaks\":{}}}",
+                res.name,
+                res.sched,
+                res.ast_size,
+                res.steps,
+                res.pn_queries,
+                res.ann,
+                res.comm,
+                res.w_highway5,
+                res.ops_highway5,
+                res.wall_h5_ms,
+                res.slp_nodes_recognized,
+                res.slp_route_hits,
+                res.slp_bypass_hits,
+                res.slp_trav_cache_hits,
+                res.slp_gap_skips,
+                res.comb_orbit_jumps,
+                res.steps_skipped,
+                res.w_flat.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                res.ops_flat.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                res.wall_flat_ms.map(|v| format!("{:.3}", v)).unwrap_or_else(|| "null".into()),
+                res.flat_parity_exact.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                res.mismatches,
+                res.leaks,
+            ));
+        }
+
+        println!("\n[SUITE B] Symbolic Multi-Nonterminal Combs `k = 1..50+` (`> 10^{{15}}` bumps in `< 1 ms`!):");
+        for &k in &[1u32, 4, 8, 20, 30, 40, 50] {
+            let tm = run_symbolic_thue_morse_comb_dag(k, true);
+            h5_total_mm += tm.mismatches;
+            println!(
+                "  {:18} k={:2} bumps={:17} gates={:3} | W_h5={:2} ops={:5} slpN={:3} trav={:3} skip={:17} ({:6.3}ms) | W_fl={:4} oracle={}",
+                tm.family, tm.k, tm.total_bumps, tm.dag_gates, tm.w_highway5, tm.ops_highway5,
+                tm.slp_nodes_recognized, tm.slp_trav_cache_hits, tm.steps_skipped, tm.wall_h5_ms,
+                tm.w_flat.map(|v| v.to_string()).unwrap_or_else(|| "-".into()), tm.exact_oracle_match
+            );
+            sym_json.push(format!(
+                "{{\"family\":\"{}\",\"k\":{},\"total_bumps\":{},\"orbit_steps\":{},\"dag_gates\":{},\"w_h5\":{},\"ops_h5\":{},\"wall_h5_ms\":{:.4},\"slp_nodes\":{},\"trav_hits\":{},\"steps_skipped\":{},\"w_flat\":{},\"exact_oracle_match\":{},\"mismatches\":{}}}",
+                tm.family, tm.k, tm.total_bumps, tm.orbit_steps, tm.dag_gates, tm.w_highway5, tm.ops_highway5,
+                tm.wall_h5_ms, tm.slp_nodes_recognized, tm.slp_trav_cache_hits, tm.steps_skipped,
+                tm.w_flat.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                tm.exact_oracle_match, tm.mismatches
+            ));
+        }
+        for &k in &[1u32, 4, 8, 20, 30, 40, 50] {
+            let sb = run_symbolic_signed_bflw_comb_dag(k, true);
+            h5_total_mm += sb.mismatches;
+            println!(
+                "  {:18} k={:2} bumps={:17} gates={:3} | W_h5={:2} ops={:5} slpN={:3} trav={:3} skip={:17} ({:6.3}ms) | W_fl={:4} oracle={}",
+                sb.family, sb.k, sb.total_bumps, sb.dag_gates, sb.w_highway5, sb.ops_highway5,
+                sb.slp_nodes_recognized, sb.slp_trav_cache_hits, sb.steps_skipped, sb.wall_h5_ms,
+                sb.w_flat.map(|v| v.to_string()).unwrap_or_else(|| "-".into()), sb.exact_oracle_match
+            );
+            sym_json.push(format!(
+                "{{\"family\":\"{}\",\"k\":{},\"total_bumps\":{},\"orbit_steps\":{},\"dag_gates\":{},\"w_h5\":{},\"ops_h5\":{},\"wall_h5_ms\":{:.4},\"slp_nodes\":{},\"trav_hits\":{},\"steps_skipped\":{},\"w_flat\":{},\"exact_oracle_match\":{},\"mismatches\":{}}}",
+                sb.family, sb.k, sb.total_bumps, sb.orbit_steps, sb.dag_gates, sb.w_highway5, sb.ops_highway5,
+                sb.wall_h5_ms, sb.slp_nodes_recognized, sb.slp_trav_cache_hits, sb.steps_skipped,
+                sb.w_flat.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                sb.exact_oracle_match, sb.mismatches
+            ));
+        }
+        for &k in &[2u32, 6, 12, 25, 40, 50, 74] {
+            let fb = run_symbolic_fib_comb_dag(k, true);
+            h5_total_mm += fb.mismatches;
+            println!(
+                "  {:18} k={:2} bumps={:17} gates={:3} | W_h5={:2} ops={:5} slpN={:3} trav={:3} skip={:17} ({:6.3}ms) | W_fl={:4} oracle={}",
+                fb.family, fb.k, fb.total_bumps, fb.dag_gates, fb.w_highway5, fb.ops_highway5,
+                fb.slp_nodes_recognized, fb.slp_trav_cache_hits, fb.steps_skipped, fb.wall_h5_ms,
+                fb.w_flat.map(|v| v.to_string()).unwrap_or_else(|| "-".into()), fb.exact_oracle_match
+            );
+            sym_json.push(format!(
+                "{{\"family\":\"{}\",\"k\":{},\"total_bumps\":{},\"orbit_steps\":{},\"dag_gates\":{},\"w_h5\":{},\"ops_h5\":{},\"wall_h5_ms\":{:.4},\"slp_nodes\":{},\"trav_hits\":{},\"steps_skipped\":{},\"w_flat\":{},\"exact_oracle_match\":{},\"mismatches\":{}}}",
+                fb.family, fb.k, fb.total_bumps, fb.orbit_steps, fb.dag_gates, fb.w_highway5, fb.ops_highway5,
+                fb.wall_h5_ms, fb.slp_nodes_recognized, fb.slp_trav_cache_hits, fb.steps_skipped,
+                fb.w_flat.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                fb.exact_oracle_match, fb.mismatches
+            ));
+        }
+
+        println!("\n[SUITE C] `68C2` Unified `JumpPowDetLC` (`Pow` + 4-Way Heavy-Path Binary-Lifting Tables):");
+        // C1. Fib(1000) & ThueMorse(1000) & PowExpTower(5, 10)
+        {
+            let (mut st, r) = build_fib_jp_store(1000);
+            let au = audit_jump_pow_store_root("Fib(1000)", &mut st, r);
+            let lcp = st.jp_top_down_lcp(r, 6).unwrap();
+            h5_total_mm += au.mismatches;
+            println!(
+                "  {:28} |D|={:4} H={:4} len={}b | L={:2} R={:2} St={:2} Pop21={:3} | LCP(Fib5)=({}, {}st) | tbl_ok={} mm={}",
+                au.name, au.dag_size, au.height, au.length_bits, au.left_hops, au.right_hops, au.strip_hops,
+                au.pop21_hops, lcp.0.to_decimal_string(), lcp.1, au.tables_exact_formula_ok, au.mismatches
+            );
+            jp_json.push(format!(
+                "{{\"name\":\"{}\",\"dag_size\":{},\"height\":{},\"length_bits\":{},\"tables_entries\":{},\"tables_exact_ok\":{},\"left_hops\":{},\"right_hops\":{},\"strip_hops\":{},\"pop21_hops\":{},\"lcp_steps\":{},\"mismatches\":{}}}",
+                au.name, au.dag_size, au.height, au.length_bits, au.tables_entries, au.tables_exact_formula_ok,
+                au.left_hops, au.right_hops, au.strip_hops, au.pop21_hops, lcp.1, au.mismatches
+            ));
+        }
+        {
+            let (mut st, r, r_dual) = build_tm_jp_store(1000);
+            let au = audit_jump_pow_store_root("ThueMorse(1000)", &mut st, r);
+            let lcp_dual = st.jp_top_down_lcp(r, r_dual).unwrap();
+            let lcp_pref = st.jp_top_down_lcp(r, 10).unwrap();
+            h5_total_mm += au.mismatches;
+            println!(
+                "  {:28} |D|={:4} H={:4} len={}b | L={:2} R={:2} St={:2} Pop21={:3} | LCP(Dual)={}({}st) LCP(TM5)={}({}st) | mm={}",
+                au.name, au.dag_size, au.height, au.length_bits, au.left_hops, au.right_hops, au.strip_hops,
+                au.pop21_hops, lcp_dual.0.to_decimal_string(), lcp_dual.1, lcp_pref.0.to_decimal_string(), lcp_pref.1, au.mismatches
+            );
+            jp_json.push(format!(
+                "{{\"name\":\"{}\",\"dag_size\":{},\"height\":{},\"length_bits\":{},\"tables_entries\":{},\"tables_exact_ok\":{},\"left_hops\":{},\"right_hops\":{},\"strip_hops\":{},\"pop21_hops\":{},\"lcp_dual_steps\":{},\"lcp_pref_steps\":{},\"mismatches\":{}}}",
+                au.name, au.dag_size, au.height, au.length_bits, au.tables_entries, au.tables_exact_formula_ok,
+                au.left_hops, au.right_hops, au.strip_hops, au.pop21_hops, lcp_dual.1, lcp_pref.1, au.mismatches
+            ));
+        }
+        for &k in &[5usize, 10] {
+            let (mut st, r) = build_pow_exp_tower_jp_store(k);
+            let au = audit_jump_pow_store_root(&format!("PowExpTower({})", k), &mut st, r);
+            h5_total_mm += au.mismatches;
+            println!(
+                "  {:28} |D|={:4} H={:4} len={}b | L={:2} R={:2} St={:2} Pop21={:3}(pm={}) | midH={:2}(pm={}) | tbl_ok={} mm={}",
+                au.name, au.dag_size, au.height, au.length_bits, au.left_hops, au.right_hops, au.strip_hops,
+                au.pop21_hops, au.pop21_pow_mod_steps, au.heavy_mid_hops, au.heavy_mid_pow_mod_steps, au.tables_exact_formula_ok, au.mismatches
+            );
+            jp_json.push(format!(
+                "{{\"name\":\"{}\",\"dag_size\":{},\"height\":{},\"length_bits\":{},\"tables_entries\":{},\"tables_exact_ok\":{},\"left_hops\":{},\"right_hops\":{},\"strip_hops\":{},\"pop21_hops\":{},\"pop21_pow_mod\":{},\"heavy_mid_hops\":{},\"heavy_mid_pow_mod\":{},\"mismatches\":{}}}",
+                au.name, au.dag_size, au.height, au.length_bits, au.tables_entries, au.tables_exact_formula_ok,
+                au.left_hops, au.right_hops, au.strip_hops, au.pop21_hops, au.pop21_pow_mod_steps,
+                au.heavy_mid_hops, au.heavy_mid_pow_mod_steps, au.mismatches
+            ));
+        }
+        // C2. SameBasePow(2^64, 2^64 - 1) O(1) LCP
+        {
+            let e1 = JpLen::pow2(64);
+            let e2 = e1.sub_ref(&JpLen::ONE);
+            let (mut st, p1, p2) = build_same_base_pow_pair_jp_store(e1, e2);
+            let sb = st.jp_same_base_pow_lcp(p1, p2).unwrap();
+            let td_lcp = st.jp_top_down_lcp(p1, p2).unwrap();
+            let exp_lcp = e2.mul_ref(&JpLen::from_u64(2));
+            let ok = sb.lcp == exp_lcp && sb.steps == 2 && td_lcp.0 == exp_lcp && td_lcp.1 <= 3;
+            if !ok {
+                h5_total_mm += 1;
+            }
+            println!(
+                "  {:28} |D|={:4} H={:4} | SameBasePowLCP={} ({}st) | TopDownLCP={} ({}st) | ok={}",
+                "SameBasePow(2^64,2^64-1)", st.size(), st.meta_at(p1).height,
+                sb.lcp.to_decimal_string(), sb.steps, td_lcp.0.to_decimal_string(), td_lcp.1, ok
+            );
+            jp_json.push(format!(
+                "{{\"name\":\"SameBasePow(2^64,2^64-1)\",\"dag_size\":{},\"same_base_lcp_steps\":{},\"top_down_lcp_steps\":{},\"lcp_decimal\":\"{}\",\"mismatches\":{}}}",
+                st.size(), sb.steps, td_lcp.1, sb.lcp.to_decimal_string(), if ok { 0 } else { 1 }
+            ));
+        }
+        // C3. Fib(100) Unified Hybrids (`Fib(100)^{2^30}` & `Fib(100) ++ 0 ++ 1^{2^64}`)
+        {
+            let mut st = build_fib100_unified_jp_store();
+            let au102 = audit_jump_pow_store_root("Fib(100)^(2^30)", &mut st, 102);
+            let lcp_pow = st.jp_top_down_lcp(102, 103).unwrap();
+            let lcp_fib = st.jp_top_down_lcp(102, 6).unwrap();
+            let au106 = audit_jump_pow_store_root("Fib(100)++0++1^(2^64)", &mut st, 106);
+            let st106 = st.jp_strip_trailing_ones(106);
+            let ok106 = st106.dropped_ones == JpLen::pow2(64) && st106.taken_hops <= 9;
+            h5_total_mm += au102.mismatches + au106.mismatches + if ok106 { 0 } else { 1 };
+            println!(
+                "  {:28} |D|={:4} H={:4} len={}b | L={:2} R={:2} | LCP(Pow)={}st LCP(Fib5)=({}, {}st) | mm={}",
+                au102.name, au102.dag_size, au102.height, au102.length_bits, au102.left_hops, au102.right_hops,
+                lcp_pow.1, lcp_fib.0.to_decimal_string(), lcp_fib.1, au102.mismatches
+            );
+            println!(
+                "  {:28} |D|={:4} H={:4} len={}b | StripTrailingOnes: dropped=2^64 ({} hops!) | ok={} mm={}",
+                au106.name, au106.dag_size, au106.height, au106.length_bits, st106.taken_hops, ok106, au106.mismatches
+            );
+            jp_json.push(format!(
+                "{{\"name\":\"Fib(100)^(2^30)\",\"dag_size\":{},\"height\":{},\"length_bits\":{},\"left_hops\":{},\"right_hops\":{},\"lcp_pow_steps\":{},\"lcp_fib5_steps\":{},\"mismatches\":{}}}",
+                au102.dag_size, au102.height, au102.length_bits, au102.left_hops, au102.right_hops, lcp_pow.1, lcp_fib.1, au102.mismatches
+            ));
+            jp_json.push(format!(
+                "{{\"name\":\"Fib(100)++0++1^(2^64)\",\"dag_size\":{},\"height\":{},\"length_bits\":{},\"strip_hops\":{},\"dropped_ones_decimal\":\"{}\",\"mismatches\":{}}}",
+                au106.dag_size, au106.height, au106.length_bits, st106.taken_hops, st106.dropped_ones.to_decimal_string(),
+                au106.mismatches + if ok106 { 0 } else { 1 }
+            ));
+        }
+        // C4. Live Closed-UTLC `SharedFib_Core_UA_UB(8)` & `SharedTM_Core_UA_UB(6)` -> `JumpPowStore`!
+        for &(nm, is_fib, k, max_st) in &[
+            ("Live_SharedFib(8)->JP", true, 8usize, 1200u64),
+            ("Live_SharedTM(6)->JP", false, 6, 1400),
+        ] {
+            let mut a = TermArena::new();
+            let r = if is_fib {
+                make_shared_fib_core_ua_ub(&mut a, k)
+            } else {
+                make_shared_tm_core_ua_ub(&mut a, k)
+            };
+            let mut g = in4in_gpu_slab_rs::det_lc::S8Graph::compile(&a, r);
+            let mut td = TurboDetLC::new();
+            let mut ft = in4in_gpu_slab_rs::det_lc::FusedDetLCRangeTable::new();
+            let mut loh = in4in_gpu_slab_rs::det_lc::SharedOnlineLohreyTracker::from_initial_nodes(&mut td, &g.nodes);
+            let mut st_cnt = 0u64;
+            while let Some(&(i_p, j_p)) = g.todo.front() {
+                if st_cnt >= max_st {
+                    break;
+                }
+                let ni = g.nodes[&i_p];
+                let nj = g.nodes[&j_p];
+                let mut pn_is_ann = false;
+                let mut sgn_opt = None;
+                if ni.tag == in4in_gpu_slab_rs::det_lc::S8Tag::P
+                    && nj.tag == in4in_gpu_slab_rs::det_lc::S8Tag::N
+                {
+                    let mw = g.mates[&(in4in_gpu_slab_rs::det_lc::S8Loc::Nd(i_p), 0)].1;
+                    let wa_w = g.words.cat(ni.fw, mw);
+                    let g_w = g.words.cat(wa_w, -nj.fw);
+                    let res = ft.eval_topsign_online(&mut td, &g.words.ops, g_w);
+                    pn_is_ann = res.sgn == 0;
+                    sgn_opt = Some(res.sgn);
+                }
+                let Some((ii, jj, aa, bb, created)) = g.fire_step(pn_is_ann, false) else {
+                    break;
+                };
+                loh.update_after_step(&mut td, ii, jj, aa, bb, sgn_opt, &created);
+                st_cnt += 1;
+            }
+            let mut best_u = 1u32;
+            let mut best_len = FlatLen::ZERO;
+            for uid in 1..(td.node_count() as u32) {
+                let ln = td.length(uid);
+                if ln > best_len {
+                    best_len = ln;
+                    best_u = uid;
+                }
+            }
+            let (mut jp_st, jp_root) = convert_detlc_to_jump_pow_store(&td, best_u, 1);
+            let au = audit_jump_pow_store_root(nm, &mut jp_st, jp_root);
+            h5_total_mm += au.mismatches;
+            println!(
+                "  {:28} |D|={:4} H={:4} len={}b | L={:2} R={:2} St={:2} Pop21={:3} | tbl_ok={} mm={}",
+                au.name, au.dag_size, au.height, au.length_bits, au.left_hops, au.right_hops,
+                au.strip_hops, au.pop21_hops, au.tables_exact_formula_ok, au.mismatches
+            );
+            jp_json.push(format!(
+                "{{\"name\":\"{}\",\"dag_size\":{},\"height\":{},\"length_bits\":{},\"tables_entries\":{},\"tables_exact_ok\":{},\"left_hops\":{},\"right_hops\":{},\"strip_hops\":{},\"pop21_hops\":{},\"mismatches\":{}}}",
+                au.name, au.dag_size, au.height, au.length_bits, au.tables_entries, au.tables_exact_formula_ok,
+                au.left_hops, au.right_hops, au.strip_hops, au.pop21_hops, au.mismatches
+            ));
+        }
+
+        assert_eq!(h5_total_mm, 0, "Highway #5 / JumpPowDetLC mismatch!");
+        assert_eq!(h5_total_leaks, 0, "Highway #5 leak!");
+        let total_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "\n[v093-h5] SUMMARY: ALL_PASS | total_mismatches=0 | total_leaks=0 | total_wall={:.2}ms",
+            total_ms
+        );
+        if let Some(out_p) = json_out {
+            let payload = format!(
+                concat!(
+                    "{{\n",
+                    "  \"engine\": \"in4in_gpu_slab_rs\",\n",
+                    "  \"version\": \"0.9.3\",\n",
+                    "  \"suite\": \"v093_highway5_pieceslp_and_68c2_jumppow\",\n",
+                    "  \"total_mismatches\": {},\n",
+                    "  \"total_leaks\": {},\n",
+                    "  \"total_wall_ms\": {:.3},\n",
+                    "  \"highway5_breakers\": [\n    {}\n  ],\n",
+                    "  \"symbolic_multi_nt_k50\": [\n    {}\n  ],\n",
+                    "  \"unified_jumppow_68c2\": [\n    {}\n  ]\n",
+                    "}}\n"
+                ),
+                h5_total_mm,
+                h5_total_leaks,
+                total_ms,
+                breakers_json.join(",\n    "),
+                sym_json.join(",\n    "),
+                jp_json.join(",\n    "),
+            );
+            fs::write(&out_p, payload).expect("write highway5 json");
+            println!("Wrote Highway #5 + JumpPowDetLC JSON telemetry to {}", out_p);
+        }
         return;
     }
 
@@ -4266,9 +4664,11 @@ fn run_cli() {
         return;
     }
 
-    if profile_v084 || profile_v085 || profile_v086 || profile_v087 || profile_v088 || profile_v089 || profile_v090 || profile_v091 || profile_v092 {
+    if profile_v084 || profile_v085 || profile_v086 || profile_v087 || profile_v088 || profile_v089 || profile_v090 || profile_v091 || profile_v092 || profile_v093 {
         let mut out_rows: Vec<BenchRow> = Vec::new();
-        let tag = if profile_v092 {
+        let tag = if profile_v093 {
+            "v093"
+        } else if profile_v092 {
             "v092"
         } else if profile_v091 {
             "v091"
@@ -4377,7 +4777,7 @@ fn run_cli() {
         if let Some(out_p) = json_out {
             let bj: Vec<String> = out_rows.iter().map(|b| b.to_json()).collect();
             let payload = format!(
-                "{{\"engine\":\"in4in_gpu_slab_rs\",\"version\":\"0.9.2\",\"v08_mode\":\"{}\",\"benchmarks\":[\n  {}\n]}}\n",
+                "{{\"engine\":\"in4in_gpu_slab_rs\",\"version\":\"0.9.3\",\"v08_mode\":\"{}\",\"benchmarks\":[\n  {}\n]}}\n",
                 v08_mode_name,
                 bj.join(",\n  ")
             );

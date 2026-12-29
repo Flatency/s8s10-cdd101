@@ -3547,6 +3547,58 @@ impl<'a> BitCtx<'a> {
         self.bit_take(s, &target)
     }
 
+    /// Track `68C2` (`v0.9.3`) `O(log |D|)` Trailing-Ones Stripper with exact hop telemetry:
+    /// leverages `trail_ones` + binary-lifting `bit_take_with_hops` to strip `1^{2^{64}}`
+    /// across `BitKind::Rep` / `Cat` spines in `O(log |D|)` hops (`+0B` on `L1BitSlot`!).
+    pub fn bit_strip_ones_with_hops(&mut self, s: PassIdx) -> (u32, FlatLen, u32) {
+        let si = s.idx();
+        let to = self.store.trail_ones(si);
+        if to.is_zero() {
+            return (self.take_pass(s), FlatLen::ZERO, 0);
+        }
+        let target = self.store.length(si).sub_ref(&to);
+        let (res, hops) = self.bit_take_with_hops(s, &target);
+        (res, to, hops)
+    }
+
+    /// Track `68C2` (`v0.9.3`) `O(1)` Same-Base `Pow` (`BitKind::Rep`) Exact LCP:
+    /// unwraps at most one `BitKind::Rep` wrapper on `a` and `b`; if they share the exact
+    /// same base node `base_a == base_b`, returns `Some((min(e1, e2) * len(base), 2))` in `O(1)`!
+    pub fn bit_same_base_pow_lcp_with_steps(&self, a: u32, b: u32) -> Option<(FlatLen, u32)> {
+        if a == BIT_EMPTY || b == BIT_EMPTY {
+            return None;
+        }
+        let unwrap_rep = |u: u32| -> (u32, FlatLen) {
+            if self.store.kind(u) == BitKind::Rep {
+                (self.store.left(u), self.store.rep_count(u))
+            } else {
+                (u, FlatLen::ONE)
+            }
+        };
+        let (ba, ea) = unwrap_rep(a);
+        let (bb, eb) = unwrap_rep(b);
+        if ba == bb {
+            let min_e = if ea <= eb { ea } else { eb };
+            let base_len = self.store.length(ba);
+            Some((min_e.mul_ref(&base_len), 2))
+        } else {
+            None
+        }
+    }
+
+    /// Track `68C2` (`v0.9.3`) `O(log |D|)` Front-Pop `k <= 64` (e.g. Thompson-`F` `k <= 21`):
+    /// returns `(prefix_high_aligned_bits, remaining_node, total_hops)`.
+    pub fn bit_pop_front_k_with_hops(&mut self, s: PassIdx, k: u8) -> (u64, u32, u32) {
+        debug_assert!(k <= 64);
+        if k == 0 {
+            return (0, self.take_pass(s), 0);
+        }
+        let si = s.idx();
+        let pref = self.bit_get_range64(si, &FlatLen::ZERO, k);
+        let (rem, hops) = self.bit_drop_front_with_hops(s, &FlatLen::from_u64(k as u64));
+        (pref, rem, hops)
+    }
+
     // =========================================================================
     // Zero-Alloc Range Extraction, Cursor Queries & Exact Prefix/Sub-Range Hash
     // =========================================================================

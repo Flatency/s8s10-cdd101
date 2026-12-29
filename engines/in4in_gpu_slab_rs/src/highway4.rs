@@ -329,7 +329,7 @@ impl ExactFGCanonStore {
 // =============================================================================
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum CombKind {
+pub(crate) enum CombKind {
     Base {
         base_g: i32,
     },
@@ -349,28 +349,28 @@ enum CombKind {
 }
 
 #[derive(Copy, Clone, Debug)]
-struct CombDesc {
-    kind: CombKind,
-    z_lo: u64,
-    z_hi: u64,
+pub(crate) struct CombDesc {
+    pub(crate) kind: CombKind,
+    pub(crate) z_lo: u64,
+    pub(crate) z_hi: u64,
 }
 
 #[derive(Copy, Clone, Debug)]
-struct CombStepDesc {
-    comb_id: usize,
-    a_pre: i64,
-    req_pre: u64,
-    a_post: i64,
-    req_post: u64,
-    net_dz: i64,
+pub(crate) struct CombStepDesc {
+    pub(crate) comb_id: usize,
+    pub(crate) a_pre: i64,
+    pub(crate) req_pre: u64,
+    pub(crate) a_post: i64,
+    pub(crate) req_post: u64,
+    pub(crate) net_dz: i64,
 }
 
 #[derive(Clone, Debug)]
-struct ConjPowDesc {
-    base_g: i32,
-    power: u64,
-    l_facs: Vec<i32>,
-    r_facs: Vec<i32>,
+pub(crate) struct ConjPowDesc {
+    pub(crate) base_g: i32,
+    pub(crate) power: u64,
+    pub(crate) l_facs: Vec<i32>,
+    pub(crate) r_facs: Vec<i32>,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -400,7 +400,7 @@ fn lcm_u64(a: u64, b: u64) -> Option<u64> {
 }
 
 #[inline(always)]
-fn i128_to_i64_safe(v: i128) -> Option<i64> {
+pub(crate) fn i128_to_i64_safe(v: i128) -> Option<i64> {
     if v >= (i64::MIN as i128 / 4) && v <= (i64::MAX as i128 / 4) {
         Some(v as i64)
     } else {
@@ -409,7 +409,7 @@ fn i128_to_i64_safe(v: i128) -> Option<i64> {
 }
 
 #[inline(always)]
-fn i128_to_u64_safe(v: i128) -> Option<u64> {
+pub(crate) fn i128_to_u64_safe(v: i128) -> Option<u64> {
     if v >= 0 && v <= (u64::MAX as i128 / 4) {
         Some(v as u64)
     } else {
@@ -429,13 +429,13 @@ fn i128_to_u64_safe(v: i128) -> Option<u64> {
 pub struct SymbolicCombSolver {
     pub base: FusedDetLCRangeTable,
     pub fg: ExactFGCanonStore,
-    comb_pool: Vec<CombDesc>,
+    pub(crate) comb_pool: Vec<CombDesc>,
     doub_memo: BTreeMap<i32, Option<(i32, Vec<i32>, Vec<i32>, Vec<i32>)>>,
     comb_memo: BTreeMap<i32, Option<usize>>,
     step_memo: BTreeMap<i32, Option<CombStepDesc>>,
     pow_memo: BTreeMap<i32, Option<ConjPowDesc>>,
     unit_supp_memo: BTreeMap<i32, Option<(u64, u64)>>,
-    in_analysis: bool,
+    pub(crate) in_analysis: bool,
     // Highway #4 telemetry
     pub comb_norm_hits: u64,
     pub comb_bypass_hits: u64,
@@ -484,7 +484,7 @@ impl SymbolicCombSolver {
     }
 
     #[inline(always)]
-    fn z_count(td: &TurboDetLC, frac: u32) -> Option<u64> {
+    pub(crate) fn z_count(td: &TurboDetLC, frac: u32) -> Option<u64> {
         if frac == 0 {
             return Some(0);
         }
@@ -501,7 +501,7 @@ impl SymbolicCombSolver {
     }
 
     #[inline]
-    fn shift_z(td: &mut TurboDetLC, frac: u32, d: i64) -> u32 {
+    pub(crate) fn shift_z(td: &mut TurboDetLC, frac: u32, d: i64) -> u32 {
         if d == 0 {
             return frac;
         }
@@ -530,14 +530,14 @@ impl SymbolicCombSolver {
     }
 
     #[inline(always)]
-    fn req_z_stay_unit(z: (i128, i128)) -> Option<u64> {
+    pub(crate) fn req_z_stay_unit(z: (i128, i128)) -> Option<u64> {
         let (a, p) = z;
         let r = 0i128.max(-p).max(a);
         i128_to_u64_safe(r)
     }
 
     #[inline]
-    fn is_pure_zray(&mut self, words: &[WireOp], wid: i32) -> bool {
+    pub(crate) fn is_pure_zray(&mut self, words: &[WireOp], wid: i32) -> bool {
         Self::is_pure_zray_val(self.base.z_aff(words, wid))
     }
 
@@ -565,7 +565,7 @@ impl SymbolicCombSolver {
 
     // --- Structural Doubling Detector (`L ; G ; M ; G ; R`) ---
 
-    fn detect_doubling(
+    pub(crate) fn detect_doubling(
         &mut self,
         words: &[WireOp],
         g: i32,
@@ -626,7 +626,7 @@ impl SymbolicCombSolver {
 
     // --- Exact Unit-Support Verification (`∀ x > 1, g(x) = x`) ---
 
-    fn verify_base_unit_support(
+    pub(crate) fn verify_base_unit_support(
         &mut self,
         td: &mut TurboDetLC,
         words: &[WireOp],
@@ -756,7 +756,7 @@ impl SymbolicCombSolver {
 
     // --- Exact Conjugate-Pair Free-Group Factorization (`L ; G ; M ; G ; R`) ---
 
-    fn split_conjugate_pair(
+    pub(crate) fn split_conjugate_pair(
         &mut self,
         words: &[WireOp],
         l: &[i32],
@@ -935,7 +935,7 @@ impl SymbolicCombSolver {
         None
     }
 
-    fn get_comb_step_desc(
+    pub(crate) fn get_comb_step_desc(
         &mut self,
         td: &mut TurboDetLC,
         words: &[WireOp],
@@ -1063,7 +1063,7 @@ impl SymbolicCombSolver {
 
     // --- Exact Conjugated Power Tower Detection (`H_s = W_L ; G^{2^s} ; W_R`) ---
 
-    fn get_conj_pow_desc(&mut self, words: &[WireOp], g: i32) -> Option<ConjPowDesc> {
+    pub(crate) fn get_conj_pow_desc(&mut self, words: &[WireOp], g: i32) -> Option<ConjPowDesc> {
         if let Some(hit) = self.pow_memo.get(&g) {
             return hit.clone();
         }
@@ -1404,7 +1404,7 @@ impl SymbolicCombSolver {
 
     // --- Exact Symbolic `CombOrbitJump` on `base_g^{total_steps}(pt)` ---
 
-    fn eval_power_comb_orbit(
+    pub(crate) fn eval_power_comb_orbit(
         &mut self,
         td: &mut TurboDetLC,
         words: &[WireOp],

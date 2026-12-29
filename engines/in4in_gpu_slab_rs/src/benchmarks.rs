@@ -4149,3 +4149,807 @@ pub fn make_zero_comm_subset_sum_comb(arena: &mut TermArena, weights: &[usize]) 
     debug_assert!(arena.is_closed(body));
     body
 }
+
+
+// =============================================================================
+// Sprint 69 Closed-UTLC Highway #5 (`PieceSLP`) Breaker Constructors (`v0.9.3`)
+// =============================================================================
+
+/// Sprint 69B1 / 69B4 second primitive Beta-Free bump `BUMP_BF_2 = λx. FC ((L_OP EXP) x)`.
+pub fn make_bump_bf2(arena: &mut TermArena) -> TermId {
+    let fc = db_fc(arena);
+    let l_op = db_l_op(arena);
+    let exp = db_ut_exp_lam(arena);
+    let fc1 = db_lift(arena, fc, 1);
+    let l1 = db_lift(arena, l_op, 1);
+    let e1 = db_lift(arena, exp, 1);
+    let le = arena.app(l1, e1);
+    let v0 = arena.var(0);
+    let lex = arena.app(le, v0);
+    let body = arena.app(fc1, lex);
+    let tm = arena.lam(body);
+    debug_assert!(arena.is_closed(tm));
+    tm
+}
+
+/// Sprint 69B1 / 69B4 inverse primitive Beta-Free bump `BUMP_BF_1_INV = λx. (L_OP EXP) (FC x)`.
+pub fn make_bump_bf1_inv(arena: &mut TermArena) -> TermId {
+    let l_op = db_l_op(arena);
+    let exp = db_ut_exp_lam(arena);
+    let fc = db_fc(arena);
+    let l1 = db_lift(arena, l_op, 1);
+    let e1 = db_lift(arena, exp, 1);
+    let fc1 = db_lift(arena, fc, 1);
+    let le = arena.app(l1, e1);
+    let v0 = arena.var(0);
+    let fcx = arena.app(fc1, v0);
+    let body = arena.app(le, fcx);
+    let tm = arena.lam(body);
+    debug_assert!(arena.is_closed(tm));
+    tm
+}
+
+/// Sprint 69B1 / 69B4 Heterogeneous 2-Bump Thue-Morse Comb `ThueMorseComb_BF(k, s, shift_w, shift_cnt)`.
+pub fn make_thue_morse_comb_casc(
+    arena: &mut TermArena,
+    k: usize,
+    s: usize,
+    shift_w: usize,
+    shift_cnt: usize,
+) -> TermId {
+    assert!(k >= 1 && s >= 1);
+    let mut env: HashMap<String, u32> = HashMap::new();
+    let mut rhss: Vec<TermId> = Vec::new();
+    let push = |env: &mut HashMap<String, u32>, rhss: &mut Vec<TermId>, nm: &str, rhs: TermId| {
+        rhss.push(rhs);
+        for v in env.values_mut() {
+            *v += 1;
+        }
+        env.insert(nm.to_string(), 0);
+    };
+
+    let c2 = arena.church(2);
+    push(&mut env, &mut rhss, "C2", c2);
+    let l_op = db_l_op(arena);
+    let l_rhs = db_lift(arena, l_op, env.len() as u32);
+    push(&mut env, &mut rhss, "L", l_rhs);
+    let exp = db_ut_exp_lam(arena);
+    let e_rhs = db_lift(arena, exp, env.len() as u32);
+    push(&mut env, &mut rhss, "E", e_rhs);
+    let fc = db_fc(arena);
+    let fc_rhs = db_lift(arena, fc, env.len() as u32);
+    push(&mut env, &mut rhss, "FC", fc_rhs);
+    let d = db_d(arena);
+    let d_rhs = db_lift(arena, d, env.len() as u32);
+    push(&mut env, &mut rhss, "D", d_rhs);
+    let b1 = make_bump_bf1(arena);
+    let b0_rhs = db_lift(arena, b1, env.len() as u32);
+    push(&mut env, &mut rhss, "B0", b0_rhs);
+    let b2 = make_bump_bf2(arena);
+    let a0_rhs = db_lift(arena, b2, env.len() as u32);
+    push(&mut env, &mut rhss, "A0", a0_rhs);
+
+    let s0 = if shift_w == 1 {
+        arena.var(env["L"])
+    } else {
+        let vc2 = arena.var(env["C2"]);
+        let vl = arena.var(env["L"]);
+        arena.app(vc2, vl)
+    };
+    push(&mut env, &mut rhss, "S0", s0);
+    for i in 1..k {
+        let vc2 = arena.var(env["C2"]);
+        let vp = arena.var(env[&format!("S{}", i - 1)]);
+        let si = arena.app(vc2, vp);
+        push(&mut env, &mut rhss, &format!("S{}", i), si);
+    }
+    for i in 1..=k {
+        let bp = env[&format!("B{}", i - 1)] + 1;
+        let ap = env[&format!("A{}", i - 1)] + 1;
+        let sp = env[&format!("S{}", i - 1)] + 1;
+        let vbp = arena.var(bp);
+        let vsp = arena.var(sp);
+        let vap = arena.var(ap);
+        let v0 = arena.var(0);
+        let sp_ap = arena.app(vsp, vap);
+        let sp_ap_0 = arena.app(sp_ap, v0);
+        let bi_body = arena.app(vbp, sp_ap_0);
+        let bi = arena.lam(bi_body);
+        push(&mut env, &mut rhss, &format!("B{}", i), bi);
+
+        let bp2 = env[&format!("B{}", i - 1)] + 1;
+        let ap2 = env[&format!("A{}", i - 1)] + 1;
+        let sp2 = env[&format!("S{}", i - 1)] + 1;
+        let vap2 = arena.var(ap2);
+        let vsp2 = arena.var(sp2);
+        let vbp2 = arena.var(bp2);
+        let v0_2 = arena.var(0);
+        let sp2_bp2 = arena.app(vsp2, vbp2);
+        let sp2_bp2_0 = arena.app(sp2_bp2, v0_2);
+        let ai_body = arena.app(vap2, sp2_bp2_0);
+        let ai = arena.lam(ai_body);
+        push(&mut env, &mut rhss, &format!("A{}", i), ai);
+    }
+
+    let mut cur = arena.var(0);
+    let e_in = env["E"] + 1;
+    for _ in 0..shift_cnt {
+        let ve = arena.var(e_in);
+        cur = arena.app(ve, cur);
+    }
+    let vbk = arena.var(env[&format!("B{}", k)] + 1);
+    let f0_body = arena.app(vbk, cur);
+    let f0 = arena.lam(f0_body);
+    push(&mut env, &mut rhss, "F0", f0);
+    for j in 1..=s {
+        let vc2 = arena.var(env["C2"]);
+        let vp = arena.var(env[&format!("F{}", j - 1)]);
+        let fj = arena.app(vc2, vp);
+        push(&mut env, &mut rhss, &format!("F{}", j), fj);
+    }
+    let vd0 = arena.var(env["D"]);
+    let vd1 = arena.var(env["D"] + 1);
+    let vfs = arena.var(env[&format!("F{}", s)] + 1);
+    let v0t = arena.var(0);
+    let fs_0 = arena.app(vfs, v0t);
+    let d1_ap = arena.app(vd1, fs_0);
+    let lam_in = arena.lam(d1_ap);
+    let mut body = arena.app(vd0, lam_in);
+    while let Some(rhs) = rhss.pop() {
+        let lb = arena.lam(body);
+        body = arena.app(lb, rhs);
+    }
+    debug_assert!(arena.is_closed(body));
+    body
+}
+
+/// Sprint 69B1 / 69B4 Aperiodic Fibonacci 2-Bump Comb `FibComb_BF(k, s, shift_cnt)`.
+pub fn make_fib_comb_casc(arena: &mut TermArena, k: usize, s: usize, shift_cnt: usize) -> TermId {
+    assert!(k >= 2 && s >= 1);
+    let mut env: HashMap<String, u32> = HashMap::new();
+    let mut rhss: Vec<TermId> = Vec::new();
+    let push = |env: &mut HashMap<String, u32>, rhss: &mut Vec<TermId>, nm: &str, rhs: TermId| {
+        rhss.push(rhs);
+        for v in env.values_mut() {
+            *v += 1;
+        }
+        env.insert(nm.to_string(), 0);
+    };
+
+    let c2 = arena.church(2);
+    push(&mut env, &mut rhss, "C2", c2);
+    let l_op = db_l_op(arena);
+    let l_rhs = db_lift(arena, l_op, env.len() as u32);
+    push(&mut env, &mut rhss, "L", l_rhs);
+    let exp = db_ut_exp_lam(arena);
+    let e_rhs = db_lift(arena, exp, env.len() as u32);
+    push(&mut env, &mut rhss, "E", e_rhs);
+    let fc = db_fc(arena);
+    let fc_rhs = db_lift(arena, fc, env.len() as u32);
+    push(&mut env, &mut rhss, "FC", fc_rhs);
+    let d = db_d(arena);
+    let d_rhs = db_lift(arena, d, env.len() as u32);
+    push(&mut env, &mut rhss, "D", d_rhs);
+    let b1 = make_bump_bf1(arena);
+    let b0_rhs = db_lift(arena, b1, env.len() as u32);
+    push(&mut env, &mut rhss, "B0", b0_rhs);
+    let b2 = make_bump_bf2(arena);
+    let b1_rhs = db_lift(arena, b2, env.len() as u32);
+    push(&mut env, &mut rhss, "B1", b1_rhs);
+
+    let vc2_0 = arena.var(env["C2"]);
+    let vl_0 = arena.var(env["L"]);
+    let s0 = arena.app(vc2_0, vl_0);
+    push(&mut env, &mut rhss, "S0", s0);
+    let vc2_1 = arena.var(env["C2"]);
+    let vl_1 = arena.var(env["L"]);
+    let s1 = arena.app(vc2_1, vl_1);
+    push(&mut env, &mut rhss, "S1", s1);
+
+    for i in 2..=k {
+        let s1_idx = env[&format!("S{}", i - 1)] + 1;
+        let s2_idx = env[&format!("S{}", i - 2)] + 1;
+        let vs1 = arena.var(s1_idx);
+        let vs2 = arena.var(s2_idx);
+        let v0 = arena.var(0);
+        let s2_0 = arena.app(vs2, v0);
+        let si_body = arena.app(vs1, s2_0);
+        let si = arena.lam(si_body);
+        push(&mut env, &mut rhss, &format!("S{}", i), si);
+    }
+    for i in 2..=k {
+        let b1_idx = env[&format!("B{}", i - 1)] + 1;
+        let b2_idx = env[&format!("B{}", i - 2)] + 1;
+        let si_idx = env[&format!("S{}", i - 1)] + 1;
+        let vb1 = arena.var(b1_idx);
+        let vsi = arena.var(si_idx);
+        let vb2 = arena.var(b2_idx);
+        let v0 = arena.var(0);
+        let si_b2 = arena.app(vsi, vb2);
+        let si_b2_0 = arena.app(si_b2, v0);
+        let bi_body = arena.app(vb1, si_b2_0);
+        let bi = arena.lam(bi_body);
+        push(&mut env, &mut rhss, &format!("B{}", i), bi);
+    }
+
+    let mut cur = arena.var(0);
+    let e_in = env["E"] + 1;
+    for _ in 0..shift_cnt {
+        let ve = arena.var(e_in);
+        cur = arena.app(ve, cur);
+    }
+    let vbk = arena.var(env[&format!("B{}", k)] + 1);
+    let f0_body = arena.app(vbk, cur);
+    let f0 = arena.lam(f0_body);
+    push(&mut env, &mut rhss, "F0", f0);
+    for j in 1..=s {
+        let vc2 = arena.var(env["C2"]);
+        let vp = arena.var(env[&format!("F{}", j - 1)]);
+        let fj = arena.app(vc2, vp);
+        push(&mut env, &mut rhss, &format!("F{}", j), fj);
+    }
+    let vd0 = arena.var(env["D"]);
+    let vd1 = arena.var(env["D"] + 1);
+    let vfs = arena.var(env[&format!("F{}", s)] + 1);
+    let v0t = arena.var(0);
+    let fs_0 = arena.app(vfs, v0t);
+    let d1_ap = arena.app(vd1, fs_0);
+    let lam_in = arena.lam(d1_ap);
+    let mut body = arena.app(vd0, lam_in);
+    while let Some(rhs) = rhss.pop() {
+        let lb = arena.lam(body);
+        body = arena.app(lb, rhs);
+    }
+    debug_assert!(arena.is_closed(body));
+    body
+}
+
+/// Sprint 69B1 / 69B4 Irregular-Weight Subset-Sum Cascade `SS_AltCasc(weights, s, shift_cnt, bump_alt)`.
+pub fn make_subset_sum_casc(
+    arena: &mut TermArena,
+    weights: &[usize],
+    s: usize,
+    shift_cnt: usize,
+    bump_alt: bool,
+) -> TermId {
+    assert!(s >= 1);
+    let max_w = weights.iter().copied().max().unwrap_or(1).max(1);
+    let max_bit = (usize::BITS - (2 * max_w).leading_zeros()) as usize;
+    let mut env: HashMap<String, u32> = HashMap::new();
+    let mut rhss: Vec<TermId> = Vec::new();
+    let push = |env: &mut HashMap<String, u32>, rhss: &mut Vec<TermId>, nm: &str, rhs: TermId| {
+        rhss.push(rhs);
+        for v in env.values_mut() {
+            *v += 1;
+        }
+        env.insert(nm.to_string(), 0);
+    };
+
+    let c2 = arena.church(2);
+    push(&mut env, &mut rhss, "C2", c2);
+    let l_op = db_l_op(arena);
+    let l0_rhs = db_lift(arena, l_op, env.len() as u32);
+    push(&mut env, &mut rhss, "L0", l0_rhs);
+    let exp = db_ut_exp_lam(arena);
+    let e_rhs = db_lift(arena, exp, env.len() as u32);
+    push(&mut env, &mut rhss, "E", e_rhs);
+    let fc = db_fc(arena);
+    let fc_rhs = db_lift(arena, fc, env.len() as u32);
+    push(&mut env, &mut rhss, "FC", fc_rhs);
+    let d = db_d(arena);
+    let d_rhs = db_lift(arena, d, env.len() as u32);
+    push(&mut env, &mut rhss, "D", d_rhs);
+
+    for b in 1..max_bit {
+        let lp = env[&format!("L{}", b - 1)] + 1;
+        let vlp1 = arena.var(lp);
+        let vlp2 = arena.var(lp);
+        let v0 = arena.var(0);
+        let lp_0 = arena.app(vlp2, v0);
+        let lb_body = arena.app(vlp1, lp_0);
+        let lb = arena.lam(lb_body);
+        push(&mut env, &mut rhss, &format!("L{}", b), lb);
+    }
+
+    let b1 = make_bump_bf1(arena);
+    let g0_rhs = db_lift(arena, b1, env.len() as u32);
+    push(&mut env, &mut rhss, "G0", g0_rhs);
+
+    for (idx0, &w) in weights.iter().enumerate() {
+        let idx = idx0 + 1;
+        let sh = 2 * w;
+        let gp = env[&format!("G{}", idx - 1)] + 1;
+        let mut cur = arena.var(gp);
+        for b in 0..max_bit {
+            if ((sh >> b) & 1) != 0 {
+                let vlb = arena.var(env[&format!("L{}", b)] + 1);
+                cur = arena.app(vlb, cur);
+            }
+        }
+        let v0 = arena.var(0);
+        let cur_0 = arena.app(cur, v0);
+        let vgp = arena.var(gp);
+        let gp_cur0 = arena.app(vgp, cur_0);
+        let gi_body = if bump_alt && (idx % 2 == 1) {
+            let b2 = make_bump_bf2(arena);
+            let b2_l = db_lift(arena, b2, (env.len() + 1) as u32);
+            arena.app(b2_l, gp_cur0)
+        } else {
+            gp_cur0
+        };
+        let gi = arena.lam(gi_body);
+        push(&mut env, &mut rhss, &format!("G{}", idx), gi);
+    }
+
+    let mut xcur = arena.var(0);
+    let e_in = env["E"] + 1;
+    for _ in 0..shift_cnt {
+        let ve = arena.var(e_in);
+        xcur = arena.app(ve, xcur);
+    }
+    let vgn = arena.var(env[&format!("G{}", weights.len())] + 1);
+    let f0_body = arena.app(vgn, xcur);
+    let f0 = arena.lam(f0_body);
+    push(&mut env, &mut rhss, "F0", f0);
+    for j in 1..=s {
+        let vc2 = arena.var(env["C2"]);
+        let vp = arena.var(env[&format!("F{}", j - 1)]);
+        let fj = arena.app(vc2, vp);
+        push(&mut env, &mut rhss, &format!("F{}", j), fj);
+    }
+    let vd0 = arena.var(env["D"]);
+    let vd1 = arena.var(env["D"] + 1);
+    let vfs = arena.var(env[&format!("F{}", s)] + 1);
+    let v0t = arena.var(0);
+    let fs_0 = arena.app(vfs, v0t);
+    let d1_ap = arena.app(vd1, fs_0);
+    let lam_in = arena.lam(d1_ap);
+    let mut body = arena.app(vd0, lam_in);
+    while let Some(rhs) = rhss.pop() {
+        let lb = arena.lam(body);
+        body = arena.app(lb, rhs);
+    }
+    debug_assert!(arena.is_closed(body));
+    body
+}
+
+/// Sprint 69B1 / 69B4 Signed & Nested `BFLW` Commutator Comb `BFLW_SignedComb_v1(k, s, variant)`.
+pub fn make_bflw_comm_comb_casc(
+    arena: &mut TermArena,
+    k: usize,
+    s: usize,
+    variant: u8,
+) -> TermId {
+    assert!(k >= 1 && s >= 1);
+    let mut env: HashMap<String, u32> = HashMap::new();
+    let mut rhss: Vec<TermId> = Vec::new();
+    let push = |env: &mut HashMap<String, u32>, rhss: &mut Vec<TermId>, nm: &str, rhs: TermId| {
+        rhss.push(rhs);
+        for v in env.values_mut() {
+            *v += 1;
+        }
+        env.insert(nm.to_string(), 0);
+    };
+
+    let c2 = arena.church(2);
+    push(&mut env, &mut rhss, "C2", c2);
+    let l_op = db_l_op(arena);
+    let l_rhs = db_lift(arena, l_op, env.len() as u32);
+    push(&mut env, &mut rhss, "L", l_rhs);
+    let exp = db_ut_exp_lam(arena);
+    let e_rhs = db_lift(arena, exp, env.len() as u32);
+    push(&mut env, &mut rhss, "E", e_rhs);
+    let fc = db_fc(arena);
+    let fc_rhs = db_lift(arena, fc, env.len() as u32);
+    push(&mut env, &mut rhss, "FC", fc_rhs);
+    let d = db_d(arena);
+    let d_rhs = db_lift(arena, d, env.len() as u32);
+    push(&mut env, &mut rhss, "D", d_rhs);
+    let b1 = make_bump_bf1(arena);
+    let b1_rhs = db_lift(arena, b1, env.len() as u32);
+    push(&mut env, &mut rhss, "B1", b1_rhs);
+    let b1i = make_bump_bf1_inv(arena);
+    let b1i_rhs = db_lift(arena, b1i, env.len() as u32);
+    push(&mut env, &mut rhss, "B1I", b1i_rhs);
+
+    if variant == 0 {
+        let vl1 = arena.var(env["L"]);
+        let vb1 = arena.var(env["B1"]);
+        let u = arena.app(vl1, vb1);
+        push(&mut env, &mut rhss, "U", u);
+        let vl2 = arena.var(env["L"]);
+        let vb1i = arena.var(env["B1I"]);
+        let ui = arena.app(vl2, vb1i);
+        push(&mut env, &mut rhss, "UI", ui);
+        let vl3 = arena.var(env["L"]);
+        let vu = arena.var(env["U"]);
+        let v = arena.app(vl3, vu);
+        push(&mut env, &mut rhss, "V", v);
+        let vl4 = arena.var(env["L"]);
+        let vui = arena.var(env["UI"]);
+        let vi = arena.app(vl4, vui);
+        push(&mut env, &mut rhss, "VI", vi);
+
+        let vu1 = arena.var(env["U"] + 1);
+        let vv1 = arena.var(env["V"] + 1);
+        let vui1 = arena.var(env["UI"] + 1);
+        let vvi1 = arena.var(env["VI"] + 1);
+        let v0 = arena.var(0);
+        let a4 = arena.app(vvi1, v0);
+        let a3 = arena.app(vui1, a4);
+        let a2 = arena.app(vv1, a3);
+        let a1 = arena.app(vu1, a2);
+        let b0 = arena.lam(a1);
+        push(&mut env, &mut rhss, "B0", b0);
+
+        let vl_a = arena.var(env["L"] + 1);
+        let vl_b = arena.var(env["L"] + 1);
+        let vl_c = arena.var(env["L"] + 1);
+        let v0s = arena.var(0);
+        let l_0 = arena.app(vl_c, v0s);
+        let ll_0 = arena.app(vl_b, l_0);
+        let lll_0 = arena.app(vl_a, ll_0);
+        let s0 = arena.lam(lll_0);
+        push(&mut env, &mut rhss, "S0", s0);
+
+        for i in 1..k {
+            let vc2 = arena.var(env["C2"]);
+            let vp = arena.var(env[&format!("S{}", i - 1)]);
+            let si = arena.app(vc2, vp);
+            push(&mut env, &mut rhss, &format!("S{}", i), si);
+        }
+        for i in 1..=k {
+            let bp = env[&format!("B{}", i - 1)] + 1;
+            let sp = env[&format!("S{}", i - 1)] + 1;
+            let vbp1 = arena.var(bp);
+            let vsp = arena.var(sp);
+            let vbp2 = arena.var(bp);
+            let v0i = arena.var(0);
+            let sp_bp = arena.app(vsp, vbp2);
+            let sp_bp_0 = arena.app(sp_bp, v0i);
+            let bi_body = arena.app(vbp1, sp_bp_0);
+            let bi = arena.lam(bi_body);
+            push(&mut env, &mut rhss, &format!("B{}", i), bi);
+        }
+    } else {
+        let vb1 = arena.var(env["B1"]);
+        push(&mut env, &mut rhss, "B0", vb1);
+        let vb1i = arena.var(env["B1I"]);
+        push(&mut env, &mut rhss, "I0", vb1i);
+        let vc2 = arena.var(env["C2"]);
+        let vl = arena.var(env["L"]);
+        let s0 = arena.app(vc2, vl);
+        push(&mut env, &mut rhss, "S0", s0);
+        for i in 1..k {
+            let vc2_i = arena.var(env["C2"]);
+            let vp = arena.var(env[&format!("S{}", i - 1)]);
+            let si = arena.app(vc2_i, vp);
+            push(&mut env, &mut rhss, &format!("S{}", i), si);
+        }
+        for i in 1..=k {
+            let bp = env[&format!("B{}", i - 1)] + 1;
+            let ip = env[&format!("I{}", i - 1)] + 1;
+            let sp = env[&format!("S{}", i - 1)] + 1;
+            let vbp = arena.var(bp);
+            let vsp = arena.var(sp);
+            let vip = arena.var(ip);
+            let v0 = arena.var(0);
+            let sp_ip = arena.app(vsp, vip);
+            let sp_ip_0 = arena.app(sp_ip, v0);
+            let bi_body = arena.app(vbp, sp_ip_0);
+            let bi = arena.lam(bi_body);
+            push(&mut env, &mut rhss, &format!("B{}", i), bi);
+
+            let bp2 = env[&format!("B{}", i - 1)] + 1;
+            let ip2 = env[&format!("I{}", i - 1)] + 1;
+            let sp2 = env[&format!("S{}", i - 1)] + 1;
+            let vip2 = arena.var(ip2);
+            let vsp2 = arena.var(sp2);
+            let vbp2 = arena.var(bp2);
+            let v0_2 = arena.var(0);
+            let sp2_bp2 = arena.app(vsp2, vbp2);
+            let sp2_bp2_0 = arena.app(sp2_bp2, v0_2);
+            let ii_body = arena.app(vip2, sp2_bp2_0);
+            let ii = arena.lam(ii_body);
+            push(&mut env, &mut rhss, &format!("I{}", i), ii);
+        }
+    }
+
+    let vbk = arena.var(env[&format!("B{}", k)] + 1);
+    let ve1 = arena.var(env["E"] + 1);
+    let ve2 = arena.var(env["E"] + 1);
+    let v0f = arena.var(0);
+    let e_0 = arena.app(ve2, v0f);
+    let ee_0 = arena.app(ve1, e_0);
+    let f0_body = arena.app(vbk, ee_0);
+    let f0 = arena.lam(f0_body);
+    push(&mut env, &mut rhss, "F0", f0);
+    for j in 1..=s {
+        let vc2 = arena.var(env["C2"]);
+        let vp = arena.var(env[&format!("F{}", j - 1)]);
+        let fj = arena.app(vc2, vp);
+        push(&mut env, &mut rhss, &format!("F{}", j), fj);
+    }
+    let vd0 = arena.var(env["D"]);
+    let vd1 = arena.var(env["D"] + 1);
+    let vfs = arena.var(env[&format!("F{}", s)] + 1);
+    let v0t = arena.var(0);
+    let fs_0 = arena.app(vfs, v0t);
+    let d1_ap = arena.app(vd1, fs_0);
+    let lam_in = arena.lam(d1_ap);
+    let mut body = arena.app(vd0, lam_in);
+    while let Some(rhs) = rhss.pop() {
+        let lb = arena.lam(body);
+        body = arena.app(lb, rhs);
+    }
+    debug_assert!(arena.is_closed(body));
+    body
+}
+
+/// Sprint 69B1 / 69B4 Ultra-Compact Mixed Church-Triple Witness `TinyChurchMixed(k_mode, s_mode, variant)`:
+/// - `TinyChurchMixed_v0(k=8, s=8)[LIFO]` has `ast = 114`, `W_flat = 319`, breaks Highway #4 (`W_h4 = 319`),
+///   and is crushed by Highway #5 (`PieceSLP`) to `W_h5 <= 8` (`5`)!
+pub fn make_tiny_church_mixed(
+    arena: &mut TermArena,
+    k_mode: u8,
+    s_mode: u8,
+    variant: u8,
+) -> TermId {
+    let use_c4 = k_mode >= 4 || s_mode >= 4;
+    let mut env: HashMap<&str, u32> = HashMap::new();
+    let mut rhss: Vec<TermId> = Vec::new();
+    let push = |env: &mut HashMap<&str, u32>, rhss: &mut Vec<TermId>, nm: &'static str, rhs: TermId| {
+        rhss.push(rhs);
+        for v in env.values_mut() {
+            *v += 1;
+        }
+        env.insert(nm, 0);
+    };
+
+    let c2 = arena.church(2);
+    push(&mut env, &mut rhss, "C2", c2);
+    if use_c4 {
+        let vc2a = arena.var(env["C2"]);
+        let vc2b = arena.var(env["C2"]);
+        let c4 = arena.app(vc2a, vc2b);
+        push(&mut env, &mut rhss, "C4", c4);
+    }
+    let exp = db_ut_exp_lam(arena);
+    let e_rhs = db_lift(arena, exp, env.len() as u32);
+    push(&mut env, &mut rhss, "E", e_rhs);
+    let depth = env.len() as u32;
+
+    let (pk, cont) = if variant == 0 {
+        let c2_5 = env["C2"] + 5;
+        // b_next = λx. 3 ((4 2) 0)
+        let b_next = {
+            let v3 = arena.var(3);
+            let v4 = arena.var(4);
+            let v2 = arena.var(2);
+            let v0 = arena.var(0);
+            let a42 = arena.app(v4, v2);
+            let a420 = arena.app(a42, v0);
+            let b = arena.app(v3, a420);
+            arena.lam(b)
+        };
+        // a_next = λx. 2 ((4 3) 0)
+        let a_next = {
+            let v2 = arena.var(2);
+            let v4 = arena.var(4);
+            let v3 = arena.var(3);
+            let v0 = arena.var(0);
+            let a43 = arena.app(v4, v3);
+            let a430 = arena.app(a43, v0);
+            let b = arena.app(v2, a430);
+            arena.lam(b)
+        };
+        // sp = λp. 0 (λ4. ((0 (c2_5 3)) b_next) a_next)
+        let sp = {
+            let v0_k = arena.var(0);
+            let vc2_5 = arena.var(c2_5);
+            let v3_s = arena.var(3);
+            let c2_s = arena.app(vc2_5, v3_s);
+            let a1 = arena.app(v0_k, c2_s);
+            let a2 = arena.app(a1, b_next);
+            let a3 = arena.app(a2, a_next);
+            let l4 = db_lams(arena, 4, a3);
+            let v0_p = arena.var(0);
+            let p_l4 = arena.app(v0_p, l4);
+            arena.lam(p_l4)
+        };
+        let l_raw = db_l_op(arena);
+        let l_d = db_lift(arena, l_raw, depth);
+        let vc2 = arena.var(env["C2"]);
+        let s0 = arena.app(vc2, l_d);
+        let b1_raw = make_bump_bf1(arena);
+        let b0 = db_lift(arena, b1_raw, depth);
+        let b2_raw = make_bump_bf2(arena);
+        let a0 = db_lift(arena, b2_raw, depth);
+        let s0_1 = db_lift(arena, s0, 1);
+        let b0_1 = db_lift(arena, b0, 1);
+        let a0_1 = db_lift(arena, a0, 1);
+        let v0_p0 = arena.var(0);
+        let p0_1 = arena.app(v0_p0, s0_1);
+        let p0_2 = arena.app(p0_1, b0_1);
+        let p0_3 = arena.app(p0_2, a0_1);
+        let p0 = arena.lam(p0_3);
+
+        let pk = if k_mode == 4 {
+            let vc4 = arena.var(env["C4"]);
+            let c4_sp = arena.app(vc4, sp);
+            arena.app(c4_sp, p0)
+        } else if k_mode == 8 {
+            let vc2_k = arena.var(env["C2"]);
+            let vc4_k = arena.var(env["C4"]);
+            let c4_sp = arena.app(vc4_k, sp);
+            let c2_c4_sp = arena.app(vc2_k, c4_sp);
+            arena.app(c2_c4_sp, p0)
+        } else {
+            let cn = arena.church(k_mode as usize);
+            let cn_d = db_lift(arena, cn, depth);
+            let cn_sp = arena.app(cn_d, sp);
+            arena.app(cn_sp, p0)
+        };
+
+        // f0 = λx. 2 ((E+4) ((E+4) 0))
+        let f0 = {
+            let v2 = arena.var(2);
+            let ve1 = arena.var(env["E"] + 4);
+            let ve2 = arena.var(env["E"] + 4);
+            let v0 = arena.var(0);
+            let e_0 = arena.app(ve2, v0);
+            let ee_0 = arena.app(ve1, e_0);
+            let b = arena.app(v2, ee_0);
+            arena.lam(b)
+        };
+        let c2_3 = env["C2"] + 3;
+        let fs = if s_mode == 4 {
+            let vc4 = arena.var(env["C4"] + 3);
+            let vc2_s = arena.var(c2_3);
+            let c4_c2 = arena.app(vc4, vc2_s);
+            arena.app(c4_c2, f0)
+        } else if s_mode == 8 {
+            let vc4a = arena.var(env["C4"] + 3);
+            let vc4b = arena.var(env["C4"] + 3);
+            let c4_c4 = arena.app(vc4a, vc4b);
+            arena.app(c4_c4, f0)
+        } else {
+            let vc2a = arena.var(c2_3);
+            let vc2b = arena.var(c2_3);
+            let vc2c = arena.var(c2_3);
+            let t1 = arena.app(vc2c, f0);
+            let t2 = arena.app(vc2b, t1);
+            arena.app(vc2a, t2)
+        };
+        let d_raw3 = db_d(arena);
+        let d3 = db_lift(arena, d_raw3, depth + 3);
+        let d_raw4 = db_d(arena);
+        let d4 = db_lift(arena, d_raw4, depth + 4);
+        let fs_1 = db_lift(arena, fs, 1);
+        let v0_c = arena.var(0);
+        let fs_0 = arena.app(fs_1, v0_c);
+        let d4_ap = arena.app(d4, fs_0);
+        let lam_c = arena.lam(d4_ap);
+        let d3_ap = arena.app(d3, lam_c);
+        let cont = db_lams(arena, 3, d3_ap);
+        (pk, cont)
+    } else {
+        let c2_4 = env["C2"] + 4;
+        // sp = λp. 0 (λ3. (0 (c2_4 2)) (λx. 2 ((3 2) 0)))
+        let sp = {
+            let v0_k = arena.var(0);
+            let vc2_4 = arena.var(c2_4);
+            let v2_s = arena.var(2);
+            let c2_s = arena.app(vc2_4, v2_s);
+            let a1 = arena.app(v0_k, c2_s);
+            let v2_b1 = arena.var(2);
+            let v3_s = arena.var(3);
+            let v2_b2 = arena.var(2);
+            let v0_x = arena.var(0);
+            let a32 = arena.app(v3_s, v2_b2);
+            let a320 = arena.app(a32, v0_x);
+            let b_lam_body = arena.app(v2_b1, a320);
+            let b_lam = arena.lam(b_lam_body);
+            let a2 = arena.app(a1, b_lam);
+            let l3 = db_lams(arena, 3, a2);
+            let v0_p = arena.var(0);
+            let p_l3 = arena.app(v0_p, l3);
+            arena.lam(p_l3)
+        };
+        let l_raw = db_l_op(arena);
+        let l_d = db_lift(arena, l_raw, depth);
+        let l_d1a = db_lift(arena, l_d, 1);
+        let l_d1b = db_lift(arena, l_d, 1);
+        let l_d1c = db_lift(arena, l_d, 1);
+        let v0_s0 = arena.var(0);
+        let s0_1 = arena.app(l_d1c, v0_s0);
+        let s0_2 = arena.app(l_d1b, s0_1);
+        let s0_3 = arena.app(l_d1a, s0_2);
+        let s0 = arena.lam(s0_3);
+
+        let b1_raw = make_bump_bf1(arena);
+        let b1_d1 = db_lift(arena, b1_raw, depth + 1);
+        let l_raw2 = db_l_op(arena);
+        let l_d1 = db_lift(arena, l_raw2, depth + 1);
+        let bfc_raw = make_bump_fc(arena);
+        let bfc_d1 = db_lift(arena, bfc_raw, depth + 1);
+        let l_bfc = arena.app(l_d1, bfc_d1);
+        let v0_b0 = arena.var(0);
+        let l_bfc_0 = arena.app(l_bfc, v0_b0);
+        let b0_body = arena.app(b1_d1, l_bfc_0);
+        let b0 = arena.lam(b0_body);
+
+        let s0_1l = db_lift(arena, s0, 1);
+        let b0_1l = db_lift(arena, b0, 1);
+        let v0_p0 = arena.var(0);
+        let p0_1 = arena.app(v0_p0, s0_1l);
+        let p0_2 = arena.app(p0_1, b0_1l);
+        let p0 = arena.lam(p0_2);
+
+        let pk = if k_mode == 4 {
+            let vc4 = arena.var(env["C4"]);
+            let c4_sp = arena.app(vc4, sp);
+            arena.app(c4_sp, p0)
+        } else if k_mode == 8 {
+            let vc2_k = arena.var(env["C2"]);
+            let vc4_k = arena.var(env["C4"]);
+            let c4_sp = arena.app(vc4_k, sp);
+            let c2_c4_sp = arena.app(vc2_k, c4_sp);
+            arena.app(c2_c4_sp, p0)
+        } else {
+            let cn = arena.church(k_mode as usize);
+            let cn_d = db_lift(arena, cn, depth);
+            let cn_sp = arena.app(cn_d, sp);
+            arena.app(cn_sp, p0)
+        };
+
+        let f0 = {
+            let v2 = arena.var(2);
+            let ve1 = arena.var(env["E"] + 4);
+            let ve2 = arena.var(env["E"] + 4);
+            let v0 = arena.var(0);
+            let e_0 = arena.app(ve2, v0);
+            let ee_0 = arena.app(ve1, e_0);
+            let b = arena.app(v2, ee_0);
+            arena.lam(b)
+        };
+        let c2_3 = env["C2"] + 3;
+        let fs = if s_mode == 4 {
+            let vc4 = arena.var(env["C4"] + 3);
+            let vc2_s = arena.var(c2_3);
+            let c4_c2 = arena.app(vc4, vc2_s);
+            arena.app(c4_c2, f0)
+        } else if s_mode == 8 {
+            let vc4a = arena.var(env["C4"] + 3);
+            let vc4b = arena.var(env["C4"] + 3);
+            let c4_c4 = arena.app(vc4a, vc4b);
+            arena.app(c4_c4, f0)
+        } else {
+            let vc2a = arena.var(c2_3);
+            let vc2b = arena.var(c2_3);
+            let vc2c = arena.var(c2_3);
+            let t1 = arena.app(vc2c, f0);
+            let t2 = arena.app(vc2b, t1);
+            arena.app(vc2a, t2)
+        };
+        let d_raw2 = db_d(arena);
+        let d2 = db_lift(arena, d_raw2, depth + 2);
+        let d_raw3 = db_d(arena);
+        let d3 = db_lift(arena, d_raw3, depth + 3);
+        let v0_c = arena.var(0);
+        let fs_0 = arena.app(fs, v0_c);
+        let d3_ap = arena.app(d3, fs_0);
+        let lam_c = arena.lam(d3_ap);
+        let d2_ap = arena.app(d2, lam_c);
+        let cont = db_lams(arena, 2, d2_ap);
+        (pk, cont)
+    };
+
+    let mut body = arena.app(pk, cont);
+    while let Some(rhs) = rhss.pop() {
+        let lb = arena.lam(body);
+        body = arena.app(lb, rhs);
+    }
+    debug_assert!(arena.is_closed(body));
+    body
+}
