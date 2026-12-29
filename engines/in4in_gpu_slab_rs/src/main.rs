@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! CLI Benchmark & Hardware Telemetry Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.9.1`).
+//! CLI Benchmark & Hardware Telemetry Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.9.2`).
 
 use std::env;
 use std::fs;
@@ -9,21 +9,22 @@ use std::time::Instant;
 
 use in4in_gpu_slab_rs::benchmarks::{
     make_adv_deep_comm_b, make_alt_b68_b0101_s1, make_asym_l6r4_zc4e1_zc5e3,
-    make_asym_l8r4_zc4e1_zc7e5, make_asym_r4l6_zc4e1_zc5e3, make_cant_then_sq_box, make_comm4_sq,
-    make_cpl_3way_l16_n4_sk_b3, make_cpl_3way_l16_n4_sk_i_5_2, make_cpl_3way_l32_n4_sk_b3,
-    make_cpl_3way_l32_rk5_n4_sk_rk5_b3, make_cpl_3way_l32_tmrk4_n4_sk_b3, make_cpl_3way_l5r3,
-    make_cpl_4_l64_rk6_n4_rk6_b3_743, make_cpl_h7_nke, make_cpl_h7jk1_zeroc4e1,
-    make_cpl_h7jk1_zeroc4e2, make_ct_arg_loop, make_ct_t2, make_d_alt_s1,
-    make_dbl_zeroc_k4e1_k4e2, make_dbl_zeroc_k4e1_k5e1, make_dbl_zeroc_k5e1_k4e2, make_dead_fan,
-    make_double_conj_m, make_evo_325, make_exp_rocket, make_fc_4step, make_ho_cant_sq,
-    make_min_b68f0_lin, make_nestl_k5_d6_e2, make_omega, make_rc2_dsh1, make_rc2_not_c2g,
-    make_read_pn, make_shared_nest_cant_ua, make_shared_nest_sq_ua, make_sq_alt_f0f1,
-    make_sq_c2_on_cant, make_t_dual_tqbf, make_t_eq_tqbf, make_tm_exp_rocket, make_tm_ua_ub,
-    make_ut_c2_d_kxi, make_ut_c2c2c2_d_kxi, make_ut_c2c3_d_kxi, make_ut_c3_d_i,
-    make_ut_c3c3_d_kxi, make_ut_comm3_kret, make_ut_d_di, make_ut_d_inout_has_lam,
-    make_ut_direct_ua3_ki3, make_ut_eq_exp_h2, make_ut_eq_exp_h2_comm3, make_ut_g_hybrid,
-    make_ut_g_mini, make_ut_het_prog_comm16, make_ut_inout_has_lam_arg_fan, make_ut_m1,
-    make_ut_nest_lk4d5e1, make_ut_tower_b2sol, make_veri_sq, make_zeroc_k5_d6_e1,
+    make_asym_l8r4_zc4e1_zc7e5, make_asym_r4l6_zc4e1_zc5e3, make_cant_then_sq_box,
+    make_casc_utlc_bf, make_comm4_sq, make_cpl_3way_l16_n4_sk_b3, make_cpl_3way_l16_n4_sk_i_5_2,
+    make_cpl_3way_l32_n4_sk_b3, make_cpl_3way_l32_rk5_n4_sk_rk5_b3,
+    make_cpl_3way_l32_tmrk4_n4_sk_b3, make_cpl_3way_l5r3, make_cpl_4_l64_rk6_n4_rk6_b3_743,
+    make_cpl_h7_nke, make_cpl_h7jk1_zeroc4e1, make_cpl_h7jk1_zeroc4e2, make_ct_arg_loop,
+    make_ct_t2, make_d_alt_s1, make_dbl_zeroc_k4e1_k4e2, make_dbl_zeroc_k4e1_k5e1,
+    make_dbl_zeroc_k5e1_k4e2, make_dead_fan, make_double_conj_m, make_evo_325, make_exp_rocket,
+    make_fc_4step, make_ho_cant_sq, make_min_b68f0_lin, make_nb_s509_casc, make_nestl_k5_d6_e2,
+    make_omega, make_rc2_dsh1, make_rc2_not_c2g, make_read_pn, make_shared_fib_core_ua_ub,
+    make_shared_nest_cant_ua, make_shared_nest_sq_ua, make_shared_tm_core_ua_ub,
+    make_sq_alt_f0f1, make_sq_c2_on_cant, make_sub_bump_bf_k2s4, make_t_dual_tqbf, make_t_eq_tqbf,
+    make_tiny_church_bf, make_tm_exp_rocket, make_tm_ua_ub, make_ut_c2_d_kxi, make_ut_c2c2c2_d_kxi,
+    make_ut_c2c3_d_kxi, make_ut_c3_d_i, make_ut_c3c3_d_kxi, make_ut_comm3_kret, make_ut_d_di,
+    make_ut_d_inout_has_lam, make_ut_direct_ua3_ki3, make_ut_eq_exp_h2, make_ut_eq_exp_h2_comm3,
+    make_ut_g_hybrid, make_ut_g_mini, make_ut_het_prog_comm16, make_ut_inout_has_lam_arg_fan,
+    make_ut_m1, make_ut_nest_lk4d5e1, make_ut_tower_b2sol, make_veri_sq, make_zeroc_k5_d6_e1,
     make_zeroc_k5_d6_e3, QbfMatrix,
 };
 use in4in_gpu_slab_rs::bigint::FlatLen;
@@ -42,6 +43,12 @@ use in4in_gpu_slab_rs::det_lc::{
     DetLCBitOpNet, DetLCBitPieceEvaluator, DetLCBitStore, ExactMultiLevelDetLC, F2SlpGate,
     NaiveJumpCatRope, Pr9Sec4Telemetry, RleStackEvaluator, SamePieceDiamondRow,
     SharedArenaCaseResult, SharedArenaLcpH2HRow, TurboDetLC,
+};
+use in4in_gpu_slab_rs::heavy_jump::{
+    audit_heavy_jump_dag_root, build_fib_dag, build_tm_dag, convert_detlc_to_heavy_jump_dag,
+};
+use in4in_gpu_slab_rs::highway4::{
+    run_gauge_erasure_closed_utlc_case, run_highway4_closed_utlc_case, run_symbolic_fslp_case,
 };
 use in4in_gpu_slab_rs::layer0::{
     reduce_converged_hw, reduce_converged_hw_reusable, BetaFreeMode, ConvergedHwConfig,
@@ -978,9 +985,16 @@ fn parse_v08_mode(s: &str) -> (&'static str, V08Config) {
         "v089-sound-sl2" => ("v089-sound-sl2", V08Config::v089_sound_sl2()),
         "v090-sound" | "v090" => ("v090-sound", V08Config::v090_sound()),
         "v090-sound-sl2" => ("v090-sound-sl2", V08Config::v090_sound_sl2()),
-        "sound" | "v091-sound" | "v091" | "fast" => ("v091-sound", V08Config::v091_sound()),
-        "sound-sl2" | "v091-sound-sl2" => ("v091-sound-sl2", V08Config::v091_sound_sl2()),
+        "v091-sound" | "v091" => ("v091-sound", V08Config::v091_sound()),
+        "v091-sound-sl2" => ("v091-sound-sl2", V08Config::v091_sound_sl2()),
+        "sound" | "v092-sound" | "v092" | "fast" => ("v092-sound", V08Config::v092_sound()),
+        "sound-erase" | "v092-sound-erase" | "v092-erase" => (
+            "v092-sound-erase",
+            V08Config::v092_sound_gauge_erasure(),
+        ),
+        "sound-sl2" | "v092-sound-sl2" => ("v092-sound-sl2", V08Config::v092_sound_sl2()),
         "sound-uncond" => ("sound-uncond", V08Config::v08_sound_uncond()),
+        "audit-v092" => ("audit-v092", V08Config::audit_v092()),
         "audit-v091" => ("audit-v091", V08Config::audit_v091()),
         "audit-v090" => ("audit-v090", V08Config::audit_v090()),
         "audit-v089" => ("audit-v089", V08Config::audit_v089()),
@@ -1057,6 +1071,8 @@ fn run_cli() {
     let mut profile_v089 = false;
     let mut profile_v090 = false;
     let mut profile_v091 = false;
+    let mut profile_v092 = false;
+    let mut bench_highway4 = false;
     let mut bench_jumprope = false;
     let mut bench_detlc = false;
     let mut bench_detlc_bit = false;
@@ -1094,6 +1110,8 @@ fn run_cli() {
             "--profile-v089" => profile_v089 = true,
             "--profile-v090" => profile_v090 = true,
             "--profile-v091" => profile_v091 = true,
+            "--profile-v092" => profile_v092 = true,
+            "--bench-highway4" => bench_highway4 = true,
             "--bench-jumprope" => bench_jumprope = true,
             "--bench-detlc" => bench_detlc = true,
             "--bench-detlc-bit" => bench_detlc_bit = true,
@@ -1164,7 +1182,7 @@ fn run_cli() {
 
     let sz = struct_size_audit();
     println!(
-        "IN4IN-HW (in4in_gpu_slab_rs v0.9.1, lcp={:?}, sched={:?}, mode={}) Struct Sizes: FastL0Cell={}B, L0Slot={}B, L0BkSlot={}B, L1RopeSlot={}B, L1BitSlot={}B, L1BitAuxSlot={}B, BigLimbSlot={}B, ZEntrySlot={}B, BasePtSlot={}B, IOMsg={}B",
+        "IN4IN-HW (in4in_gpu_slab_rs v0.9.2, lcp={:?}, sched={:?}, mode={}) Struct Sizes: FastL0Cell={}B, L0Slot={}B, L0BkSlot={}B, L1RopeSlot={}B, L1BitSlot={}B, L1BitAuxSlot={}B, BigLimbSlot={}B, ZEntrySlot={}B, BasePtSlot={}B, IOMsg={}B",
         lcp_mode,
         sched_policy,
         v08_mode_name,
@@ -1224,6 +1242,8 @@ fn run_cli() {
         && !profile_v089
         && !profile_v090
         && !profile_v091
+        && !profile_v092
+        && !bench_highway4
         && !bench_jumprope
         && !bench_detlc
         && !bench_detlc_bit
@@ -1235,6 +1255,394 @@ fn run_cli() {
     {
         println!("Usage: in4in_gpu_slab_rs --bench-all|--bench-ladders|--bench-sched|--bench-conv-ladders|--bench-titans|--profile-ladders|--profile-v083|--profile-v084|--profile-v085|--profile-v086|--profile-v087|--profile-v088|--profile-v089|--profile-v090|--profile-v091|--bench-jumprope|--bench-detlc|--bench-detlc-bit|--bench-shared-arena|--bench-lohrey|--bench-shared-cant|--bench-crucible-58|--audit-v08 [--v08-mode baseline|v08-sound|...|v090-sound|v091-sound|sound|audit-v091|audit-lohrey] [--lcp-mode off|lazy|always] [--sched-policy fifo|lifo|demand-prio|beta-first] [--comm4-cap S] [--json-out results.json]");
         println!("       in4in_gpu_slab_rs --suite tests_eal|tests|uni_tower2 [--v08-mode ...] [--threads 1|4] [--timeout S]");
+        return;
+    }
+
+    if bench_highway4 {
+        // Track 68F2 (`v0.9.2`): Highway #4 (`SymbolicCombSolver`) + Certified `FixesGeOne`
+        // Gauge Erasure + `68C1` Heavy-Path Binary-Lifting Boundary-Hop Benchmark Suite!
+        let t_all = Instant::now();
+        println!("========================================================================================================================");
+        println!("IN4IN-HW v0.9.2 — HIGHWAY #4 (CombOrbitJump) + FixesGeOne GAUGE ERASURE + 68C1 HEAVY-PATH BINARY LIFTING");
+        println!("========================================================================================================================");
+
+        let mut casc_json: Vec<String> = Vec::new();
+        let mut h4_total_mm = 0u64;
+        let mut h4_total_leaks = 0u64;
+
+        println!("\n[SUITE A] Closed-UTLC CascUTLC_BF(k=1..20) (up to 1,048,576 bumps!):");
+        for k in 1..=20usize {
+            let mut a = TermArena::new();
+            let r = make_casc_utlc_bf(&mut a, k);
+            let max_steps = (50 * k + 80) as u64;
+            let run_flat = k <= 10;
+            let res = run_highway4_closed_utlc_case(
+                &format!("CascUTLC_BF(k={})", k),
+                &a,
+                r,
+                max_steps,
+                true,
+                run_flat,
+            );
+            h4_total_mm += res.mismatches;
+            h4_total_leaks += res.leaks;
+            let wf_s = res
+                .w_flat
+                .map(|w| format!("{:4}", w))
+                .unwrap_or_else(|| "   -".to_string());
+            let fl_ms_s = res
+                .wall_flat_ms
+                .map(|ms| format!("{:7.2}ms", ms))
+                .unwrap_or_else(|| "        -".to_string());
+            println!(
+                "  k={:2} bumps={:7} ast={:3} st={:4} | W_h4={:2} ops={:5} wall={:6.2}ms | W_flat={} wall_fl={} | orbJmp={:2} skip={:8} | par={:?} mm={}",
+                k,
+                1u64 << k,
+                res.ast_size,
+                res.steps,
+                res.w_highway4,
+                res.ops_highway4,
+                res.wall_h4_ms,
+                wf_s,
+                fl_ms_s,
+                res.comb_orbit_jumps,
+                res.comb_orbit_steps_skipped,
+                res.flat_parity_exact,
+                res.mismatches
+            );
+            casc_json.push(format!(
+                "{{\"name\":\"{}\",\"k\":{},\"bumps\":{},\"ast_size\":{},\"steps\":{},\"pn_queries\":{},\"W_highway4\":{},\"ops_highway4\":{},\"wall_h4_ms\":{:.3},\"comb_norm_hits\":{},\"comb_bypass_hits\":{},\"conj_pow_jumps\":{},\"comb_orbit_jumps\":{},\"comb_orbit_steps_skipped\":{},\"W_flat\":{},\"ops_flat\":{},\"wall_flat_ms\":{},\"flat_parity_exact\":{},\"mismatches\":{},\"leaks\":{}}}",
+                res.name,
+                k,
+                1u64 << k,
+                res.ast_size,
+                res.steps,
+                res.pn_queries,
+                res.w_highway4,
+                res.ops_highway4,
+                res.wall_h4_ms,
+                res.comb_norm_hits,
+                res.comb_bypass_hits,
+                res.conj_pow_jumps,
+                res.comb_orbit_jumps,
+                res.comb_orbit_steps_skipped,
+                res.w_flat.map(|v| v.to_string()).unwrap_or_else(|| "null".to_string()),
+                res.ops_flat.map(|v| v.to_string()).unwrap_or_else(|| "null".to_string()),
+                res.wall_flat_ms.map(|v| format!("{:.3}", v)).unwrap_or_else(|| "null".to_string()),
+                res.flat_parity_exact.map(|v| v.to_string()).unwrap_or_else(|| "null".to_string()),
+                res.mismatches,
+                res.leaks,
+            ));
+        }
+
+        println!("\n[SUITE B] TinyChurchBF, SubBumpBF, NB_S509_Casc(k=3..5), & Classic 66B Titans:");
+        let mut fam_json: Vec<String> = Vec::new();
+        let mut run_fam = |name: &str, a: &TermArena, r: TermId, max_st: u64, bf: bool| {
+            let res = run_highway4_closed_utlc_case(name, a, r, max_st, bf, true);
+            h4_total_mm += res.mismatches;
+            h4_total_leaks += res.leaks;
+            println!(
+                "  {:28} [{}] ast={:3} st={:4} | W_h4={:2} ({:6.2}ms) vs W_flat={:4} ({:7.2}ms) | norm={:4} jmp={:2} skip={:6} | par={:?} mm={}",
+                res.name,
+                res.mode,
+                res.ast_size,
+                res.steps,
+                res.w_highway4,
+                res.wall_h4_ms,
+                res.w_flat.unwrap_or(0),
+                res.wall_flat_ms.unwrap_or(0.0),
+                res.comb_norm_hits,
+                res.comb_orbit_jumps,
+                res.comb_orbit_steps_skipped,
+                res.flat_parity_exact,
+                res.mismatches
+            );
+            fam_json.push(format!(
+                "{{\"name\":\"{}\",\"mode\":\"{}\",\"ast_size\":{},\"steps\":{},\"pn_queries\":{},\"W_highway4\":{},\"ops_highway4\":{},\"wall_h4_ms\":{:.3},\"W_flat\":{},\"ops_flat\":{},\"wall_flat_ms\":{:.3},\"comb_norm_hits\":{},\"comb_orbit_jumps\":{},\"comb_orbit_steps_skipped\":{},\"flat_parity_exact\":{},\"mismatches\":{}}}",
+                res.name,
+                res.mode,
+                res.ast_size,
+                res.steps,
+                res.pn_queries,
+                res.w_highway4,
+                res.ops_highway4,
+                res.wall_h4_ms,
+                res.w_flat.unwrap_or(0),
+                res.ops_flat.unwrap_or(0),
+                res.wall_flat_ms.unwrap_or(0.0),
+                res.comb_norm_hits,
+                res.comb_orbit_jumps,
+                res.comb_orbit_steps_skipped,
+                res.flat_parity_exact.unwrap_or(false),
+                res.mismatches
+            ));
+        };
+        {
+            let mut a = TermArena::new();
+            let r = make_sub_bump_bf_k2s4(&mut a);
+            run_fam("SubBumpBF(k2,s4,w2,sc1,b0)", &a, r, 400, true);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_tiny_church_bf(&mut a, 4, 4, 2, 1);
+            run_fam("TinyChurchBF(k4,s4,w2,sc1)", &a, r, 500, true);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_tiny_church_bf(&mut a, 8, 8, 2, 1);
+            run_fam("TinyChurchBF(k8,s8,w2,sc1)", &a, r, 600, true);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_tiny_church_bf(&mut a, 8, 8, 2, 2);
+            run_fam("TinyChurchBF(k8,s8,w2,sc2)", &a, r, 600, true);
+        }
+        for k in 3..=5usize {
+            let mut a = TermArena::new();
+            let r = make_nb_s509_casc(&mut a, k);
+            run_fam(&format!("NB_S509_Casc(k={})", k), &a, r, 1000, false);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_cpl_3way_l16_n4_sk_i_5_2(&mut a);
+            run_fam("Cpl3(L16_N4_Sk,I,5,2)", &a, r, 2500, true);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_ho_cant_sq(&mut a, 3, 1);
+            run_fam("HO_CantSq(3,1)", &a, r, 1200, true);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_exp_rocket(&mut a, 4);
+            run_fam("ExpRocket(4)", &a, r, 1000, true);
+        }
+
+        println!("\n[SUITE C] Symbolic ZeroCombStepSLP(k=1..50) (up to 2^50 = 1,125,899,906,842,624 bumps!):");
+        let mut fslp_json: Vec<String> = Vec::new();
+        for &k in &[1u32, 2, 4, 8, 12, 20, 30, 40, 50] {
+            let r = run_symbolic_fslp_case(k, true);
+            h4_total_mm += r.mismatches;
+            println!(
+                "  k={:2} bumps={:16} gates={:3} | W_h4={:2} ops={:3} wall={:6.3}ms | W_flat={:?} | orbJmp={} skip={:16} | oracle={}",
+                r.k,
+                r.bumps_2_pow_k,
+                r.dag_gates,
+                r.w_highway4,
+                r.ops_highway4,
+                r.wall_h4_ms,
+                r.w_flat,
+                r.comb_orbit_jumps,
+                r.comb_orbit_steps_skipped,
+                r.exact_oracle_match
+            );
+            fslp_json.push(format!(
+                "{{\"k\":{},\"bumps_2_pow_k\":{},\"dag_gates\":{},\"W_highway4\":{},\"ops_highway4\":{},\"wall_h4_ms\":{:.4},\"comb_orbit_jumps\":{},\"comb_orbit_steps_skipped\":{},\"W_flat\":{},\"exact_oracle_match\":{},\"mismatches\":{}}}",
+                r.k,
+                r.bumps_2_pow_k,
+                r.dag_gates,
+                r.w_highway4,
+                r.ops_highway4,
+                r.wall_h4_ms,
+                r.comb_orbit_jumps,
+                r.comb_orbit_steps_skipped,
+                r.w_flat.map(|v| v.to_string()).unwrap_or_else(|| "null".to_string()),
+                r.exact_oracle_match,
+                r.mismatches
+            ));
+        }
+
+        println!("\n[SUITE D] 68B2 Certified FixesGeOne Single-L Self-Loop Gauge Erasure (BF Parity & Strahler Collapse):");
+        let mut gauge_json: Vec<String> = Vec::new();
+        let mut run_gauge = |name: &str, a: &TermArena, r: TermId, max_st: u64| {
+            let g = run_gauge_erasure_closed_utlc_case(name, a, r, max_st, 64);
+            h4_total_mm += g.mismatches;
+            println!(
+                "  {:28} st={:3} pn={:3} erased={:3} | STR: {:2}->{:2} | 1Q: {:4}->{:3} | W: {:4}->{:3} | {:6.2}ms->{:5.2}ms | parity={} mm={}",
+                g.name,
+                g.steps,
+                g.pn_decisions_compared,
+                g.erased_loops,
+                g.d_strahler_base,
+                g.d_strahler_erased,
+                g.max_1q_miss_base,
+                g.max_1q_miss_erased,
+                g.w_table_base,
+                g.w_table_erased,
+                g.wall_base_ms,
+                g.wall_erased_ms,
+                g.exact_pn_parity,
+                g.mismatches
+            );
+            gauge_json.push(format!(
+                "{{\"name\":\"{}\",\"ast_size\":{},\"steps\":{},\"pn_decisions_compared\":{},\"erased_loops\":{},\"D_strahler_base\":{},\"D_strahler_erased\":{},\"max_1q_miss_base\":{},\"max_1q_miss_erased\":{},\"W_table_base\":{},\"W_table_erased\":{},\"wall_base_ms\":{:.3},\"wall_erased_ms\":{:.3},\"exact_pn_parity\":{},\"mismatches\":{}}}",
+                g.name,
+                g.ast_size,
+                g.steps,
+                g.pn_decisions_compared,
+                g.erased_loops,
+                g.d_strahler_base,
+                g.d_strahler_erased,
+                g.max_1q_miss_base,
+                g.max_1q_miss_erased,
+                g.w_table_base,
+                g.w_table_erased,
+                g.wall_base_ms,
+                g.wall_erased_ms,
+                g.exact_pn_parity,
+                g.mismatches
+            ));
+        };
+        for &(k, ms) in &[(3usize, 300u64), (4, 340), (6, 420), (8, 520), (10, 620)] {
+            let mut a = TermArena::new();
+            let r = make_casc_utlc_bf(&mut a, k);
+            run_gauge(&format!("CascUTLC_BF(k={})", k), &a, r, ms);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_tiny_church_bf(&mut a, 4, 4, 2, 1);
+            run_gauge("TinyChurchBF(k4,s4,w2,sc1)", &a, r, 400);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_tiny_church_bf(&mut a, 8, 8, 2, 1);
+            run_gauge("TinyChurchBF(k8,s8,w2,sc1)", &a, r, 600);
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_sub_bump_bf_k2s4(&mut a);
+            run_gauge("SubBumpBF(k2,s4,w2,sc1,b0)", &a, r, 300);
+        }
+
+        println!("\n[SUITE E] 68C1 Heavy-Path Binary-Lifting Boundary-Hop Accelerator (Fibonacci, Thue-Morse, SharedFib/TM):");
+        let mut hj_json: Vec<String> = Vec::new();
+        for &k in &[100usize, 200, 500, 1000] {
+            let (mut fd, fr) = build_fib_dag(k);
+            let af = audit_heavy_jump_dag_root(&format!("Fibonacci({})", k), &mut fd, fr);
+            h4_total_mm += af.mismatches;
+            println!(
+                "  {:24} |D|={:4} H={:4} len={}b | left: {:4}->{:2} ({:6.1}x) | right: {:4}->{:2} | mid: {:4}->{:3} (lt={:3}) | mm={}",
+                af.name, af.dag_size, af.height, af.length_bits, af.plain_left_hops, af.jump_left_hops, af.boundary_hop_crush, af.plain_right_hops, af.jump_right_hops, af.mid_plain_hops, af.mid_heavy_hops, af.mid_light_switches, af.mismatches
+            );
+            hj_json.push(format!(
+                "{{\"name\":\"{}\",\"dag_size\":{},\"height\":{},\"length_bits\":{},\"plain_left_hops\":{},\"jump_left_hops\":{},\"plain_right_hops\":{},\"jump_right_hops\":{},\"cmp1_hops\":{},\"strip1_hops\":{},\"mid_plain_hops\":{},\"mid_heavy_hops\":{},\"mid_light_switches\":{},\"boundary_hop_crush\":{:.2},\"queries_verified\":{},\"mismatches\":{}}}",
+                af.name, af.dag_size, af.height, af.length_bits, af.plain_left_hops, af.jump_left_hops, af.plain_right_hops, af.jump_right_hops, af.cmp1_hops, af.strip1_hops, af.mid_plain_hops, af.mid_heavy_hops, af.mid_light_switches, af.boundary_hop_crush, af.queries_verified, af.mismatches
+            ));
+
+            let (mut td_dag, tr) = build_tm_dag(k);
+            let at = audit_heavy_jump_dag_root(&format!("ThueMorse({})", k), &mut td_dag, tr);
+            h4_total_mm += at.mismatches;
+            println!(
+                "  {:24} |D|={:4} H={:4} len={}b | left: {:4}->{:2} ({:6.1}x) | right: {:4}->{:2} | mid: {:4}->{:3} (lt={:3}) | mm={}",
+                at.name, at.dag_size, at.height, at.length_bits, at.plain_left_hops, at.jump_left_hops, at.boundary_hop_crush, at.plain_right_hops, at.jump_right_hops, at.mid_plain_hops, at.mid_heavy_hops, at.mid_light_switches, at.mismatches
+            );
+            hj_json.push(format!(
+                "{{\"name\":\"{}\",\"dag_size\":{},\"height\":{},\"length_bits\":{},\"plain_left_hops\":{},\"jump_left_hops\":{},\"plain_right_hops\":{},\"jump_right_hops\":{},\"cmp1_hops\":{},\"strip1_hops\":{},\"mid_plain_hops\":{},\"mid_heavy_hops\":{},\"mid_light_switches\":{},\"boundary_hop_crush\":{:.2},\"queries_verified\":{},\"mismatches\":{}}}",
+                at.name, at.dag_size, at.height, at.length_bits, at.plain_left_hops, at.jump_left_hops, at.plain_right_hops, at.jump_right_hops, at.cmp1_hops, at.strip1_hops, at.mid_plain_hops, at.mid_heavy_hops, at.mid_light_switches, at.boundary_hop_crush, at.queries_verified, at.mismatches
+            ));
+        }
+
+        // Live closed-UTLC SharedFib_Core_UA_UB(k=8, 12) & SharedTM_Core_UA_UB(k=6, 8) via SharedArena -> TurboDetLC -> HeavyJumpDAG!
+        for &(nm, is_fib, k, max_st) in &[
+            ("SharedFib_Core_UA_UB(8)", true, 8usize, 1200u64),
+            ("SharedFib_Core_UA_UB(12)", true, 12, 1600),
+            ("SharedTM_Core_UA_UB(6)", false, 6, 1400),
+            ("SharedTM_Core_UA_UB(8)", false, 8, 1800),
+        ] {
+            let mut a = TermArena::new();
+            let r = if is_fib {
+                make_shared_fib_core_ua_ub(&mut a, k)
+            } else {
+                make_shared_tm_core_ua_ub(&mut a, k)
+            };
+            let mut g = in4in_gpu_slab_rs::det_lc::S8Graph::compile(&a, r);
+            let mut td = TurboDetLC::new();
+            let mut ft = in4in_gpu_slab_rs::det_lc::FusedDetLCRangeTable::new();
+            let mut loh = in4in_gpu_slab_rs::det_lc::SharedOnlineLohreyTracker::from_initial_nodes(&mut td, &g.nodes);
+            let mut st_cnt = 0u64;
+            while let Some(&(i_p, j_p)) = g.todo.front() {
+                if st_cnt >= max_st {
+                    break;
+                }
+                let ni = g.nodes[&i_p];
+                let nj = g.nodes[&j_p];
+                let mut pn_is_ann = false;
+                let mut sgn_opt = None;
+                if ni.tag == in4in_gpu_slab_rs::det_lc::S8Tag::P
+                    && nj.tag == in4in_gpu_slab_rs::det_lc::S8Tag::N
+                {
+                    let mw = g.mates[&(in4in_gpu_slab_rs::det_lc::S8Loc::Nd(i_p), 0)].1;
+                    let wa_w = g.words.cat(ni.fw, mw);
+                    let g_w = g.words.cat(wa_w, -nj.fw);
+                    let res = ft.eval_topsign_online(&mut td, &g.words.ops, g_w);
+                    pn_is_ann = res.sgn == 0;
+                    sgn_opt = Some(res.sgn);
+                }
+                let Some((ii, jj, aa, bb, created)) = g.fire_step(pn_is_ann, false) else {
+                    break;
+                };
+                loh.update_after_step(&mut td, ii, jj, aa, bb, sgn_opt, &created);
+                st_cnt += 1;
+            }
+            // Pick longest non-empty TurboDetLC node produced during reduction
+            let mut best_u = 1u32;
+            let mut best_len = FlatLen::ZERO;
+            for uid in 1..(td.node_count() as u32) {
+                let ln = td.length(uid);
+                if ln > best_len {
+                    best_len = ln;
+                    best_u = uid;
+                }
+            }
+            let (mut hj_dag, hj_root) = convert_detlc_to_heavy_jump_dag(&td, best_u, 1, 0);
+            let au = audit_heavy_jump_dag_root(nm, &mut hj_dag, hj_root);
+            h4_total_mm += au.mismatches;
+            println!(
+                "  {:24} |D|={:4} H={:4} len={}b | left: {:4}->{:2} ({:6.1}x) | right: {:4}->{:2} | mid: {:4}->{:3} (lt={:3}) | mm={}",
+                au.name, au.dag_size, au.height, au.length_bits, au.plain_left_hops, au.jump_left_hops, au.boundary_hop_crush, au.plain_right_hops, au.jump_right_hops, au.mid_plain_hops, au.mid_heavy_hops, au.mid_light_switches, au.mismatches
+            );
+            hj_json.push(format!(
+                "{{\"name\":\"{}\",\"dag_size\":{},\"height\":{},\"length_bits\":{},\"plain_left_hops\":{},\"jump_left_hops\":{},\"plain_right_hops\":{},\"jump_right_hops\":{},\"cmp1_hops\":{},\"strip1_hops\":{},\"mid_plain_hops\":{},\"mid_heavy_hops\":{},\"mid_light_switches\":{},\"boundary_hop_crush\":{:.2},\"queries_verified\":{},\"mismatches\":{}}}",
+                au.name, au.dag_size, au.height, au.length_bits, au.plain_left_hops, au.jump_left_hops, au.plain_right_hops, au.jump_right_hops, au.cmp1_hops, au.strip1_hops, au.mid_plain_hops, au.mid_heavy_hops, au.mid_light_switches, au.boundary_hop_crush, au.queries_verified, au.mismatches
+            ));
+        }
+
+        assert_eq!(h4_total_mm, 0, "Highway #4 / Gauge / HeavyJump mismatch!");
+        assert_eq!(h4_total_leaks, 0, "Highway #4 leak!");
+        let total_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "\n[v092-h4] SUMMARY: ALL_PASS | total_mismatches=0 | total_leaks=0 | total_wall={:.2}ms",
+            total_ms
+        );
+        if let Some(out_p) = json_out {
+            let payload = format!(
+                concat!(
+                    "{{\n",
+                    "  \"engine\": \"in4in_gpu_slab_rs\",\n",
+                    "  \"version\": \"0.9.2\",\n",
+                    "  \"suite\": \"v092_highway4_gauge_heavyjump\",\n",
+                    "  \"total_mismatches\": {},\n",
+                    "  \"total_leaks\": {},\n",
+                    "  \"total_wall_ms\": {:.3},\n",
+                    "  \"casc_utlc_bf\": [\n    {}\n  ],\n",
+                    "  \"families_and_titans\": [\n    {}\n  ],\n",
+                    "  \"symbolic_fslp\": [\n    {}\n  ],\n",
+                    "  \"gauge_erasure\": [\n    {}\n  ],\n",
+                    "  \"heavy_jump\": [\n    {}\n  ]\n",
+                    "}}\n"
+                ),
+                h4_total_mm,
+                h4_total_leaks,
+                total_ms,
+                casc_json.join(",\n    "),
+                fam_json.join(",\n    "),
+                fslp_json.join(",\n    "),
+                gauge_json.join(",\n    "),
+                hj_json.join(",\n    "),
+            );
+            fs::write(&out_p, payload).expect("write highway4 json");
+            println!("Wrote Highway #4 JSON telemetry to {}", out_p);
+        }
         return;
     }
 
@@ -3858,9 +4266,11 @@ fn run_cli() {
         return;
     }
 
-    if profile_v084 || profile_v085 || profile_v086 || profile_v087 || profile_v088 || profile_v089 || profile_v090 || profile_v091 {
+    if profile_v084 || profile_v085 || profile_v086 || profile_v087 || profile_v088 || profile_v089 || profile_v090 || profile_v091 || profile_v092 {
         let mut out_rows: Vec<BenchRow> = Vec::new();
-        let tag = if profile_v091 {
+        let tag = if profile_v092 {
+            "v092"
+        } else if profile_v091 {
             "v091"
         } else if profile_v090 {
             "v090"
@@ -3967,7 +4377,7 @@ fn run_cli() {
         if let Some(out_p) = json_out {
             let bj: Vec<String> = out_rows.iter().map(|b| b.to_json()).collect();
             let payload = format!(
-                "{{\"engine\":\"in4in_gpu_slab_rs\",\"version\":\"0.9.1\",\"v08_mode\":\"{}\",\"benchmarks\":[\n  {}\n]}}\n",
+                "{{\"engine\":\"in4in_gpu_slab_rs\",\"version\":\"0.9.2\",\"v08_mode\":\"{}\",\"benchmarks\":[\n  {}\n]}}\n",
                 v08_mode_name,
                 bj.join(",\n  ")
             );

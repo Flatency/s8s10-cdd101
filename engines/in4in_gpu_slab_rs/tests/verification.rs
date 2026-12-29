@@ -18,25 +18,27 @@ use std::sync::atomic::Ordering;
 
 use in4in_gpu_slab_rs::benchmarks::{
     make_adv_deep_comm_b, make_alt_b68_b0101_s1, make_asym_l6r4_zc4e1_zc5e3,
-    make_asym_l8r4_zc4e1_zc7e5, make_asym_r4l6_zc4e1_zc5e3, make_cant_then_sq_box, make_comm4_sq,
+    make_asym_l8r4_zc4e1_zc7e5, make_asym_r4l6_zc4e1_zc5e3, make_bit_fib_f0f1, make_bit_tm_f0f1,
+    make_bump_bf1, make_cant_then_sq_box, make_casc_utlc_bf, make_comm4_sq,
     make_cpl_3way_l16_n4_sk_b3, make_cpl_3way_l16_n4_sk_i_5_2, make_cpl_3way_l32_n4_sk_b3,
     make_cpl_3way_l32_rk5_n4_sk_rk5_b3, make_cpl_3way_l32_tmrk4_n4_sk_b3, make_cpl_3way_l5r3,
     make_cpl_4_l64_rk6_n4_rk6_b3_743, make_cpl_h7_nke, make_cpl_h7jk1_zeroc4e1,
     make_cpl_h7jk1_zeroc4e2, make_ct_arg_loop, make_ct_t2, make_d_alt_s1,
     make_dbl_zeroc_k4e1_k4e2, make_dbl_zeroc_k4e1_k5e1, make_dbl_zeroc_k5e1_k4e2, make_dead_fan,
     make_dist_k, make_distinct_g6, make_double_conj_m, make_evo_325, make_exp_rocket,
-    make_fc_4step, make_ho_cant_sq, make_min_b68f0_lin, make_nest_l_k3_d4, make_nestl_k5_d6_e2,
-    make_omega, make_rc2_dsh1, make_rc2_not_c2g, make_read_pn, make_shared_nest_cant_ua,
-    make_shared_nest_sq_ua, make_sq_alt_f0f1, make_sq_c2_on_cant, make_sqpow_ff, make_t_bf,
-    make_t_dual_tqbf, make_t_eq_tqbf, make_t_nb, make_t_swap, make_t_topsign_qbf, make_tm11_lams,
-    make_tm_exp_rocket, make_tm_ua_ub, make_unsafe_ls_btree, make_ut_c2_d_kxi,
-    make_ut_c2c2c2_d_kxi, make_ut_c2c3_d_kxi, make_ut_c3_d_i, make_ut_c3c3_d_kxi,
-    make_ut_comm3_kret, make_ut_d5r_dkeep1, make_ut_d_di, make_ut_d_inout_has_lam,
-    make_ut_direct_ua3_ki3, make_ut_eq_exp_h2, make_ut_eq_exp_h2_comm3, make_ut_g_hybrid,
-    make_ut_g_mini, make_ut_het_prog_comm16, make_ut_inout_has_lam_arg_fan, make_ut_m1,
-    make_ut_nest_lk4d5e1, make_ut_p0_contract, make_ut_s284, make_ut_s509, make_ut_tower_b2sol,
-    make_ut_ua, make_veri_sq, make_w_fc_below1, make_zeroc_k5_d6_e1, make_zeroc_k5_d6_e3,
-    QbfMatrix,
+    make_fc_4step, make_ho_cant_sq, make_min_b68f0_lin, make_nb_s509_casc, make_nest_l_k3_d4,
+    make_nestl_k5_d6_e2, make_omega, make_rc2_dsh1, make_rc2_not_c2g, make_read_pn,
+    make_shared_fib_core_ua_ub, make_shared_nest_cant_ua, make_shared_nest_sq_ua,
+    make_shared_tm_core_ua_ub, make_sq_alt_f0f1, make_sq_c2_on_cant, make_sqpow_ff,
+    make_sub_bump_bf_k2s4, make_subset_sum_comb_utlc, make_t_bf, make_t_dual_tqbf, make_t_eq_tqbf, make_t_nb, make_t_swap,
+    make_t_topsign_qbf, make_tiny_church_bf, make_tm11_lams, make_tm_exp_rocket, make_tm_ua_ub,
+    make_unsafe_ls_btree, make_ut_c2_d_kxi, make_ut_c2c2c2_d_kxi, make_ut_c2c3_d_kxi,
+    make_ut_c3_d_i, make_ut_c3c3_d_kxi, make_ut_comm3_kret, make_ut_d5r_dkeep1, make_ut_d_di,
+    make_ut_d_inout_has_lam, make_ut_direct_ua3_ki3, make_ut_eq_exp_h2, make_ut_eq_exp_h2_comm3,
+    make_ut_g_hybrid, make_ut_g_mini, make_ut_het_prog_comm16, make_ut_inout_has_lam_arg_fan,
+    make_ut_m1, make_ut_nest_lk4d5e1, make_ut_p0_contract, make_ut_s284, make_ut_s509,
+    make_ut_tower_b2sol, make_ut_ua, make_veri_sq, make_w_fc_below1,
+    make_zero_comm_subset_sum_comb, make_zeroc_k5_d6_e1, make_zeroc_k5_d6_e3, QbfMatrix,
 };
 use in4in_gpu_slab_rs::bigint::FlatLen;
 use in4in_gpu_slab_rs::bits::{BitCtx, BitSlabStore, LocalL1Stats, PassIdx, BIT_EMPTY, BIT_ONE, BIT_ZERO};
@@ -53,14 +55,23 @@ use in4in_gpu_slab_rs::det_lc::{
     run_same_piece_merged_diamond_contrast, run_shared_arena_interleaved_stress,
     run_shared_arena_lcp_h2h_case, run_shared_arena_opnet_case,
     run_shared_arena_opnet_case_with_opts, CatTree, DetLCBitOpNet, DetLCBitPieceEvaluator,
-    DetLCBitPoint, DetLCBitStore, ExactMultiLevelDetLC, F2SlpGate, LohreyDetLCF2Engine,
-    NaiveJumpCatRope, RleStackEvaluator, SharedOnlineLohreyTracker, TurboDetLC, WireDag, F2_LIT_A,
-    F2_LIT_AI, F2_LIT_B, F2_LIT_BI,
+    DetLCBitPoint, DetLCBitStore, ExactMultiLevelDetLC, F2SlpGate, FusedDetLCRangeTable,
+    LohreyDetLCF2Engine, NaiveJumpCatRope, RleStackEvaluator, S8Graph, S8Loc, S8Tag,
+    SharedOnlineLohreyTracker, TurboDetLC, WireDag, F2_LIT_A, F2_LIT_AI, F2_LIT_B, F2_LIT_BI,
+};
+use in4in_gpu_slab_rs::heavy_jump::{
+    audit_heavy_jump_dag_root, build_fib_dag, build_tm_dag, convert_bitslab_to_heavy_jump_dag,
+    convert_detlc_to_heavy_jump_dag, flatlen_popcount,
+};
+use in4in_gpu_slab_rs::highway4::{
+    build_zero_comb_step_fslp, is_certified_fixes_ge_one, run_gauge_erasure_closed_utlc_case,
+    run_highway4_closed_utlc_case, run_symbolic_fslp_case, z_comp, z_pow, ExactFGCanonStore,
 };
 use in4in_gpu_slab_rs::layer0::{
     reduce_converged_hw, reduce_converged_hw_reusable, BetaFreeMode, ConvergedHwConfig,
     IN4INHwMachine, SchedPolicy, ScheduleMode, V081Config, V082Config, V083Config, V084Config,
     V085Config, V086Config, V087Config, V088Config, V089Config, V08Config, V090Config, V091Config,
+    V092Config,
 };
 use in4in_gpu_slab_rs::layer1::{
     compose_lead0, pack_lead0, pow_lead0, unpack_lead0, Cut64, DyadBound, DyadEnd, L1SlabStore,
@@ -10685,6 +10696,689 @@ fn test_v091_pr9_sec4_conservation_coalesce_on_off_and_pod_sizes() {
         assert!(
             max_pk_b <= 1_600,
             "v0.9.1 uni_tower2 max_peak_bits regression: got {} > 1600",
+            max_pk_b
+        );
+    }
+}
+
+// =============================================================================
+// Sprint 68 (`v0.9.2`) Flagship Verification Suite (`+10` Tests -> `120 / 120 PASS`!)
+// =============================================================================
+
+#[test]
+fn test_v092_highway4_cascutlc_bf_k1_to_k20_million_bumps_zero_mismatches() {
+    for k in 1..=20usize {
+        let mut a = TermArena::new();
+        let r = make_casc_utlc_bf(&mut a, k);
+        assert_eq!(a.ast_size(r), 20 * k + 72);
+        let max_steps = (50 * k + 80) as u64;
+        let run_flat = k <= 9;
+        let res = run_highway4_closed_utlc_case(
+            &format!("CascUTLC_BF(k={})", k),
+            &a,
+            r,
+            max_steps,
+            true,
+            run_flat,
+        );
+        assert_eq!(res.mismatches, 0, "CascUTLC_BF(k={}) mismatch!", k);
+        assert_eq!(res.leaks, 0, "CascUTLC_BF(k={}) leak!", k);
+        assert_eq!(res.steps, max_steps);
+        if run_flat {
+            assert_eq!(res.flat_parity_exact, Some(true), "flat parity failed at k={}", k);
+        }
+        assert!(
+            res.w_highway4 <= 15,
+            "CascUTLC_BF(k={}) Highway #4 width too large: W_h4={}",
+            k,
+            res.w_highway4
+        );
+        if k == 9 {
+            let wf = res.w_flat.unwrap();
+            assert!(wf >= 500, "Expected W_flat >= 500 at k=9, got {}", wf);
+            assert!(res.w_highway4 <= 10, "Expected W_h4 <= 10 at k=9, got {}", res.w_highway4);
+        }
+        if k == 20 {
+            // 2^20 = 1,048,576 bumps solved in milliseconds with W <= 15 and millions of steps skipped!
+            assert!(
+                res.wall_h4_ms < 2_000.0,
+                "CascUTLC_BF(k=20) took {:.2}ms (expected ms-scale!)",
+                res.wall_h4_ms
+            );
+            assert!(res.comb_orbit_jumps >= 10, "Expected comb_orbit_jumps >= 10 at k=20");
+            assert!(
+                res.comb_orbit_steps_skipped >= 1_000_000,
+                "Expected >= 1M comb_orbit_steps_skipped at k=20, got {}",
+                res.comb_orbit_steps_skipped
+            );
+        }
+    }
+}
+
+#[test]
+fn test_v092_highway4_tinychurch_bf_k4_k8_and_subbump_exact_parity() {
+    {
+        let mut a = TermArena::new();
+        let r = make_sub_bump_bf_k2s4(&mut a);
+        assert_eq!(a.ast_size(r), 94);
+        let res = run_highway4_closed_utlc_case("SubBumpBF(k2,s4,w2,sc1,b0)", &a, r, 400, true, true);
+        assert_eq!(res.mismatches, 0);
+        assert_eq!(res.leaks, 0);
+        assert_eq!(res.flat_parity_exact, Some(true));
+        assert!(res.w_flat.unwrap() >= 10);
+        assert!(res.w_highway4 <= 8);
+    }
+    for &(nm, km, sm, sc, exp_ast, min_w_flat) in &[
+        ("TinyChurchBF(k4,s4,w2,sc1)", 4u8, 4u8, 1usize, 102usize, 25usize),
+        ("TinyChurchBF(k8,s8,w2,sc1)", 8, 8, 1, 104, 300),
+        ("TinyChurchBF(k8,s8,w2,sc2)", 8, 8, 2, 106, 200),
+    ] {
+        let mut a = TermArena::new();
+        let r = make_tiny_church_bf(&mut a, km, sm, 2, sc);
+        assert_eq!(a.ast_size(r), exp_ast, "{} AST mismatch", nm);
+        let res = run_highway4_closed_utlc_case(nm, &a, r, 600, true, true);
+        assert_eq!(res.mismatches, 0, "{} mismatch", nm);
+        assert_eq!(res.leaks, 0, "{} leak", nm);
+        assert_eq!(res.flat_parity_exact, Some(true), "{} flat parity failed", nm);
+        assert!(
+            res.w_flat.unwrap() >= min_w_flat,
+            "{} expected W_flat >= {}, got {}",
+            nm,
+            min_w_flat,
+            res.w_flat.unwrap()
+        );
+        assert!(
+            res.w_highway4 <= 10,
+            "{} expected Highway #4 W <= 10, got {}",
+            nm,
+            res.w_highway4
+        );
+    }
+}
+
+#[test]
+fn test_v092_highway4_nb_s509_casc_k3_to_k5_dual_mode_parity() {
+    for k in 3..=5usize {
+        let mut a = TermArena::new();
+        let r = make_nb_s509_casc(&mut a, k);
+        assert_eq!(a.ast_size(r), 20 * k + 99);
+
+        // Native-Beta (`NB`) mode: Highway #4 CombTree collapses non-uniform strides!
+        let nb = run_highway4_closed_utlc_case(
+            &format!("NB_S509_Casc(k={})", k),
+            &a,
+            r,
+            1_000,
+            false,
+            true,
+        );
+        assert_eq!(nb.mismatches, 0);
+        assert_eq!(nb.leaks, 0);
+        assert_eq!(nb.flat_parity_exact, Some(true));
+        assert!(
+            nb.w_highway4 <= 8,
+            "NB_S509_Casc(k={}) expected W_h4 <= 8, got {}",
+            k,
+            nb.w_highway4
+        );
+        assert!(
+            nb.w_flat.unwrap() >= 15,
+            "NB_S509_Casc(k={}) expected W_flat >= 15, got {}",
+            k,
+            nb.w_flat.unwrap()
+        );
+
+        // Beta-Free (`BF`) mode dual parity!
+        let bf = run_highway4_closed_utlc_case(
+            &format!("NB_S509_Casc_BF(k={})", k),
+            &a,
+            r,
+            1_000,
+            true,
+            true,
+        );
+        assert_eq!(bf.mismatches, 0);
+        assert_eq!(bf.leaks, 0);
+        assert_eq!(bf.flat_parity_exact, Some(true));
+    }
+}
+
+#[test]
+fn test_v092_highway4_symbolic_fslp_k1_to_k50_and_zero_ray_conj_soundness() {
+    // 1. Direct `ExactFGCanonStore` & `z_comp`/`z_pow` zero-ray conjugate soundness checks!
+    assert_eq!(z_comp((-1, 1), (1, 0)), (0, 1)); // X ; x0 = id on (0, 2]
+    assert_eq!(z_comp((1, 0), (-1, 1)), (0, 0)); // x0 ; X = id on (0, 1]
+    assert_eq!(z_pow((-1, 1), FlatLen::from_u64(10)), (-10, 1));
+    assert_eq!(z_pow((1, 0), FlatLen::from_u64(10)), (10, -9));
+
+    let (words4, comb4, _root4) = build_zero_comb_step_fslp(4);
+    let mut fg = ExactFGCanonStore::new();
+    // X ; x0 cancels cleanly to empty word `(0, 0)`!
+    let c_x = fg.canon(&words4, 1);
+    let c_x0 = fg.canon(&words4, -1);
+    assert_eq!(fg.fg_concat(c_x, c_x0), (0, 0));
+    assert_eq!(fg.fg_concat(c_x0, c_x), (0, 0));
+    // Comb `comb4` has net zero-ray slope `a = 0`!
+    let c_comb = fg.canon(&words4, comb4);
+    assert_ne!(c_comb.0, 0);
+    assert_eq!(fg.z_of_node(c_comb.0).0, 0);
+    // `comb4 ; -comb4 == (0, 0)` in free group!
+    let c_comb_inv = fg.canon(&words4, -comb4);
+    assert_eq!(fg.fg_concat(c_comb, c_comb_inv), (0, 0));
+
+    // 2. Symbolic `ZeroCombStepSLP(k)` up to `k = 50` (`2^50 = 1,125,899,906,842,624` bumps!)
+    for &k in &[1u32, 2, 4, 8, 12, 20, 30, 40, 50] {
+        let row = run_symbolic_fslp_case(k, true);
+        assert!(row.exact_oracle_match, "ZeroCombStepSLP(k={}) oracle mismatch!", k);
+        assert_eq!(row.mismatches, 0);
+        assert!(row.w_highway4 <= 4, "ZeroCombStepSLP(k={}) W_h4={} > 4", k, row.w_highway4);
+        if k == 8 {
+            assert!(row.w_flat.unwrap() >= 256, "Expected W_flat >= 256 at k=8");
+        }
+        if k == 50 {
+            assert_eq!(row.bumps_2_pow_k, 1u64 << 50);
+            assert!(row.comb_orbit_jumps >= 1);
+            assert!(row.comb_orbit_steps_skipped >= (1u64 << 49));
+        }
+    }
+}
+
+#[test]
+fn test_v092_fixes_ge_one_gauge_erasure_bf_parity_and_strahler_collapse() {
+    // 1. Direct `is_certified_fixes_ge_one` soundness: strictly `slot >= 1`!
+    {
+        let mut wd = WireDag::new();
+        let l_x = wd.lift(WireDag::X);
+        let l_x0 = wd.lift(WireDag::X_INV);
+        // B_base = x0 ; lift(x0) ; X ; lift(X)
+        let t1 = wd.cat(WireDag::X_INV, l_x0);
+        let t2 = wd.cat(t1, WireDag::X);
+        let b_base = wd.cat(t2, l_x);
+        let x2 = wd.cat(WireDag::X, WireDag::X);
+        let b0_a = wd.cat(-x2, b_base);
+        let b0 = wd.cat(b0_a, x2); // supported strictly in (1/8, 1/2], fixes all x >= 1!
+
+        let mut td = TurboDetLC::new();
+        let mut ft = FusedDetLCRangeTable::new();
+        assert!(is_certified_fixes_ge_one(&mut ft, &mut td, &wd.ops, WireDag::ID, 64));
+        assert!(is_certified_fixes_ge_one(&mut ft, &mut td, &wd.ops, b0, 64));
+        assert!(!is_certified_fixes_ge_one(&mut ft, &mut td, &wd.ops, WireDag::X, 64));
+        assert!(!is_certified_fixes_ge_one(&mut ft, &mut td, &wd.ops, WireDag::X_INV, 64));
+        assert!(!is_certified_fixes_ge_one(&mut ft, &mut td, &wd.ops, l_x, 64));
+        assert!(!is_certified_fixes_ge_one(&mut ft, &mut td, &wd.ops, b_base, 64));
+    }
+
+    // 2. Closed-UTLC `68B2` Battery 4 exact parity + Strahler collapse across `CascUTLC_BF`, `TinyChurchBF`, `SubBumpBF`!
+    for &(k, ms) in &[(3usize, 300u64), (4, 340), (6, 420), (8, 520), (10, 620)] {
+        let mut a = TermArena::new();
+        let r = make_casc_utlc_bf(&mut a, k);
+        let g = run_gauge_erasure_closed_utlc_case(&format!("CascUTLC_BF(k={})", k), &a, r, ms, 64);
+        assert!(g.exact_pn_parity, "Gauge erasure PN parity mismatch on CascUTLC_BF(k={})!", k);
+        assert_eq!(g.mismatches, 0);
+        assert!(g.erased_loops >= 1);
+        assert_eq!(g.d_strahler_base, k as u32);
+        assert_eq!(g.d_strahler_erased, 1);
+        assert!(g.max_1q_miss_erased <= 4);
+        if k == 10 {
+            assert!(g.w_table_base >= 1_000, "Expected baseline W >= 1000 at k=10, got {}", g.w_table_base);
+            assert!(g.w_table_erased <= 60, "Expected erased W <= 60 at k=10, got {}", g.w_table_erased);
+        }
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_tiny_church_bf(&mut a, 8, 8, 2, 1);
+        let g = run_gauge_erasure_closed_utlc_case("TinyChurchBF(k8,s8,w2,sc1)", &a, r, 600, 64);
+        assert!(g.exact_pn_parity && g.mismatches == 0);
+        assert!(g.erased_loops >= 1);
+        assert!(g.w_table_base >= 300 && g.w_table_erased <= 30);
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_sub_bump_bf_k2s4(&mut a);
+        let g = run_gauge_erasure_closed_utlc_case("SubBumpBF(k2,s4,w2,sc1,b0)", &a, r, 300, 64);
+        assert!(g.exact_pn_parity && g.mismatches == 0);
+        assert!(g.erased_loops >= 1);
+        assert_eq!(g.d_strahler_base, 3);
+        assert_eq!(g.d_strahler_erased, 1);
+    }
+}
+
+#[test]
+fn test_v092_in4in_hw_machine_optin_fixes_ge_one_gauge_erasure_parity() {
+    // 1. Direct `L1SlabStore` & `L1Worker` `FixesGeOne` soundness on slots >= 1!
+    {
+        let store = L1SlabStore::new(SlabConfig::compact());
+        assert!(store.is_certified_fixes_ge_one_o1(ROPE_ID));
+        assert!(!store.is_certified_fixes_ge_one_o1(ROPE_X0));
+        assert!(!store.is_certified_fixes_ge_one_o1(ROPE_DEL0_FWD));
+
+        let mut worker = L1Worker::new(&store, 1024);
+        let (b0_rope, l1_x, b_base) = {
+            let mut ctx = worker.ctx();
+            let l1_x = ctx.mk_lift(PassIdx::Share(ROPE_DEL0_FWD), 1);
+            let l1_x0 = ctx.mk_lift(PassIdx::Share(ROPE_X0), 1);
+            let t1 = ctx.mk_cat(PassIdx::Share(ROPE_X0), PassIdx::Move(l1_x0), 0);
+            let t2 = ctx.mk_cat(PassIdx::Move(t1), PassIdx::Share(ROPE_DEL0_FWD), 0);
+            let b_base = ctx.mk_cat(PassIdx::Move(t2), PassIdx::Share(l1_x), 0);
+            let x2 = ctx.mk_cat(PassIdx::Share(ROPE_DEL0_FWD), PassIdx::Share(ROPE_DEL0_FWD), 0);
+            let x0_2 = ctx.mk_rev(PassIdx::Share(x2));
+            let tmp = ctx.mk_cat(PassIdx::Move(x0_2), PassIdx::Share(b_base), 0);
+            let b0 = ctx.mk_cat(PassIdx::Move(tmp), PassIdx::Move(x2), 0);
+            (b0, l1_x, b_base)
+        };
+        assert!(worker.is_certified_fixes_ge_one(ROPE_ID, 64));
+        assert!(worker.is_certified_fixes_ge_one(b0_rope, 64));
+        assert!(!worker.is_certified_fixes_ge_one(ROPE_X0, 64));
+        assert!(!worker.is_certified_fixes_ge_one(ROPE_DEL0_FWD, 64));
+        assert!(!worker.is_certified_fixes_ge_one(l1_x, 64));
+        assert!(!worker.is_certified_fixes_ge_one(b_base, 64));
+        worker.era.push_rope(b0_rope);
+        worker.era.push_rope(l1_x);
+        worker.era.push_rope(b_base);
+        worker.drain_era();
+        assert_eq!(store.rope_live.load(Ordering::Relaxed), 0);
+        assert_eq!(store.bits.live.load(Ordering::Relaxed), 0);
+    }
+
+    // 2. End-to-end `IN4INHwMachine` opt-in `v092_sound_gauge_erasure()` vs `v092_sound()` exact parity!
+    let halting_cases: [(&str, fn(&mut TermArena) -> TermId); 6] = [
+        ("utComm3Kret", make_ut_comm3_kret),
+        ("utC2C3_D_KXI", make_ut_c2c3_d_kxi),
+        ("ReadPN(true)", |a| make_read_pn(a, true)),
+        ("ReadPN(false)", |a| make_read_pn(a, false)),
+        ("BumpBF1", make_bump_bf1),
+        ("DoubleConj_m(4)", |a| make_double_conj_m(a, 4)),
+    ];
+    for (nm, ctor) in halting_cases {
+        let mut a = TermArena::new();
+        let r = ctor(&mut a);
+        let mut m0 = IN4INHwMachine::new_v092(SlabConfig::default(), V092Config::v092_sound());
+        m0.compile_term(&a, r);
+        m0.run(ScheduleMode::Warp(32), 200_000, 10.0);
+        assert!(m0.stats().halted, "{} baseline did not halt", nm);
+        assert_eq!(m0.stats().beta_queries, 0);
+        let rb0 = m0.readback(500_000).expect("rb0");
+        let blc0 = rb0.0.to_blc(rb0.1);
+        let (ann0, comm0) = (m0.stats().dup_ann, m0.stats().dup_comm);
+        assert!(m0.teardown_and_audit().leak_free);
+
+        let mut m1 = IN4INHwMachine::new_v092(
+            SlabConfig::default(),
+            V092Config::v092_sound_gauge_erasure(),
+        );
+        m1.compile_term(&a, r);
+        m1.run(ScheduleMode::Warp(32), 200_000, 10.0);
+        assert!(m1.stats().halted, "{} gauge-erased did not halt", nm);
+        assert_eq!(m1.stats().beta_queries, 0);
+        assert!(m1.stats().zero_heap_alloc_during_run);
+        assert_eq!(m1.stats().dup_ann, ann0, "{} dup_ann mismatch", nm);
+        assert_eq!(m1.stats().dup_comm, comm0, "{} dup_comm mismatch", nm);
+        let rb1 = m1.readback(500_000).expect("rb1");
+        let blc1 = rb1.0.to_blc(rb1.1);
+        assert_eq!(blc0, blc1, "{} BLC NF mismatch under gauge erasure!", nm);
+        assert!(m1.teardown_and_audit().leak_free);
+    }
+
+    // 3. Bounded `CascUTLC_BF(k=3)` and `SubBumpBF(k2,s4)` parity on `IN4INHwMachine`!
+    for (nm, ctor, bound_u) in [
+        ("CascUTLC_BF(k=3)", (|a: &mut TermArena| make_casc_utlc_bf(a, 3)) as fn(&mut TermArena) -> TermId, 260u64),
+        ("SubBumpBF(k2,s4)", make_sub_bump_bf_k2s4, 240u64),
+    ] {
+        let mut a = TermArena::new();
+        let r = ctor(&mut a);
+        let mut m0 = IN4INHwMachine::new_v092(SlabConfig::default(), V092Config::v092_sound());
+        m0.compile_term(&a, r);
+        m0.run(ScheduleMode::Sequential, bound_u, 10.0);
+        let (ann0, comm0) = (m0.stats().dup_ann, m0.stats().dup_comm);
+        assert!(m0.teardown_and_audit().leak_free);
+
+        let mut m1 = IN4INHwMachine::new_v092(
+            SlabConfig::default(),
+            V092Config::v092_sound_gauge_erasure(),
+        );
+        m1.compile_term(&a, r);
+        m1.run(ScheduleMode::Sequential, bound_u, 10.0);
+        assert_eq!(m1.stats().dup_ann, ann0, "{} dup_ann mismatch", nm);
+        assert_eq!(m1.stats().dup_comm, comm0, "{} dup_comm mismatch", nm);
+        assert_eq!(m1.stats().beta_queries, 0);
+        assert!(m1.stats().zero_heap_alloc_during_run);
+        assert!(m1.teardown_and_audit().leak_free);
+    }
+}
+
+#[test]
+fn test_v092_heavy_path_jump_fib1000_thuemorse1000_and_bitslab_accel() {
+    // 1. Pure Aperiodic `HeavyJumpDAG` on `Fibonacci(20, 100, 500, 1000)` & `ThueMorse(20, 100, 500, 1000)`!
+    for &k in &[20usize, 100, 500, 1000] {
+        let (mut fd, fr) = build_fib_dag(k);
+        let af = audit_heavy_jump_dag_root(&format!("Fibonacci({})", k), &mut fd, fr);
+        assert_eq!(af.mismatches, 0, "Fibonacci({}) mismatch!", k);
+        assert!(af.is_left_heavy);
+        assert_eq!(af.height, k as u32);
+        if k == 1000 {
+            assert!(af.length_bits >= 690, "Fib(1000) length bits >= 690");
+            assert_eq!(af.plain_left_hops, 1000);
+            assert!(af.jump_left_hops <= 12, "Fib(1000) jump_left_hops={} > 12", af.jump_left_hops);
+            assert!(af.boundary_hop_crush >= 80.0);
+        }
+
+        let (mut td, tr) = build_tm_dag(k);
+        let at = audit_heavy_jump_dag_root(&format!("ThueMorse({})", k), &mut td, tr);
+        assert_eq!(at.mismatches, 0, "ThueMorse({}) mismatch!", k);
+        assert_eq!(at.height, k as u32);
+        if k == 1000 {
+            assert_eq!(at.length_bits, 1001); // exact 2^1000!
+            assert_eq!(at.plain_left_hops, 1000);
+            assert!(at.jump_left_hops <= 12);
+            // Exact Lean theorem: `lightSwitches(tmDAG k, idx) == popcount(idx)`!
+            for idx_u64 in [0u64, 1, 7, 42, 0x5555_5555u64, 0xFFFF_FFFFu64] {
+                let idx = FlatLen::from_u64(idx_u64);
+                let (s_plain, _) = td.plain_char_at(tr, idx);
+                let (s_heavy, _, _, light_sw) = td.heavy_char_at(tr, idx);
+                assert_eq!(s_plain, s_heavy);
+                assert_eq!(light_sw, flatlen_popcount(&idx));
+            }
+        }
+    }
+
+    // 2. `BitSlabStore` `O(log |D|)` `bit_take_with_hops` & `bit_get_range64` on `FibWord(1000)` + `convert_bitslab_to_heavy_jump_dag`!
+    let store = BitSlabStore::new(65_536, 16_384, 65_536, 8_192, 8_192);
+    let mut stats = LocalL1Stats::default();
+    let mut era = FlatEraRing::new(65_536);
+    let fib1000;
+    let fib500_len;
+    let mut fib_nodes = Vec::with_capacity(1001);
+    {
+        let mut ctx = BitCtx {
+            store: &store,
+            stats: &mut stats,
+            era: &mut era,
+        };
+        fib_nodes.push(store.retain(BIT_ONE));
+        fib_nodes.push(store.retain(BIT_ZERO));
+        for i in 2..=1000usize {
+            let c = ctx.bit_cat_lazy(PassIdx::Share(fib_nodes[i - 1]), PassIdx::Share(fib_nodes[i - 2]));
+            fib_nodes.push(c);
+        }
+        fib1000 = fib_nodes[1000];
+        fib500_len = store.length(fib_nodes[500]);
+        assert!(store.left_depth(fib1000) >= 985, "Expected deep FibWord(1000), got ld={}", store.left_depth(fib1000));
+
+        // Compare `bit_take_with_hops` vs `bit_take_naive_with_hops` at `k = 1` and `k = |Fib(500)|`!
+        let (tj1, hj1) = ctx.bit_take_with_hops(PassIdx::Share(fib1000), &FlatLen::ONE);
+        let (tn1, hn1) = ctx.bit_take_naive_with_hops(PassIdx::Share(fib1000), &FlatLen::ONE);
+        assert!(ctx.bit_eq_sync(tj1, tn1));
+        assert!(hj1 <= 15 && hn1 >= 500, "Expected >30x hop crush: hj1={} vs hn1={}", hj1, hn1);
+        ctx.emit_era_bit(tj1);
+        ctx.emit_era_bit(tn1);
+
+        let (tjh, hjh) = ctx.bit_take_with_hops(PassIdx::Share(fib1000), &fib500_len);
+        let (tnh, hnh) = ctx.bit_take_naive_with_hops(PassIdx::Share(fib1000), &fib500_len);
+        assert!(ctx.bit_eq_sync(tjh, tnh));
+        assert!(hjh <= 15 && hnh >= 400, "Expected >25x hop crush: hjh={} vs hnh={}", hjh, hnh);
+        ctx.emit_era_bit(tjh);
+        ctx.emit_era_bit(tnh);
+
+        // `bit_get_range64` on deep FibWord(1000) uses binary lift cleanly!
+        let r64 = ctx.bit_get_range64(fib1000, &FlatLen::from_u64(128), 64);
+        let r64_check = ctx.bit_get_range64(fib_nodes[500], &FlatLen::from_u64(128), 64);
+        assert_eq!(r64, r64_check);
+    }
+
+    // Drain any intermediate eras from `bit_cat_lazy` before auditing `HeavyJumpDAG`
+    while let Some((tag, idx)) = era.pop() {
+        if tag == ERA_TAG_BIT {
+            store.era_release_one(idx, &mut era);
+        }
+    }
+
+    // Bridge `BitSlabStore` `FibWord(200)` directly to `HeavyJumpDAG` and verify 0 mismatches!
+    let (mut bdag, broot) = convert_bitslab_to_heavy_jump_dag(&store, fib_nodes[200]).unwrap();
+    let baud = audit_heavy_jump_dag_root("BitSlab_Fib200", &mut bdag, broot);
+    assert_eq!(baud.mismatches, 0);
+    assert!(baud.jump_left_hops < baud.plain_left_hops);
+
+    for &id in &fib_nodes {
+        era.push_bit(id);
+    }
+    while let Some((tag, idx)) = era.pop() {
+        if tag == ERA_TAG_BIT {
+            store.era_release_one(idx, &mut era);
+        }
+    }
+    assert_eq!(store.live.load(Ordering::Relaxed), 0);
+    assert_eq!(store.big_limbs.live.load(Ordering::Relaxed), 0);
+    assert_eq!(store.jump_blocks_live(), 0);
+}
+
+#[test]
+fn test_v092_shared_fib_core_and_shared_tm_core_heavy_path_jump() {
+    let cases: [(&str, fn(&mut TermArena) -> TermId, u64); 4] = [
+        ("SharedFib_Core_UA_UB(k=8)", |a| make_shared_fib_core_ua_ub(a, 8), 1_200),
+        ("SharedTM_Core_UA_UB(k=6)", |a| make_shared_tm_core_ua_ub(a, 6), 1_400),
+        ("BitFib_F0F1(d=4)", |a| make_bit_fib_f0f1(a, 4), 1_000),
+        ("BitTM_F0F1(d=3)", |a| make_bit_tm_f0f1(a, 3), 1_000),
+    ];
+
+    for (name, ctor, max_st) in cases {
+        let mut a = TermArena::new();
+        let r = ctor(&mut a);
+        assert!(a.is_closed(r));
+
+        let mut g = S8Graph::compile(&a, r);
+        let mut td = TurboDetLC::new();
+        let mut ft = FusedDetLCRangeTable::new();
+        let mut loh = SharedOnlineLohreyTracker::from_initial_nodes(&mut td, &g.nodes);
+        let mut st = 0u64;
+        while let Some(&(i_p, j_p)) = g.todo.front() {
+            if st >= max_st {
+                break;
+            }
+            let ni = g.nodes[&i_p];
+            let nj = g.nodes[&j_p];
+            let mut pn_is_ann = false;
+            let mut sgn_opt = None;
+            if ni.tag == S8Tag::P && nj.tag == S8Tag::N {
+                let mw = g.mates[&(S8Loc::Nd(i_p), 0)].1;
+                let wa_w = g.words.cat(ni.fw, mw);
+                let g_w = g.words.cat(wa_w, -nj.fw);
+                let res = ft.eval_topsign_online(&mut td, &g.words.ops, g_w);
+                pn_is_ann = res.sgn == 0;
+                sgn_opt = Some(res.sgn);
+            }
+            let Some((ii, jj, aa, bb, created)) = g.fire_step(pn_is_ann, false) else {
+                break;
+            };
+            loh.update_after_step(&mut td, ii, jj, aa, bb, sgn_opt, &created);
+            st += 1;
+        }
+        assert_eq!(loh.mismatches, 0, "{} Lohrey mismatch", name);
+        assert_eq!(ft.leaks, 0, "{} FusedDetLC leak", name);
+
+        let mut best_u = 1u32;
+        let mut best_len = FlatLen::ZERO;
+        for uid in 1..(td.node_count() as u32) {
+            let ln = td.length(uid);
+            if ln > best_len {
+                best_len = ln;
+                best_u = uid;
+            }
+        }
+        let (mut hj_dag, hj_root) = convert_detlc_to_heavy_jump_dag(&td, best_u, 1, 0);
+        let aud = audit_heavy_jump_dag_root(name, &mut hj_dag, hj_root);
+        assert_eq!(aud.mismatches, 0, "{} HeavyJumpDAG mismatch!", name);
+        assert!(aud.queries_verified >= 10);
+        assert!(
+            aud.jump_left_hops <= aud.plain_left_hops,
+            "{} jump hops {} > plain hops {}",
+            name,
+            aud.jump_left_hops,
+            aud.plain_left_hops
+        );
+    }
+}
+
+#[test]
+fn test_v092_68b2_monotone_subset_sum_bump_bf1_exact_parity() {
+    // 1. Battery 5 Same-topology 0-COMM SUBSET-SUM: SAT([1,4,8]) vs UNSAT([2,4,8]), exact ast=114!
+    let mut a_sat0 = TermArena::new();
+    let r_sat0 = make_zero_comm_subset_sum_comb(&mut a_sat0, &[1, 4, 8]);
+    let mut a_uns0 = TermArena::new();
+    let r_uns0 = make_zero_comm_subset_sum_comb(&mut a_uns0, &[2, 4, 8]);
+    assert_eq!(a_sat0.ast_size(r_sat0), 114);
+    assert_eq!(a_uns0.ast_size(r_uns0), 114);
+
+    // Run both standalone in BF mode: both halt with 0 COMM!
+    let run_sat = run_highway4_closed_utlc_case("SS0_SAT_1_4_8", &a_sat0, r_sat0, 600, true, true);
+    let run_uns = run_highway4_closed_utlc_case("SS0_UNSAT_2_4_8", &a_uns0, r_uns0, 600, true, true);
+    assert!(run_sat.halted && run_uns.halted);
+    assert_eq!(run_sat.comm, 0);
+    assert_eq!(run_uns.comm, 0);
+    assert_eq!(run_sat.mismatches, 0);
+    assert_eq!(run_uns.mismatches, 0);
+
+    // 2. Battery 2 Monotone-Inflating `<BUMP_BF_1, L_OP, C_2>+` exact `#SUBSET-SUM` multiplicity law:
+    //    `2^{m_t} * G_n(2^{-m_t}) == 2 - 2^{-c(T)}` at `m_t = n + 2 + 2*T`!
+    //    - `weights = [1, 2, 4]`, `T = 5` (`cnt = 1`, `m_t = 15`, `ast = 94`): ratio = `3/2` (`0^{14} 1 0`)
+    //    - `weights = [2, 4, 6]`, `T = 5` (`cnt = 0`, `m_t = 15`, `ast = 96`): ratio = `1` (`0^{15}`)
+    //    - `weights = [2, 4, 6]`, `T = 6` (`cnt = 2`, `m_t = 17`, `ast = 96`): ratio = `7/4` (`0^{16} 1 1 0`)
+    //    - `weights = [1, 1, 2, 2]`, `T = 3` (`cnt = 4`, `m_t = 12`, `ast = 99`): ratio = `31/16` (`0^{11} 1 1 1 1 0`)
+    let inspect_loop_at_pow2 = |a: &TermArena, r: TermId, m_t: u64| -> (DetLCBitPoint, DetLCBitPoint, Vec<u32>) {
+        let mut g = S8Graph::compile(a, r);
+        let mut td = TurboDetLC::new();
+        let mut ft = FusedDetLCRangeTable::new();
+        while let Some(&(i_p, j_p)) = g.todo.front() {
+            let ni = g.nodes[&i_p];
+            let nj = g.nodes[&j_p];
+            let mut pn_is_ann = false;
+            if ni.tag == S8Tag::P && nj.tag == S8Tag::N {
+                let mw = g.mates[&(S8Loc::Nd(i_p), 0)].1;
+                let wa_w = g.words.cat(ni.fw, mw);
+                let g_w = g.words.cat(wa_w, -nj.fw);
+                pn_is_ann = ft.eval_topsign_online(&mut td, &g.words.ops, g_w).sgn == 0;
+            }
+            if g.fire_step(pn_is_ann, false).is_none() {
+                break;
+            }
+        }
+        assert!(g.todo.is_empty());
+        assert_eq!(g.nodes.len(), 1);
+        let nid = *g.nodes.keys().next().unwrap();
+        let w_loop = g.mates[&(S8Loc::Nd(nid), 1)].1;
+        // Must be certified `FixesGeOne`!
+        assert!(is_certified_fixes_ge_one(&mut ft, &mut td, &g.words.ops, w_loop, 64));
+        // Point `2^{-m_t}` is canonical `(slot: 0, frac: 0^{m_t})` (since `0.0^{m_t} 1^∞ = 2^{-m_t}`)!
+        let pt_in = DetLCBitPoint {
+            slot: 0,
+            frac: td.mk_run_u64(0, m_t),
+        };
+        let (pt_out, _, _) = ft.eval_point_online(&mut td, &g.words.ops, w_loop, pt_in);
+        let bits = td.to_vec(pt_out.frac);
+        (pt_in, pt_out, bits)
+    };
+
+    for &(weights, target, exp_cnt, exp_ast) in &[
+        (&[1usize, 2, 4][..], 5usize, 1usize, 94usize),
+        (&[2usize, 4, 6][..], 5usize, 0usize, 96usize),
+        (&[2usize, 4, 6][..], 6usize, 2usize, 96usize),
+        (&[1usize, 1, 2, 2][..], 3usize, 4usize, 99usize),
+    ] {
+        let mut a = TermArena::new();
+        let r = make_subset_sum_comb_utlc(&mut a, weights);
+        assert_eq!(a.ast_size(r), exp_ast);
+        let m_t = (weights.len() + 2 + 2 * target) as u64;
+        let (pt_in, pt_out, bits) = inspect_loop_at_pow2(&a, r, m_t);
+        if exp_cnt == 0 {
+            assert_eq!(pt_out, pt_in, "UNSAT {:?} T={} must be identity at 2^-{}", weights, target, m_t);
+            assert_eq!(bits, vec![0u32; m_t as usize]);
+        } else {
+            assert_ne!(pt_out, pt_in, "SAT {:?} T={} must bump at 2^-{}", weights, target, m_t);
+            // `(2 - 2^{-cnt}) * 2^{-m_t}` = `0.0^{m_t-1} 1^{cnt} 0 1^∞` -> canonical `0^{m_t-1} ++ 1^{cnt} ++ 0`!
+            let mut exp_bits = vec![0u32; (m_t - 1) as usize];
+            exp_bits.extend(std::iter::repeat(1u32).take(exp_cnt));
+            exp_bits.push(0);
+            assert_eq!(bits, exp_bits, "Exact #P multiplicity mismatch for {:?} T={} cnt={}", weights, target, exp_cnt);
+        }
+    }
+}
+
+#[test]
+fn test_v092_pod_sizes_zero_bloat_classic_titans_highway4_and_v092_invariants() {
+    // 1. ALL 10/10 GPU/ASIC POD widths (+0B) AND ALL 4/4 `RangeTable_DAG` POD widths (+0B)!
+    let sz = struct_size_audit();
+    assert_eq!(sz.fast_l0_cell, 32);
+    assert_eq!(sz.l0_slot, 32);
+    assert_eq!(sz.l0_bk_slot, 32);
+    assert_eq!(sz.l1_rope_slot, 64);
+    assert_eq!(sz.l1_bit_slot, 64);
+    assert_eq!(sz.l1_bit_aux_slot, 64);
+    assert_eq!(sz.big_limb_slot, 64);
+    assert_eq!(sz.z_entry_slot, 32);
+    assert_eq!(sz.base_pt_slot, 8);
+    assert_eq!(sz.io_msg, 32);
+    assert_eq!(RangeTableDagEngine::pod_sizes(), (8, 32, 64, 32));
+
+    // 2. `V092Config` presets invariants
+    let c92 = V092Config::v092_sound();
+    assert_eq!(c92.beta_free, BetaFreeMode::CoalescedO1);
+    assert!(c92.rangetable_dag_fast);
+    assert!(!c92.fixes_ge_one_gauge_erasure);
+    assert!(!c92.exp_l1a_key_ann);
+    let c92_er = V092Config::v092_sound_gauge_erasure();
+    assert!(c92_er.fixes_ge_one_gauge_erasure);
+    assert_eq!(c92_er.beta_free, BetaFreeMode::CoalescedO1);
+
+    // 3. Highway #4 vs flat `FusedDetLCRangeTable` exact parity on classic titans (`0` mismatches!)
+    for (nm, ctor, steps) in [
+        ("Cpl3(L16_N4_Sk,I,5,2)", make_cpl_3way_l16_n4_sk_i_5_2 as fn(&mut TermArena) -> TermId, 2_000u64),
+        ("HO_CantSq(3,1)", |a| make_ho_cant_sq(a, 3, 1), 1_200u64),
+        ("ExpRocket(4)", |a| make_exp_rocket(a, 4), 1_000u64),
+        ("DoubleConj_m(6)", |a| make_double_conj_m(a, 6), 1_000u64),
+    ] {
+        let mut a = TermArena::new();
+        let r = ctor(&mut a);
+        let res = run_highway4_closed_utlc_case(nm, &a, r, steps, true, true);
+        assert_eq!(res.mismatches, 0, "{} Highway #4 mismatch!", nm);
+        assert_eq!(res.leaks, 0, "{} Highway #4 leak!", nm);
+        assert_eq!(res.flat_parity_exact, Some(true));
+    }
+
+    // 4. `v0.9.2` `uni_tower2` peak_bits & conservation check!
+    let repo = "d:/Documents/Google Gemini/Bookkeeping Research/research_auto_eta/dir8_strong_reduction_tests/repo";
+    let tests_p = format!("{}/tests", repo);
+    let uni_p = format!("{}/uni.blc", repo);
+    if Path::new(&tests_p).exists() && Path::new(&uni_p).exists() {
+        let cases = parse_test_file(&fs::read_to_string(&tests_p).unwrap()).unwrap();
+        let uni = fs::read_to_string(&uni_p).unwrap().trim().to_string();
+        let cfg = ConvergedHwConfig::v092_sound();
+        let mut reusable: Option<IN4INHwMachine> = None;
+        let mut tombs = 0u64;
+        let mut max_pk_b = 0usize;
+        for &idx in &[0usize, 25, 23, 39] {
+            let tc = &cases[idx];
+            let src = towerify_blc(&tc.source, &uni, 2);
+            let (arena, root) = TermArena::parse_blc(&src).expect("valid tower2");
+            let res = reduce_converged_hw_reusable(
+                &arena,
+                root,
+                &cfg,
+                &mut reusable,
+                &mut tombs,
+                u64::MAX,
+                30.0,
+                true,
+            )
+            .expect("demand walk ok");
+            assert!(res.stats.halted && res.stats.beta_queries == 0 && res.stats.cert_violations == 0);
+            assert!(res.audit.leak_free && res.audit.zero_heap_alloc_during_run);
+            let (ra, rr) = res.readback.expect("readback");
+            let got = ra.to_blc(rr);
+            assert!(got == tc.normal || TermArena::eta_eq_blc(&got, &tc.normal).unwrap_or(false));
+            max_pk_b = max_pk_b.max(res.audit.peak_bits);
+        }
+        assert!(
+            max_pk_b <= 1_600,
+            "v0.9.2 uni_tower2 max_peak_bits regression: got {} > 1600",
             max_pk_b
         );
     }

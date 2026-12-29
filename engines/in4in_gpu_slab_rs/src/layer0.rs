@@ -697,6 +697,9 @@ pub struct V08Config {
     /// Diagnostic audit (`57C`/`58C`): run exact zero-randomness Lohrey `CompWP(F_2)` reflection-key
     /// tracker (`W = *_o C_2 ↪ F_2 ⋊_σ C_2`) + `58C` `oa = ob => a_∞ = 0` check on every live `PN`!
     pub audit_lohrey_w: bool,
+    /// `v0.9.2` (`68B2` / `Germs` §3) Opt-in sound certified `FixesGeOne` single-`Lam` self-loop
+    /// gauge erasure in Beta-Free (`BF`) mode (checked strictly on slots `>= 1`; `+0B` POD bloat!).
+    pub fixes_ge_one_gauge_erasure: bool,
 }
 
 /// Alias for `v0.8.1` configuration preset clarity.
@@ -721,6 +724,8 @@ pub type V089Config = V08Config;
 pub type V090Config = V08Config;
 /// `v0.9.1` flagship configuration preset clarity (`66C` Zero-Alloc Top-Down `O(H)` `det_lc_lcp_top_down` + PR #9 §4 Coalescing-ON/OFF & Top-Level/Recursive Telemetry + `66F` Cold-Only Auxiliary Rule Outlining & Hot-Path Cleanups + Sprint 66A/B/C/D/E Crucibles).
 pub type V091Config = V08Config;
+/// `v0.9.2` flagship configuration preset clarity (`68B3` Highway #4 `CombOrbitJump` + `68B2` Certified `FixesGeOne` Single-`L` Gauge Erasure + `68C1` Heavy-Path Binary-Lifting Boundary-Hop Accelerator + `CascUTLC_BF(k=1..20)` Suite).
+pub type V092Config = V08Config;
 
 impl V08Config {
     pub const fn v07_baseline() -> Self {
@@ -737,6 +742,7 @@ impl V08Config {
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
             audit_lohrey_w: false,
+            fixes_ge_one_gauge_erasure: false,
         }
     }
 
@@ -755,6 +761,7 @@ impl V08Config {
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
             audit_lohrey_w: false,
+            fixes_ge_one_gauge_erasure: false,
         }
     }
 
@@ -773,6 +780,7 @@ impl V08Config {
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
             audit_lohrey_w: false,
+            fixes_ge_one_gauge_erasure: false,
         }
     }
 
@@ -791,6 +799,7 @@ impl V08Config {
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
             audit_lohrey_w: false,
+            fixes_ge_one_gauge_erasure: false,
         }
     }
 
@@ -809,6 +818,7 @@ impl V08Config {
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
             audit_lohrey_w: false,
+            fixes_ge_one_gauge_erasure: false,
         }
     }
 
@@ -827,6 +837,7 @@ impl V08Config {
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
             audit_lohrey_w: false,
+            fixes_ge_one_gauge_erasure: false,
         }
     }
 
@@ -848,6 +859,7 @@ impl V08Config {
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
             audit_lohrey_w: false,
+            fixes_ge_one_gauge_erasure: false,
         }
     }
 
@@ -866,6 +878,7 @@ impl V08Config {
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
             audit_lohrey_w: false,
+            fixes_ge_one_gauge_erasure: false,
         }
     }
 
@@ -1010,6 +1023,35 @@ impl V08Config {
         }
     }
 
+    /// Flagship `v0.9.2` 100% proved-sound preset (`68B3` Highway #4 + `68C1` Heavy-Path Binary
+    /// Lifting + `68B2` Certified `FixesGeOne` opt-in; `BetaQuery = 0`, `0` `unsafe`, `+0B` PODs!).
+    pub const fn v092_sound() -> Self {
+        Self::v091_sound()
+    }
+
+    /// Proved-sound `v0.9.2` with opt-in certified `FixesGeOne` single-`Lam` self-loop gauge erasure
+    /// enabled in `BF` mode (`Germs` §3 / `68B2`, checked strictly on slots `>= 1`, `+0B` PODs!).
+    pub const fn v092_sound_gauge_erasure() -> Self {
+        Self {
+            fixes_ge_one_gauge_erasure: true,
+            ..Self::v092_sound()
+        }
+    }
+
+    /// Proved-sound `v0.9.2` + `SL_2(F_65521)` same-origin COMM kills (for `Omega(200k)` workloads).
+    pub const fn v092_sound_sl2() -> Self {
+        Self::v091_sound_sl2()
+    }
+
+    /// Diagnostic `v0.9.2` full 3-way audit (`audit_rank_gramcut` + `audit_orig_comm` + `58C` `oa=ob => a_∞=0`).
+    pub const fn audit_v092() -> Self {
+        Self {
+            audit_rank_gramcut: true,
+            audit_orig_comm: true,
+            ..Self::v092_sound()
+        }
+    }
+
     /// Diagnostic `v0.8.7` live Lohrey `W = *_o C_2 ↪ F_2 ⋊_σ C_2` reflection-key audit + `58C` `a_∞=0`!
     pub const fn audit_lohrey() -> Self {
         Self {
@@ -1032,6 +1074,7 @@ impl V08Config {
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
             audit_lohrey_w: false,
+            fixes_ge_one_gauge_erasure: false,
         }
     }
 
@@ -1049,6 +1092,7 @@ impl V08Config {
             exp_l1a_key_ann: false,
             audit_exp_l1a: false,
             audit_lohrey_w: false,
+            fixes_ge_one_gauge_erasure: false,
         }
     }
 
@@ -1066,6 +1110,7 @@ impl V08Config {
             exp_l1a_key_ann: true,
             audit_exp_l1a: false,
             audit_lohrey_w: false,
+            fixes_ge_one_gauge_erasure: false,
         }
     }
 
@@ -4522,13 +4567,122 @@ impl L0CoreState {
         }
     }
 
+    /// `v0.9.2` (`68B2` / `Germs` §3) Out-of-line cold-guarded certified `FixesGeOne` single-`Lam`
+    /// self-loop gauge erasure in Beta-Free (`BF`) mode (`+0B` POD bloat, zero default hot-path cost!).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn try_erase_lam_self_loop_gauge(
+        &mut self,
+        shared: &L1SharedHost,
+        buf: &mut ContractBuf,
+        aa0: &mut u32,
+        aa1: &mut u32,
+        aa0_rw: &mut i32,
+        aa1_rw: &mut i32,
+        sync_worker: &mut Option<&mut L1Worker<'_>>,
+    ) {
+        let mut cert_fixes_ge_one = |w_loop: u32| -> bool {
+            if shared.store.is_certified_fixes_ge_one_o1(w_loop) {
+                return true;
+            }
+            if shared.store.sh_exact(w_loop) != Some(0) {
+                return false;
+            }
+            let ts = shared.store.ts(w_loop);
+            if ts < 0 || ts > 64 {
+                return false;
+            }
+            if let Some(worker) = sync_worker.as_deref_mut() {
+                worker.is_certified_fixes_ge_one(w_loop, 64)
+            } else {
+                let mut tmp = L1Worker::new(&shared.store, 256);
+                let ok = tmp.is_certified_fixes_ge_one(w_loop, 64);
+                tmp.drain_era();
+                ok
+            }
+        };
+
+        // Topology A: Direct single-`Lam` self-loop (`Lam.1 <-> Lam.2`)
+        if buf.sock_outer[0] == ep_sock(1) && buf.sock_outer[1] == ep_sock(0) {
+            if *aa0 == ROPE_ID && *aa1 == ROPE_ID {
+                return;
+            }
+            let w_loop = {
+                let mut ctx = self.ctx(shared);
+                let r1 = ctx.mk_rev(PassIdx::Share(*aa1));
+                ctx.mk_cat(PassIdx::Share(*aa0), PassIdx::Move(r1), 0)
+            };
+            let ok = cert_fixes_ge_one(w_loop);
+            self.era.push_rope(w_loop);
+            if ok {
+                self.era.push_rope(*aa0);
+                self.era.push_rope(*aa1);
+                *aa0 = ROPE_ID;
+                *aa1 = ROPE_ID;
+                *aa0_rw = RW_ID;
+                *aa1_rw = RW_ID;
+                self.l1_stats.gauge_loops_erased += 1;
+            }
+            return;
+        }
+
+        // Topology B: Single-`Mgr` self-loop (`Lam.1 <-> Mgr <-> Lam.2`)
+        let ep0 = buf.sock_outer[0];
+        let ep1 = buf.sock_outer[1];
+        if ep_is_port(ep0) && ep_is_port(ep1) && ep_node(ep0) == ep_node(ep1) {
+            let m_id = ep_node(ep0);
+            let m_slot = self.l0_slots[m_id as usize];
+            if !m_slot.is_live() || !m_slot.tag().is_mgr() {
+                return;
+            }
+            let s0 = ep_slot(ep0);
+            let s1 = ep_slot(ep1);
+            if (s0 == 0 && s1 == 1) || (s0 == 1 && s1 == 0) {
+                let w_loop = {
+                    let mut ctx = self.ctx(shared);
+                    let wm_fwd = ctx.mk_cat(
+                        PassIdx::Share(m_slot.aux2),
+                        PassIdx::Share(m_slot.aux),
+                        0,
+                    );
+                    let wm_dir = if s0 == 1 {
+                        wm_fwd
+                    } else {
+                        ctx.mk_rev(PassIdx::Move(wm_fwd))
+                    };
+                    let p0 = ctx.mk_cat(PassIdx::Share(*aa0), PassIdx::Move(wm_dir), 0);
+                    let r1 = ctx.mk_rev(PassIdx::Share(*aa1));
+                    ctx.mk_cat(PassIdx::Move(p0), PassIdx::Move(r1), 0)
+                };
+                let ok = cert_fixes_ge_one(w_loop);
+                self.era.push_rope(w_loop);
+                if ok {
+                    let (m_pop, _, _, _) = self.pop_l0_node_rw(m_id);
+                    self.live_managers -= 1;
+                    self.current_potential -= m_pop.mgr_potential();
+                    self.era.push_rope(m_pop.aux);
+                    self.era.push_rope(m_pop.aux2);
+                    self.era.push_rope(*aa0);
+                    self.era.push_rope(*aa1);
+                    *aa0 = ROPE_ID;
+                    *aa1 = ROPE_ID;
+                    *aa0_rw = RW_ID;
+                    *aa1_rw = RW_ID;
+                    buf.sock_outer[0] = ep_sock(1);
+                    buf.sock_outer[1] = ep_sock(0);
+                    self.l1_stats.gauge_loops_erased += 1;
+                }
+            }
+        }
+    }
+
     fn step_pair_inner(
         &mut self,
         shared: &L1SharedHost,
         mut pos_id: u32,
         neg_id: u32,
         lane: u32,
-        sync_worker: Option<&mut L1Worker<'_>>,
+        mut sync_worker: Option<&mut L1Worker<'_>>,
         src_arena: Option<&TermArena>,
     ) {
         // Single-load `pos_id` tag pre-check for Accelerator A1 (ClosedBox) and A2 (dyn clone)
@@ -4598,12 +4752,28 @@ impl L0CoreState {
             );
             self.end_contract(&buf);
         } else {
-            let (_, pa_acc, aa0, aa1, a_traj, a_orig, a_bp, a_key) =
+            let (_, pa_acc, mut aa0, mut aa1, a_traj, a_orig, a_bp, a_key) =
                 self.unpack_core_bp_key(&a, abk);
             let (_, pb_acc, ba0, ba1, b_traj, b_orig, b_bp, b_key) =
                 self.unpack_core_bp_key(&b, bbk);
-            let (pa_acc_rw, aa0_rw, aa1_rw, a_traj_rw) = self.unpack_core_rw(arw, abkrw);
+            let (pa_acc_rw, mut aa0_rw, mut aa1_rw, a_traj_rw) = self.unpack_core_rw(arw, abkrw);
             let (pb_acc_rw, ba0_rw, ba1_rw, b_traj_rw) = self.unpack_core_rw(brw, bbkrw);
+
+            if self.v08.fixes_ge_one_gauge_erasure
+                && self.v08.beta_free != BetaFreeMode::Off
+                && ta == SlotTag::Lam
+                && tb != SlotTag::EraNeg
+            {
+                self.try_erase_lam_self_loop_gauge(
+                    shared,
+                    &mut buf,
+                    &mut aa0,
+                    &mut aa1,
+                    &mut aa0_rw,
+                    &mut aa1_rw,
+                    &mut sync_worker,
+                );
+            }
 
             if ta == SlotTag::EraPos || tb == SlotTag::EraNeg {
                 is_commit = true;
@@ -6100,6 +6270,10 @@ impl IN4INHwMachine {
 
     pub fn new_v091(cfg: SlabConfig, v091: V091Config) -> Self {
         Self::new_v08(cfg, v091)
+    }
+
+    pub fn new_v092(cfg: SlabConfig, v092: V092Config) -> Self {
+        Self::new_v08(cfg, v092)
     }
 
     pub fn set_v08_config(&mut self, v08: V08Config) {
@@ -8057,6 +8231,20 @@ impl ConvergedHwConfig {
     pub fn v091_sound() -> Self {
         Self {
             v08: V091Config::v091_sound(),
+            ..Self::default()
+        }
+    }
+
+    pub fn v092_sound() -> Self {
+        Self {
+            v08: V092Config::v092_sound(),
+            ..Self::default()
+        }
+    }
+
+    pub fn v092_sound_gauge_erasure() -> Self {
+        Self {
+            v08: V092Config::v092_sound_gauge_erasure(),
             ..Self::default()
         }
     }

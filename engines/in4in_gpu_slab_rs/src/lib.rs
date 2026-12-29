@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Track 67F1: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.9.1`)
+//! Track 68F2: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.9.2`)
 //!
 //! Next-Generation Flagship Hardware-First Converged Flat-Slab Engine:
 //! - 100% Safe (`#![forbid(unsafe_code)]`), Zero-Dependency, Zero-Heap-Per-Node
@@ -7,6 +7,24 @@
 //!   `L0BkSlot=32B`, `L1RopeSlot=64B`, `L1BitSlot=64B`, `L1BitAuxSlot=64B`, `BigLimbSlot=64B`,
 //!   `ZEntrySlot=32B`, `BasePtSlot=8B`, `IOMsg=32B`) AND 4 `RangeTable_DAG` POD widths
 //!   (`RtHead=8B`, `RtRecSlot=32B`, `DagRopeNode=64B`, `DagJumpNode=32B`) — `+0B`!
+//! - `v0.9.2` Upgrades (`68B2` + `68B3` + `68C1` + `68F2`):
+//!   - **Highway #4 Symbolic `CombOrbitJump` & Zero-Ray Conjugate Normalization (`src/highway4.rs`)**:
+//!     Zero-randomness, zero-hashing `ExactFGCanonStore` (with exact associative `z_aff` monoid on
+//!     every `TurboDetLC` node) + `ShiftNormComb` (`ArithComb` `O(1)` + `CombTree` `O(k)`) +
+//!     `ConjPowTower` + shift-equivariant period-`P` `CombOrbitJump`, collapsing `CascUTLC_BF(k=1..20)`
+//!     (`2^{20} = 1,048,576` bumps!) from `W >= 2^k` to `W <= 13` in milliseconds with `0` mismatches,
+//!     and solving symbolic `ZeroCombStepSLP(k=50)` (`2^{50}` bumps!) in `W = 3`!
+//!   - **Sound Certified `FixesGeOne` Single-`L` Self-Loop Gauge Erasure (`Germs` §3 / `68B2`)**:
+//!     Checked strictly on slots `>= 1` (never enters slot `0`!) in both `OpNet`/`S8Graph` (`BF`)
+//!     and opt-in `V092Config::v092_sound_gauge_erasure()` (`IN4INHwMachine`, `+0B` POD bloat!),
+//!     collapsing `CascUTLC_BF` `D_strahler^{1Q}: k -> 1` and `TinyChurchBF(k8)` `W: 394 -> 19` with
+//!     bit-for-bit identical `PN` decisions against un-erased baseline (`0` mismatches!).
+//!   - **Heavy-Path Binary-Lifting Boundary-Hop Accelerator (`src/heavy_jump.rs` + `src/bits.rs`)**:
+//!     Exact zero-randomness `HeavyJumpDAG` (`left_jump`, `right_jump`, `last_zero_jump`, `heavy_jump`
+//!     with 1024-bit `FlatLen` lengths) breaking `67C3`'s `H_pow = Omega(log M)` barrier to `O(log |D|)`
+//!     on `Fibonacci(1000)` (`> 10^{208}`b), `ThueMorse(1000)` (`2^{1000}`b), `SharedFib_Core_UA_UB`,
+//!     and `SharedTM_Core_UA_UB`, PLUS `O(log |D|)` binary-lifting `bit_take` & `bit_get_range64`
+//!     acceleration in `BitSlabStore` (`+0B` on `L1BitSlot` / `L1BitAuxSlot`)!
 //! - `v0.9.1` Upgrades (`66A` + `66B` + `66C` + `66D` + `66E` + `66F` + PR #9 §4 + `67F1`):
 //!   - Ported `66C`'s **Zero-Allocation Top-Down Synchronized Stack-Machine `det_lc_lcp_top_down`**
 //!     (`&self`, `0` store allocations per LCP call, `O(H · cvRounds B)`!), plus zero-alloc
@@ -127,6 +145,8 @@ pub mod bigint;
 pub mod bits;
 pub mod det_lc;
 pub mod fast_layer0;
+pub mod heavy_jump;
+pub mod highway4;
 pub mod layer0;
 pub mod layer1;
 pub mod rangetable_dag;

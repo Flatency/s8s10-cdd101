@@ -2388,6 +2388,17 @@ impl L1SlabStore {
         self.cut64_apply_two_decide(p_ja, ROPE_ID, p_b, budget_each)
     }
 
+    /// `v0.9.2` (`68B2` / `Germs` §3) Sound `O(1)` `FixesGeOne` certificate checked STRICTLY on slots `>= 1`:
+    /// returns `true` iff `rope == ROPE_ID` or (`sh_exact(rope) == Some(0)` AND `ts(rope) <= 1`).
+    /// Never evaluates slot `0`!
+    #[inline(always)]
+    pub fn is_certified_fixes_ge_one_o1(&self, rope: u32) -> bool {
+        if rope == ROPE_ID {
+            return true;
+        }
+        self.sh_exact(rope) == Some(0) && self.ts(rope) <= 1
+    }
+
     /// `v0.8.0`/`v0.8.1` (`L1B`) + `v0.8.9` (`62F`/`61C` `theorem_dual_lift_peel_topSign`)
     /// zero-allocation 3-way `Cut64` comparison of `w_loop(1)` vs `1`, peeling outer `lo >= 1`
     /// (`lift`) factors from BOTH left (`(lift(v);u)(1) = u(1)`) and right (`TopSign(u;lift(v)) = TopSign(u)`)!
@@ -6043,6 +6054,41 @@ impl<'a> L1Worker<'a> {
         };
         self.drain_era();
         (s_out, stripped)
+    }
+
+    /// `v0.9.2` (`68B2` / `Germs` §3) Exact sound `O(r)` `FixesGeOne` certifier checked STRICTLY on
+    /// slots `>= 1` (NEVER enters slot `0`!): certifies `∀ x >= 1, rope(x) = x` by verifying
+    /// `sh_exact(rope) == Some(0)`, `ts(rope) <= max_r`, and for every `s in 1..ts(rope)`,
+    /// `eval_bbox(rope, false, s, BIT_EMPTY)` returns `(s, BIT_EMPTY, BIT_EMPTY, BIT_EMPTY)`.
+    pub fn is_certified_fixes_ge_one(&mut self, rope: u32, max_r: i32) -> bool {
+        if self.store.is_certified_fixes_ge_one_o1(rope) {
+            return true;
+        }
+        if self.store.sh_exact(rope) != Some(0) {
+            return false;
+        }
+        let ts = self.store.ts(rope);
+        if ts < 0 || ts > max_r {
+            return false;
+        }
+        for s in 1..ts {
+            let (s_out, push, pop, rem) = self.eval_bbox(rope, false, s, BIT_EMPTY);
+            let ok = s_out == s && push == BIT_EMPTY && pop == BIT_EMPTY && rem == BIT_EMPTY;
+            if push != BIT_EMPTY {
+                self.era.push_bit(push);
+            }
+            if pop != BIT_EMPTY {
+                self.era.push_bit(pop);
+            }
+            if rem != BIT_EMPTY {
+                self.era.push_bit(rem);
+            }
+            self.drain_era();
+            if !ok {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn eval_query_pair_post_stab(&mut self, p_ja: u32, p_b: u32) -> bool {

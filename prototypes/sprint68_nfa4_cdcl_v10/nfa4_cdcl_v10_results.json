@@ -1,0 +1,777 @@
+{
+  "sprint": "68E1",
+  "track": "nfa4_cdcl_v10: Cracking NestL W=[1190..1644] & ZeroC_k5_d6_e2 W=[1188..1649] via c4 Basin #3",
+  "solver_engineering": {
+    "source": "nfa4_cdcl_v10.rs",
+    "lines": 7234,
+    "binary": "nfa4_cdcl_v10.exe",
+    "binary_bytes": 1245184,
+    "external_crates": 0,
+    "compiler_warnings": 0,
+    "v10_upgrades_over_v9": [
+      "Upgrade 27: Native Rust O(nnz) split-graph K_5 / K_4-cascade / H_7 + FOOL4 auto-detector (--auto-struct 1, <0.05s..4.5s) certifying 3/3 closed-UTLC K_5 cliffs from raw words alone",
+      "Upgrade 28: Multi-letter anchor system (--anchors A:r0,r1,r2,r3;...) + 32-thread Multi-Basin c4/c3 portfolio + exact 4-vertex K_4 S_4 alignment (sym_quad) + WLOG FOOL4 S_4 symmetry breaking",
+      "Upgrade 29: Built-in Trigger-Anchored Curriculum Climber (--curriculum lo,hi,step --pin-w ... --pin-b ... --total-timeout S) with adaptive step-halving",
+      "Upgrade 30: Polarity-guided Target-Phase Saving (target_phase, polarity_mode) + Lock-Free/Mutex Sound Level-0 Unit Sharing across sound_global workers",
+      "Upgrade 31: Enhanced ProbSAT/WalkSAT with hard-anchor protection and active init/acc basin exploration",
+      "Upgrade 32: Hybrid FULL-CNF + Glucose-LBD-EMA Portfolio (>760x speedup on NestL 36W+43nkB+B[51]: 0.61s/3,697 confl vs 2.81M confl 16-thread CEGAR timeout) + RUP-sound reduce_db() during proof logging"
+    ]
+  },
+  "frontier1_nestl_k5_d6_e2": {
+    "cells": 36,
+    "ast_size": 42,
+    "verified_full_prefix_sat_W": 1189,
+    "verified_k5_rup_unsat_W": 1645,
+    "open_full_prefix_window": [
+      1190,
+      1644
+    ],
+    "epistemic_status_full_prefix": "OPEN (neither full-prefix W>=1,190 NFA4 SAT nor sound GLOBAL_UNSAT proved)",
+    "major_discoveries": {
+      "basin3_c4_extension_and_falsification": {
+        "anchor": "M[-27] = c4 = [2, 4, 8, 1], init = 1, acc = 3",
+        "extended_sat": "H=45 (74W + 91B = 165 total words [53 non-killed B + 38 killed B] including W[1189], W[70], B[70], B[533,633,642], 19 FOOL4, H7 K_4): 0/165 errors in 0.033s",
+        "exact_falsification_word": "B[45] (exact 29-letter inverse prefix of W[1189]) kills M[-27]=c4 in 0-2 conflicts (SUBSPACE_UNSAT)"
+      },
+      "new_basin4_c3_on_letter_1": {
+        "generator": "M[1] = c3 = [2, 4, 1, 8] (3-cycle on +1!), M[-27]=M[-47]=M[-7]=I_4, init=1, acc=11",
+        "solved_by": "100% sound_global=true worker (0.342s/149 confl on core+W[45]+B[45]; 1.186s/72 confl on H=46)",
+        "extended_sat": "H=50 (79W + 96B = 175 total words [56 non-killed B + 40 killed B] including W[1189], W[45], B[45], W[70], B[70], B[533,633,642], 19 FOOL4): 0/175 errors in 0.049s",
+        "exact_cliff_word": "B[51] (exact 36-letter inverse prefix of W[1189]: (8,-2,-1,5,2,1,1) + B[45])"
+      },
+      "new_basin5_full_cnf_ema_breakthrough": {
+        "speedup": ">760x speedup of FULL-CNF+EMA (0.61s, 3,697 confl) over 16-thread CEGAR (2,811,903 confl, TIMEOUT)",
+        "solved_sub_instance": "36W + 47nkB INCLUDING B[51] (0/83 errors, init=1, acc=9, 0.001s at +B[109])",
+        "algebraic_structure": "Pure Sparse Unitriangular (I_4 + 1-bit) core (M[-7], M[7], M[-31], M[-38], M[-44] all I_4+e_ij), ZERO cyclic permutations",
+        "exact_fool4_completing_cliff": "B[116] (36W + 48nkB = 84 words): raises FOOL4 letters from 9 -> 19 (restoring perm==1 on letters 2 and 8), causing instant cliff"
+      },
+      "tightest_k5_free_hard_core_isolated": {
+        "size": "36 W + 48 nkB (84 words, 94 free letters, K_4=[1,92,242,889], 19 FOOL4 letters, K_5-free)",
+        "sound_full_cnf_telemetry": {
+          "workers": 28,
+          "conflicts": 3344128,
+          "propagations": 2441230407,
+          "wall_s": 20.58,
+          "verdict": "TIMEOUT"
+        },
+        "fool4_cyclic_anchor_sweep": "16/16 anchors (c4/c3/c2/dt & inverse pairs on core FOOL4 letters) TIMEOUT on core45+B[51]"
+      },
+      "full_prefix_telemetry": {
+        "W1190_v10_28t_hybrid": {
+          "conflicts": 1824076,
+          "propagations": 1491274798,
+          "wall_s": 21.07,
+          "verdict": "TIMEOUT"
+        },
+        "W1644_v10_28t_sound": {
+          "fool4_letters": 21,
+          "reps": 3980,
+          "conflicts": 1331456,
+          "propagations": 893962477,
+          "wall_s": 12.65,
+          "verdict": "TIMEOUT"
+        }
+      }
+    }
+  },
+  "frontier2_zeroc_k5_d6_e2_and_e3": {
+    "ZeroC_k5_d6_e2": {
+      "cells": 34,
+      "ast_size": 41,
+      "verified_full_prefix_sat_W": 1187,
+      "verified_k5_rup_unsat_W": 1650,
+      "open_full_prefix_window": [
+        1188,
+        1649
+      ],
+      "exact_nestl_letter_isomorphism": {
+        "NestL_-27": -26,
+        "NestL_-32": -31,
+        "NestL_-36": -35,
+        "NestL_-40": -39,
+        "NestL_-35": -34,
+        "NestL_-47": -48,
+        "NestL_-50": -49,
+        "NestL_-62": -61,
+        "twin_W45_idx": 45,
+        "twin_W51_idx": 51
+      },
+      "fool4_and_k4_sharpness_profile": [
+        {
+          "W": 1187,
+          "reps": 2999,
+          "has_K4": true,
+          "has_K5": false,
+          "fool4_letters": 14,
+          "status": "SAT (0/2,374)"
+        },
+        {
+          "W": 1188,
+          "reps": 3278,
+          "has_K4": true,
+          "has_K5": false,
+          "fool4_letters": 17,
+          "status": "OPEN (0-new-letter cliff; 1.25M confl / 1.04B props)"
+        },
+        {
+          "W": 1300,
+          "reps": 3499,
+          "has_K4": true,
+          "has_K5": false,
+          "fool4_letters": 17,
+          "status": "OPEN"
+        },
+        {
+          "W": 1450,
+          "reps": 3399,
+          "has_K4": true,
+          "has_K5": false,
+          "fool4_letters": 17,
+          "status": "OPEN"
+        },
+        {
+          "W": 1550,
+          "reps": 3391,
+          "has_K4": true,
+          "has_K5": false,
+          "fool4_letters": 17,
+          "status": "OPEN"
+        },
+        {
+          "W": 1649,
+          "reps": 3547,
+          "has_K4": true,
+          "has_K5": false,
+          "fool4_letters": 19,
+          "status": "OPEN (pre_K5; 1.60M confl / 999M props sound)"
+        },
+        {
+          "W": 1650,
+          "reps": 4031,
+          "has_K4": true,
+          "has_K5": true,
+          "fool4_letters": 37,
+          "status": "GLOBAL_UNSAT (0 confl, 0.010s, RUP OK)"
+        }
+      ],
+      "new_c4_m26_basin3_curriculum": {
+        "anchor": "M[-26] = c4 = [2, 4, 8, 1], init = 1, acc = 2",
+        "verified_sat": "H=552 + W[1187] (553W + 552B = 1,105 words, 0/1,105 errors!)",
+        "exact_cliff": "H=553 (adds W[552]/B[552], where FOOL4 jumps 1 -> 2 and forces perm(M[-34])==1)"
+      }
+    },
+    "ZeroC_k5_d6_e3": {
+      "cells": 34,
+      "ast_size": 41,
+      "verified_full_prefix_sat_W": 1568,
+      "exact_single_word_K4_and_FOOL4_birth_W": 1569,
+      "k4_birth_details": {
+        "W1568_graph": {
+          "has_K4": false,
+          "reps": 2697,
+          "fool4_letters": 0,
+          "status": "SAT (0/3,136)"
+        },
+        "W1569_graph": {
+          "has_K4": true,
+          "k4_verts": [
+            0,
+            1087,
+            2561,
+            2863
+          ],
+          "k4_cascade_forced": 6,
+          "reps": 2920,
+          "fool4_letters": 1,
+          "promoted_letter": 127
+        },
+        "W2500_graph": {
+          "step": 9471,
+          "has_K4": true,
+          "has_K5": false,
+          "k4_verts": [
+            0,
+            624,
+            1446,
+            4305
+          ],
+          "k4_cascade_forced": 9,
+          "reps": 4374,
+          "fool4_letters": 2
+        }
+      },
+      "m127_surgical_obstruction_at_W1569": {
+        "M127_02_bit": [
+          4,
+          0,
+          0,
+          0
+        ],
+        "FN": 0,
+        "FP": 6,
+        "fp_words": [
+          742,
+          956,
+          1222,
+          1224,
+          1566,
+          1567
+        ],
+        "k4_sym_lns1_subspace_unsat": "0 conflicts (0.027s), proving W[1568]'s K_4 birth terminates W=1,568's K_4-free basin"
+      },
+      "new_W1568_pinned_trigger_curriculum": {
+        "verified_sat_H": 831,
+        "words_verified": "832W + 831B = 1663 words (0 errors, crosses Atlas #26 H_7 onset W=786!)",
+        "exact_cliff_H": 832,
+        "structural_correlation": "Stops right at Atlas #26 EmThreeFactorObsSchema 3 (1^4) activation at W=832!"
+      }
+    }
+  },
+  "verified_k5_rup_certificates": {
+    "ZeroC_k5_d6_e1_W829": {
+      "W": 829,
+      "words_2W": 1658,
+      "verdict": "GLOBAL_UNSAT",
+      "auto_detected_from_raw_words": true,
+      "sound_only": true,
+      "builtin_rup_verified": true,
+      "solve_elapsed_s": 0.0259,
+      "total_wall_s": 0.364,
+      "total_conflicts": 0,
+      "total_propagations": 1252,
+      "rup_lines": 29487,
+      "rup_file": "proofs/proof_zc5e1_w829_v10.rup",
+      "auto_struct_log": "[AUTO-STRUCT] FOUND EXACT K_5 CLIQUE [0, 39, 693, 1875, 2111] (reps=2116, edges=10, 0.201s) -> INSTANT RUP UNSAT!",
+      "auto_fool4_log": "[AUTO-FOOL4] Detected 4 new verified FOOL4 blocks (total 23 FOOL4 letters, 4 blocks, 0.055s)"
+    },
+    "NestL_k5_d6_e2_W1645": {
+      "W": 1645,
+      "words_2W": 3290,
+      "verdict": "GLOBAL_UNSAT",
+      "auto_detected_from_raw_words": true,
+      "sound_only": true,
+      "builtin_rup_verified": true,
+      "solve_elapsed_s": 0.0823,
+      "total_wall_s": 1.169,
+      "total_conflicts": 0,
+      "total_propagations": 9732,
+      "rup_lines": 40750,
+      "rup_file": "proofs/proof_nestl_w1645_v10.rup",
+      "auto_struct_log": "[AUTO-STRUCT] FOUND EXACT K_5 CLIQUE [0, 179, 2135, 3576, 4488] (reps=4496, edges=10, 0.802s) -> INSTANT RUP UNSAT!",
+      "auto_fool4_log": "[AUTO-FOOL4] Detected 2 new verified FOOL4 blocks (total 39 FOOL4 letters, 2 blocks, 0.182s)"
+    },
+    "ZeroC_k5_d6_e2_W1650": {
+      "W": 1650,
+      "words_2W": 3300,
+      "verdict": "GLOBAL_UNSAT",
+      "auto_detected_from_raw_words": true,
+      "sound_only": true,
+      "builtin_rup_verified": true,
+      "solve_elapsed_s": 0.0769,
+      "total_wall_s": 1.167,
+      "total_conflicts": 0,
+      "total_propagations": 9092,
+      "rup_lines": 38878,
+      "rup_file": "proofs/proof_zc5e2_w1650_v10.rup",
+      "auto_struct_log": "[AUTO-STRUCT] FOUND EXACT K_5 CLIQUE [0, 165, 1982, 3337, 4025] (reps=4031, edges=10, 0.783s) -> INSTANT RUP UNSAT!",
+      "auto_fool4_log": "[AUTO-FOOL4] Detected 2 new verified FOOL4 blocks (total 37 FOOL4 letters, 2 blocks, 0.187s)"
+    }
+  },
+  "verified_sat_witnesses": {
+    "nestl_w1189_basin1_baseline": {
+      "witness_file": "witnesses/nestl_w1189_basin1_baseline.json",
+      "W_count": 1189,
+      "B_count": 1189,
+      "total_words_verified": 2378,
+      "false_negatives": 0,
+      "false_positives": 0,
+      "init": 1,
+      "acc": 15,
+      "custom_letters": 165,
+      "family_class": "Cyclic-C4-Anchored + Sparse Selective Gates",
+      "core_perm_generators": [
+        {
+          "letter": -7,
+          "type": "PERM_4",
+          "rows": [
+            4,
+            1,
+            8,
+            2
+          ]
+        }
+      ],
+      "core_perm1_submonoid_order": ">=4096"
+    },
+    "nestl_basin3_c4_H45_new": {
+      "witness_file": "witnesses/nestl_basin3_c4_H45_new.json",
+      "W_count": 74,
+      "B_count": 91,
+      "total_words_verified": 165,
+      "false_negatives": 0,
+      "false_positives": 0,
+      "init": 1,
+      "acc": 3,
+      "custom_letters": 33,
+      "family_class": "Cyclic-C4-Anchored + Sparse Selective Gates",
+      "core_perm_generators": [
+        {
+          "letter": -27,
+          "type": "PERM_4",
+          "rows": [
+            2,
+            4,
+            8,
+            1
+          ]
+        }
+      ],
+      "core_perm1_submonoid_order": ">=4096"
+    },
+    "nestl_basin4_c3_1_H50_new": {
+      "witness_file": "witnesses/nestl_basin4_c3_1_H50_new.json",
+      "W_count": 79,
+      "B_count": 96,
+      "total_words_verified": 175,
+      "false_negatives": 0,
+      "false_positives": 0,
+      "init": 1,
+      "acc": 11,
+      "custom_letters": 42,
+      "family_class": "Cyclic-C3-Anchored + Sparse Selective Gates",
+      "core_perm_generators": [
+        {
+          "letter": 1,
+          "type": "PERM_31",
+          "rows": [
+            2,
+            4,
+            1,
+            8
+          ]
+        }
+      ],
+      "core_perm1_submonoid_order": ">=4096"
+    },
+    "nestl_basin5A_unitri_36W47B_B51_new": {
+      "witness_file": "witnesses/nestl_basin5A_unitri_36W47B_B51_new.json",
+      "W_count": 36,
+      "B_count": 47,
+      "total_words_verified": 83,
+      "false_negatives": 0,
+      "false_positives": 0,
+      "init": 1,
+      "acc": 9,
+      "custom_letters": 27,
+      "family_class": "Pure Sparse Unitriangular (I_4 + 1-bit) + Selective Gates",
+      "core_perm_generators": [],
+      "core_perm1_submonoid_order": 2
+    },
+    "nestl_basin5B_unitri_36W43B_B51_new": {
+      "witness_file": "witnesses/nestl_basin5B_unitri_36W43B_B51_new.json",
+      "W_count": 36,
+      "B_count": 43,
+      "total_words_verified": 79,
+      "false_negatives": 0,
+      "false_positives": 0,
+      "init": 1,
+      "acc": 15,
+      "custom_letters": 35,
+      "family_class": "Pure Sparse Unitriangular (I_4 + 1-bit) + Selective Gates",
+      "core_perm_generators": [],
+      "core_perm1_submonoid_order": 20
+    },
+    "zc5e2_w1187_baseline": {
+      "witness_file": "witnesses/zc5e2_w1187_baseline.json",
+      "W_count": 1187,
+      "B_count": 1187,
+      "total_words_verified": 2374,
+      "false_negatives": 0,
+      "false_positives": 0,
+      "init": 1,
+      "acc": 15,
+      "custom_letters": 166,
+      "family_class": "Cyclic-C3-Anchored + Sparse Selective Gates",
+      "core_perm_generators": [
+        {
+          "letter": -6,
+          "type": "PERM_31",
+          "rows": [
+            4,
+            1,
+            2,
+            8
+          ]
+        }
+      ],
+      "core_perm1_submonoid_order": 543
+    },
+    "zc5e2_basin3_c4_m26_C552_W1187_new": {
+      "witness_file": "witnesses/zc5e2_basin3_c4_m26_C552_W1187_new.json",
+      "W_count": 553,
+      "B_count": 552,
+      "total_words_verified": 1105,
+      "false_negatives": 0,
+      "false_positives": 0,
+      "init": 1,
+      "acc": 2,
+      "custom_letters": 94,
+      "family_class": "Cyclic-C4-Anchored + Sparse Selective Gates",
+      "core_perm_generators": [
+        {
+          "letter": -26,
+          "type": "PERM_4",
+          "rows": [
+            2,
+            4,
+            8,
+            1
+          ]
+        }
+      ],
+      "core_perm1_submonoid_order": 1541
+    },
+    "zc5e3_w1568_baseline": {
+      "witness_file": "witnesses/zc5e3_w1568_baseline.json",
+      "W_count": 1568,
+      "B_count": 1568,
+      "total_words_verified": 3136,
+      "false_negatives": 0,
+      "false_positives": 0,
+      "init": 2,
+      "acc": 15,
+      "custom_letters": 315,
+      "family_class": "Cyclic-C3-Anchored + Sparse Selective Gates",
+      "core_perm_generators": [
+        {
+          "letter": 47,
+          "type": "PERM_31",
+          "rows": [
+            8,
+            2,
+            1,
+            4
+          ]
+        }
+      ],
+      "core_perm1_submonoid_order": ">=4096"
+    },
+    "zc5e3_trig_W1568_C831_new": {
+      "witness_file": "witnesses/zc5e3_trig_W1568_C831_new.json",
+      "W_count": 832,
+      "B_count": 831,
+      "total_words_verified": 1663,
+      "false_negatives": 0,
+      "false_positives": 0,
+      "init": 1,
+      "acc": 3,
+      "custom_letters": 79,
+      "family_class": "General Unitriangular-Core (perm==1) + Selective Gates",
+      "core_perm_generators": [],
+      "core_perm1_submonoid_order": 648
+    }
+  },
+  "bonus_frontier3_algebraic_invariant_atlas": {
+    "universal_structural_law": "Across all 9 verified closed-UTLC NFA4 SAT witnesses spanning NestL_k5_d6_e2, ZeroC_k5_d6_e2, and ZeroC_k5_d6_e3, every model decomposes cleanly into a two-tier algebraic architecture: (1) a tiny low-magnitude core (|a| <= 55, typically 10-23 non-I_4 letters) where 100% of verified FOOL4 letters satisfy exact unitriangularity perm(M[a]) == 1 and post-K_4 basins are anchored by a SINGLE non-trivial S_4 cyclic permutation generator (3-cycle PERM_31 or 4-cycle PERM_4 on one core letter: M[-7], M[-27], M[1], M[-6], M[-26], or M[47]), EXCEPT the pre-FOOL4-completion Basin #5A/5B which sits in a pure sparse unitriangular (I_4 + 1-bit) submonoid that breaks immediately upon FOOL4 completion at B[116]; and (2) a high-magnitude peripheral layer (|a| > 55) dominated by singular selective gates (perm == 0, predominantly rank-1 1-bit/2-bit projections) plus exact WLOG FULL4/ZERO4 letters.",
+    "models": [
+      {
+        "model": "nestl_w1189_basin1_baseline",
+        "init": 1,
+        "acc": 15,
+        "num_custom": 165,
+        "num_full": 353,
+        "num_zero": 347,
+        "family_class": "Cyclic-C4-Anchored + Sparse Selective Gates",
+        "core_perm_generators_abs_le_55": [
+          {
+            "letter": -7,
+            "type": "PERM_4",
+            "rows": [
+              4,
+              1,
+              8,
+              2
+            ]
+          }
+        ],
+        "core_unitriangular_count": 2,
+        "core_perm1_submonoid_order": ">=4096",
+        "fool4_perm1_verified": "16/16",
+        "core_matrix_class_hist": {
+          "SING_r1_w1": 2,
+          "PERM_4": 1,
+          "PERM1_GEN_w7": 1,
+          "SING_r3_w4": 1,
+          "SING_r3_w5": 2,
+          "UNITRI_I4+1": 2,
+          "PERM3_w9": 1,
+          "SING_r4_w6": 1
+        },
+        "singular_1bit_gates": 21,
+        "singular_total_gates": 121
+      },
+      {
+        "model": "nestl_basin3_c4_H45_new",
+        "init": 1,
+        "acc": 3,
+        "num_custom": 33,
+        "num_full": 349,
+        "num_zero": 330,
+        "family_class": "Cyclic-C4-Anchored + Sparse Selective Gates",
+        "core_perm_generators_abs_le_55": [
+          {
+            "letter": -27,
+            "type": "PERM_4",
+            "rows": [
+              2,
+              4,
+              8,
+              1
+            ]
+          }
+        ],
+        "core_unitriangular_count": 1,
+        "core_perm1_submonoid_order": ">=4096",
+        "fool4_perm1_verified": "19/19",
+        "core_matrix_class_hist": {
+          "SING_r3_w3": 3,
+          "UNITRI_I4+1": 1,
+          "SING_r3_w4": 2,
+          "PERM_4": 1,
+          "SING_r4_w4": 3,
+          "PERM1_GEN_w5": 1,
+          "SING_r3_w5": 1,
+          "SING_r4_w6": 1,
+          "PERM1_GEN_w7": 1
+        },
+        "singular_1bit_gates": 4,
+        "singular_total_gates": 26
+      },
+      {
+        "model": "nestl_basin4_c3_1_H50_new",
+        "init": 1,
+        "acc": 11,
+        "num_custom": 42,
+        "num_full": 349,
+        "num_zero": 330,
+        "family_class": "Cyclic-C3-Anchored + Sparse Selective Gates",
+        "core_perm_generators_abs_le_55": [
+          {
+            "letter": 1,
+            "type": "PERM_31",
+            "rows": [
+              2,
+              4,
+              1,
+              8
+            ]
+          }
+        ],
+        "core_unitriangular_count": 2,
+        "core_perm1_submonoid_order": ">=4096",
+        "fool4_perm1_verified": "19/19",
+        "core_matrix_class_hist": {
+          "PERM_31": 1,
+          "SING_r2_w2": 1,
+          "PERM1_GEN_w6": 1,
+          "UNITRI_I4+2": 1,
+          "PERM1_GEN_w5": 1,
+          "SING_r4_w7": 1,
+          "SING_r4_w5": 1,
+          "UNITRI_I4+4": 1,
+          "SING_r3_w4": 1,
+          "SING_r3_w3": 1,
+          "SING_r2_w3": 1
+        },
+        "singular_1bit_gates": 1,
+        "singular_total_gates": 32
+      },
+      {
+        "model": "nestl_basin5A_unitri_36W47B_B51_new",
+        "init": 1,
+        "acc": 9,
+        "num_custom": 27,
+        "num_full": 25,
+        "num_zero": 0,
+        "family_class": "Pure Sparse Unitriangular (I_4 + 1-bit) + Selective Gates",
+        "core_perm_generators_abs_le_55": [],
+        "core_unitriangular_count": 3,
+        "core_perm1_submonoid_order": 2,
+        "fool4_perm1_verified": null,
+        "core_matrix_class_hist": {
+          "SING_r3_w3": 3,
+          "UNITRI_I4+1": 3,
+          "SING_r3_w4": 2,
+          "SING_r3_w5": 1,
+          "SING_r4_w4": 1
+        },
+        "singular_1bit_gates": 0,
+        "singular_total_gates": 20
+      },
+      {
+        "model": "nestl_basin5B_unitri_36W43B_B51_new",
+        "init": 1,
+        "acc": 15,
+        "num_custom": 35,
+        "num_full": 25,
+        "num_zero": 0,
+        "family_class": "Pure Sparse Unitriangular (I_4 + 1-bit) + Selective Gates",
+        "core_perm_generators_abs_le_55": [],
+        "core_unitriangular_count": 6,
+        "core_perm1_submonoid_order": 20,
+        "fool4_perm1_verified": null,
+        "core_matrix_class_hist": {
+          "SING_r2_w2": 1,
+          "UNITRI_I4+1": 5,
+          "SING_r3_w3": 3,
+          "SING_r4_w4": 3,
+          "UNITRI_I4+2": 1
+        },
+        "singular_1bit_gates": 0,
+        "singular_total_gates": 24
+      },
+      {
+        "model": "zc5e2_w1187_baseline",
+        "init": 1,
+        "acc": 15,
+        "num_custom": 166,
+        "num_full": 356,
+        "num_zero": 350,
+        "family_class": "Cyclic-C3-Anchored + Sparse Selective Gates",
+        "core_perm_generators_abs_le_55": [
+          {
+            "letter": -6,
+            "type": "PERM_31",
+            "rows": [
+              4,
+              1,
+              2,
+              8
+            ]
+          }
+        ],
+        "core_unitriangular_count": 1,
+        "core_perm1_submonoid_order": 543,
+        "fool4_perm1_verified": null,
+        "core_matrix_class_hist": {
+          "SING_r1_w1": 1,
+          "PERM_31": 1,
+          "PERM1_GEN_w6": 1,
+          "SING_r3_w6": 3,
+          "PERM3_w9": 1,
+          "UNITRI_I4+1": 1,
+          "SING_r2_w4": 1,
+          "SING_r4_w8": 1
+        },
+        "singular_1bit_gates": 16,
+        "singular_total_gates": 126
+      },
+      {
+        "model": "zc5e2_basin3_c4_m26_C552_W1187_new",
+        "init": 1,
+        "acc": 2,
+        "num_custom": 94,
+        "num_full": 174,
+        "num_zero": 173,
+        "family_class": "Cyclic-C4-Anchored + Sparse Selective Gates",
+        "core_perm_generators_abs_le_55": [
+          {
+            "letter": -26,
+            "type": "PERM_4",
+            "rows": [
+              2,
+              4,
+              8,
+              1
+            ]
+          }
+        ],
+        "core_unitriangular_count": 2,
+        "core_perm1_submonoid_order": 1541,
+        "fool4_perm1_verified": null,
+        "core_matrix_class_hist": {
+          "SING_r4_w4": 1,
+          "PERM_4": 1,
+          "PERM3_w9": 1,
+          "SING_r3_w5": 2,
+          "SING_r3_w3": 2,
+          "UNITRI_I4+4": 1,
+          "UNITRI_I4+1": 1,
+          "PERM1_GEN_w8": 1,
+          "SING_r2_w4": 1,
+          "SING_r3_w4": 1
+        },
+        "singular_1bit_gates": 13,
+        "singular_total_gates": 73
+      },
+      {
+        "model": "zc5e3_w1568_baseline",
+        "init": 2,
+        "acc": 15,
+        "num_custom": 315,
+        "num_full": 1172,
+        "num_zero": 1082,
+        "family_class": "Cyclic-C3-Anchored + Sparse Selective Gates",
+        "core_perm_generators_abs_le_55": [
+          {
+            "letter": 47,
+            "type": "PERM_31",
+            "rows": [
+              8,
+              2,
+              1,
+              4
+            ]
+          }
+        ],
+        "core_unitriangular_count": 3,
+        "core_perm1_submonoid_order": ">=4096",
+        "fool4_perm1_verified": null,
+        "core_matrix_class_hist": {
+          "SING_r2_w2": 1,
+          "UNITRI_I4+1": 2,
+          "PERM1_GEN_w6": 2,
+          "SING_r4_w4": 1,
+          "SING_r3_w3": 4,
+          "PERM1_GEN_w8": 2,
+          "SING_r3_w4": 1,
+          "SING_r3_w6": 1,
+          "UNITRI_I4+3": 1,
+          "SING_r4_w5": 2,
+          "PERM_31": 1
+        },
+        "singular_1bit_gates": 72,
+        "singular_total_gates": 256
+      },
+      {
+        "model": "zc5e3_trig_W1568_C831_new",
+        "init": 1,
+        "acc": 3,
+        "num_custom": 79,
+        "num_full": 471,
+        "num_zero": 434,
+        "family_class": "General Unitriangular-Core (perm==1) + Selective Gates",
+        "core_perm_generators_abs_le_55": [],
+        "core_unitriangular_count": 1,
+        "core_perm1_submonoid_order": 648,
+        "fool4_perm1_verified": null,
+        "core_matrix_class_hist": {
+          "SING_r2_w4": 1,
+          "PERM1_GEN_w6": 3,
+          "PERM1_GEN_w7": 1,
+          "PERM3_w10": 1,
+          "SING_r3_w6": 1,
+          "SING_r3_w4": 1,
+          "SING_r4_w5": 2,
+          "SING_r4_w6": 1,
+          "UNITRI_I4+3": 1,
+          "PERM2_w7": 1
+        },
+        "singular_1bit_gates": 20,
+        "singular_total_gates": 62
+      }
+    ]
+  },
+  "audit_elapsed_s": 7.213,
+  "all_checks_passed": true
+}

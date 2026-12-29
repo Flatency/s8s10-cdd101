@@ -400,9 +400,9 @@ impl ExactMultiLevelDetLC {
 // 2. `TurboDetLC`: Zero-Randomness, Zero-Hash Locally-Consistent Signature Tree
 // =============================================================================
 
-const DETLC_KIND_SYM: u8 = 0;
-const DETLC_KIND_RUN: u8 = 1;
-const DETLC_KIND_BLK: u8 = 2;
+pub(crate) const DETLC_KIND_SYM: u8 = 0;
+pub(crate) const DETLC_KIND_RUN: u8 = 1;
+pub(crate) const DETLC_KIND_BLK: u8 = 2;
 
 const KEEP_BLK_L: usize = 6;
 const KEEP_BLK_R: usize = 3;
@@ -787,6 +787,26 @@ impl TurboDetLC {
     #[inline(always)]
     pub fn last_cnt(&self, u: u32) -> FlatLen {
         self.last_cnt[u as usize]
+    }
+
+    #[inline(always)]
+    pub(crate) fn node_kind(&self, u: u32) -> u8 {
+        self.kind[u as usize]
+    }
+
+    #[inline(always)]
+    pub(crate) fn node_a(&self, u: u32) -> u32 {
+        self.a[u as usize]
+    }
+
+    #[inline(always)]
+    pub(crate) fn node_b(&self, u: u32) -> FlatLen {
+        self.b[u as usize]
+    }
+
+    #[inline(always)]
+    pub(crate) fn node_children(&self, u: u32) -> &[u32] {
+        &self.ch[u as usize]
     }
 
     /// Exact `O(height)` zero-allocation descent to leftmost level-1 run (60C Lean `leftmostLvl1` mirror).
@@ -7313,7 +7333,7 @@ fn zero_ray_to_cell(td: &mut TurboDetLC, min_z: u64, slope_sh: i64) -> FusedPiec
     }
 }
 
-fn lift_fused_piece(td: &mut TurboDetLC, pc: FusedPiece) -> FusedPiece {
+pub(crate) fn lift_fused_piece(td: &mut TurboDetLC, pc: FusedPiece) -> FusedPiece {
     match pc {
         FusedPiece::Ray { min_slot, shift } => FusedPiece::Ray {
             min_slot: min_slot + 1,
@@ -7636,7 +7656,7 @@ pub fn insert_coalesce_fused(td: &mut TurboDetLC, tbl: &mut Vec<FusedPiece>, pc:
     merges
 }
 
-fn piece_fused_x0_pow(td: &mut TurboDetLC, pt: DetLCBitPoint, m: u64) -> FusedPiece {
+pub(crate) fn piece_fused_x0_pow(td: &mut TurboDetLC, pt: DetLCBitPoint, m: u64) -> FusedPiece {
     if m == 0 {
         return FusedPiece::Ray { min_slot: 0, shift: 0 };
     }
@@ -7674,7 +7694,7 @@ fn piece_fused_x0_pow(td: &mut TurboDetLC, pt: DetLCBitPoint, m: u64) -> FusedPi
     }
 }
 
-fn piece_fused_cap_x0_pow(td: &mut TurboDetLC, pt: DetLCBitPoint, m: u64) -> FusedPiece {
+pub(crate) fn piece_fused_cap_x0_pow(td: &mut TurboDetLC, pt: DetLCBitPoint, m: u64) -> FusedPiece {
     if m == 0 {
         return FusedPiece::Ray { min_slot: 0, shift: 0 };
     }
@@ -7939,7 +7959,7 @@ pub struct Pr9Sec4Telemetry {
 /// **Grand Fusion Engine (`FusedDetLCRangeTable`, `62C` + `64C` + `66B`/`66C` + PR #9 §4 -> Safe Rust)**
 /// operating on an externally shared `&mut TurboDetLC` arena (`DETLC_OWNER_BIT`)!
 pub struct FusedDetLCRangeTable {
-    cache: BTreeMap<i32, GateIntervalTree>,
+    pub(crate) cache: BTreeMap<i32, GateIntervalTree>,
     sq_info: Vec<(i32, u32)>,
     z_memo: BTreeMap<i32, (i128, i128)>,
     t_memo: BTreeMap<i32, (i128, i128)>,
@@ -7948,6 +7968,9 @@ pub struct FusedDetLCRangeTable {
     pub track_calltree_strahler: bool,
     pub max_calltree_1q_global: u32,
     pub max_strahler_1q_global: u32,
+    pub max_1q_gate_miss_global: u64,
+    cur_query_gate_misses: BTreeMap<i32, u64>,
+    in_topsign_query: bool,
     pub total_queries: u64,
     pub total_calls: u64,
     pub total_hits: u64,
@@ -7990,6 +8013,9 @@ impl FusedDetLCRangeTable {
             track_calltree_strahler: false,
             max_calltree_1q_global: 0,
             max_strahler_1q_global: 0,
+            max_1q_gate_miss_global: 0,
+            cur_query_gate_misses: BTreeMap::new(),
+            in_topsign_query: false,
             total_queries: 0,
             total_calls: 0,
             total_hits: 0,
@@ -8029,6 +8055,11 @@ impl FusedDetLCRangeTable {
     #[inline(always)]
     pub fn max_strahler_1q(&self) -> u32 {
         self.max_strahler_1q_global
+    }
+
+    #[inline(always)]
+    pub fn max_1q_gate_miss(&self) -> u64 {
+        self.max_1q_gate_miss_global
     }
 
     /// Compute full **PR #9 §4** `(max_g |T_g^final|, max_g J_g, max_g M_g)` + argmax gates +
@@ -8138,7 +8169,7 @@ impl FusedDetLCRangeTable {
     /// Amortized `O(1)` per new gate: populates `sq_info[gid] = (sq_base, sq_exp)` so squaring-tower
     /// lookups in `eval_core` run in strict `O(1)` (`64C` `sqInfo` upgrade!).
     #[inline]
-    fn sync_sq_info(&mut self, words: &[WireOp]) {
+    pub(crate) fn sync_sq_info(&mut self, words: &[WireOp]) {
         if self.sq_info.len() < words.len() {
             let start = self.sq_info.len();
             self.sq_info.reserve(words.len() - start);
@@ -8162,7 +8193,7 @@ impl FusedDetLCRangeTable {
     }
 
     #[inline(always)]
-    fn sq_chain_o1(&self, k: i32) -> (i32, u32) {
+    pub(crate) fn sq_chain_o1(&self, k: i32) -> (i32, u32) {
         if k == 0 {
             return (0, 0);
         }
@@ -8330,7 +8361,7 @@ impl FusedDetLCRangeTable {
     }
 
     #[inline]
-    fn piece_dag_size(td: &mut TurboDetLC, pc: FusedPiece) -> usize {
+    pub(crate) fn piece_dag_size(td: &mut TurboDetLC, pc: FusedPiece) -> usize {
         match pc {
             FusedPiece::Cell { p1, p2, .. } => td.dag_size(p1).max(td.dag_size(p2)),
             _ => 0,
@@ -8338,7 +8369,7 @@ impl FusedDetLCRangeTable {
     }
 
     #[inline]
-    fn cache_insert(&mut self, td: &mut TurboDetLC, k: i32, pc: FusedPiece, is_top_level: bool) {
+    pub(crate) fn cache_insert(&mut self, td: &mut TurboDetLC, k: i32, pc: FusedPiece, is_top_level: bool) {
         let coal = self.coalesce_enabled;
         let entry = self.cache.entry(k).or_default();
         let m = if coal {
@@ -8347,6 +8378,13 @@ impl FusedDetLCRangeTable {
             entry.insert_no_coalesce(td, pc)
         };
         self.total_misses += 1;
+        if self.track_calltree_strahler {
+            let cnt = self.cur_query_gate_misses.entry(k).or_insert(0);
+            *cnt += 1;
+            if *cnt > self.max_1q_gate_miss_global {
+                self.max_1q_gate_miss_global = *cnt;
+            }
+        }
         if is_top_level {
             self.top_level_misses += 1;
         } else {
@@ -8387,6 +8425,9 @@ impl FusedDetLCRangeTable {
         let mut max_pt_dag = td.dag_size(pt0.frac);
         let mut max_pc_dag = 0usize;
         let track_ct = self.track_calltree_strahler;
+        if track_ct && !self.in_topsign_query {
+            self.cur_query_gate_misses.clear();
+        }
         let mut ct_frames: Vec<(i32, Vec<(BTreeMap<i32, u32>, BTreeMap<i32, u32>)>)> = Vec::new();
         let mut stk = vec![Frame::Eval {
             k: k0,
@@ -8926,7 +8967,7 @@ impl FusedDetLCRangeTable {
     }
 
     #[inline]
-    fn check_bit_rope_clean(&mut self, td: &TurboDetLC, frac: u32) {
+    pub(crate) fn check_bit_rope_clean(&mut self, td: &TurboDetLC, frac: u32) {
         if frac == 0 {
             return;
         }
@@ -8951,6 +8992,9 @@ impl FusedDetLCRangeTable {
         k: i32,
     ) -> FusedTopSignResult {
         self.total_queries += 1;
+        if self.track_calltree_strahler {
+            self.cur_query_gate_misses.clear();
+        }
         let facs = self.peel_topsign_factors(words, k);
         if facs.is_empty() {
             self.total_fused_ops += 1;
@@ -8961,6 +9005,8 @@ impl FusedDetLCRangeTable {
                 max_trace_dag_nodes: 0,
             };
         }
+        let prev_in = self.in_topsign_query;
+        self.in_topsign_query = true;
         let mut cur_pt = DetLCBitPoint::ONE;
         let mut tot_ops = 0u64;
         let mut max_dag = 0usize;
@@ -8970,6 +9016,7 @@ impl FusedDetLCRangeTable {
             tot_ops += ops;
             max_dag = max_dag.max(dag);
         }
+        self.in_topsign_query = prev_in;
         self.total_fused_ops += tot_ops;
         self.check_bit_rope_clean(td, cur_pt.frac);
         let sgn = if cur_pt.slot > 0 {
@@ -9019,17 +9066,17 @@ impl FusedDetLCRangeTable {
 
 /// Lightweight pure `S8Net` topology + `WireDag` (decoupled from evaluator so Separate & Shared
 /// Tier-1/Tier-2 engines can drive it in lockstep with ZERO cross-contamination!).
-struct S8Graph {
-    words: WireDag,
-    nodes: BTreeMap<u32, S8Node>,
-    mates: BTreeMap<S8Port, (S8Port, i32)>,
-    todo: VecDeque<(u32, u32)>,
+pub struct S8Graph {
+    pub words: WireDag,
+    pub nodes: BTreeMap<u32, S8Node>,
+    pub mates: BTreeMap<S8Port, (S8Port, i32)>,
+    pub todo: VecDeque<(u32, u32)>,
     next_nid: u32,
     next_orig: u32,
 }
 
 impl S8Graph {
-    fn compile(arena: &TermArena, root: TermId) -> Self {
+    pub fn compile(arena: &TermArena, root: TermId) -> Self {
         let mut g = Self {
             words: WireDag::new(),
             nodes: BTreeMap::new(),
@@ -9047,6 +9094,129 @@ impl S8Graph {
         arcs.reverse();
         g.splice_arcs(&arcs);
         g
+    }
+
+    /// Exact post-order `colors.Net.compile` (`67B2` / `68B2`) compilation order:
+    /// preserves forward post-order `arcs` without reversal so inner closed subterms (such as
+    /// `BUMP_BF_1` inside `CascUTLC_BF`, `TinyChurchBF`, `SubBumpBF`) reduce to single-`L`
+    /// self-loops prior to outer `let`-duplication!
+    pub fn compile_colors_order(arena: &TermArena, root: TermId) -> Self {
+        let mut g = Self {
+            words: WireDag::new(),
+            nodes: BTreeMap::new(),
+            mates: BTreeMap::new(),
+            todo: VecDeque::new(),
+            next_nid: 0,
+            next_orig: 1,
+        };
+        let mut fresh_sk = 0u32;
+        let mut arcs: Vec<(S8Port, S8Port, i32)> = Vec::new();
+        let (root_p, _vs) = g.compile_go_colors(arena, root, &mut fresh_sk, &mut arcs);
+        let ki = g.alloc_node(S8Tag::K, WireDag::ID, 0);
+        arcs.push(((S8Loc::Root, 0), (S8Loc::Nd(ki), 1), WireDag::ID));
+        arcs.push(((S8Loc::Nd(ki), 0), root_p, WireDag::ID));
+        g.splice_arcs_colors_compile(&arcs);
+        g
+    }
+
+    fn compile_go_colors(
+        &mut self,
+        arena: &TermArena,
+        tid: TermId,
+        fresh_sk: &mut u32,
+        arcs: &mut Vec<(S8Port, S8Port, i32)>,
+    ) -> (S8Port, Vec<(u32, S8Port, u64)>) {
+        match arena.nodes[tid.0 as usize] {
+            TermNode::Var(k) => {
+                let sk = *fresh_sk;
+                *fresh_sk += 1;
+                let p = (S8Loc::Sk(sk), 0);
+                (p, vec![(k, p, 0)])
+            }
+            TermNode::Lam(b) => {
+                let (body_p, vs) = self.compile_go_colors(arena, b, fresh_sk, arcs);
+                let li = self.alloc_node(S8Tag::L, WireDag::ID, 0);
+                arcs.push(((S8Loc::Nd(li), 2), body_p, WireDag::ID));
+                if let Some(&(_, vp, k)) = vs.iter().find(|&&(j, _, _)| j == 0) {
+                    let sh = self.words.raise0(k);
+                    arcs.push(((S8Loc::Nd(li), 1), vp, sh));
+                } else {
+                    let ei = self.alloc_node(S8Tag::En, WireDag::ID, 0);
+                    arcs.push(((S8Loc::Nd(li), 1), (S8Loc::Nd(ei), 0), WireDag::ID));
+                }
+                let vs_next: Vec<(u32, S8Port, u64)> = vs
+                    .into_iter()
+                    .filter_map(|(j, p, h)| if j == 0 { None } else { Some((j - 1, p, h + 1)) })
+                    .collect();
+                ((S8Loc::Nd(li), 0), vs_next)
+            }
+            TermNode::App(f, a) => {
+                let (fn_p, vf) = self.compile_go_colors(arena, f, fresh_sk, arcs);
+                let (arg_p, va) = self.compile_go_colors(arena, a, fresh_sk, arcs);
+                let ai = self.alloc_node(S8Tag::A, WireDag::ID, 0);
+                arcs.push(((S8Loc::Nd(ai), 0), fn_p, WireDag::ID));
+                arcs.push(((S8Loc::Nd(ai), 1), arg_p, WireDag::ID));
+
+                let mut vs_final: Vec<(u32, S8Port, u64)> = vf
+                    .iter()
+                    .copied()
+                    .filter(|&(k, _, _)| !va.iter().any(|&(j, _, _)| j == k))
+                    .collect();
+                for (j, p, k) in va {
+                    if let Some(&(_, q, h)) = vf.iter().find(|&&(jj, _, _)| jj == j) {
+                        let fw = self.words.raise0(j as u64);
+                        let orig = self.fresh_orig();
+                        let di = self.alloc_node(S8Tag::N, fw, orig);
+                        let sh_h = self.words.raise0(h);
+                        let sh_k = self.words.raise0(k);
+                        arcs.push(((S8Loc::Nd(di), 1), q, sh_h));
+                        arcs.push(((S8Loc::Nd(di), 2), p, sh_k));
+                        vs_final.push((j, (S8Loc::Nd(di), 0), 0));
+                    } else {
+                        vs_final.push((j, p, k));
+                    }
+                }
+                ((S8Loc::Nd(ai), 2), vs_final)
+            }
+        }
+    }
+
+    fn splice_arcs_colors_compile(&mut self, arcs: &[(S8Port, S8Port, i32)]) {
+        let mut adj: BTreeMap<S8Port, Vec<(S8Port, i32)>> = BTreeMap::new();
+        let mut real_keys: Vec<S8Port> = Vec::new();
+        for &(a, b, w) in arcs {
+            if !a.0.is_sock() && !adj.contains_key(&a) {
+                real_keys.push(a);
+            }
+            if !b.0.is_sock() && !adj.contains_key(&b) {
+                real_keys.push(b);
+            }
+            adj.entry(a).or_default().push((b, w));
+            adj.entry(b).or_default().push((a, WireDag::inv(w)));
+        }
+        for a in real_keys {
+            if self.mates.contains_key(&a) {
+                continue;
+            }
+            let Some(&(mut cur, mut w)) = adj.get(&a).and_then(|v| v.first()) else {
+                continue;
+            };
+            let mut prev = a;
+            while cur.0.is_sock() {
+                let next_opt = adj
+                    .get(&cur)
+                    .and_then(|v| v.iter().copied().find(|&(dst, _)| dst != prev));
+                match next_opt {
+                    Some((dst, v_w)) => {
+                        w = self.words.cat(w, v_w);
+                        prev = cur;
+                        cur = dst;
+                    }
+                    None => break,
+                }
+            }
+            self.link_ports(a, cur, w);
+        }
     }
 
     fn alloc_node(&mut self, tag: S8Tag, fw: i32, orig: u32) -> u32 {
@@ -9205,7 +9375,7 @@ impl S8Graph {
 
     /// Execute one pre-decided step `(pn_is_ann, la_bit)` and return newly allocated `P`/`N` node ids
     /// for Lohrey reflection tracking!
-    fn fire_step(&mut self, pn_is_ann: bool, la_bit: bool) -> Option<(u32, u32, S8Tag, S8Tag, Vec<u32>)> {
+    pub fn fire_step(&mut self, pn_is_ann: bool, la_bit: bool) -> Option<(u32, u32, S8Tag, S8Tag, Vec<u32>)> {
         let (i, j) = self.todo.pop_front()?;
         let (ni, nj) = (*self.nodes.get(&i)?, *self.nodes.get(&j)?);
         let &(_, w) = self.mates.get(&(S8Loc::Nd(i), 0))?;

@@ -368,6 +368,21 @@ MODULES=(
   DynamicCellProbeOpNetBridge
   GlobalSubIntvReachDischarge
   UniversalPureFPlusRefBisim
+  FrontierProjectionZeroCommPrefixSafe
+  ReachableBFFSLPStructure
+  GeneralSingleLCombinatorH1
+  CascUTLCBFExpLowerBound
+  MonotoneFSLPComplexityObstructionOrHardness
+  Highway4SymbolicCombPoly
+  HeavyPathJumpDetLCLogD
+  PointEvalVsPieceTableCascUTLC
+  OpNetFreeGroupKeyRefBridge
+  NonFixesGeOneCopyTaxObstruction
+  UnifiedJumpPowDetLC
+  All9RuleSubIntvReachClosure
+  Atlas29SideAClosure
+  Atlas30SideBClosure
+  NBvsBFPSPACEDichotomy
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)

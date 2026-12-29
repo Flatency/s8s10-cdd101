@@ -289,6 +289,7 @@ pub struct LocalL1Stats {
     pub rt_dag_peak_active_gates: u32,
     pub beta_xw_coalesced: u64,
     pub wait_pair_avoided: u64,
+    pub gauge_loops_erased: u64,
     pub max_bit_len: FlatLen,
     pub max_slot: i32,
     pub l1_slot_touches: u64,
@@ -420,6 +421,7 @@ impl LocalL1Stats {
         }
         self.beta_xw_coalesced += other.beta_xw_coalesced;
         self.wait_pair_avoided += other.wait_pair_avoided;
+        self.gauge_loops_erased += other.gauge_loops_erased;
         if other.max_bit_len > self.max_bit_len {
             self.max_bit_len = other.max_bit_len;
         }
@@ -3309,6 +3311,30 @@ impl<'a> BitCtx<'a> {
                 self.cat_owned(head, tail)
             }
             BitKind::Cat | BitKind::DequeCons | BitKind::DequeSnoc => {
+                if self.store.left_depth(si) >= 6 {
+                    let ll_imm = self.store.length(self.store.left(si));
+                    if k <= &ll_imm {
+                        if let Some((bidx, levels)) = self.get_or_install_binary_lift(si) {
+                            for j in (1..=levels).rev() {
+                                let (tgt, _) = self.store.binary_lift_entry(bidx, j);
+                                let tl = self.store.length(tgt);
+                                if k < &tl {
+                                    let tgt_own = self.store.retain(tgt);
+                                    self.release_pass(s);
+                                    self.stats.left_spine_jumps += 1;
+                                    self.stats.left_spine_hops_saved += (1u64 << j) - 1;
+                                    return self.bit_take(PassIdx::Move(tgt_own), k);
+                                } else if k == &tl {
+                                    let tgt_own = self.store.retain(tgt);
+                                    self.release_pass(s);
+                                    self.stats.left_spine_jumps += 1;
+                                    self.stats.left_spine_hops_saved += (1u64 << j) - 1;
+                                    return tgt_own;
+                                }
+                            }
+                        }
+                    }
+                }
                 let left = self.store.retain(self.store.left(si));
                 let right = self.store.retain(self.store.right(si));
                 self.release_pass(s);
@@ -3327,6 +3353,190 @@ impl<'a> BitCtx<'a> {
         }
     }
 
+    /// `v0.9.2` (`68C1`) Direct `O(log |D|)` left-spine binary-lifting prefix `take(k)` returning `(result, hops)`.
+    pub fn bit_take_with_hops(&mut self, s: PassIdx, k: &FlatLen) -> (u32, u32) {
+        if k.is_zero() {
+            self.release_pass(s);
+            return (BIT_EMPTY, 0);
+        }
+        let si = s.idx();
+        let ln = self.store.length(si);
+        if k >= &ln {
+            return (self.take_pass(s), 1);
+        }
+        if !self.store.kind(si).is_internal() || self.store.left_depth(si) < 2 {
+            return (self.bit_take(s, k), 1);
+        }
+        let mut cur = self.take_pass(s);
+        let mut take_rem = *k;
+        let mut left_acc = BIT_EMPTY;
+        let mut hops = 0u32;
+        let tail = loop {
+            if take_rem.is_zero() {
+                self.emit_era_bit(cur);
+                break BIT_EMPTY;
+            }
+            let c_len = self.store.length(cur);
+            if take_rem >= c_len {
+                break cur;
+            }
+            if !self.store.kind(cur).is_internal() {
+                hops += 1;
+                break self.bit_take(PassIdx::Move(cur), &take_rem);
+            }
+            let ll = self.store.length(self.store.left(cur));
+            if take_rem <= ll {
+                if self.store.left_depth(cur) >= 2 {
+                    if let Some((mut bidx, mut levels)) = self.get_or_install_binary_lift(cur) {
+                        let mut j = levels;
+                        let mut hit_exact = false;
+                        while j >= 1 {
+                            if j <= levels {
+                                let (tgt, _) = self.store.binary_lift_entry(bidx, j);
+                                let tl = self.store.length(tgt);
+                                if take_rem < tl {
+                                    let nxt = self.store.retain(tgt);
+                                    self.emit_era_bit(cur);
+                                    cur = nxt;
+                                    hops += 1;
+                                    self.stats.left_spine_jumps += 1;
+                                    self.stats.left_spine_hops_saved += (1u64 << j) - 1;
+                                    if !self.store.kind(cur).is_internal() {
+                                        break;
+                                    }
+                                    if let Some((nb, nl)) = self.store.try_binary_lift_header(cur) {
+                                        bidx = nb;
+                                        levels = nl;
+                                        if j > levels + 1 {
+                                            j = levels + 1;
+                                        }
+                                    } else {
+                                        break;
+                                    }
+                                } else if take_rem == tl {
+                                    let nxt = self.store.retain(tgt);
+                                    self.emit_era_bit(cur);
+                                    cur = nxt;
+                                    hops += 1;
+                                    self.stats.left_spine_jumps += 1;
+                                    self.stats.left_spine_hops_saved += (1u64 << j) - 1;
+                                    hit_exact = true;
+                                    break;
+                                }
+                            }
+                            j -= 1;
+                        }
+                        if hit_exact {
+                            break cur;
+                        }
+                        if !self.store.kind(cur).is_internal() {
+                            continue;
+                        }
+                    }
+                }
+                let l = self.store.retain(self.store.left(cur));
+                let r = self.store.retain(self.store.right(cur));
+                self.emit_era_bit(cur);
+                let cur_ll = self.store.length(l);
+                hops += 1;
+                if take_rem < cur_ll {
+                    self.emit_era_bit(r);
+                    cur = l;
+                } else if take_rem == cur_ll {
+                    self.emit_era_bit(r);
+                    break l;
+                } else {
+                    left_acc = if left_acc == BIT_EMPTY {
+                        l
+                    } else {
+                        self.cat_owned(left_acc, l)
+                    };
+                    take_rem = take_rem.sub_ref(&cur_ll);
+                    cur = r;
+                }
+            } else {
+                let l = self.store.retain(self.store.left(cur));
+                let r = self.store.retain(self.store.right(cur));
+                self.emit_era_bit(cur);
+                left_acc = if left_acc == BIT_EMPTY {
+                    l
+                } else {
+                    self.cat_owned(left_acc, l)
+                };
+                take_rem = take_rem.sub_ref(&ll);
+                cur = r;
+                hops += 1;
+            }
+        };
+        let res = if left_acc == BIT_EMPTY {
+            tail
+        } else if tail == BIT_EMPTY {
+            left_acc
+        } else {
+            self.cat_owned(left_acc, tail)
+        };
+        (res, hops)
+    }
+
+    /// Naive un-jumped prefix `take(k)` returning `(result, hops)` for `68C1` hop-crush parity tests.
+    pub fn bit_take_naive_with_hops(&mut self, s: PassIdx, k: &FlatLen) -> (u32, u32) {
+        if k.is_zero() {
+            self.release_pass(s);
+            return (BIT_EMPTY, 0);
+        }
+        let si = s.idx();
+        let ln = self.store.length(si);
+        if k >= &ln {
+            return (self.take_pass(s), 1);
+        }
+        let mut cur = self.take_pass(s);
+        let mut take_rem = *k;
+        let mut left_acc = BIT_EMPTY;
+        let mut hops = 0u32;
+        let tail = loop {
+            if take_rem.is_zero() {
+                self.emit_era_bit(cur);
+                break BIT_EMPTY;
+            }
+            let c_len = self.store.length(cur);
+            if take_rem >= c_len {
+                break cur;
+            }
+            if !self.store.kind(cur).is_internal() {
+                hops += 1;
+                break self.bit_take(PassIdx::Move(cur), &take_rem);
+            }
+            let l = self.store.retain(self.store.left(cur));
+            let r = self.store.retain(self.store.right(cur));
+            self.emit_era_bit(cur);
+            let ll = self.store.length(l);
+            hops += 1;
+            if take_rem < ll {
+                self.emit_era_bit(r);
+                cur = l;
+            } else if take_rem == ll {
+                self.emit_era_bit(r);
+                break l;
+            } else {
+                left_acc = if left_acc == BIT_EMPTY {
+                    l
+                } else {
+                    self.cat_owned(left_acc, l)
+                };
+                take_rem = take_rem.sub_ref(&ll);
+                cur = r;
+            }
+        };
+        let res = if left_acc == BIT_EMPTY {
+            tail
+        } else if tail == BIT_EMPTY {
+            left_acc
+        } else {
+            self.cat_owned(left_acc, tail)
+        };
+        (res, hops)
+    }
+
     pub fn bit_strip_ones(&mut self, s: PassIdx) -> u32 {
         let si = s.idx();
         let to = self.store.trail_ones(si);
@@ -3341,125 +3551,138 @@ impl<'a> BitCtx<'a> {
     // Zero-Alloc Range Extraction, Cursor Queries & Exact Prefix/Sub-Range Hash
     // =========================================================================
 
-    pub fn bit_get_range64(&mut self, nd: u32, start: &FlatLen, length: u8) -> u64 {
-        self.stats.l1_steps += 1;
-        self.stats.bit_op_steps += 1;
+    pub fn bit_get_range64(&mut self, mut nd: u32, start: &FlatLen, length: u8) -> u64 {
         if length == 0 {
             return 0;
         }
-        if start.fits_u64() && start.as_u64().saturating_add(length as u64) <= 64 {
-            return (self.store.head64(nd) << (start.as_u64() as u32)) & mask_high_bits(length);
-        }
-        let ln = self.store.length(nd);
-        let end = start.add_ref(&FlatLen::from_u64(length as u64));
-        if end <= self.store.lead_zeros(nd) || within_trail(start, &ln, &self.store.trail_zeros(nd)) {
-            return 0;
-        }
-        if end <= self.store.lead_ones(nd) || within_trail(start, &ln, &self.store.trail_ones(nd)) {
-            return mask_high_bits(length);
-        }
-        match self.store.kind(nd) {
-            BitKind::Empty | BitKind::Zeros => 0,
-            BitKind::Lit => {
-                (self.store.lit_or_head_val(nd) << (start.as_u64() as u32)) & mask_high_bits(length)
+        let mut cur_start = *start;
+        loop {
+            self.stats.l1_steps += 1;
+            self.stats.bit_op_steps += 1;
+            if cur_start.fits_u64() && cur_start.as_u64().saturating_add(length as u64) <= 64 {
+                return (self.store.head64(nd) << (cur_start.as_u64() as u32)) & mask_high_bits(length);
             }
-            BitKind::HeadBuf => {
-                let tail = self.store.right(nd);
-                let hl = FlatLen::from_u64(self.store.buf_len(nd) as u64);
-                let val = self.store.lit_or_head_val(nd);
-                if end <= hl {
-                    (val << (start.as_u64() as u32)) & mask_high_bits(length)
-                } else if start >= &hl {
-                    self.bit_get_range64(tail, &start.sub_ref(&hl), length)
-                } else {
-                    let left_n = hl.sub_ref(start).as_u64() as u8;
-                    let right_n = length - left_n;
-                    let lb = (val << (start.as_u64() as u32)) & mask_high_bits(left_n);
-                    let rb = self.bit_get_range64(tail, &FlatLen::ZERO, right_n);
-                    lb | (rb >> left_n)
+            let ln = self.store.length(nd);
+            let end = cur_start.add_ref(&FlatLen::from_u64(length as u64));
+            if end <= self.store.lead_zeros(nd) || within_trail(&cur_start, &ln, &self.store.trail_zeros(nd)) {
+                return 0;
+            }
+            if end <= self.store.lead_ones(nd) || within_trail(&cur_start, &ln, &self.store.trail_ones(nd)) {
+                return mask_high_bits(length);
+            }
+            match self.store.kind(nd) {
+                BitKind::Empty | BitKind::Zeros => return 0,
+                BitKind::Lit => {
+                    return (self.store.lit_or_head_val(nd) << (cur_start.as_u64() as u32))
+                        & mask_high_bits(length);
                 }
-            }
-            BitKind::TailBuf => {
-                let init = self.store.left(nd);
-                let il = self.store.length(init);
-                let val = self.store.tail_val(nd);
-                if end <= il {
-                    self.bit_get_range64(init, start, length)
-                } else if start >= &il {
-                    let toff = start.sub_ref(&il).as_u64() as u32;
-                    (val << toff) & mask_high_bits(length)
-                } else {
-                    let left_n = il.sub_ref(start).as_u64() as u8;
-                    let right_n = length - left_n;
-                    let lb = self.bit_get_range64(init, start, left_n);
-                    let rb = val & mask_high_bits(right_n);
-                    lb | (rb >> left_n)
-                }
-            }
-            BitKind::Rep => {
-                let base = self.store.left(nd);
-                let bl = self.store.length(base);
-                let mut out = 0u64;
-                let mut filled = 0u8;
-                let (_, mut cur_off) = start.div_rem(&bl);
-                while filled < length {
-                    let rem_in_b = bl.sub_ref(&cur_off);
-                    let want = FlatLen::from_u64((length - filled) as u64);
-                    let take = if want <= rem_in_b {
-                        length - filled
+                BitKind::HeadBuf => {
+                    let tail = self.store.right(nd);
+                    let hl = FlatLen::from_u64(self.store.buf_len(nd) as u64);
+                    let val = self.store.lit_or_head_val(nd);
+                    if end <= hl {
+                        return (val << (cur_start.as_u64() as u32)) & mask_high_bits(length);
+                    } else if cur_start >= hl {
+                        nd = tail;
+                        cur_start = cur_start.sub_ref(&hl);
+                        continue;
                     } else {
-                        rem_in_b.as_u64() as u8
-                    };
-                    let chunk = self.bit_get_range64(base, &cur_off, take);
-                    out |= chunk >> filled;
-                    filled += take;
-                    cur_off = FlatLen::ZERO;
+                        let left_n = hl.sub_ref(&cur_start).as_u64() as u8;
+                        let right_n = length - left_n;
+                        let lb = (val << (cur_start.as_u64() as u32)) & mask_high_bits(left_n);
+                        let rb = self.bit_get_range64(tail, &FlatLen::ZERO, right_n);
+                        return lb | (rb >> left_n);
+                    }
                 }
-                out
-            }
-            BitKind::Cat | BitKind::DequeCons | BitKind::DequeSnoc => {
-                if let Some((mut bidx, mut levels)) = self.store.try_binary_lift_header(nd) {
-                    let mut cur = nd;
-                    let mut j = levels;
-                    let mut jumped_any = false;
-                    while j >= 1 {
-                        if j <= levels {
-                            let (tgt, _) = self.store.binary_lift_entry(bidx, j);
-                            if end <= self.store.length(tgt) {
-                                cur = tgt;
-                                jumped_any = true;
-                                self.stats.left_spine_jumps += 1;
-                                self.stats.left_spine_hops_saved += (1u64 << j) - 1;
-                                if let Some((nb, nl)) = self.store.try_binary_lift_header(cur) {
-                                    bidx = nb;
-                                    levels = nl;
-                                    if j > levels + 1 {
-                                        j = levels + 1;
+                BitKind::TailBuf => {
+                    let init = self.store.left(nd);
+                    let il = self.store.length(init);
+                    let val = self.store.tail_val(nd);
+                    if end <= il {
+                        nd = init;
+                        continue;
+                    } else if cur_start >= il {
+                        let toff = cur_start.sub_ref(&il).as_u64() as u32;
+                        return (val << toff) & mask_high_bits(length);
+                    } else {
+                        let left_n = il.sub_ref(&cur_start).as_u64() as u8;
+                        let right_n = length - left_n;
+                        let lb = self.bit_get_range64(init, &cur_start, left_n);
+                        let rb = val & mask_high_bits(right_n);
+                        return lb | (rb >> left_n);
+                    }
+                }
+                BitKind::Rep => {
+                    let base = self.store.left(nd);
+                    let bl = self.store.length(base);
+                    let mut out = 0u64;
+                    let mut filled = 0u8;
+                    let (_, mut cur_off) = cur_start.div_rem(&bl);
+                    while filled < length {
+                        let rem_in_b = bl.sub_ref(&cur_off);
+                        let want = FlatLen::from_u64((length - filled) as u64);
+                        let take = if want <= rem_in_b {
+                            length - filled
+                        } else {
+                            rem_in_b.as_u64() as u8
+                        };
+                        let chunk = self.bit_get_range64(base, &cur_off, take);
+                        out |= chunk >> filled;
+                        filled += take;
+                        cur_off = FlatLen::ZERO;
+                    }
+                    return out;
+                }
+                BitKind::Cat | BitKind::DequeCons | BitKind::DequeSnoc => {
+                    // Read-only lock-free lookup ONLY (never call `get_or_install_binary_lift` here,
+                    // because `install_binary_lift_iter` -> `cat_owned` can invoke `bit_get_range64`!)
+                    if let Some((mut bidx, mut levels)) = self.store.try_binary_lift_header(nd) {
+                        let mut cur = nd;
+                        let mut j = levels;
+                        let mut jumped_any = false;
+                        while j >= 1 {
+                            if j <= levels {
+                                let (tgt, _) = self.store.binary_lift_entry(bidx, j);
+                                if end <= self.store.length(tgt) {
+                                    cur = tgt;
+                                    jumped_any = true;
+                                    self.stats.left_spine_jumps += 1;
+                                    self.stats.left_spine_hops_saved += (1u64 << j) - 1;
+                                    if let Some((nb, nl)) = self.store.try_binary_lift_header(cur) {
+                                        bidx = nb;
+                                        levels = nl;
+                                        if j > levels + 1 {
+                                            j = levels + 1;
+                                        }
+                                    } else {
+                                        break;
                                     }
-                                } else {
-                                    break;
                                 }
                             }
+                            j -= 1;
                         }
-                        j -= 1;
+                        if jumped_any {
+                            nd = cur;
+                            continue;
+                        }
                     }
-                    if jumped_any {
-                        return self.bit_get_range64(cur, start, length);
+                    let left = self.store.left(nd);
+                    let right = self.store.right(nd);
+                    let ll = self.store.length(left);
+                    if end <= ll {
+                        nd = left;
+                        continue;
+                    } else if cur_start >= ll {
+                        nd = right;
+                        cur_start = cur_start.sub_ref(&ll);
+                        continue;
+                    } else {
+                        let left_n = ll.sub_ref(&cur_start).as_u64() as u8;
+                        let right_n = length - left_n;
+                        let lb = self.bit_get_range64(left, &cur_start, left_n);
+                        let rb = self.bit_get_range64(right, &FlatLen::ZERO, right_n);
+                        return lb | (rb >> left_n);
                     }
-                }
-                let left = self.store.left(nd);
-                let right = self.store.right(nd);
-                let ll = self.store.length(left);
-                if end <= ll {
-                    self.bit_get_range64(left, start, length)
-                } else if start >= &ll {
-                    self.bit_get_range64(right, &start.sub_ref(&ll), length)
-                } else {
-                    let left_n = ll.sub_ref(start).as_u64() as u8;
-                    let right_n = length - left_n;
-                    let lb = self.bit_get_range64(left, start, left_n);
-                    let rb = self.bit_get_range64(right, &FlatLen::ZERO, right_n);
-                    lb | (rb >> left_n)
                 }
             }
         }
