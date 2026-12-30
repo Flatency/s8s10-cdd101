@@ -17,11 +17,12 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 
 use in4in_gpu_slab_rs::benchmarks::{
-    make_adv_deep_comm_b, make_alt_b68_b0101_s1, make_asym_l6r4_zc4e1_zc5e3,
-    make_asym_l8r4_zc4e1_zc7e5, make_asym_r4l6_zc4e1_zc5e3, make_bflw_comm_comb_casc,
-    make_bit_fib_f0f1, make_bit_tm_f0f1, make_bump_bf1, make_bump_bf1_inv, make_bump_bf2,
-    make_cant_then_sq_box, make_casc_utlc_bf, make_comm4_sq, make_cpl_3way_l16_n4_sk_b3,
-    make_cpl_3way_l16_n4_sk_i_5_2, make_cpl_3way_l32_n4_sk_b3, make_cpl_3way_l32_rk5_n4_sk_rk5_b3,
+    compile_to_skibc, make_adv_deep_comm_b, make_alt_b68_b0101_s1, make_app_top_zero_pot,
+    make_asym_l6r4_zc4e1_zc5e3, make_asym_l8r4_zc4e1_zc7e5, make_asym_r4l6_zc4e1_zc5e3,
+    make_bflw_comm_comb_casc, make_bit_fib_f0f1, make_bit_tm_f0f1, make_bump1_d3, make_bump_bf1,
+    make_bump_bf1_inv, make_bump_bf2, make_c2_tower, make_cant_then_sq_box, make_casc_d3,
+    make_casc_utlc_bf, make_comm4_sq, make_cpl_3way_l16_n4_sk_b3, make_cpl_3way_l16_n4_sk_i_5_2,
+    make_cpl_3way_l32_n4_sk_b3, make_cpl_3way_l32_rk5_n4_sk_rk5_b3,
     make_cpl_3way_l32_tmrk4_n4_sk_b3, make_cpl_3way_l5r3, make_cpl_4_l64_rk6_n4_rk6_b3_743,
     make_cpl_h7_nke, make_cpl_h7jk1_zeroc4e1, make_cpl_h7jk1_zeroc4e2, make_ct_arg_loop,
     make_ct_t2, make_d_alt_s1, make_dbl_zeroc_k4e1_k4e2, make_dbl_zeroc_k4e1_k5e1,
@@ -29,20 +30,24 @@ use in4in_gpu_slab_rs::benchmarks::{
     make_dpn_f4_v7_k7s5_t0w6a4, make_dpn_f9_v5_k5s2_t7w0a2, make_dpn_f9_v9_k6s7_t7w5a5,
     make_evo_325, make_exp_rocket, make_fc_4step, make_fib_comb_casc, make_ho_cant_sq,
     make_min_b68f0_lin, make_nb_s509_casc, make_nest_l_k3_d4, make_nestl_k5_d6_e2, make_omega,
-    make_open_box_2lam, make_open_box_mlam, make_open_box_v3, make_open_box_v3_let_bump,
-    make_c2_tower, make_rc2_dsh1, make_rc2_not_c2g, make_read_pn, make_shared_fib_core_ua_ub,
-    make_shared_nest_cant_ua, make_shared_nest_sq_ua, make_shared_tm_core_ua_ub,
-    make_sq_alt_f0f1, make_sq_c2_on_cant, make_sqpow_ff, make_sub_bump_bf_k2s4,
+    make_omega_ski, make_open_box_2lam, make_open_box_mlam, make_open_box_v3,
+    make_open_box_v3_let_bump, make_rc2_dsh1, make_rc2_not_c2g, make_read_pn,
+    make_shared_fib_core_ua_ub, make_shared_nest_cant_ua, make_shared_nest_sq_ua,
+    make_shared_tm_core_ua_ub, make_small_0comm_fslp, make_sq_alt_f0f1, make_sq_c2_on_cant,
+    make_sqpow_ff, make_strad_casc, make_strad_openbox, make_sub_bump_bf_k2s4,
     make_subset_sum_casc, make_subset_sum_comb_utlc, make_t_bf, make_t_dual_tqbf, make_t_eq_tqbf,
-    make_t_nb, make_t_swap, make_t_topsign_qbf, make_thue_morse_comb_casc, make_tiny_church_bf,
-    make_tiny_church_mixed, make_tm11_lams, make_tm_exp_rocket, make_tm_ua_ub,
+    make_t_n_t_m, make_t_nb, make_t_swap, make_t_topsign_qbf, make_tc_s1grow,
+    make_thue_morse_comb_casc,
+    make_tiny_church_bf, make_tiny_church_mixed, make_tm11_lams, make_tm_exp_rocket, make_tm_ua_ub,
     make_unsafe_ls_btree, make_ut_c2_d_kxi, make_ut_c2c2c2_d_kxi, make_ut_c2c3_d_kxi,
     make_ut_c3_d_i, make_ut_c3c3_d_kxi, make_ut_comm3_kret, make_ut_d5r_dkeep1, make_ut_d_di,
     make_ut_d_inout_has_lam, make_ut_direct_ua3_ki3, make_ut_eq_exp_h2, make_ut_eq_exp_h2_comm3,
     make_ut_g_hybrid, make_ut_g_mini, make_ut_het_prog_comm16, make_ut_inout_has_lam_arg_fan,
     make_ut_m1, make_ut_nest_lk4d5e1, make_ut_p0_contract, make_ut_s284, make_ut_s509,
-    make_ut_tower_b2sol, make_ut_ua, make_veri_sq, make_w_fc_below1,
-    make_zero_comm_subset_sum_comb, make_zeroc_k5_d6_e1, make_zeroc_k5_d6_e3, QbfMatrix,
+    make_ut_tower_b2sol, make_ut_ua, make_veri_sq, make_w14_xover_fifo_3321,
+    make_w14_xover_fifo_3611, make_w14_xover_se_dpn_2943, make_w14_xover_se_dpn_3593,
+    make_w_fc_below1, make_zero_comm_subset_sum_comb, make_zeroc_k5_d6_e1, make_zeroc_k5_d6_e3,
+    QbfMatrix,
 };
 use in4in_gpu_slab_rs::bigint::FlatLen;
 use in4in_gpu_slab_rs::bits::{BitCtx, BitSlabStore, LocalL1Stats, PassIdx, BIT_EMPTY, BIT_ONE, BIT_ZERO};
@@ -79,19 +84,24 @@ use in4in_gpu_slab_rs::highway5::{
     run_symbolic_thue_morse_comb_dag, H5Sched,
 };
 use in4in_gpu_slab_rs::highway6::{
-    dissect_highway6_base_tower, run_highway6_closed_utlc_case,
-    run_symbolic_openbox_lift_tower_dag, H6Sched,
+    dissect_highway6_base_tower, move_selected_to_front_h6, run_highway6_closed_utlc_case,
+    run_symbolic_openbox_lift_tower_dag, BandSLPSolver, H6Sched,
+};
+use in4in_gpu_slab_rs::highway8::{
+    build_slot1_trap_dag, run_fixed_germ_jump_suite, run_highway8_dualview_utlc_case,
+    run_symbolic_slot1_trap_dag, Highway8Solver,
 };
 use in4in_gpu_slab_rs::potential_band::{
-    eval_wire_potential_o1_highray, gen_random_closed_term, openbox_w_recurrence,
-    run_potential_band_verified_case, verify_openbox_sqrt5_bracket,
+    eval_wire_potential_o1_highray, gen_random_closed_depth1_term, gen_random_closed_term,
+    openbox_w_recurrence, run_depth1_psi_coboundary_case, run_p0r1_double_squeeze_case,
+    run_potential_band_verified_case, run_ski_window14_case, verify_openbox_sqrt5_bracket,
     verify_unrestricted_sqx_contrast, RuleCoverage,
 };
 use in4in_gpu_slab_rs::layer0::{
     reduce_converged_hw, reduce_converged_hw_reusable, BetaFreeMode, ConvergedHwConfig,
     IN4INHwMachine, SchedPolicy, ScheduleMode, V081Config, V082Config, V083Config, V084Config,
     V085Config, V086Config, V087Config, V088Config, V089Config, V08Config, V090Config, V091Config,
-    V092Config, V093Config, V094Config,
+    V092Config, V093Config, V094Config, V095Config,
 };
 use in4in_gpu_slab_rs::layer1::{
     compose_lead0, pack_lead0, pow_lead0, unpack_lead0, Cut64, DyadBound, DyadEnd, L1SlabStore,
@@ -12466,6 +12476,619 @@ fn test_v094_pod_sizes_zero_bloat_v094_config_and_uni_tower2_peak_bits_1537() {
         assert_eq!(
             max_pk_b, 1_537,
             "v0.9.4 uni_tower2 50/50 max_peak_bits must be exact 1,537, got {}",
+            max_pk_b
+        );
+    }
+}
+
+// =============================================================================
+// Sprint 71 (`v0.9.5`) Flagship Verification Suite (`+10` Tests -> `150 / 150 PASS`!)
+// =============================================================================
+
+#[test]
+fn test_v095_highway8_slot1_trap_dag_k1_to_k50_2pow50_pieces_subms_and_flat_parity() {
+    // 1. Symbolic `Slot1TrapDAG(k = 1..=50)` (`2^{50} = 1.13×10^{15}` pairwise-distinct
+    //    pieces strictly inside slot `1 = [1, 2)` — bypassing EVERY `(0, 1]`-only solver!):
+    for &k in &[1u32, 2, 4, 8, 16, 20, 30, 40, 50] {
+        let r = run_symbolic_slot1_trap_dag(k, true);
+        assert!(r.exact_oracle_match, "Slot1TrapDAG(k={}) oracle mismatch!", k);
+        assert!(r.single_query_ok, "Slot1TrapDAG(k={}) 1Q routing mismatch!", k);
+        assert_eq!(r.mismatches, 0);
+        assert!(r.w_h8 <= 6, "Slot1TrapDAG(k={}) W_h8={} > 6", k, r.w_h8);
+        if k == 8 {
+            assert!(
+                r.w_flat.unwrap() >= 256,
+                "Expected flat W >= 256 on Slot1TrapDAG(8), got {}",
+                r.w_flat.unwrap()
+            );
+        }
+        if k >= 30 {
+            assert!(r.w_h8 <= 3, "Slot1TrapDAG(k={}) expected W_h8 <= 3, got {}", k, r.w_h8);
+            assert!(r.ops_h8 <= 30, "Slot1TrapDAG(k={}) expected ops <= 30, got {}", k, r.ops_h8);
+            assert_eq!(r.steps_skipped, (1u64 << k) - 2);
+            assert!(r.wall_h8_ms < 25.0, "Slot1TrapDAG(k={}) took {:.3}ms", k, r.wall_h8_ms);
+        }
+    }
+
+    // 2. Explicit `71D1` Bijective Invertibility Roundtrip on `Slot1TrapDAG(k = 1, 4, 8, 16, 20)`:
+    //    Verifies `eval(-S1_k, eval(S1_k, pt)) == pt` AND `eval(-iter_k, eval(iter_k, pt)) == pt`
+    //    on BOTH standard slot-1 points AND a 1,024-bit deep slot-1 fraction!
+    for &k in &[1u32, 4, 8, 16, 20] {
+        let (words, _b1, s1_k, iter_k) = build_slot1_trap_dag(k);
+        let mut td = TurboDetLC::new();
+        let mut h8 = Highway8Solver::new();
+        let z0 = td.mk_run_u64(0, 1);
+        let o1 = td.mk_run_u64(1, 1);
+        let p01 = td.concat(z0, o1);
+        let p010 = td.concat(p01, z0);
+        let deep_1024 = {
+            let z512 = td.mk_run_u64(0, 512);
+            let alt = td.repeat_rope_u64(p01, 256);
+            let raw = td.concat(z512, alt);
+            td.concat(raw, z0)
+        };
+        let pts = [
+            DetLCBitPoint::ONE,
+            DetLCBitPoint { slot: 1, frac: p010 },
+            DetLCBitPoint { slot: 1, frac: deep_1024 },
+            DetLCBitPoint { slot: 2, frac: p010 },
+        ];
+        for &g in &[s1_k, iter_k] {
+            for &pt in &pts {
+                let (_, y, _, _) = h8.eval_point_online(&mut td, &words, g, pt);
+                let (_, back, _, _) = h8.eval_point_online(&mut td, &words, -g, y);
+                assert_eq!(
+                    back, pt,
+                    "Slot1TrapDAG(k={}) forward->inverse roundtrip failed for gate {}!",
+                    k, g
+                );
+                let (_, y_inv, _, _) = h8.eval_point_online(&mut td, &words, -g, pt);
+                let (_, back2, _, _) = h8.eval_point_online(&mut td, &words, g, y_inv);
+                assert_eq!(
+                    back2, pt,
+                    "Slot1TrapDAG(k={}) inverse->forward roundtrip failed for gate {}!",
+                    k, g
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_v095_highway8_dualview_cures_w14_breaker_class1_3593_and_3611_exact_parity() {
+    // 70I1 Weapon 14 Breaker Class I (where `P0_R1` alone exploded to `W = 161..463` while `M0`
+    // stayed tiny!): Highway #8 `DualViewH8` (`P0_R1 || M0`) crushes BOTH to `W_h8 <= 16` with
+    // 0 mismatches, 0 leaks, 0 `PotBandOK` violations, and exact flat lockstep parity!
+    {
+        let mut a = TermArena::new();
+        let r = make_w14_xover_se_dpn_3593(&mut a);
+        assert!(a.is_closed(r));
+        let res = run_highway8_dualview_utlc_case("w14_3593", &a, r, H6Sched::SeDpn, 550, 250);
+        assert_eq!(res.mismatches, 0);
+        assert_eq!(res.leaks, 0);
+        assert_eq!(res.pot_violations, 0);
+        assert_eq!(res.pr10_screen_violations, 0);
+        assert_eq!(res.flat_parity_exact, Some(true));
+        assert!(res.w_h8 <= 16, "w14_3593 expected W_h8 <= 16, got {}", res.w_h8);
+        assert!(res.raw_wins > 0, "Expected M0 view to rescue Class I breaker w14_3593!");
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_w14_xover_fifo_3611(&mut a);
+        assert!(a.is_closed(r));
+        let res = run_highway8_dualview_utlc_case("w14_3611", &a, r, H6Sched::Fifo, 550, 250);
+        assert_eq!(res.mismatches, 0);
+        assert_eq!(res.leaks, 0);
+        assert_eq!(res.pot_violations, 0);
+        assert_eq!(res.pr10_screen_violations, 0);
+        assert_eq!(res.flat_parity_exact, Some(true));
+        assert!(res.w_h8 <= 16, "w14_3611 expected W_h8 <= 16, got {}", res.w_h8);
+        assert!(res.raw_wins > 0, "Expected M0 view to rescue Class I breaker w14_3611!");
+    }
+}
+
+#[test]
+fn test_v095_highway8_multislot_and_residual_cures_w14_breaker_class2_2943_and_3321() {
+    // 70I1 Weapon 14 Breaker Class II (`w14_2943` slot-1 trap `W=114 -> <= 12`, and `w14_3321`
+    // `cost > 48` cliff `W=178 -> <= 24`!): cured cleanly by Highway #8 with 0 mismatches!
+    {
+        let mut a = TermArena::new();
+        let r = make_w14_xover_se_dpn_2943(&mut a);
+        assert!(a.is_closed(r));
+        let res = run_highway8_dualview_utlc_case("w14_2943", &a, r, H6Sched::SeDpn, 550, 220);
+        assert_eq!(res.mismatches, 0);
+        assert_eq!(res.leaks, 0);
+        assert_eq!(res.pot_violations, 0);
+        assert_eq!(res.pr10_screen_violations, 0);
+        assert_eq!(res.flat_parity_exact, Some(true));
+        assert!(res.w_h8 <= 12, "w14_2943 expected W_h8 <= 12, got {}", res.w_h8);
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_w14_xover_fifo_3321(&mut a);
+        assert!(a.is_closed(r));
+        let res = run_highway8_dualview_utlc_case("w14_3321", &a, r, H6Sched::Fifo, 550, 220);
+        assert_eq!(res.mismatches, 0);
+        assert_eq!(res.leaks, 0);
+        assert_eq!(res.pot_violations, 0);
+        assert_eq!(res.pr10_screen_violations, 0);
+        assert_eq!(res.flat_parity_exact, Some(true));
+        assert!(res.w_h8 <= 24, "w14_3321 expected W_h8 <= 24, got {}", res.w_h8);
+        assert!(
+            res.residual_cliff_saves > 0,
+            "Expected ResidualBand cliff saves > 0 on w14_3321!"
+        );
+    }
+}
+
+#[test]
+fn test_v095_highway8_fixed_germ_jump_2pow30_and_71d1_slot1_invertibility_roundtrip() {
+    // 1. Exact `69G3` `O(log rem)` `FixedGermJump` across ALL 4 germ classes:
+    let rows = run_fixed_germ_jump_suite();
+    assert_eq!(rows.len(), 4);
+    for r in &rows {
+        assert!(r.oracle_exact, "FixedGermJump {} oracle failed!", r.name);
+        assert_eq!(r.mismatches, 0);
+        assert!(r.ops_h8 <= 5, "FixedGermJump {} ops={} > 5", r.name, r.ops_h8);
+    }
+    assert_eq!(rows[0].steps_skipped, (1u64 << 30) - 1);
+    assert!(rows[0].cell_germ_jumps >= 1);
+    assert_eq!(rows[1].steps_skipped, (1u64 << 20) - 1);
+    assert!(rows[1].cell_germ_jumps >= 1);
+
+    // 2. EXACT Track `71D1` `TC_S1Grow(k=16) [lifo]` Step-1198 Invertibility Reproducer!
+    //    Verifies:
+    //    - Full 1,200-step `DualViewH8` achieves exact ground-truth `pn == 422`, `comm == 89`,
+    //      `pn_hash == 0xdfef740068a79e0c` (NOT the unfixed one-sided `isolated` bug hash
+    //      `0xebe2964beb0ded79`!), `0` PR #10 screen violations, and `0` `PotBandOK` violations;
+    //    - At step `1198` (and EVERY PN step up to `1,200`!), BOTH `Highway8Solver` AND
+    //      `BandSLPSolver` (`highway6`) satisfy exact forward/inverse bijectivity
+    //      `(-w)(w(1)) == 1`, `w((-w)(1)) == 1`, AND `wb(1) == w(wa(1))` (step 1198 is `ANN`,
+    //      `d = 0`, on a `1,017`-bit slot-1 dyadic fraction!)!
+    {
+        let mut a = TermArena::new();
+        let root = make_tc_s1grow(&mut a, 3);
+        assert!(a.is_closed(root));
+
+        let res = run_highway8_dualview_utlc_case("TC_S1Grow(k=16)[lifo]", &a, root, H6Sched::Lifo, 1200, 120);
+        assert_eq!(res.steps, 1200);
+        assert_eq!(res.mismatches, 0, "TC_S1Grow(k=16)[lifo] mismatch!");
+        assert_eq!(res.leaks, 0, "TC_S1Grow(k=16)[lifo] leak!");
+        assert_eq!(res.pot_violations, 0, "TC_S1Grow(k=16)[lifo] PotBandOK violation!");
+        assert_eq!(res.pr10_screen_violations, 0, "TC_S1Grow(k=16)[lifo] PR#10 screen violation!");
+        assert_eq!(res.flat_parity_exact, Some(true));
+        assert_eq!(
+            res.pn_queries, 422,
+            "TC_S1Grow(k=16)[lifo] expected pn=422 (ground truth), got {}",
+            res.pn_queries
+        );
+        assert_eq!(
+            res.comm, 89,
+            "TC_S1Grow(k=16)[lifo] expected comm=89 (ground truth), got {}",
+            res.comm
+        );
+        assert_eq!(
+            res.pn_hash, 0xdfef_7400_68a7_9e0c_u64,
+            "TC_S1Grow(k=16)[lifo] PN hash mismatch: got {:016x}, expected dfef740068a79e0c (buggy=ebe2964beb0ded79)!",
+            res.pn_hash
+        );
+
+        // Lockstep per-step bijective invertibility check across ALL 422 PNs up to step 1200,
+        // including explicit inspection of step 1198 (`wb(1) == w(wa(1))` on the 1,017-bit slot-1 frac!)
+        let mut g = S8Graph::compile_colors_order(&a, root);
+        let mut td = TurboDetLC::new();
+        let mut h8 = Highway8Solver::new();
+        let mut h6 = BandSLPSolver::new();
+        let mut saw_step_1198_pn = false;
+        let mut st = 0u64;
+        while !g.todo.is_empty() && st < 1200 {
+            move_selected_to_front_h6(&mut g, H6Sched::Lifo);
+            let &(i_p, j_p) = g.todo.front().unwrap();
+            let ni = g.nodes[&i_p];
+            let nj = g.nodes[&j_p];
+            let mut pn_is_ann = false;
+            if ni.tag == S8Tag::P && nj.tag == S8Tag::N {
+                let we = g.mates[&(S8Loc::Nd(i_p), 0)].1;
+                let gw0 = g.words.cat(ni.fw, we);
+                let gw = g.words.cat(gw0, -nj.fw);
+                let (_, y_h8, _, _) = h8.eval_point_online(&mut td, &g.words.ops, gw, DetLCBitPoint::ONE);
+                let (_, y_h6, _, _) = h6.eval_point_online(&mut td, &g.words.ops, gw, DetLCBitPoint::ONE);
+                assert_eq!(y_h8, y_h6, "TC_S1Grow H8 vs H6 mismatch at step {}!", st);
+                // Bijective forward/inverse roundtrip on `wa`, `wb`, `we`, `gw`
+                for &w_chk in &[ni.fw, nj.fw, we, gw] {
+                    let (_, y1, _, _) = h8.eval_point_online(&mut td, &g.words.ops, w_chk, DetLCBitPoint::ONE);
+                    let (_, b1, _, _) = h8.eval_point_online(&mut td, &g.words.ops, -w_chk, y1);
+                    assert_eq!(
+                        b1,
+                        DetLCBitPoint::ONE,
+                        "TC_S1Grow H8 (-w)(w(1)) != 1 at step {} wid {}!",
+                        st, w_chk
+                    );
+                    let (_, y1_inv, _, _) = h8.eval_point_online(&mut td, &g.words.ops, -w_chk, DetLCBitPoint::ONE);
+                    let (_, b1_inv, _, _) = h8.eval_point_online(&mut td, &g.words.ops, w_chk, y1_inv);
+                    assert_eq!(
+                        b1_inv,
+                        DetLCBitPoint::ONE,
+                        "TC_S1Grow H8 w((-w)(1)) != 1 at step {} wid {}!",
+                        st, w_chk
+                    );
+                }
+                if st == 1198 {
+                    saw_step_1198_pn = true;
+                    let (_, pt_wa, _, _) = h8.eval_point_online(&mut td, &g.words.ops, ni.fw, DetLCBitPoint::ONE);
+                    let (_, pt_waw, _, _) = h8.eval_point_online(&mut td, &g.words.ops, we, pt_wa);
+                    let (_, pt_wb, _, _) = h8.eval_point_online(&mut td, &g.words.ops, nj.fw, DetLCBitPoint::ONE);
+                    assert_eq!(pt_wb.slot, 1, "Expected step 1198 slot-1 point!");
+                    assert_eq!(pt_wb, pt_waw, "Step 1198 must have wb(1) == w(wa(1)) (ANN)!");
+                    assert_eq!(y_h8, DetLCBitPoint::ONE, "Step 1198 gw(1) must be 1 (ANN, d=0)!");
+                    let (_, back_wb_h6, _, _) = h6.eval_point_online(&mut td, &g.words.ops, -nj.fw, pt_wb);
+                    assert_eq!(back_wb_h6, DetLCBitPoint::ONE, "Step 1198 H6 (-wb)(wb(1)) != 1!");
+                }
+                pn_is_ann = y_h8 == DetLCBitPoint::ONE;
+            }
+            if g.fire_step(pn_is_ann, false).is_none() {
+                break;
+            }
+            st += 1;
+        }
+        assert!(saw_step_1198_pn, "Did not hit step 1198 PN on TC_S1Grow(k=16)[lifo]!");
+    }
+
+    // 3. Explicit `71D1` Deep Slot-1 Bijective Invertibility Audit (`(-w)(w(pt)) == pt` AND
+    //    `w((-w)(pt)) == pt` AND `(-wb)(wb(1)) == 1`!) across `TinyChurchMixed(k8, s8) [lifo]`,
+    //    `OpenBox2Lam_v3_B(k=5) [se_dpn]`, `w14_2943 [se_dpn]`, and `w14_3321 [fifo]`,
+    //    including a 1,024-bit slot-1 fraction (`0^{512} · (01)^{256}`)!
+    let audit_cases: Vec<(&str, Box<dyn Fn(&mut TermArena) -> TermId>, H6Sched, u64)> = vec![
+        (
+            "TinyChurchMixed(k8,s8)[lifo]",
+            Box::new(|a| make_tiny_church_mixed(a, 8, 8, 0)),
+            H6Sched::Lifo,
+            650,
+        ),
+        (
+            "OpenBox2Lam_v3_B(k=5)[se_dpn]",
+            Box::new(|a| make_open_box_v3(a, 5, 5)),
+            H6Sched::SeDpn,
+            520,
+        ),
+        (
+            "w14_2943[se_dpn]",
+            Box::new(make_w14_xover_se_dpn_2943),
+            H6Sched::SeDpn,
+            350,
+        ),
+        (
+            "w14_3321[fifo]",
+            Box::new(make_w14_xover_fifo_3321),
+            H6Sched::Fifo,
+            350,
+        ),
+    ];
+
+    let mut total_roundtrips = 0u64;
+    for (nm, ctor, sc, max_u) in audit_cases {
+        let mut a = TermArena::new();
+        let root = ctor(&mut a);
+        let mut g = S8Graph::compile_colors_order(&a, root);
+        let mut td = TurboDetLC::new();
+        let mut h8 = Highway8Solver::new();
+        let mut fl = FusedDetLCRangeTable::new();
+        let deep_s1_1024 = {
+            let z512 = td.mk_run_u64(0, 512);
+            let z0 = td.mk_run_u64(0, 1);
+            let o1 = td.mk_run_u64(1, 1);
+            let p01 = td.concat(z0, o1);
+            let alt = td.repeat_rope_u64(p01, 256);
+            let raw = td.concat(z512, alt);
+            DetLCBitPoint {
+                slot: 1,
+                frac: td.concat(raw, z0),
+            }
+        };
+
+        let mut st = 0u64;
+        while !g.todo.is_empty() && st < max_u {
+            move_selected_to_front_h6(&mut g, sc);
+            let &(i_p, j_p) = g.todo.front().unwrap();
+            let ni = g.nodes[&i_p];
+            let nj = g.nodes[&j_p];
+            let mut pn_is_ann = false;
+            if ni.tag == S8Tag::P && nj.tag == S8Tag::N {
+                let we = g.mates[&(S8Loc::Nd(i_p), 0)].1;
+                let gw0 = g.words.cat(ni.fw, we);
+                let gw = g.words.cat(gw0, -nj.fw);
+                let (_, y_h8, _, _) = h8.eval_point_online(&mut td, &g.words.ops, gw, DetLCBitPoint::ONE);
+                let (y_fl, _, _) = fl.eval_point_online(&mut td, &g.words.ops, gw, DetLCBitPoint::ONE);
+                assert_eq!(
+                    y_h8, y_fl,
+                    "71D1 parity mismatch on {} at step {}!",
+                    nm, st
+                );
+                // Check exact bijective invertibility on `wb`, `wa`, `we`, and `gw`!
+                for &w_chk in &[ni.fw, nj.fw, we, gw] {
+                    let (_, y1, _, _) = h8.eval_point_online(&mut td, &g.words.ops, w_chk, DetLCBitPoint::ONE);
+                    let (_, b1, _, _) = h8.eval_point_online(&mut td, &g.words.ops, -w_chk, y1);
+                    assert_eq!(
+                        b1,
+                        DetLCBitPoint::ONE,
+                        "71D1 INVERTIBILITY VIOLATION (-w)(w(1)) != 1 on {} step {} wid {}!",
+                        nm, st, w_chk
+                    );
+                    total_roundtrips += 1;
+                    if st % 16 == 0 {
+                        let (_, yd, _, _) = h8.eval_point_online(&mut td, &g.words.ops, w_chk, deep_s1_1024);
+                        let (_, bd, _, _) = h8.eval_point_online(&mut td, &g.words.ops, -w_chk, yd);
+                        assert_eq!(
+                            bd, deep_s1_1024,
+                            "71D1 DEEP 1024-bit SLOT-1 INVERTIBILITY VIOLATION on {} step {} wid {}!",
+                            nm, st, w_chk
+                        );
+                        total_roundtrips += 1;
+                    }
+                }
+                pn_is_ann = y_h8 == DetLCBitPoint::ONE;
+            }
+            if g.fire_step(pn_is_ann, false).is_none() {
+                break;
+            }
+            st += 1;
+        }
+    }
+    assert!(
+        total_roundtrips >= 1_500,
+        "Expected >= 1,500 verified invertibility roundtrips, got {}",
+        total_roundtrips
+    );
+}
+
+#[test]
+fn test_v095_highway8_h6_h5_openbox_str7_and_strad_zero_regression() {
+    // Verify Highway #8 `DualViewH8` crushes `STR = 7` champions (`dpn_f9_v5`, `dpn_f9_v9`),
+    // `OpenBox2Lam_v3_B(k=6)`, `Strad2_OpenBox(k=4)`, `Strad3_Casc(k=5)`, and `ThueMorseComb_BF(k=8)`
+    // at `W_h8 <= 12` (`2x-4x` tighter than Highway #6!) with 0 mismatches & 0 leaks!
+    let specs: Vec<(&str, Box<dyn Fn(&mut TermArena) -> TermId>, H6Sched, u64, u64, usize)> = vec![
+        ("dpn_f9_v5[se_dpn]", Box::new(make_dpn_f9_v5_k5s2_t7w0a2), H6Sched::SeDpn, 650, 300, 12),
+        ("dpn_f9_v9[se_dpn]", Box::new(make_dpn_f9_v9_k6s7_t7w5a5), H6Sched::SeDpn, 920, 200, 12),
+        ("OpenBox2Lam_v3_B(k=6)[se_dpn]", Box::new(|a| make_open_box_v3(a, 6, 6)), H6Sched::SeDpn, 1000, 150, 12),
+        ("Strad2_OpenBox(k=4)[se_dpn]", Box::new(|a| make_strad_openbox(a, 2, 4, 4)), H6Sched::SeDpn, 600, 200, 12),
+        ("Strad3_Casc(k=5)[se_dpn]", Box::new(|a| make_strad_casc(a, 3, 5, 5, false)), H6Sched::SeDpn, 600, 200, 12),
+        ("ThueMorseComb_BF(k=8)[fifo]", Box::new(|a| make_thue_morse_comb_casc(a, 8, 8, 2, 2)), H6Sched::Fifo, 750, 0, 12),
+    ];
+    for (nm, ctor, sc, ms, fl, w_cap) in specs {
+        let mut a = TermArena::new();
+        let r = ctor(&mut a);
+        let res = run_highway8_dualview_utlc_case(nm, &a, r, sc, ms, fl);
+        assert_eq!(res.mismatches, 0, "{} mismatch!", nm);
+        assert_eq!(res.leaks, 0, "{} leak!", nm);
+        assert_eq!(res.pot_violations, 0, "{} PotBandOK violation!", nm);
+        assert_eq!(res.pr10_screen_violations, 0, "{} PR#10 violation!", nm);
+        if fl > 0 {
+            assert_eq!(res.flat_parity_exact, Some(true), "{} flat parity failed!", nm);
+        }
+        assert!(res.w_h8 <= w_cap, "{} W_h8={} > {}", nm, res.w_h8, w_cap);
+    }
+}
+
+#[test]
+fn test_v095_pr10_causal_birth_slot_screen_diagnostics_zero_violations() {
+    // Verify PR #10 Causal Birth-Slot Screen Diagnostics across all 4 screen classes
+    // (`passive`, `no-pair`, `distinct`, `unresolved`) with ZERO screen soundness violations!
+    {
+        let mut a = TermArena::new();
+        let r = make_w14_xover_se_dpn_3593(&mut a);
+        let res = run_highway8_dualview_utlc_case("w14_3593_pr10", &a, r, H6Sched::SeDpn, 550, 0);
+        assert_eq!(res.pr10_screen_violations, 0);
+        assert_eq!(
+            res.pr10_passive + res.pr10_no_pair + res.pr10_distinct + res.pr10_unresolved,
+            res.pn_queries
+        );
+        assert!(res.pr10_unresolved > 0 && res.pr10_distinct > 0);
+        assert!(res.pr10_total_screen_ops >= res.pn_queries);
+        assert_eq!(res.pr10_peak_1q_class, "unresolved");
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_dpn_f9_v9_k6s7_t7w5a5(&mut a);
+        let res = run_highway8_dualview_utlc_case("dpn_f9_v9_pr10", &a, r, H6Sched::SeDpn, 920, 0);
+        assert_eq!(res.pr10_screen_violations, 0);
+        assert_eq!(
+            res.pr10_passive + res.pr10_no_pair + res.pr10_distinct + res.pr10_unresolved,
+            res.pn_queries
+        );
+        assert!(
+            res.pr10_passive > 0
+                && res.pr10_no_pair > 0
+                && res.pr10_distinct > 0
+                && res.pr10_unresolved > 0,
+            "Expected all 4 PR#10 classes exercised on dpn_f9_v9!"
+        );
+    }
+}
+
+#[test]
+fn test_v095_70c1_p0r1_double_squeeze_o1_collapse_exact_parity_zero_violations() {
+    // Verify `70C1` `O(1)` metadata-only `P0_R1` free-end collapse (`φ(a) == 0 || R_ub(w) <= 1`):
+    // exact `M0` oracle parity (`0` mismatches), `0` `PotBandOK` violations, live `P0` & `R1`
+    // collapses, and dramatic width squeeze on `OpenBox2Lam_v1` (`82 -> 16`) & `TinyChurchBF` (`30 -> 10`)!
+    let mut total_p0 = 0u64;
+    let mut total_r1 = 0u64;
+    let specs: Vec<(&str, Box<dyn Fn(&mut TermArena) -> TermId>, H6Sched, u64)> = vec![
+        ("OpenBox2Lam_v1(k=4)[fifo]", Box::new(|a| make_open_box_2lam(a, 1, 4, 4)), H6Sched::Fifo, 320),
+        ("OpenBox2Lam_v3_B(k=3)[se_dpn]", Box::new(|a| make_open_box_v3(a, 3, 3)), H6Sched::SeDpn, 320),
+        ("CascUTLC_BF(k=5)[fifo]", Box::new(|a| make_casc_utlc_bf(a, 5)), H6Sched::Fifo, 400),
+        ("Strad2_OpenBox(k=3)[se_dpn]", Box::new(|a| make_strad_openbox(a, 2, 3, 3)), H6Sched::SeDpn, 360),
+        ("Strad3_Casc(k=3)[se_dpn]", Box::new(|a| make_strad_casc(a, 3, 3, 3, false)), H6Sched::SeDpn, 360),
+        ("TinyChurchBF(k4,s4)[fifo]", Box::new(|a| make_tiny_church_bf(a, 4, 4, 2, 1)), H6Sched::Fifo, 360),
+        ("AppTop_ZeroPot[fifo]", Box::new(make_app_top_zero_pot), H6Sched::Fifo, 60),
+    ];
+    for (nm, ctor, sc, ms) in specs {
+        let mut a = TermArena::new();
+        let r = ctor(&mut a);
+        let res = run_p0r1_double_squeeze_case(nm, &a, r, sc, ms);
+        assert_eq!(res.mismatches, 0, "{} P0_R1 mismatch!", nm);
+        assert_eq!(res.pot_violations, 0, "{} P0_R1 PotBandOK violation!", nm);
+        assert!(res.w_p0r1_flat <= res.w_m0_flat, "{} P0_R1 width > M0!", nm);
+        total_p0 += res.p0_collapses;
+        total_r1 += res.r1_collapses;
+        if nm == "OpenBox2Lam_v1(k=4)[fifo]" {
+            assert!(res.w_m0_flat >= 80 && res.w_p0r1_flat <= 16);
+        }
+        if nm == "TinyChurchBF(k4,s4)[fifo]" {
+            assert!(res.w_m0_flat >= 30 && res.w_p0r1_flat <= 10);
+        }
+    }
+    assert!(total_p0 >= 5, "Expected >= 5 live φ=0 collapses, got {}", total_p0);
+    assert!(total_r1 >= 100, "Expected >= 100 live R_ub<=1 collapses, got {}", total_r1);
+}
+
+#[test]
+fn test_v095_70b1_depth1_psi_coboundary_o1_omega_10k_tn_tm_bf_nb_wire_parity() {
+    // Verify `70B1` `d_max <= 1` `O(1)` `Ψ`-coboundary oracle (`sign(b - a)` with `O(log(u+1))`
+    // counter per port) across `Ω = D D` (`u = 10,000`), `T_4 T_4`, `T_5 T_3`, `D(D I)`, and
+    // `25` random closed `d_max = 1` terms with 100% wire-for-wire canonical bit-rope `BF == NB` parity!
+    {
+        let mut a = TermArena::new();
+        let r = make_omega(&mut a);
+        let res = run_depth1_psi_coboundary_case("Omega_10k", &a, r, H6Sched::Fifo, 10_000, 300);
+        assert_eq!(res.steps, 10_000);
+        assert_eq!(res.pn_queries, 4_999);
+        assert_eq!(res.psi_coboundary_failures, 0);
+        assert_eq!(res.oracle_mismatches, 0);
+        assert!(res.bf_nb_wire_parity_exact);
+        assert!(res.linear_k_bound_ok);
+    }
+    for (nm, ctor, sc, ms, or_st) in [
+        ("T4_T4", (|a: &mut TermArena| make_t_n_t_m(a, 4, 4)) as fn(&mut TermArena) -> TermId, H6Sched::Fifo, 2_000u64, 250u64),
+        ("T5_T3", |a| make_t_n_t_m(a, 5, 3), H6Sched::SeDpn, 2_000, 250),
+        ("D(D_I)", make_ut_d_di, H6Sched::Fifo, 500, 200),
+    ] {
+        let mut a = TermArena::new();
+        let r = ctor(&mut a);
+        let res = run_depth1_psi_coboundary_case(nm, &a, r, sc, ms, or_st);
+        assert_eq!(res.psi_coboundary_failures, 0, "{} coboundary failure!", nm);
+        assert_eq!(res.oracle_mismatches, 0, "{} oracle mismatch!", nm);
+        assert!(res.bf_nb_wire_parity_exact, "{} BF != NB wire parity!", nm);
+        assert!(res.linear_k_bound_ok);
+    }
+    let mut rng = 2026_7101_u64;
+    let scheds = [H6Sched::Fifo, H6Sched::Lifo, H6Sched::SeDpn];
+    for idx in 0..25usize {
+        let mut a = TermArena::new();
+        let r = gen_random_closed_depth1_term(&mut a, &mut rng, 3 + (idx % 6));
+        let res = run_depth1_psi_coboundary_case("rand_d1", &a, r, scheds[idx % 3], 400, 120);
+        assert_eq!(res.psi_coboundary_failures, 0, "rand_d1_{} coboundary failure!", idx);
+        assert_eq!(res.oracle_mismatches, 0, "rand_d1_{} oracle mismatch!", idx);
+        assert!(res.bf_nb_wire_parity_exact, "rand_d1_{} BF != NB!", idx);
+        assert!(res.linear_k_bound_ok);
+    }
+}
+
+#[test]
+fn test_v095_70l1_depth3_ski_constant_window_1_4_and_skibc_0comm_preservation() {
+    // 1. Verify `70L1` Constant-Window `[1, 4]` Theorem (`d_max <= 3 => R_live <= 4, |Delta| <= 3`)
+    //    across `Omega_SKI`, `BUMP1_D3`, `Casc_D3(2)`, and `SKIBC`-compiled titans (`0` violations!):
+    let specs: Vec<(&str, Box<dyn Fn(&mut TermArena) -> TermId>, H6Sched, u64)> = vec![
+        ("Omega_SKI", Box::new(make_omega_ski), H6Sched::Fifo, 350),
+        ("BUMP1_D3", Box::new(make_bump1_d3), H6Sched::Fifo, 350),
+        ("Casc_D3(2)", Box::new(|a| make_casc_d3(a, 2, 2)), H6Sched::SeDpn, 400),
+        ("SKIBC(UT_S509)", Box::new(|a| { let t = make_nb_s509_casc(a, 1); compile_to_skibc(a, t, false) }), H6Sched::Fifo, 450),
+        ("SKIBC(CascUTLC)", Box::new(|a| { let t = make_casc_utlc_bf(a, 1); compile_to_skibc(a, t, false) }), H6Sched::Fifo, 450),
+        ("SKIBC(OpenBox)", Box::new(|a| { let t = make_open_box_2lam(a, 1, 2, 2); compile_to_skibc(a, t, false) }), H6Sched::Fifo, 450),
+        ("SKIBC(TinyChurch)", Box::new(|a| { let t = make_tiny_church_bf(a, 4, 4, 2, 1); compile_to_skibc(a, t, false) }), H6Sched::Fifo, 450),
+    ];
+    for (nm, ctor, sc, ms) in specs {
+        let mut a = TermArena::new();
+        let r = ctor(&mut a);
+        let res = run_ski_window14_case(nm, &a, r, sc, ms);
+        assert!(res.window14_ok, "{} failed d_max<=3 [1,4] window: {:?}", nm, res);
+        assert_eq!(res.pot_violations, 0);
+        assert!(res.d_max <= 3 && res.r_live_max <= 4 && res.abs_delta_live_max <= 3);
+    }
+
+    // 2. Verify `70L1` `0`-COMM Preservation Dichotomy (`SKIBC` preserves `COMM == 0`,
+    //    whereas pure `{S, K, I}` injects `COMM > 0`!):
+    let mut a_orig = TermArena::new();
+    let r_orig = make_small_0comm_fslp(&mut a_orig);
+    let res_orig = run_ski_window14_case("Orig", &a_orig, r_orig, H6Sched::Fifo, 400);
+    assert_eq!(res_orig.d_max, 6);
+    assert_eq!(res_orig.comm, 0);
+    assert!(res_orig.ann > 0);
+
+    let mut a_bc = TermArena::new();
+    let t_bc = make_small_0comm_fslp(&mut a_bc);
+    let r_bc = compile_to_skibc(&mut a_bc, t_bc, false);
+    let res_bc = run_ski_window14_case("SKIBC", &a_bc, r_bc, H6Sched::Fifo, 400);
+    assert!(res_bc.window14_ok && res_bc.d_max <= 3);
+    assert_eq!(res_bc.comm, 0, "SKIBC MUST preserve 0-COMM!");
+    assert_eq!(res_bc.ann, res_orig.ann);
+
+    let mut a_ski = TermArena::new();
+    let t_ski = make_small_0comm_fslp(&mut a_ski);
+    let r_ski = compile_to_skibc(&mut a_ski, t_ski, true);
+    let res_ski = run_ski_window14_case("PureSKI", &a_ski, r_ski, H6Sched::Fifo, 400);
+    assert!(res_ski.window14_ok && res_ski.d_max <= 3);
+    assert!(res_ski.comm > 0, "Pure SKI should inject COMM > 0 flips!");
+}
+
+#[test]
+fn test_v095_pod_sizes_zero_bloat_v095_config_and_uni_tower2_peak_bits_1537() {
+    // 1. ALL 10/10 GPU/ASIC POD widths (+0B) AND ALL 4/4 `RangeTable_DAG` POD widths (+0B)!
+    let sz = struct_size_audit();
+    assert_eq!(sz.fast_l0_cell, 32);
+    assert_eq!(sz.l0_slot, 32);
+    assert_eq!(sz.l0_bk_slot, 32);
+    assert_eq!(sz.l1_rope_slot, 64);
+    assert_eq!(sz.l1_bit_slot, 64);
+    assert_eq!(sz.l1_bit_aux_slot, 64);
+    assert_eq!(sz.big_limb_slot, 64);
+    assert_eq!(sz.z_entry_slot, 32);
+    assert_eq!(sz.base_pt_slot, 8);
+    assert_eq!(sz.io_msg, 32);
+    assert_eq!(RangeTableDagEngine::pod_sizes(), (8, 32, 64, 32));
+
+    let c95 = V095Config::v095_sound();
+    assert_eq!(c95.beta_free, BetaFreeMode::CoalescedO1);
+    assert!(c95.rangetable_dag_fast && !c95.fixes_ge_one_gauge_erasure);
+    assert!(V095Config::v095_sound_gauge_erasure().fixes_ge_one_gauge_erasure);
+    assert!(V095Config::v095_sound_sl2().sl2_comm_fast);
+    assert!(V095Config::audit_v095().audit_rank_gramcut);
+    assert_eq!(ConvergedHwConfig::v095_sound().v08, c95);
+
+    // 2. `v0.9.5` `uni_tower2` `50/50` exact BLC `max_peak_bits == 1,537`, `BetaQuery = 0`, `0` leaks!
+    let repo = "d:/Documents/Google Gemini/Bookkeeping Research/research_auto_eta/dir8_strong_reduction_tests/repo";
+    let tests_p = format!("{}/tests", repo);
+    let uni_p = format!("{}/uni.blc", repo);
+    if Path::new(&tests_p).exists() && Path::new(&uni_p).exists() {
+        let cases = parse_test_file(&fs::read_to_string(&tests_p).unwrap()).unwrap();
+        let uni = fs::read_to_string(&uni_p).unwrap().trim().to_string();
+        let cfg = ConvergedHwConfig::v095_sound();
+        let mut reusable: Option<IN4INHwMachine> = None;
+        let mut tombs = 0u64;
+        let mut max_pk_b = 0usize;
+        for tc in cases.iter().take(50) {
+            let src = towerify_blc(&tc.source, &uni, 2);
+            let (arena, root) = TermArena::parse_blc(&src).expect("valid tower2");
+            let res = reduce_converged_hw_reusable(
+                &arena,
+                root,
+                &cfg,
+                &mut reusable,
+                &mut tombs,
+                u64::MAX,
+                30.0,
+                true,
+            )
+            .expect("demand walk ok");
+            assert!(res.stats.halted && res.stats.beta_queries == 0 && res.stats.cert_violations == 0);
+            assert!(res.audit.leak_free && res.audit.zero_heap_alloc_during_run);
+            let (ra, rr) = res.readback.expect("readback");
+            let got = ra.to_blc(rr);
+            assert!(got == tc.normal || TermArena::eta_eq_blc(&got, &tc.normal).unwrap_or(false));
+            max_pk_b = max_pk_b.max(res.audit.peak_bits);
+        }
+        assert_eq!(
+            max_pk_b, 1_537,
+            "v0.9.5 uni_tower2 50/50 max_peak_bits must be exact 1,537, got {}",
             max_pk_b
         );
     }

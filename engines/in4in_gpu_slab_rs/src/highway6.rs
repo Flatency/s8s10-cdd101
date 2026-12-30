@@ -1848,7 +1848,7 @@ impl BandSLPSolver {
                     break;
                 };
                 let z1 = (z_now as i128) - (a_pre as i128);
-                if (net_dz > 0 && z1 >= r_abs) || (net_dz < 0 && z1 < l_abs) {
+                if z1 < l_abs || z1 >= r_abs {
                     exited = true;
                     break;
                 }
@@ -1895,10 +1895,10 @@ impl BandSLPSolver {
                 f_now = f_nxt;
                 steps_used += 1;
             }
-            if !exited {
+            if !exited && steps_used == rem {
                 if let Some(z_end) = SymbolicCombSolver::z_count(td, f_now) {
                     let z1_end = (z_end as i128) - (a_pre as i128);
-                    if (net_dz > 0 && z1_end >= r_abs) || (net_dz < 0 && z1_end < l_abs) {
+                    if z1_end < l_abs || z1_end >= r_abs {
                         exited = true;
                     }
                 }
@@ -1916,7 +1916,7 @@ impl BandSLPSolver {
                 break;
             };
             let z1 = (z_now as i128) - (a_pre as i128);
-            if (net_dz > 0 && z1 >= r_abs) || (net_dz < 0 && z1 < l_abs) {
+            if z1 < l_abs || z1 >= r_abs {
                 exited = true;
                 break;
             }
@@ -1924,13 +1924,13 @@ impl BandSLPSolver {
                 break;
             }
 
-            let mut active: Vec<(u64, usize)> = Vec::new();
-            for &(c, ch_id) in &children {
+            let mut active: Vec<(usize, u64, usize)> = Vec::new();
+            for (idx_c, &(c, ch_id)) in children.iter().enumerate() {
                 let c_abs = (base_shift as i128) + (c as i128);
                 let lo = c_abs + (self.band_pool[ch_id].z_lo as i128);
                 let hi = c_abs + (self.band_pool[ch_id].z_hi as i128);
                 if z1 >= lo && z1 < hi {
-                    active.push((base_shift.saturating_add(c), ch_id));
+                    active.push((idx_c, base_shift.saturating_add(c), ch_id));
                 }
             }
 
@@ -2012,12 +2012,14 @@ impl BandSLPSolver {
                 }
                 break;
             } else if active.len() == 1 {
-                let (c_act, ch_act) = active[0];
+                // Full two-sided interval disjointness (`o_lo < act_hi && o_hi > act_lo`) +
+                // index-based self-skip (cures 71D1 `TC_S1Grow(k=16)` step-1198 invertibility bug!).
+                let (idx_act, c_act, ch_act) = active[0];
                 let act_lo = (c_act as i128) + (self.band_pool[ch_act].z_lo as i128);
                 let act_hi = (c_act as i128) + (self.band_pool[ch_act].z_hi as i128);
                 let mut isolated = true;
-                for &(c_o, ch_o) in &children {
-                    if base_shift.saturating_add(c_o) == c_act && ch_o == ch_act {
+                for (idx_o, &(c_o, ch_o)) in children.iter().enumerate() {
+                    if idx_o == idx_act {
                         continue;
                     }
                     let o_lo = (base_shift as i128)
@@ -2026,12 +2028,7 @@ impl BandSLPSolver {
                     let o_hi = (base_shift as i128)
                         + (c_o as i128)
                         + (self.band_pool[ch_o].z_hi as i128);
-                    if net_dz > 0 {
-                        if o_lo < act_hi && o_hi > z1 {
-                            isolated = false;
-                            break;
-                        }
-                    } else if o_hi > act_lo && o_lo <= z1 {
+                    if o_lo < act_hi && o_hi > act_lo {
                         isolated = false;
                         break;
                     }
@@ -2104,10 +2101,10 @@ impl BandSLPSolver {
             f_now = f_nxt;
             steps_used += 1;
         }
-        if !exited {
+        if !exited && steps_used == rem {
             if let Some(z_end) = SymbolicCombSolver::z_count(td, f_now) {
                 let z1_end = (z_end as i128) - (a_pre as i128);
-                if (net_dz > 0 && z1_end >= r_abs) || (net_dz < 0 && z1_end < l_abs) {
+                if z1_end < l_abs || z1_end >= r_abs {
                     exited = true;
                 }
             }
@@ -2250,7 +2247,7 @@ impl BandSLPSolver {
             while steps_used < rem {
                 let s_now = pt_now.slot;
                 let s1 = (s_now as i128) + (d_pre as i128);
-                if (net_ds > 0 && s1 >= r_abs) || (net_ds < 0 && s1 < l_abs) {
+                if s1 < l_abs || s1 >= r_abs {
                     exited = true;
                     break;
                 }
@@ -2304,9 +2301,9 @@ impl BandSLPSolver {
                 pt_now = pt_nxt;
                 steps_used += 1;
             }
-            if !exited {
+            if !exited && steps_used == rem {
                 let s1_end = (pt_now.slot as i128) + (d_pre as i128);
-                if (net_ds > 0 && s1_end >= r_abs) || (net_ds < 0 && s1_end < l_abs) {
+                if s1_end < l_abs || s1_end >= r_abs {
                     exited = true;
                 }
             }
@@ -2321,7 +2318,7 @@ impl BandSLPSolver {
         while steps_used < rem {
             let s_now = pt_now.slot;
             let s1 = (s_now as i128) + (d_pre as i128);
-            if (net_ds > 0 && s1 >= r_abs) || (net_ds < 0 && s1 < l_abs) {
+            if s1 < l_abs || s1 >= r_abs {
                 exited = true;
                 break;
             }
@@ -2329,12 +2326,12 @@ impl BandSLPSolver {
                 break;
             }
 
-            let mut active: Vec<usize> = Vec::new();
-            for &(_, ch_id) in &children {
+            let mut active: Vec<(usize, usize)> = Vec::new();
+            for (idx_c, &(_, ch_id)) in children.iter().enumerate() {
                 let lo = (base_s as i128) + (self.band_pool[ch_id].s_lo as i128);
                 let hi = (base_s as i128) + (self.band_pool[ch_id].r_hi as i128);
                 if s1 >= lo && s1 < hi {
-                    active.push(ch_id);
+                    active.push((idx_c, ch_id));
                 }
             }
 
@@ -2400,22 +2397,17 @@ impl BandSLPSolver {
                 }
                 break;
             } else if active.len() == 1 {
-                let ch_act = active[0];
+                let (idx_act, ch_act) = active[0];
                 let act_lo = (base_s as i128) + (self.band_pool[ch_act].s_lo as i128);
                 let act_hi = (base_s as i128) + (self.band_pool[ch_act].r_hi as i128);
                 let mut isolated = true;
-                for &(_, ch_o) in &children {
-                    if ch_o == ch_act {
+                for (idx_o, &(_, ch_o)) in children.iter().enumerate() {
+                    if idx_o == idx_act {
                         continue;
                     }
                     let o_lo = (base_s as i128) + (self.band_pool[ch_o].s_lo as i128);
                     let o_hi = (base_s as i128) + (self.band_pool[ch_o].r_hi as i128);
-                    if net_ds > 0 {
-                        if o_lo < act_hi && o_hi > s1 {
-                            isolated = false;
-                            break;
-                        }
-                    } else if o_hi > act_lo && o_lo <= s1 {
+                    if o_lo < act_hi && o_hi > act_lo {
                         isolated = false;
                         break;
                     }

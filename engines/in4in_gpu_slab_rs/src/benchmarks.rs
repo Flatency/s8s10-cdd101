@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::term::{parse_named, TermArena, TermId};
+use crate::term::{parse_named, TermArena, TermId, TermNode};
 
 pub fn std_env(arena: &mut TermArena) -> HashMap<String, TermId> {
     let mut env = HashMap::new();
@@ -5526,4 +5526,681 @@ pub fn make_dpn_f4_v7_k7s5_t0w6a4(arena: &mut TermArena) -> TermId {
     let tm = parse_db_json(arena, DB).expect("valid dpn_f4_v7_k7s5_t0w6a4");
     debug_assert!(arena.is_closed(tm));
     tm
+}
+
+// =============================================================================
+// Sprint 70–71 (`v0.9.5`) Track 70I1 Weapon 14 Breaker Class I & II Champions,
+// `70C1` Strad2/3 & `φ = 0` Double-Squeeze, `70B1` `d_max = 1` `T_n T_m`,
+// & `70L1` `d_max <= 3` Turner `{S, K, I, B, C}` Bracket Abstraction Builders!
+// =============================================================================
+
+/// Track `70I1` Weapon 14 Breaker Class I (`se_dpn` asymmetric free-end clamp trap):
+/// `w14_xover_se_dpn_3593` (`ast = 440`, `d_max = 34`; `M0` holds `W = 4`, `P0_R1`/`M2` explode to `161..225`).
+pub fn make_w14_xover_se_dpn_3593(arena: &mut TermArena) -> TermId {
+    const DB: &str = "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[24,[[23,[1,0]]]]],[26,0]]],[25,[[[[[[[1]],0],[0]]],[1,[[[[[0,[0]]],[1]]],0]]]]]]],[24,0]]],[23,0]]],[22,0]]],[[[[[0,0]],3],[20,0]]]],0]]],[[2,[0,0]]]]],[[2,[[18,1],0]]]]],[[2,[[17,3],[[[[[[[1]],0],[0]]],[1,[[[[[1,[1,0]]]],[[[[0,[21]]],[1]]]],0]]]]]]]]],[[[0],[[16,[[[[1]],0],[0]]],0]]]]],[[2,[[15,3],0]]]]],[[2,[[14,1],0]]]]],[[2,[[13,4],0]]]]],[[3,[[12,1],0]]]]],[[3,[[11,4],0]]]],0]]],[[2,[[9,1],0]]]]],[[2,[[8,3],0]]]]],[[2,[[7,1],0]]]]],[[[2,[[6,3],0]]],[[[[1,0]]],[[2,[[[[[1,[1,[1,[1,[1,0]]]]]]],[6,3]],0]]]]]]],[[2,[[5,1],0]]]]],[[[[[[[1]],0],[0]]],[1,[1,0]]]]]],[[[[[[[1]],0],[0]]],[[[[[[[[1,[[[[2,[[1]]],0],[0]]]],[[1,1],0]]]],[0]],[[[[[[1,[[[[2,[[1]]],0],[0]]]],[[1,[[1,[[[1,0]]]],[[[2,[[0,[0]]]],[1]]]]],0]]]],[0]],0]]],[[[[[0,[0]]],[1]]],0]]]]]],3]],[[[[[1]],0],[0]]]]],[[[1,0]]]]],3],[[[1,0]]]]],[0]]],[0]]],[0]]],[0]]";
+    let tm = parse_db_json(arena, DB).expect("valid w14_xover_se_dpn_3593");
+    debug_assert!(arena.is_closed(tm));
+    tm
+}
+
+/// Track `70I1` Weapon 14 Breaker Class I (`fifo` asymmetric free-end clamp trap):
+/// `w14_xover_fifo_3611` (`ast = 461`, `d_max = 27`; `M0` holds `W = 8`, `P0_R1`/`M2` explode to `260..463`).
+pub fn make_w14_xover_fifo_3611(arena: &mut TermArena) -> TermId {
+    const DB: &str = "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[19,[[[1,0],[1,0]]]]],[21,0]]],[[[[[[[[1]],0],[0]]],[11,[[[[[0,[0]]],[1]]],0]]]],0]]],[19,0]]],0]],[[2,[16,0]]]]],[[2,[[[[[1]],0],[0]],[2,0]]]]]],[[2,[1,[2,0]]]]]],[[2,[3,[2,0]]]]]],[[2,[1,[2,0]]]]]],[[2,[3,[2,0]]]]]],[[2,[1,[2,0]]]]]],[[2,[3,[2,0]]]]]],[[2,[1,[2,0]]]]]],[[2,[3,[2,0]]]]]],[[[[3,[2,[3,0]]]],0]]]],[[[[3,[4,[3,0]]]],0]]]],[0]]],[[[[[[3,[0]],[0]],0]],[[[[[1,0]]],[[[[[[[1,[[[[2,[[1]]],0],[0]]]],[[1,[[1,[[[1,0]]]],[[[2,[[0,[0]]]],[1]]]]],0]]]],[0]],0]]],0]]]]],[[[[[[[[[[[[1]],0],[0]]],[[[[[[[[[1]],0],[0]]],[[[[[1,0]]],[[4,[1]]]],[[1]]]],[[[[[[[1,[1,0]]]]],[0]]],[0]]],[0]],[[[[[0,[0]]],[1]]],0]]]],[0]],0]],[[[[[[1,[[[[2,[[1]]],0],[0]]]],[[1,[[1,[[[1,0]]]],[[[2,[[0,[0]]]],[1]]]]],0]]]],[0]],0]]]]],[[0,0]]],[[[[[1]],0],[0]]]]],[[[[[1]],0],[0]]]]],[[[1,0]]]]],[[[1,[1,[[[[[[[1]],0],4]],[1,[[[[[0,[0]]],[1]]],0]]]]]]]]]],[0]]],[[[[[[[[0,0]]],[1,[1,0]]]]],0]]]";
+    let tm = parse_db_json(arena, DB).expect("valid w14_xover_fifo_3611");
+    debug_assert!(arena.is_closed(tm));
+    tm
+}
+
+/// Track `70I1` Weapon 14 Breaker Class II (`se_dpn` all-mode `[1, 2)`-slot trap via `C2_self`):
+/// `w14_xover_se_dpn_2943` (`ast = 512`, `d_max = 38`; shatters ALL 6 `H7` modes `W = 300..616`!).
+pub fn make_w14_xover_se_dpn_2943(arena: &mut TermArena) -> TermId {
+    const DB: &str = "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[28,[[[1,[[[[[[[1,0]]],[[[[[1]],0],[0]]]],[[[[[0,[0]]],[1]]],0]]],0]],[1,0]]]]],[31,0]]],[30,0]]],[29,0]]],[28,0]]],[[2,[[[[26,26],0]],0]]]]],[8]]],[[[[0,0]],[2,[[13,1],0]]]]]],[[[[3,[[14,4],1]],0]]]]],[[2,[[12,1],0]]]]],[[2,[[12,3],0]]]]],[[2,[[11,1],0]]]]],[[2,[[[[[1,[1,0]]]],[11,3]],0]]]]],[[2,[4,0]]]]],[[[[3,[[11,4],0]]],0]]]],[[2,[[9,1],0]]]]],[[2,[[9,3],0]]]]],[[2,[[8,1],0]]]]],[[9,[[8,10],0]]]]],[[9,[[7,8],0]]]]],[12,0]]],[11,0]]],[[[0,0]],[10,0]]]],[9,0]]],[8,0]]],[7,0]]],[6,4]]],[[[[[[[1]],0],[0]]],[[[[[[[1,0]]],[[[[[[1,0]]],[[6,[[[[[[1,1],0]]],[[[[0,[0]]],[1]]]],0]]]],0]]],[[[[[[[1,0]]],[[[[[1]],0],[0]]]],[[[[[0,[[[[[1,0]]],[[[1,0]]]]]]],[1]]],0]]],0]]],[[[[[[[[[0,[0]]],[1]]],[0,[0]]]],[1]]],0]]]]]],[[[[[[[1]],0],[0]]],[[[[[[[[[[1]],0],[0]]],[[[[[1,0]]],[[[[0,[0]]],[1]]]],0]]],[[[[[[[1,0]]],[[[[[[1,0]]],[[[[[1]],0],[0]]]],[[[[[0,[0]]],[1]]],0]]]],0]],0]]],[[[[[0,[0]]],[1]]],0]]]]]],[[0,0]]]],[[[[[1]],0],[0]]]]],[[[1,0]]]]],0]],[[[1,[[1,1],[[1,0]]]]]]]";
+    let tm = parse_db_json(arena, DB).expect("valid w14_xover_se_dpn_2943");
+    debug_assert!(arena.is_closed(tm));
+    tm
+}
+
+/// Track `70I1` Weapon 14 Breaker Class II (`fifo` high-residual `BandForm` cliff + `[1, 2)` trap):
+/// `w14_xover_fifo_3321` (`ast = 516`, `d_max = 34`; shatters ALL 6 `H7` modes `W = 86..372`!).
+pub fn make_w14_xover_fifo_3321(arena: &mut TermArena) -> TermId {
+    const DB: &str = "[[[[[[[[1]],0],[0]]],[[[[[1,0]]],[[[[0,[0]]],[1]]]],[[1]]]],[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[26,[[27,[2,0]]]]],[[2,[3,0]]]]],[[2,16]]]],[[2,[3,0]]]]],[[2,[20,0]]]]],[20]]],[[[[3,[24,0]]],0]]]],[[2,[[12,[3,3]],0]]]]],[[2,[[11,1],0]]]]],[[2,[[[[[[0,0]],0]]],1]]]]],[[2,[[10,1],0]]]]],[[2,[[10,3],0]]]]],[[2,[[9,1],0]]]]],[[2,[[9,3],0]]]]],[[2,[[8,1],0]]]]],[[2,[[[[9,0]],3],0]]]]],[[2,[[7,[[2,0]]],0]]]]],[[8,[[0],[[11,1],0]]]]]],[[8,[[6,7],0]]]]],[11,0]]],[10,0]]],[9,0]]],[8,0]]],[[[[[1,[1,[1,0]]]]],7],0]]],[6,5]]],[[[[[[[1]],0],[0]]],[[[[[[[1,0]]],[[[[[[[[1]],0],[0]]],[[[[[1]],0],[0]]]],[[[[[[[[[[[[0,[0]]],[1]]],[[[[[1,0]]],[[[[[1]],0],[0]]]],0]]],1],0]]],[[[[0,[0]]],[1]]]],0]]]],0]],[[[[[0,[0]]],[1]]],0]]]]]],[[[[[[[1]],0],[0]]],[[[[[[[[1]],0],[0]]],[[[[[1,0]]],[[[[[0,[0]]],[1]]],[[[[0,[0]]],[1]]]]],0]]],[[[[[[[[[[0,[0]]],[1]]],[[[[[1,0]]],[[[[[1]],0],[0]]]],0]]],[[0,[0]]]],[1]]],0]]]]]],[[0,0]]]],[[[[[1,0],[0]]],[1]]]]],[[[[[[5]],0],[[0,0]]],[[0,0]]]]]],[[[1,0]]]],[[[0,0]]]]],[[[1,[1,0]]]]]],[0]]],[0]]],[0]]";
+    let tm = parse_db_json(arena, DB).expect("valid w14_xover_fifo_3321");
+    debug_assert!(arena.is_closed(tm));
+    tm
+}
+
+/// Track `70B1` `d_max = 1` multi-fan self-application `T_n T_m` (`T_n = λx. x x ... x`, `n, m >= 2`).
+pub fn make_t_n_t_m(arena: &mut TermArena, n: usize, m: usize) -> TermId {
+    assert!(n >= 2 && m >= 2);
+    let mk_t = |arena: &mut TermArena, cnt: usize| -> TermId {
+        let mut cur = arena.var(0);
+        for _ in 1..cnt {
+            let v0 = arena.var(0);
+            cur = arena.app(cur, v0);
+        }
+        arena.lam(cur)
+    };
+    let tn = mk_t(arena, n);
+    let tm = mk_t(arena, m);
+    let out = arena.app(tn, tm);
+    debug_assert!(arena.is_closed(out));
+    debug_assert_eq!(term_lam_depth(arena, out), 1);
+    out
+}
+
+/// Helper: `Strad_n(base) = λx. E^n (base (FC^n x))` (seam-straddling bump from `69G3` / `70C1`).
+fn db_strad_bump(arena: &mut TermArena, base: TermId, n_conj: usize) -> TermId {
+    if n_conj == 0 {
+        return base;
+    }
+    let mut cur = arena.var(0);
+    for _ in 0..n_conj {
+        let fc = db_fc(arena);
+        let fc1 = db_lift(arena, fc, 1);
+        cur = arena.app(fc1, cur);
+    }
+    let b1 = db_lift(arena, base, 1);
+    cur = arena.app(b1, cur);
+    for _ in 0..n_conj {
+        let ex = db_ut_exp_lam(arena);
+        let ex1 = db_lift(arena, ex, 1);
+        cur = arena.app(ex1, cur);
+    }
+    arena.lam(cur)
+}
+
+/// `69G3` / `70C1` `Strad{n_conj}_OpenBox(k, s)`: seam-straddling 2-lambda OpenBox cascade.
+pub fn make_strad_openbox(arena: &mut TermArena, n_conj: usize, k: usize, s: usize) -> TermId {
+    assert!(k >= 1 && s >= 1);
+    let mut env: HashMap<String, u32> = HashMap::new();
+    let mut rhss: Vec<TermId> = Vec::new();
+    let push = |env: &mut HashMap<String, u32>, rhss: &mut Vec<TermId>, nm: &str, rhs: TermId| {
+        rhss.push(rhs);
+        for v in env.values_mut() {
+            *v += 1;
+        }
+        env.insert(nm.to_string(), 0);
+    };
+    let c2 = arena.church(2);
+    push(&mut env, &mut rhss, "C2", c2);
+    let l_op = db_l_op(arena);
+    let l_rhs = db_lift(arena, l_op, env.len() as u32);
+    push(&mut env, &mut rhss, "L", l_rhs);
+    let exp = db_ut_exp_lam(arena);
+    let e_rhs = db_lift(arena, exp, env.len() as u32);
+    push(&mut env, &mut rhss, "E", e_rhs);
+    let d = db_d(arena);
+    let d_rhs = db_lift(arena, d, env.len() as u32);
+    push(&mut env, &mut rhss, "D", d_rhs);
+    let b1 = make_bump_bf1(arena);
+    let sb = db_strad_bump(arena, b1, n_conj);
+    let b0_rhs = db_lift(arena, sb, env.len() as u32);
+    push(&mut env, &mut rhss, "B0", b0_rhs);
+
+    let vb0 = arena.var(env["B0"] + 2);
+    let v1 = arena.var(1);
+    let v0 = arena.var(0);
+    let a1 = arena.app(v1, v0);
+    let a2 = arena.app(vb0, a1);
+    let h0 = db_lams(arena, 2, a2);
+    push(&mut env, &mut rhss, "H0", h0);
+
+    let vc2 = arena.var(env["C2"]);
+    let vl = arena.var(env["L"]);
+    let s0 = arena.app(vc2, vl);
+    push(&mut env, &mut rhss, "S0", s0);
+    for i in 1..k {
+        let vc2_i = arena.var(env["C2"]);
+        let vp = arena.var(env[&format!("S{}", i - 1)]);
+        let si = arena.app(vc2_i, vp);
+        push(&mut env, &mut rhss, &format!("S{}", i), si);
+    }
+    for i in 1..=k {
+        let hp = env[&format!("H{}", i - 1)] + 2;
+        let sp = env[&format!("S{}", i - 1)] + 2;
+        let vhp1 = arena.var(hp);
+        let vsp = arena.var(sp);
+        let vhp2 = arena.var(hp);
+        let v1i = arena.var(1);
+        let v0i = arena.var(0);
+        let hp_1 = arena.app(vhp2, v1i);
+        let sp_hp1 = arena.app(vsp, hp_1);
+        let out1 = arena.app(vhp1, sp_hp1);
+        let out2 = arena.app(out1, v0i);
+        let hi = db_lams(arena, 2, out2);
+        push(&mut env, &mut rhss, &format!("H{}", i), hi);
+    }
+    let hk = env[&format!("H{}", k)] + 1;
+    let id_raw = db_id(arena);
+    let i1 = db_lift(arena, id_raw, (env.len() + 1) as u32);
+    let vhk = arena.var(hk);
+    let ve1 = arena.var(env["E"] + 1);
+    let v0f = arena.var(0);
+    let e_0 = arena.app(ve1, v0f);
+    let hk_i = arena.app(vhk, i1);
+    let f0_ap = arena.app(hk_i, e_0);
+    let f0 = arena.lam(f0_ap);
+    push(&mut env, &mut rhss, "F0", f0);
+    for j in 1..=s {
+        let vc2_j = arena.var(env["C2"]);
+        let vp = arena.var(env[&format!("F{}", j - 1)]);
+        let fj = arena.app(vc2_j, vp);
+        push(&mut env, &mut rhss, &format!("F{}", j), fj);
+    }
+    let vd0 = arena.var(env["D"]);
+    let vd1 = arena.var(env["D"] + 1);
+    let vfs = arena.var(env[&format!("F{}", s)] + 1);
+    let v0t = arena.var(0);
+    let fs_0 = arena.app(vfs, v0t);
+    let d1_ap = arena.app(vd1, fs_0);
+    let lam_in = arena.lam(d1_ap);
+    let mut body = arena.app(vd0, lam_in);
+    while let Some(rhs) = rhss.pop() {
+        let lb = arena.lam(body);
+        body = arena.app(lb, rhs);
+    }
+    debug_assert!(arena.is_closed(body));
+    body
+}
+
+/// `69G3` / `70C1` `Strad{n_conj}_Casc(k, s)` (with `use_c3 = false` for `C2`, `true` for `Strad3_Dbl_C3`).
+pub fn make_strad_casc(
+    arena: &mut TermArena,
+    n_conj: usize,
+    k: usize,
+    s: usize,
+    use_c3: bool,
+) -> TermId {
+    assert!(k >= 1 && s >= 1);
+    let mut env: HashMap<String, u32> = HashMap::new();
+    let mut rhss: Vec<TermId> = Vec::new();
+    let push = |env: &mut HashMap<String, u32>, rhss: &mut Vec<TermId>, nm: &str, rhs: TermId| {
+        rhss.push(rhs);
+        for v in env.values_mut() {
+            *v += 1;
+        }
+        env.insert(nm.to_string(), 0);
+    };
+    let c2 = arena.church(2);
+    push(&mut env, &mut rhss, "C2", c2);
+    let c3 = arena.church(3);
+    let c3_rhs = db_lift(arena, c3, env.len() as u32);
+    push(&mut env, &mut rhss, "C3", c3_rhs);
+    let l_op = db_l_op(arena);
+    let l_rhs = db_lift(arena, l_op, env.len() as u32);
+    push(&mut env, &mut rhss, "L", l_rhs);
+    let exp = db_ut_exp_lam(arena);
+    let e_rhs = db_lift(arena, exp, env.len() as u32);
+    push(&mut env, &mut rhss, "E", e_rhs);
+    let d = db_d(arena);
+    let d_rhs = db_lift(arena, d, env.len() as u32);
+    push(&mut env, &mut rhss, "D", d_rhs);
+    let b1 = make_bump_bf1(arena);
+    let sb = db_strad_bump(arena, b1, n_conj);
+    let b0_rhs = db_lift(arena, sb, env.len() as u32);
+    push(&mut env, &mut rhss, "B0", b0_rhs);
+    let vc2 = arena.var(env["C2"]);
+    let vl = arena.var(env["L"]);
+    let s0 = arena.app(vc2, vl);
+    push(&mut env, &mut rhss, "S0", s0);
+    for i in 1..k {
+        let vc2_i = arena.var(env["C2"]);
+        let vp = arena.var(env[&format!("S{}", i - 1)]);
+        let si = arena.app(vc2_i, vp);
+        push(&mut env, &mut rhss, &format!("S{}", i), si);
+    }
+    for i in 1..=k {
+        let bp = env[&format!("B{}", i - 1)] + 1;
+        let sp = env[&format!("S{}", i - 1)] + 1;
+        let vbp1 = arena.var(bp);
+        let vsp = arena.var(sp);
+        let vbp2 = arena.var(bp);
+        let v0 = arena.var(0);
+        let sh = arena.app(vsp, vbp2);
+        let sh0 = arena.app(sh, v0);
+        let bi_ap = arena.app(vbp1, sh0);
+        let bi = arena.lam(bi_ap);
+        push(&mut env, &mut rhss, &format!("B{}", i), bi);
+    }
+    let vbk = arena.var(env[&format!("B{}", k)] + 1);
+    let ve = arena.var(env["E"] + 1);
+    let v0f = arena.var(0);
+    let e0 = arena.app(ve, v0f);
+    let f0_ap = arena.app(vbk, e0);
+    let f0 = arena.lam(f0_ap);
+    push(&mut env, &mut rhss, "F0", f0);
+    let it_nm = if use_c3 { "C3" } else { "C2" };
+    for j in 1..=s {
+        let vit = arena.var(env[it_nm]);
+        let vp = arena.var(env[&format!("F{}", j - 1)]);
+        let fj = arena.app(vit, vp);
+        push(&mut env, &mut rhss, &format!("F{}", j), fj);
+    }
+    let vd0 = arena.var(env["D"]);
+    let vd1 = arena.var(env["D"] + 1);
+    let vfs = arena.var(env[&format!("F{}", s)] + 1);
+    let v0t = arena.var(0);
+    let fs_0 = arena.app(vfs, v0t);
+    let d1_ap = arena.app(vd1, fs_0);
+    let lam_in = arena.lam(d1_ap);
+    let mut body = arena.app(vd0, lam_in);
+    while let Some(rhs) = rhss.pop() {
+        let lb = arena.lam(body);
+        body = arena.app(lb, rhs);
+    }
+    debug_assert!(arena.is_closed(body));
+    body
+}
+
+/// Track `70C1` top-level `APP` term with rich live `φ = 0` free-end links (`AppTop_C22BUMP_D`):
+/// `((C2 (C2 BUMP_BF_1)) D) (UT_S509 D I)`.
+pub fn make_app_top_zero_pot(arena: &mut TermArena) -> TermId {
+    let c2a = arena.church(2);
+    let c2b = arena.church(2);
+    let b1 = make_bump_bf1(arena);
+    let d1 = db_d(arena);
+    let s509 = make_ut_s509(arena);
+    let d2 = db_d(arena);
+    let id = db_id(arena);
+    let inner = arena.app(c2b, b1);
+    let c2_in = arena.app(c2a, inner);
+    let lhs = arena.app(c2_in, d1);
+    let s_d = arena.app(s509, d2);
+    let rhs = arena.app(s_d, id);
+    let tm = arena.app(lhs, rhs);
+    debug_assert!(arena.is_closed(tm));
+    tm
+}
+
+// =============================================================================
+// Track `70L1` `d_max <= 3` SKI / `{S, K, I, B, C}` Constant-Window `[1, 4]` Builders
+// =============================================================================
+
+fn db_ski_s(arena: &mut TermArena) -> TermId {
+    // Schönfinkel S = λx.λy.λz. (x z) (y z) (`d_max = 3`)
+    let v2 = arena.var(2);
+    let v0a = arena.var(0);
+    let v1 = arena.var(1);
+    let v0b = arena.var(0);
+    let xz = arena.app(v2, v0a);
+    let yz = arena.app(v1, v0b);
+    let body = arena.app(xz, yz);
+    db_lams(arena, 3, body)
+}
+
+fn db_b_comb(arena: &mut TermArena) -> TermId {
+    // B = λx.λy.λz. x (y z) (`d_max = 3`, linear!)
+    let v2 = arena.var(2);
+    let v1 = arena.var(1);
+    let v0 = arena.var(0);
+    let yz = arena.app(v1, v0);
+    let xyz = arena.app(v2, yz);
+    db_lams(arena, 3, xyz)
+}
+
+fn db_c_comb(arena: &mut TermArena) -> TermId {
+    // C = λx.λy.λz. x z y (`d_max = 3`, linear!)
+    let v2 = arena.var(2);
+    let v0 = arena.var(0);
+    let v1 = arena.var(1);
+    let xz = arena.app(v2, v0);
+    let xzy = arena.app(xz, v1);
+    db_lams(arena, 3, xzy)
+}
+
+fn db_b_ski(arena: &mut TermArena) -> TermId {
+    // B_SKI = S (K S) K
+    let s1 = db_ski_s(arena);
+    let k1 = db_k(arena);
+    let s2 = db_ski_s(arena);
+    let k2 = db_k(arena);
+    let ks = arena.app(k1, s2);
+    let sks = arena.app(s1, ks);
+    arena.app(sks, k2)
+}
+
+fn db_c_ski(arena: &mut TermArena) -> TermId {
+    // C_SKI = S (B B S) (K K)
+    let s1 = db_ski_s(arena);
+    let b1 = db_b_ski(arena);
+    let b2 = db_b_ski(arena);
+    let s2 = db_ski_s(arena);
+    let k1 = db_k(arena);
+    let k2 = db_k(arena);
+    let bb = arena.app(b1, b2);
+    let bbs = arena.app(bb, s2);
+    let kk = arena.app(k1, k2);
+    let sbbs = arena.app(s1, bbs);
+    arena.app(sbbs, kk)
+}
+
+/// Track `70L1` constructive Turner bracket abstraction compiling ANY closed De Bruijn λ-term
+/// into a closed `d_max <= 3` combinator term (`pure_ski = false`: `{S, K, I, B, C}`;
+/// `pure_ski = true`: pure `{S, K, I}`).
+pub fn compile_to_skibc(arena: &mut TermArena, root: TermId, pure_ski: bool) -> TermId {
+    assert!(arena.is_closed(root), "compile_to_skibc requires a closed term!");
+
+    #[derive(Clone)]
+    enum CExpr {
+        Comb(u8), // 0=S, 1=K, 2=I, 3=B, 4=C
+        Var(u32),
+        App(Box<CExpr>, Box<CExpr>),
+    }
+
+    fn has_var0(e: &CExpr) -> bool {
+        match e {
+            CExpr::Comb(_) => false,
+            CExpr::Var(k) => *k == 0,
+            CExpr::App(a, b) => has_var0(a) || has_var0(b),
+        }
+    }
+
+    fn shift_down(e: CExpr) -> CExpr {
+        match e {
+            CExpr::Comb(c) => CExpr::Comb(c),
+            CExpr::Var(k) => CExpr::Var(k.checked_sub(1).expect("shift_down on var(0)")),
+            CExpr::App(a, b) => CExpr::App(Box::new(shift_down(*a)), Box::new(shift_down(*b))),
+        }
+    }
+
+    fn abs0(e: CExpr, use_bc: bool) -> CExpr {
+        if !has_var0(&e) {
+            return CExpr::App(Box::new(CExpr::Comb(1)), Box::new(shift_down(e)));
+        }
+        match e {
+            CExpr::Var(0) => CExpr::Comb(2),
+            CExpr::App(a, b) => {
+                if matches!(*b, CExpr::Var(0)) && !has_var0(&a) {
+                    return shift_down(*a);
+                }
+                let h1 = has_var0(&a);
+                let h2 = has_var0(&b);
+                if use_bc {
+                    if !h1 && h2 {
+                        return CExpr::App(
+                            Box::new(CExpr::App(
+                                Box::new(CExpr::Comb(3)),
+                                Box::new(shift_down(*a)),
+                            )),
+                            Box::new(abs0(*b, use_bc)),
+                        );
+                    }
+                    if h1 && !h2 {
+                        return CExpr::App(
+                            Box::new(CExpr::App(
+                                Box::new(CExpr::Comb(4)),
+                                Box::new(abs0(*a, use_bc)),
+                            )),
+                            Box::new(shift_down(*b)),
+                        );
+                    }
+                }
+                CExpr::App(
+                    Box::new(CExpr::App(
+                        Box::new(CExpr::Comb(0)),
+                        Box::new(abs0(*a, use_bc)),
+                    )),
+                    Box::new(abs0(*b, use_bc)),
+                )
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn to_cexpr(arena: &TermArena, tid: TermId, use_bc: bool) -> CExpr {
+        match arena.get(tid) {
+            TermNode::Var(k) => CExpr::Var(k),
+            TermNode::Lam(b) => abs0(to_cexpr(arena, b, use_bc), use_bc),
+            TermNode::App(f, a) => {
+                CExpr::App(Box::new(to_cexpr(arena, f, use_bc)), Box::new(to_cexpr(arena, a, use_bc)))
+            }
+        }
+    }
+
+    fn emit(arena: &mut TermArena, e: &CExpr, pure_ski: bool) -> TermId {
+        match e {
+            CExpr::Comb(0) => db_ski_s(arena),
+            CExpr::Comb(1) => db_k(arena),
+            CExpr::Comb(2) => db_id(arena),
+            CExpr::Comb(3) => if pure_ski { db_b_ski(arena) } else { db_b_comb(arena) },
+            CExpr::Comb(4) => if pure_ski { db_c_ski(arena) } else { db_c_comb(arena) },
+            CExpr::App(a, b) => {
+                let fa = emit(arena, a, pure_ski);
+                let fb = emit(arena, b, pure_ski);
+                arena.app(fa, fb)
+            }
+            _ => unreachable!("Closed term compiled with leftover free variable!"),
+        }
+    }
+
+    let cexpr = to_cexpr(arena, root, true);
+    let out = emit(arena, &cexpr, pure_ski);
+    debug_assert!(arena.is_closed(out));
+    debug_assert!(term_lam_depth(arena, out) <= 3);
+    out
+}
+
+/// Track `70L1` `Omega_SKI = (S I I) (S I I)` (`d_max = 3`, `ast = 33`).
+pub fn make_omega_ski(arena: &mut TermArena) -> TermId {
+    let mk_sii = |arena: &mut TermArena| -> TermId {
+        let s = db_ski_s(arena);
+        let i1 = db_id(arena);
+        let i2 = db_id(arena);
+        let si = arena.app(s, i1);
+        arena.app(si, i2)
+    };
+    let a = mk_sii(arena);
+    let b = mk_sii(arena);
+    let tm = arena.app(a, b);
+    debug_assert!(arena.is_closed(tm) && term_lam_depth(arena, tm) == 3);
+    tm
+}
+
+/// Track `70L1` `BUMP1_D3 = B EXP (L_OP FC)` (`d_max = 3`).
+pub fn make_bump1_d3(arena: &mut TermArena) -> TermId {
+    let b = db_b_comb(arena);
+    let ex = db_ut_exp_lam(arena);
+    let l = db_l_op(arena);
+    let fc = db_fc(arena);
+    let lfc = arena.app(l, fc);
+    let bex = arena.app(b, ex);
+    let tm = arena.app(bex, lfc);
+    debug_assert!(arena.is_closed(tm) && term_lam_depth(arena, tm) == 3);
+    tm
+}
+
+/// Track `70L1` `Small_0COMM_FSLP` (`0`-`COMM` stratified `F`-SLP, `d_max = 6`; preserved `0`-`COMM` under `SKIBC`!).
+pub fn make_small_0comm_fslp(arena: &mut TermArena) -> TermId {
+    let b1 = make_bump_bf1(arena);
+    let v0_a = arena.var(0);
+    let ex3 = {
+        let e = db_ut_exp_lam(arena);
+        db_lift(arena, e, 3)
+    };
+    let i3 = {
+        let id = db_id(arena);
+        db_lift(arena, id, 3)
+    };
+    let ex_i = arena.app(ex3, i3);
+    let inner_body = arena.app(v0_a, ex_i);
+    let lam_inner = arena.lam(inner_body);
+    let sq1 = {
+        let v1a = arena.var(1);
+        let v1b = arena.var(1);
+        let v0 = arena.var(0);
+        let a1 = arena.app(v1b, v0);
+        let a2 = arena.app(v1a, a1);
+        arena.lam(a2)
+    };
+    let l2_body = arena.app(lam_inner, sq1);
+    let lam_l2 = arena.lam(l2_body);
+    let sq2 = {
+        let v1a = arena.var(1);
+        let v1b = arena.var(1);
+        let v0 = arena.var(0);
+        let a1 = arena.app(v1b, v0);
+        let a2 = arena.app(v1a, a1);
+        arena.lam(a2)
+    };
+    let l1_body = arena.app(lam_l2, sq2);
+    let lam_l1 = arena.lam(l1_body);
+    let tm = arena.app(lam_l1, b1);
+    debug_assert!(arena.is_closed(tm));
+    tm
+}
+
+/// Track `70L1` `Casc_D3(k, s)` (`d_max = 3`, `R_live <= 4` constant-window `[1, 4]` Boss-1 cascade!).
+pub fn make_casc_d3(arena: &mut TermArena, k: usize, s: usize) -> TermId {
+    let raw = make_casc_utlc_bf(arena, k.max(1));
+    let _ = s;
+    compile_to_skibc(arena, raw, false)
+}
+
+/// Sprint `69G3` / Track `71D1` `TC_S1Grow(k = 2^{k_p + 1})` (`k_p = 3` -> `TC_S1Grow(k=16)`)!
+/// Exact bit-for-bit mirror of `69G3`'s `make_tc_overlap(k_p, "ov_s1grow")`:
+/// Track `71D1` caught a silent `f^{-1}(f(1)) != 1` invertibility bug in unfixed `BandSLPSolver`
+/// at `TC_S1Grow(k=16) [lifo]` step `1198` (on a `1,017`-bit slot-1 fraction where `wb(1) == w(wa(1))`
+/// gives `ANN`, `d = 0`, full `1,200`-step hash `0xdfef740068a79e0c`, `pn = 422, comm = 89`, whereas
+/// the one-sided `isolated` child-overlap bug returned `d = +1`, hash `0xebe2964beb0ded79`).
+pub fn make_tc_s1grow(arena: &mut TermArena, k_p: usize) -> TermId {
+    let mut env: HashMap<String, u32> = HashMap::new();
+    let mut rhss: Vec<TermId> = Vec::new();
+    let push = |env: &mut HashMap<String, u32>, rhss: &mut Vec<TermId>, nm: &str, rhs: TermId| {
+        rhss.push(rhs);
+        for v in env.values_mut() {
+            *v += 1;
+        }
+        env.insert(nm.to_string(), 0);
+    };
+
+    // push_c("C2", C2); push("C4", app(C2, C2)); push_c("E", EXP)
+    let c2_raw = arena.church(2);
+    push(&mut env, &mut rhss, "C2", c2_raw);
+    let vc2_a = arena.var(env["C2"]);
+    let vc2_b = arena.var(env["C2"]);
+    let c4_rhs = arena.app(vc2_a, vc2_b);
+    push(&mut env, &mut rhss, "C4", c4_rhs);
+    let exp_raw = db_ut_exp_lam(arena);
+    let exp_rhs = db_lift(arena, exp_raw, env.len() as u32);
+    push(&mut env, &mut rhss, "E", exp_rhs);
+
+    let d = env.len() as u32; // d = 3
+    let c2_idx = env["C2"];
+    let c4_idx = env["C4"];
+    let e_idx = env["E"];
+
+    // s_next = lam(app(lift(L_OP, d + 5), app(4, 0)))
+    let l_op_s = db_l_op(arena);
+    let l_op_s_l = db_lift(arena, l_op_s, d + 5);
+    let v4_s = arena.var(4);
+    let v0_s = arena.var(0);
+    let a40 = arena.app(v4_s, v0_s);
+    let s_next_b = arena.app(l_op_s_l, a40);
+    let s_next = arena.lam(s_next_b);
+
+    // b_next = lam(app(3, app(app(4, 2), 0)))
+    let v3_b = arena.var(3);
+    let v4_b = arena.var(4);
+    let v2_b = arena.var(2);
+    let v0_b = arena.var(0);
+    let a42 = arena.app(v4_b, v2_b);
+    let a420 = arena.app(a42, v0_b);
+    let b_next_b = arena.app(v3_b, a420);
+    let b_next = arena.lam(b_next_b);
+
+    // a_next = lam(app(2, app(app(4, 3), 0)))
+    let v2_a = arena.var(2);
+    let v4_a = arena.var(4);
+    let v3_a = arena.var(3);
+    let v0_a = arena.var(0);
+    let a43 = arena.app(v4_a, v3_a);
+    let a430 = arena.app(a43, v0_a);
+    let a_next_b = arena.app(v2_a, a430);
+    let a_next = arena.lam(a_next_b);
+
+    // sp = lam(app(0, lams(4, apps(0, s_next, b_next, a_next))))
+    let v0_k = arena.var(0);
+    let sp1 = arena.app(v0_k, s_next);
+    let sp2 = arena.app(sp1, b_next);
+    let sp3 = arena.app(sp2, a_next);
+    let sp_l4 = db_lams(arena, 4, sp3);
+    let v0_sp = arena.var(0);
+    let sp_body = arena.app(v0_sp, sp_l4);
+    let sp = arena.lam(sp_body);
+
+    // p0 = lam(apps(0, lift(L_OP, d + 1), lift(BUMP_BF1, d + 1), lift(BUMP_BF2, d + 1)))
+    let l_p0 = db_l_op(arena);
+    let l_p0_l = db_lift(arena, l_p0, d + 1);
+    let bf1 = make_bump_bf1(arena);
+    let bf1_l = db_lift(arena, bf1, d + 1);
+    let bf2 = make_bump_bf2(arena);
+    let bf2_l = db_lift(arena, bf2, d + 1);
+    let v0_p0 = arena.var(0);
+    let p0_1 = arena.app(v0_p0, l_p0_l);
+    let p0_2 = arena.app(p0_1, bf1_l);
+    let p0_3 = arena.app(p0_2, bf2_l);
+    let p0 = arena.lam(p0_3);
+
+    // iter_sp(sp)
+    let iter_sp = match k_p {
+        0 => {
+            let vc2 = arena.var(c2_idx);
+            arena.app(vc2, sp)
+        }
+        1 => {
+            let vc4 = arena.var(c4_idx);
+            arena.app(vc4, sp)
+        }
+        2 => {
+            let vc2 = arena.var(c2_idx);
+            let vc4 = arena.var(c4_idx);
+            let c4_sp = arena.app(vc4, sp);
+            arena.app(vc2, c4_sp)
+        }
+        _ => {
+            let vc4_1 = arena.var(c4_idx);
+            let vc4_2 = arena.var(c4_idx);
+            let c4_sp = arena.app(vc4_2, sp);
+            arena.app(vc4_1, c4_sp)
+        }
+    };
+    let pk = arena.app(iter_sp, p0);
+
+    // f0 = lam(app(2, app(E + 4, app(E + 4, 0))))
+    let v2_f0 = arena.var(2);
+    let ve1 = arena.var(e_idx + 4);
+    let ve2 = arena.var(e_idx + 4);
+    let v0_f0 = arena.var(0);
+    let e_0 = arena.app(ve2, v0_f0);
+    let ee_0 = arena.app(ve1, e_0);
+    let f0_b = arena.app(v2_f0, ee_0);
+    let f0 = arena.lam(f0_b);
+
+    // fs = apps(C4 + 3, C4 + 3, f0) = app(app(C4 + 3, C4 + 3), f0)
+    let vc4_a = arena.var(c4_idx + 3);
+    let vc4_b = arena.var(c4_idx + 3);
+    let c4_c4 = arena.app(vc4_a, vc4_b);
+    let fs = arena.app(c4_c4, f0);
+
+    // cont = lams(3, app(lift(D, d + 3), lam(app(lift(D, d + 4), app(lift(fs, 1), 0)))))
+    let d1_raw = db_d(arena);
+    let d1 = db_lift(arena, d1_raw, d + 3);
+    let d2_raw = db_d(arena);
+    let d2 = db_lift(arena, d2_raw, d + 4);
+    let fs_l1 = db_lift(arena, fs, 1);
+    let v0_c = arena.var(0);
+    let fs_0 = arena.app(fs_l1, v0_c);
+    let d2_fs0 = arena.app(d2, fs_0);
+    let inner_lam = arena.lam(d2_fs0);
+    let d1_in = arena.app(d1, inner_lam);
+    let cont = db_lams(arena, 3, d1_in);
+
+    let mut body = arena.app(pk, cont);
+    while let Some(rhs) = rhss.pop() {
+        let lb = arena.lam(body);
+        body = arena.app(lb, rhs);
+    }
+    debug_assert!(arena.is_closed(body));
+    body
 }

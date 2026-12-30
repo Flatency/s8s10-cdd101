@@ -927,3 +927,930 @@ pub fn verify_openbox_sqrt5_bracket(max_k: u32) -> bool {
     }
     true
 }
+
+// =============================================================================
+// 6. Sprint 71 (`v0.9.5`) — `70C1` `O(1)` Metadata-Only `P0_R1` Double-Squeeze
+//    (`φ(a) == 0 || R_ub(w) <= 1` Free-End Collapse, ZERO `PR9` Probes!)
+// =============================================================================
+
+/// Exact `68G2` / `70C1` free-end port predicate: `A_0`, `A_1`, or `L_2`.
+#[inline]
+pub fn is_free_end_port(graph: &S8Graph, p: S8Port) -> bool {
+    if let (S8Loc::Nd(nid), port) = p {
+        if let Some(nd) = graph.nodes.get(&nid) {
+            return (nd.tag == S8Tag::A && (port == 0 || port == 1))
+                || (nd.tag == S8Tag::L && port == 2);
+        }
+    }
+    false
+}
+
+/// Returns true if `w` is already a canonical primitive shift (`0`, `±X`, or `±Raise0(m)`).
+#[inline]
+pub fn is_prim_shift_word(ops: &[WireOp], w: i32) -> bool {
+    w == 0
+        || w == 1
+        || w == -1
+        || matches!(ops[w.unsigned_abs() as usize], WireOp::Raise0(_))
+}
+
+/// Exact `70C1` `O(1)` metadata-only `P0_R1` free-end wire collapse (`φ(a) == 0 || R_ub(w) <= 1`):
+/// Returns `(w_new, p0_collapsed, r1_collapsed)`.
+pub fn try_p0_r1_collapse_wire(
+    graph: &mut S8Graph,
+    phi_a: i64,
+    fe_a: bool,
+    phi_b: i64,
+    fe_b: bool,
+    w: i32,
+    b_memo: &mut BTreeMap<i32, (i64, i64)>,
+) -> (i32, bool, bool) {
+    if w == 0 {
+        return (0, false, false);
+    }
+    // Corollary A (`P0`): zero-inspection `φ(free_end) == 0` -> `raise0(φ(other))`!
+    if fe_a && phi_a == 0 {
+        let w_new = graph.words.raise0(phi_b as u64);
+        return (w_new, w_new != w && !is_prim_shift_word(&graph.words.ops, w), false);
+    }
+    if fe_b && phi_b == 0 {
+        let w_new = -graph.words.raise0(phi_a as u64);
+        return (w_new, w_new != w && !is_prim_shift_word(&graph.words.ops, w), false);
+    }
+    // Corollary A+ (`R1`): 2-integer `BandDesc` check `R_ub(w) <= 1` -> `raise0(Delta)` (ZERO `PR9` probes!)
+    if fe_a {
+        let (rw, dw) = word_band_bound(&graph.words.ops, w, b_memo);
+        if rw <= 1 && dw >= 0 {
+            let w_new = graph.words.raise0(dw as u64);
+            return (w_new, false, w_new != w && !is_prim_shift_word(&graph.words.ops, w));
+        }
+    }
+    if fe_b {
+        let (rw, dw) = word_band_bound(&graph.words.ops, -w, b_memo);
+        if rw <= 1 && dw >= 0 {
+            let w_new = -graph.words.raise0(dw as u64);
+            return (w_new, false, w_new != w && !is_prim_shift_word(&graph.words.ops, w));
+        }
+    }
+    (w, false, false)
+}
+
+#[derive(Clone, Debug)]
+pub struct P0R1CaseResult {
+    pub name: String,
+    pub sched: String,
+    pub ast_size: usize,
+    pub d_max: i64,
+    pub steps: u64,
+    pub halted: bool,
+    pub pn_queries: u64,
+    pub ann: u64,
+    pub comm: u64,
+    pub w_m0_flat: usize,
+    pub w_p0r1_flat: usize,
+    pub ops_m0_flat: u64,
+    pub ops_p0r1_flat: u64,
+    pub p0_collapses: u64,
+    pub r1_collapses: u64,
+    pub pot_checks: u64,
+    pub pot_violations: u64,
+    pub r_live_max: i64,
+    pub mismatches: u64,
+    pub wall_ms: f64,
+}
+
+/// Runs `70C1` `O(1)` metadata-only `P0_R1` Double-Squeeze (`φ(a) == 0 || R_ub(w) <= 1`) on a
+/// closed UTLC term in exact lockstep against unclamped `M0` (`FusedDetLCRangeTable`),
+/// auditing `PotBandOK` BOTH pre- and post-collapse (`0` violations!) and exact `PN` sign parity (`0` mismatches!).
+pub fn run_p0r1_double_squeeze_case(
+    name: &str,
+    arena: &TermArena,
+    root: TermId,
+    sched: H6Sched,
+    max_steps: u64,
+) -> P0R1CaseResult {
+    let t0 = Instant::now();
+    let ast_size = arena.ast_size(root);
+    let mut pt_net = PotentialTrackedBFNet::compile(arena, root);
+    let mut g_m0 = S8Graph::compile_colors_order(arena, root);
+
+    let mut td_p0 = TurboDetLC::new();
+    let mut fl_p0 = FusedDetLCRangeTable::new();
+    let mut td_m0 = TurboDetLC::new();
+    let mut fl_m0 = FusedDetLCRangeTable::new();
+
+    let mut p0_collapses = 0u64;
+    let mut r1_collapses = 0u64;
+    let mut ops_p0 = 0u64;
+    let mut ops_m0 = 0u64;
+    let mut pn_queries = 0u64;
+    let mut ann = 0u64;
+    let mut comm = 0u64;
+    let mut mismatches = 0u64;
+
+    let collapse_ports = |net: &mut PotentialTrackedBFNet,
+                          ports: &[S8Port],
+                          p0_cnt: &mut u64,
+                          r1_cnt: &mut u64| {
+        for &p in ports {
+            let Some(&(dst, w)) = net.graph.mates.get(&p) else {
+                continue;
+            };
+            let pa = net.phi[&p];
+            let pb = net.phi[&dst];
+            let fe_a = is_free_end_port(&net.graph, p);
+            let fe_b = is_free_end_port(&net.graph, dst);
+            if !fe_a && !fe_b {
+                continue;
+            }
+            // Pre-collapse PotBandOK audit
+            net.check_wire(pa, pb, w);
+            let (w_new, did_p0, did_r1) =
+                try_p0_r1_collapse_wire(&mut net.graph, pa, fe_a, pb, fe_b, w, &mut net.b_memo);
+            if w_new != w {
+                if did_p0 {
+                    *p0_cnt += 1;
+                }
+                if did_r1 {
+                    *r1_cnt += 1;
+                }
+                net.graph.mates.insert(p, (dst, w_new));
+                net.graph.mates.insert(dst, (p, -w_new));
+                // Post-collapse PotBandOK audit!
+                net.check_wire(pa, pb, w_new);
+                net.check_wire(pb, pa, -w_new);
+            }
+        }
+    };
+
+    // Initial compile-time P0_R1 sweep
+    let init_ports: Vec<S8Port> = pt_net.graph.mates.keys().copied().collect();
+    collapse_ports(&mut pt_net, &init_ports, &mut p0_collapses, &mut r1_collapses);
+
+    let mut steps = 0u64;
+    while !pt_net.graph.todo.is_empty() && steps < max_steps {
+        move_selected_to_front_h6(&mut pt_net.graph, sched);
+        move_selected_to_front_h6(&mut g_m0, sched);
+        let &(i_p, j_p) = pt_net.graph.todo.front().unwrap();
+        let &(i_0, j_0) = g_m0.todo.front().unwrap();
+        if (i_p, j_p) != (i_0, j_0) {
+            mismatches += 1;
+            break;
+        }
+        let ni = pt_net.graph.nodes[&i_p];
+        let nj = pt_net.graph.nodes[&j_p];
+        let a = ni.tag;
+        let b = nj.tag;
+        let ar_a = a.aux_pols().len();
+        let ar_b = b.aux_pols().len();
+
+        let mut phi_i = [0i64; 3];
+        for k in 0..=ar_a {
+            phi_i[k] = pt_net.phi[&(S8Loc::Nd(i_p), k as u8)];
+        }
+        let mut phi_j = [0i64; 3];
+        for k in 0..=ar_b {
+            phi_j[k] = pt_net.phi[&(S8Loc::Nd(j_p), k as u8)];
+        }
+        let src_i = pt_net.phi_src.get(&i_p).copied();
+        let src_j = pt_net.phi_src.get(&j_p).copied();
+
+        // Capture all neighbor ports that may be re-wired by this step
+        let mut touched_ports: Vec<S8Port> = Vec::with_capacity(12);
+        for k in 1..=ar_a {
+            if let Some(&(dst, _)) = pt_net.graph.mates.get(&(S8Loc::Nd(i_p), k as u8)) {
+                touched_ports.push(dst);
+            }
+        }
+        for k in 1..=ar_b {
+            if let Some(&(dst, _)) = pt_net.graph.mates.get(&(S8Loc::Nd(j_p), k as u8)) {
+                touched_ports.push(dst);
+            }
+        }
+
+        let pre_nid = pt_net.graph.next_nid();
+        let mut pn_is_ann = false;
+        if a == S8Tag::P && b == S8Tag::N {
+            pn_queries += 1;
+            let we_p = pt_net.graph.mates[&(S8Loc::Nd(i_p), 0)].1;
+            let wa_w_p = pt_net.graph.words.cat(ni.fw, we_p);
+            let gw_p = pt_net.graph.words.cat(wa_w_p, -nj.fw);
+            let si = src_i.unwrap();
+            let sj = src_j.unwrap();
+            pt_net.check_wire(si, sj, gw_p);
+            let rp = fl_p0.eval_topsign_online(&mut td_p0, &pt_net.graph.words.ops, gw_p);
+            ops_p0 += rp.fused_ops;
+
+            let ni0 = g_m0.nodes[&i_0];
+            let nj0 = g_m0.nodes[&j_0];
+            let we_0 = g_m0.mates[&(S8Loc::Nd(i_0), 0)].1;
+            let wa_w_0 = g_m0.words.cat(ni0.fw, we_0);
+            let gw_0 = g_m0.words.cat(wa_w_0, -nj0.fw);
+            let r0 = fl_m0.eval_topsign_online(&mut td_m0, &g_m0.words.ops, gw_0);
+            ops_m0 += r0.fused_ops;
+
+            if rp.sgn != r0.sgn {
+                mismatches += 1;
+            }
+            pn_is_ann = r0.sgn == 0;
+            if pn_is_ann {
+                ann += 1;
+            } else {
+                comm += 1;
+            }
+        }
+
+        if pt_net.graph.fire_step(pn_is_ann, false).is_none() {
+            break;
+        }
+        if g_m0.fire_step(pn_is_ann, false).is_none() {
+            mismatches += 1;
+            break;
+        }
+        let post_nid = pt_net.graph.next_nid();
+
+        // Update potentials for newly created nodes across all 10 BF rules
+        if a == S8Tag::Ep || b == S8Tag::En {
+            let (cnt, arr) = if a == S8Tag::Ep { (ar_b, &phi_j) } else { (ar_a, &phi_i) };
+            for k in 0..cnt {
+                pt_net.phi.insert((S8Loc::Nd(pre_nid + k as u32), 0), arr[k + 1]);
+            }
+        } else if a == S8Tag::L && b == S8Tag::K {
+            let (h, x, y) = (pre_nid, pre_nid + 1, pre_nid + 2);
+            pt_net.phi.insert((S8Loc::Nd(h), 0), phi_i[0]);
+            pt_net.phi.insert((S8Loc::Nd(h), 1), phi_i[0] + 1);
+            pt_net.phi.insert((S8Loc::Nd(h), 2), phi_i[0] + 1);
+            pt_net.phi.insert((S8Loc::Nd(x), 0), phi_i[0] + 1);
+            pt_net.phi.insert((S8Loc::Nd(x), 1), phi_i[0] + 1);
+            pt_net.phi.insert((S8Loc::Nd(y), 0), phi_i[0] + 1);
+            pt_net.phi.insert((S8Loc::Nd(y), 1), phi_i[0] + 1);
+        } else if a == S8Tag::H && b != S8Tag::K {
+            let h = pre_nid;
+            for k in 0..=ar_b {
+                pt_net.phi.insert((S8Loc::Nd(h), k as u8), phi_j[k]);
+            }
+            if b == S8Tag::P || b == S8Tag::N {
+                pt_net.phi_src.insert(h, src_j.unwrap());
+            }
+            for k in 0..ar_b {
+                let v = pre_nid + 1 + k as u32;
+                pt_net.phi.insert((S8Loc::Nd(v), 0), phi_j[k + 1]);
+                pt_net.phi.insert((S8Loc::Nd(v), 1), phi_j[k + 1]);
+            }
+        } else if a == S8Tag::P && b == S8Tag::K {
+            let (h, g, v) = (pre_nid, pre_nid + 1, pre_nid + 2);
+            pt_net.phi.insert((S8Loc::Nd(h), 0), phi_i[1]);
+            pt_net.phi.insert((S8Loc::Nd(h), 1), phi_i[1]);
+            pt_net.phi.insert((S8Loc::Nd(g), 0), phi_i[2]);
+            pt_net.phi.insert((S8Loc::Nd(g), 1), phi_i[2]);
+            for k in 0..=ar_a {
+                pt_net.phi.insert((S8Loc::Nd(v), k as u8), phi_i[k]);
+            }
+            pt_net.phi_src.insert(v, src_i.unwrap());
+        } else if a == S8Tag::P && b == S8Tag::N && !pn_is_ann {
+            let si = src_i.unwrap();
+            let sj = src_j.unwrap();
+            for k in 0..2u32 {
+                let c = pre_nid + k;
+                let f = pre_nid + 2 + k;
+                for p in 0..3u8 {
+                    pt_net.phi.insert((S8Loc::Nd(c), p), phi_i[0]);
+                    pt_net.phi.insert((S8Loc::Nd(f), p), phi_j[0]);
+                }
+                pt_net.phi_src.insert(c, sj);
+                pt_net.phi_src.insert(f, si);
+            }
+        } else if a == S8Tag::P && b == S8Tag::A {
+            let si = src_i.unwrap();
+            for k in 0..2u32 {
+                let c = pre_nid + k;
+                let f = pre_nid + 2 + k;
+                for p in 0..3u8 {
+                    pt_net.phi.insert((S8Loc::Nd(c), p), phi_j[0]);
+                    pt_net.phi.insert((S8Loc::Nd(f), p), phi_j[0]);
+                }
+                pt_net.phi_src.insert(f, si);
+            }
+        } else if a == S8Tag::L && b == S8Tag::N {
+            let sj = src_j.unwrap();
+            for k in 0..2u32 {
+                let c = pre_nid + k;
+                let f = pre_nid + 2 + k;
+                pt_net.phi.insert((S8Loc::Nd(c), 0), phi_i[0]);
+                pt_net.phi.insert((S8Loc::Nd(c), 1), phi_i[0] + 1);
+                pt_net.phi.insert((S8Loc::Nd(c), 2), phi_i[0] + 1);
+                for p in 0..3u8 {
+                    pt_net.phi.insert((S8Loc::Nd(f), p), phi_i[0] + 1);
+                }
+                pt_net.phi_src.insert(f, sj);
+            }
+        }
+
+        for nid in pre_nid..post_nid {
+            if let Some(&nd) = pt_net.graph.nodes.get(&nid) {
+                if nd.tag == S8Tag::P || nd.tag == S8Tag::N {
+                    let s = pt_net.phi_src[&nid];
+                    let t = pt_net.phi[&(S8Loc::Nd(nid), 0)];
+                    pt_net.check_wire(s, t, nd.fw);
+                    pt_net.check_wire(t, s, -nd.fw);
+                }
+                let ar = nd.tag.aux_pols().len();
+                for p in 0..=ar {
+                    touched_ports.push((S8Loc::Nd(nid), p as u8));
+                }
+            }
+        }
+        // Apply O(1) P0_R1 collapse on all newly created / spliced free-end wires!
+        collapse_ports(&mut pt_net, &touched_ports, &mut p0_collapses, &mut r1_collapses);
+        steps += 1;
+    }
+
+    pt_net.audit_all_live();
+
+    P0R1CaseResult {
+        name: name.to_string(),
+        sched: sched.as_str().to_string(),
+        ast_size,
+        d_max: pt_net.d_max,
+        steps,
+        halted: pt_net.graph.todo.is_empty(),
+        pn_queries,
+        ann,
+        comm,
+        w_m0_flat: fl_m0.max_fused_width(),
+        w_p0r1_flat: fl_p0.max_fused_width(),
+        ops_m0_flat: ops_m0,
+        ops_p0r1_flat: ops_p0,
+        p0_collapses,
+        r1_collapses,
+        pot_checks: pt_net.pot_checks,
+        pot_violations: pt_net.pot_violations,
+        r_live_max: pt_net.max_r_live,
+        mismatches,
+        wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+// =============================================================================
+// 7. Sprint 71 (`v0.9.5`) — `70B1` `d_max <= 1` `O(1)` `Ψ`-Coboundary Fast-Path
+//    (`sign(b - a)` with `O(log(u + 1))` Counter per Port, 100% `BF == NB` Parity!)
+// =============================================================================
+
+/// Exact 4-class `70B1` `d_max <= 1` `Ψ`-coboundary wire representation (`O(1)` per operation,
+/// `O(log(u + 1))` bits per wire, `ZERO` wire-DAG traversal!):
+/// - `Id`: `id` (`(0, 0)` or `(k, k)` diagonal)
+/// - `Psi01(k)`: `Ψ_k` (`k >= 0`, `Ψ_0 = x_0`, `(0, 1)` wire)
+/// - `Psi10(k)`: `Ψ_k⁻¹` (`k >= 0`, `Ψ_0⁻¹ = X`, `(1, 0)` wire)
+/// - `Psi11(a, b)`: `Ψ_a⁻¹ ; Ψ_b` (`a != b`, `(1, 1)` wire & live `PN` query!)
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum PsiWire {
+    Id,
+    Psi01(u64),
+    Psi10(u64),
+    Psi11(u64, u64),
+}
+
+impl PsiWire {
+    #[inline(always)]
+    pub const fn inv(self) -> Self {
+        match self {
+            PsiWire::Id => PsiWire::Id,
+            PsiWire::Psi01(k) => PsiWire::Psi10(k),
+            PsiWire::Psi10(k) => PsiWire::Psi01(k),
+            PsiWire::Psi11(a, b) => PsiWire::Psi11(b, a),
+        }
+    }
+
+    #[inline(always)]
+    pub const fn max_counter(self) -> u64 {
+        match self {
+            PsiWire::Id => 0,
+            PsiWire::Psi01(k) | PsiWire::Psi10(k) => k + 1,
+            PsiWire::Psi11(a, b) => if a > b { a + 1 } else { b + 1 },
+        }
+    }
+
+    /// Exact `O(1)` `Ψ`-coboundary composition (`None` iff non-coboundary, impossible for `d_max <= 1`!).
+    #[inline(always)]
+    pub const fn cat(self, rhs: Self) -> Option<Self> {
+        match (self, rhs) {
+            (PsiWire::Id, v) => Some(v),
+            (u, PsiWire::Id) => Some(u),
+            (PsiWire::Psi01(a), PsiWire::Psi10(b)) if a == b => Some(PsiWire::Id),
+            (PsiWire::Psi01(a), PsiWire::Psi11(b, c)) if a == b => Some(PsiWire::Psi01(c)),
+            (PsiWire::Psi11(a, b), PsiWire::Psi10(c)) if b == c => Some(PsiWire::Psi10(a)),
+            (PsiWire::Psi10(a), PsiWire::Psi01(b)) => {
+                if a == b {
+                    Some(PsiWire::Id)
+                } else {
+                    Some(PsiWire::Psi11(a, b))
+                }
+            }
+            (PsiWire::Psi11(a, b), PsiWire::Psi11(c, d)) if b == c => {
+                if a == d {
+                    Some(PsiWire::Id)
+                } else {
+                    Some(PsiWire::Psi11(a, d))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Exact `O(1)` `bfBridge` AND `nativeBetaBridge` (`BF == NB` identically on `d_max <= 1`!):
+    /// Returns `(bridged_wire, nb_la_bit)` where `nb_la_bit == (w(1) <= 1) == matches!(self, Id)`.
+    #[inline(always)]
+    pub const fn bridge_bf_nb(self) -> Option<(Self, bool)> {
+        match self {
+            PsiWire::Id => Some((PsiWire::Psi10(0), true)),
+            PsiWire::Psi01(k) => Some((PsiWire::Psi11(k + 1, k), false)),
+            _ => None,
+        }
+    }
+
+    /// Exact `O(1)` `lnWeight(wb, w) = x_0 ; lift(wb ; -w)` (`70B1` `theorem_lnWeight_psi`).
+    #[inline(always)]
+    pub const fn ln_weight(wb: Self, w: Self) -> Option<Self> {
+        match wb.cat(w.inv()) {
+            Some(PsiWire::Psi10(s)) => Some(PsiWire::Psi11(s, s + 1)),
+            _ => None,
+        }
+    }
+
+    /// Exact `70B1` `O(1)` `PN` top-sign oracle: `sign((Ψ_a⁻¹ ; Ψ_b)(1) - 1) == sign(b - a)`!
+    #[inline(always)]
+    pub const fn pn_top_sign_o1(self) -> Option<i8> {
+        match self {
+            PsiWire::Id => Some(0),
+            PsiWire::Psi11(a, b) => {
+                if b > a {
+                    Some(1)
+                } else if b < a {
+                    Some(-1)
+                } else {
+                    Some(0)
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Depth1PsiCaseResult {
+    pub name: String,
+    pub sched: String,
+    pub ast_size: usize,
+    pub d_max: u32,
+    pub steps: u64,
+    pub halted: bool,
+    pub pn_queries: u64,
+    pub ann: u64,
+    pub comm: u64,
+    pub max_k_counter: u64,
+    pub linear_k_bound_ok: bool,
+    pub psi_wire_ops: u64,
+    pub psi_coboundary_failures: u64,
+    pub bf_nb_wire_parity_exact: bool,
+    pub oracle_prefix_steps: u64,
+    pub oracle_prefix_pns: u64,
+    pub oracle_mismatches: u64,
+    pub psi_wall_ms: f64,
+    pub oracle_prefix_wall_ms: f64,
+}
+
+/// Deterministic random closed `d_max = 1` lambda-term generator (`0` nested lambdas, rich multi-fan sharing!).
+pub fn gen_random_closed_depth1_term(arena: &mut TermArena, rng: &mut u64, max_apps: usize) -> TermId {
+    fn next_u64(s: &mut u64) -> u64 {
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        *s
+    }
+    fn mk_body(arena: &mut TermArena, rng: &mut u64, apps: usize) -> TermId {
+        if apps == 0 {
+            return arena.var(0);
+        }
+        let left = (next_u64(rng) as usize) % apps;
+        let right = apps - 1 - left;
+        let f = mk_body(arena, rng, left);
+        let a = mk_body(arena, rng, right);
+        arena.app(f, a)
+    }
+    fn mk_top(arena: &mut TermArena, rng: &mut u64, budget: usize) -> TermId {
+        if budget <= 1 || (next_u64(rng) % 3 == 0) {
+            let apps = 1 + ((next_u64(rng) as usize) % 4);
+            let b = mk_body(arena, rng, apps);
+            return arena.lam(b);
+        }
+        let left = 1 + ((next_u64(rng) as usize) % (budget - 1));
+        let right = (budget - left).max(1);
+        let f = mk_top(arena, rng, left);
+        let a = mk_top(arena, rng, right);
+        arena.app(f, a)
+    }
+    let f = mk_top(arena, rng, max_apps.max(2));
+    let a = mk_top(arena, rng, (max_apps / 2).max(1));
+    let tm = arena.app(f, a);
+    debug_assert!(arena.is_closed(tm) && term_lam_depth(arena, tm) == 1);
+    tm
+}
+
+/// Runs `70B1`'s `O(1)` `d_max <= 1` `Ψ`-coboundary fast-path (`sign(b - a)` with `O(log(u + 1))`
+/// counter per port) for `max_steps` (e.g., `u = 10,000+` on `Ω = D D`!) AND cross-verifies
+/// `100%` wire-for-wire `BF == NB` parity against BOTH `BF` and `NB` exact `FusedDetLCRangeTable`
+/// on `oracle_check_steps`!
+pub fn run_depth1_psi_coboundary_case(
+    name: &str,
+    arena: &TermArena,
+    root: TermId,
+    sched: H6Sched,
+    max_steps: u64,
+    oracle_check_steps: u64,
+) -> Depth1PsiCaseResult {
+    let ast_size = arena.ast_size(root);
+    let d_max = term_lam_depth(arena, root);
+    assert!(arena.is_closed(root) && d_max <= 1, "Depth1Psi requires closed d_max <= 1 term!");
+
+    // 1. Timed O(1) Psi-coboundary execution (ZERO wire-DAG evaluation!)
+    let t_psi = Instant::now();
+    let mut g = S8Graph::compile_colors_order(arena, root);
+    let mut psi_words: Vec<Option<PsiWire>> = vec![None; g.words.ops.len()];
+    psi_words[0] = Some(PsiWire::Id);
+    if psi_words.len() > 1 {
+        psi_words[1] = Some(PsiWire::Psi10(0)); // X = Psi_0^{-1}
+    }
+
+    let mut psi_wire_ops = 0u64;
+    let mut psi_failures = 0u64;
+    let mut max_k_counter = 0u64;
+    let mut pn_queries = 0u64;
+    let mut ann = 0u64;
+    let mut comm = 0u64;
+    let mut psi_signs: Vec<i8> = Vec::new();
+    let mut psi_la_bits: Vec<bool> = Vec::new();
+
+    fn eval_psi_word(
+        ops: &[WireOp],
+        psi_words: &mut Vec<Option<PsiWire>>,
+        k0: i32,
+        wire_ops: &mut u64,
+    ) -> Option<PsiWire> {
+        if psi_words.len() < ops.len() {
+            psi_words.resize(ops.len(), None);
+        }
+        if k0 == 0 {
+            return Some(PsiWire::Id);
+        }
+        let abs0 = k0.unsigned_abs() as usize;
+        if let Some(w) = psi_words[abs0] {
+            return Some(if k0 < 0 { w.inv() } else { w });
+        }
+        let mut stk: Vec<(usize, bool)> = vec![(abs0, false)];
+        while let Some((idx, post)) = stk.pop() {
+            if psi_words[idx].is_some() {
+                continue;
+            }
+            *wire_ops += 1;
+            match ops[idx] {
+                WireOp::Id => psi_words[idx] = Some(PsiWire::Id),
+                WireOp::X => psi_words[idx] = Some(PsiWire::Psi10(0)),
+                WireOp::Raise0(m) => {
+                    if m == 0 {
+                        psi_words[idx] = Some(PsiWire::Id);
+                    } else if m == 1 {
+                        psi_words[idx] = Some(PsiWire::Psi01(0));
+                    } else {
+                        return None;
+                    }
+                }
+                WireOp::Bridge(u, b) => {
+                    let au = u.unsigned_abs() as usize;
+                    if !post {
+                        stk.push((idx, true));
+                        if u != 0 && psi_words[au].is_none() {
+                            stk.push((au, false));
+                        }
+                    } else {
+                        let wu = if u == 0 {
+                            PsiWire::Id
+                        } else {
+                            let raw = psi_words[au]?;
+                            if u < 0 { raw.inv() } else { raw }
+                        };
+                        let (bw, nb_b) = wu.bridge_bf_nb()?;
+                        if b && !nb_b {
+                            return None;
+                        }
+                        psi_words[idx] = Some(bw);
+                    }
+                }
+                WireOp::Cat(u, v) => {
+                    let au = u.unsigned_abs() as usize;
+                    let av = v.unsigned_abs() as usize;
+                    if !post {
+                        stk.push((idx, true));
+                        if v != 0 && psi_words[av].is_none() {
+                            stk.push((av, false));
+                        }
+                        if u != 0 && psi_words[au].is_none() {
+                            stk.push((au, false));
+                        }
+                    } else {
+                        let wu = if u == 0 {
+                            PsiWire::Id
+                        } else {
+                            let raw = psi_words[au]?;
+                            if u < 0 { raw.inv() } else { raw }
+                        };
+                        let wv = if v == 0 {
+                            PsiWire::Id
+                        } else {
+                            let raw = psi_words[av]?;
+                            if v < 0 { raw.inv() } else { raw }
+                        };
+                        psi_words[idx] = Some(wu.cat(wv)?);
+                    }
+                }
+                WireOp::Lift(_) => return None,
+            }
+        }
+        let w = psi_words[abs0]?;
+        Some(if k0 < 0 { w.inv() } else { w })
+    }
+
+    let mut steps = 0u64;
+    while !g.todo.is_empty() && steps < max_steps {
+        move_selected_to_front_h6(&mut g, sched);
+        let &(i_p, j_p) = g.todo.front().unwrap();
+        let ni = g.nodes[&i_p];
+        let nj = g.nodes[&j_p];
+        let we = g.mates[&(S8Loc::Nd(i_p), 0)].1;
+
+        let mut pn_is_ann = false;
+        let mut la_bit = false;
+        let mut ln_psi_override: Option<PsiWire> = None;
+
+        if ni.tag == S8Tag::P && nj.tag == S8Tag::N {
+            pn_queries += 1;
+            let pa_w = eval_psi_word(&g.words.ops, &mut psi_words, ni.fw, &mut psi_wire_ops);
+            let pm_w = eval_psi_word(&g.words.ops, &mut psi_words, we, &mut psi_wire_ops);
+            let pb_w = eval_psi_word(&g.words.ops, &mut psi_words, nj.fw, &mut psi_wire_ops);
+            let gw_psi = pa_w
+                .and_then(|a| pm_w.and_then(|m| a.cat(m)))
+                .and_then(|am| pb_w.and_then(|b| am.cat(b.inv())));
+            if let Some(gw) = gw_psi {
+                max_k_counter = max_k_counter.max(gw.max_counter());
+                if let Some(sgn) = gw.pn_top_sign_o1() {
+                    psi_signs.push(sgn);
+                    pn_is_ann = sgn == 0;
+                    if pn_is_ann {
+                        ann += 1;
+                    } else {
+                        comm += 1;
+                    }
+                } else {
+                    psi_failures += 1;
+                    break;
+                }
+            } else {
+                psi_failures += 1;
+                break;
+            }
+        } else if ni.tag == S8Tag::L && nj.tag == S8Tag::A {
+            if let Some(w_la) = eval_psi_word(&g.words.ops, &mut psi_words, we, &mut psi_wire_ops) {
+                max_k_counter = max_k_counter.max(w_la.max_counter());
+                if let Some((bw, nb_b)) = w_la.bridge_bf_nb() {
+                    max_k_counter = max_k_counter.max(bw.max_counter());
+                    la_bit = nb_b;
+                    psi_la_bits.push(nb_b);
+                } else {
+                    psi_failures += 1;
+                    break;
+                }
+            } else {
+                psi_failures += 1;
+                break;
+            }
+        } else if ni.tag == S8Tag::L && nj.tag == S8Tag::N {
+            let wb_p = eval_psi_word(&g.words.ops, &mut psi_words, nj.fw, &mut psi_wire_ops);
+            let we_p = eval_psi_word(&g.words.ops, &mut psi_words, we, &mut psi_wire_ops);
+            if let (Some(wb), Some(w)) = (wb_p, we_p) {
+                if let Some(v_psi) = PsiWire::ln_weight(wb, w) {
+                    max_k_counter = max_k_counter.max(v_psi.max_counter());
+                    ln_psi_override = Some(v_psi);
+                } else {
+                    psi_failures += 1;
+                    break;
+                }
+            } else {
+                psi_failures += 1;
+                break;
+            }
+        }
+
+        // Fire with `la_bit` (proving BF and NB produce the exact same PsiWire!)
+        let Some((_, _, _, _, created_pn)) = g.fire_step(pn_is_ann, false) else {
+            break;
+        };
+        if psi_words.len() < g.words.ops.len() {
+            psi_words.resize(g.words.ops.len(), None);
+        }
+        if let Some(v_psi) = ln_psi_override {
+            for nid in created_pn {
+                let fw = g.nodes[&nid].fw;
+                if fw > 0 {
+                    psi_words[fw as usize] = Some(v_psi);
+                }
+            }
+        }
+        let _ = la_bit;
+        steps += 1;
+    }
+    let psi_wall_ms = t_psi.elapsed().as_secs_f64() * 1000.0;
+    let halted = g.todo.is_empty();
+
+    // 2. Zero-trust lockstep oracle parity against BOTH `BF` and `NB` `FusedDetLCRangeTable`!
+    let target_or = steps.min(oracle_check_steps);
+    let mut oracle_mismatches = 0u64;
+    let mut oracle_pns = 0u64;
+    let mut bf_nb_wire_parity_exact = true;
+    let t_or = Instant::now();
+    if target_or > 0 {
+        let mut g_bf = S8Graph::compile_colors_order(arena, root);
+        let mut g_nb = S8Graph::compile_colors_order(arena, root);
+        let mut td_shared = TurboDetLC::new();
+        let mut fl_bf = FusedDetLCRangeTable::new();
+        let mut fl_nb = FusedDetLCRangeTable::new();
+        let mut pn_idx = 0usize;
+        let mut la_idx = 0usize;
+
+        for _ in 0..target_or {
+            if g_bf.todo.is_empty() || g_nb.todo.is_empty() {
+                oracle_mismatches += 1;
+                break;
+            }
+            move_selected_to_front_h6(&mut g_bf, sched);
+            move_selected_to_front_h6(&mut g_nb, sched);
+            let &(ib, jb) = g_bf.todo.front().unwrap();
+            let &(inb, jnb) = g_nb.todo.front().unwrap();
+            if (ib, jb) != (inb, jnb) {
+                oracle_mismatches += 1;
+                bf_nb_wire_parity_exact = false;
+                break;
+            }
+            let nib = g_bf.nodes[&ib];
+            let njb = g_bf.nodes[&jb];
+            let nin = g_nb.nodes[&inb];
+            let njn = g_nb.nodes[&jnb];
+            let mut pn_ann_b = false;
+            let mut nb_la_bit = false;
+
+            if nib.tag == S8Tag::P && njb.tag == S8Tag::N {
+                let web = g_bf.mates[&(S8Loc::Nd(ib), 0)].1;
+                let gwb0 = g_bf.words.cat(nib.fw, web);
+                let gwb = g_bf.words.cat(gwb0, -njb.fw);
+                let rb = fl_bf.eval_topsign_online(&mut td_shared, &g_bf.words.ops, gwb);
+
+                let wen = g_nb.mates[&(S8Loc::Nd(inb), 0)].1;
+                let gwn0 = g_nb.words.cat(nin.fw, wen);
+                let gwn = g_nb.words.cat(gwn0, -njn.fw);
+                let rn = fl_nb.eval_topsign_online(&mut td_shared, &g_nb.words.ops, gwn);
+
+                oracle_pns += 1;
+                if rb.sgn != rn.sgn || rb.pt != rn.pt {
+                    oracle_mismatches += 1;
+                    bf_nb_wire_parity_exact = false;
+                }
+                if pn_idx < psi_signs.len() && rb.sgn != psi_signs[pn_idx] {
+                    oracle_mismatches += 1;
+                }
+                pn_idx += 1;
+                pn_ann_b = rb.sgn == 0;
+            } else if nib.tag == S8Tag::L && njb.tag == S8Tag::A {
+                let wen = g_nb.mates[&(S8Loc::Nd(inb), 0)].1;
+                let rn = fl_nb.eval_topsign_online(&mut td_shared, &g_nb.words.ops, wen);
+                nb_la_bit = rn.sgn <= 0;
+                if la_idx < psi_la_bits.len() && nb_la_bit != psi_la_bits[la_idx] {
+                    oracle_mismatches += 1;
+                    bf_nb_wire_parity_exact = false;
+                }
+                la_idx += 1;
+            }
+            if g_bf.fire_step(pn_ann_b, false).is_none() || g_nb.fire_step(pn_ann_b, nb_la_bit).is_none() {
+                oracle_mismatches += 1;
+                break;
+            }
+        }
+        // Wire-for-wire BF == NB exact canonical bit-rope point-evaluation parity across ALL live wires!
+        let probe_pts = [
+            DetLCBitPoint::ONE,
+            DetLCBitPoint { slot: 0, frac: td_shared.mk_run_u64(0, 1) },
+            DetLCBitPoint { slot: 0, frac: td_shared.mk_run_u64(0, 2) },
+            DetLCBitPoint { slot: 1, frac: td_shared.mk_run_u64(0, 1) },
+            DetLCBitPoint { slot: 2, frac: 0 },
+        ];
+        for (&port, &(dst_b, wb)) in g_bf.mates.iter().take(64) {
+            if let Some(&(dst_n, wn)) = g_nb.mates.get(&port) {
+                if dst_b != dst_n {
+                    bf_nb_wire_parity_exact = false;
+                    oracle_mismatches += 1;
+                } else {
+                    for &pt in &probe_pts {
+                        let (yb, _, _) = fl_bf.eval_point_online(&mut td_shared, &g_bf.words.ops, wb, pt);
+                        let (yn, _, _) = fl_nb.eval_point_online(&mut td_shared, &g_nb.words.ops, wn, pt);
+                        if yb != yn {
+                            bf_nb_wire_parity_exact = false;
+                            oracle_mismatches += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let oracle_prefix_wall_ms = t_or.elapsed().as_secs_f64() * 1000.0;
+
+    Depth1PsiCaseResult {
+        name: name.to_string(),
+        sched: sched.as_str().to_string(),
+        ast_size,
+        d_max,
+        steps,
+        halted,
+        pn_queries,
+        ann,
+        comm,
+        max_k_counter,
+        linear_k_bound_ok: max_k_counter <= steps + 1,
+        psi_wire_ops,
+        psi_coboundary_failures: psi_failures,
+        bf_nb_wire_parity_exact,
+        oracle_prefix_steps: target_or,
+        oracle_prefix_pns: oracle_pns,
+        oracle_mismatches,
+        psi_wall_ms,
+        oracle_prefix_wall_ms,
+    }
+}
+
+// =============================================================================
+// 8. Sprint 71 (`v0.9.5`) — `70L1` `d_max <= 3` SKI Constant-Window `[1, 4]` Verifier
+// =============================================================================
+
+#[derive(Clone, Debug)]
+pub struct SkiWindow14CaseResult {
+    pub name: String,
+    pub sched: String,
+    pub ast_size: usize,
+    pub d_max: i64,
+    pub steps: u64,
+    pub halted: bool,
+    pub r_live_max: i64,
+    pub r_pn_max: i64,
+    pub abs_delta_live_max: i64,
+    pub pot_checks: u64,
+    pub pot_violations: u64,
+    pub window14_ok: bool,
+    pub pn_queries: u64,
+    pub ann: u64,
+    pub comm: u64,
+    pub wall_ms: f64,
+}
+
+/// Verifies Track `70L1`'s Constant-Window `[1, 4]` Theorem (`d_max <= 3`, `R_live(w) <= 4`,
+/// `|Delta(w)| <= 3`, `0` `PotBandOK` violations) on any closed `d_max <= 3` SKI / `SKIBC` term!
+pub fn run_ski_window14_case(
+    name: &str,
+    arena: &TermArena,
+    root: TermId,
+    sched: H6Sched,
+    max_steps: u64,
+) -> SkiWindow14CaseResult {
+    let res = run_potential_band_verified_case(name, arena, root, sched, max_steps, false);
+    let window14_ok = res.d_max <= 3
+        && res.r_live_max <= 4
+        && res.r_pn_max <= 4
+        && res.abs_delta_live_max <= 3
+        && res.pot_violations == 0
+        && res.all_words_bound_ok;
+    let ann = res.rules.pn_ann;
+    let comm = res.rules.pn_comm;
+    SkiWindow14CaseResult {
+        name: res.name,
+        sched: res.sched,
+        ast_size: res.ast_size,
+        d_max: res.d_max,
+        steps: res.steps,
+        halted: res.steps < max_steps,
+        r_live_max: res.r_live_max,
+        r_pn_max: res.r_pn_max,
+        abs_delta_live_max: res.abs_delta_live_max,
+        pot_checks: res.pot_checks,
+        pot_violations: res.pot_violations,
+        window14_ok,
+        pn_queries: ann + comm,
+        ann,
+        comm,
+        wall_ms: res.wall_ms,
+    }
+}

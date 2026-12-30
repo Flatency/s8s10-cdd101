@@ -1,0 +1,173 @@
+{
+  "version": "in4in_cuda_v16",
+  "device_name": "NVIDIA GeForce RTX 4080 Laptop GPU",
+  "sm_major": 8, "sm_minor": 9, "sm_count": 58, "peak_bw_gbs": 432.0,
+  "rt_head_bytes": 8,
+  "abi_pod_sizes": {"L0Slot":32,"L0BkSlot":32,"IOMsg":32,"L1RopeSlot":64,"L1BitSlot":64,"L1BitAuxSlot":64,"BigLimbSlot":64,"ZEntrySlot":32,"BasePtSlot":8,"CancelSlot":64,"OrbitSlot":64,"RtHeadSlot":8,"L0PotSlot":8},
+  "all_passed": true,
+  "total_v16_beta_queries": 0,
+  "potband_conservation_summary": {"total_checks":0,"total_violations":0,"p0_phi0_collapses":0,"p0_r1_collapses":0,"nb_la_pot0_o1_hits":0,"nb_la_band_o1_hits":0,"highray_o1_hits":0},
+  "conservation_58c_summary": {"total_audited":2417534,"total_violations":0,"group_d_titans_and_tests":0,"group_e_tower1":0,"group_f_cantor":0,"group_g_crucible58":0,"group_h_singularity61":0,"group_i_sprint63":0,"group_j_sprint65":0,"group_k_sprint68":0,"group_l_sprint69":0,"group_m_sprint70":0,"uni_tower2_50":2417534},
+  "conservation_63bc_summary": {"runs_audited":50,"violations":0,"total_merge_misses":1696748,"total_coalesce_merges":0,"max_w_table":29,"max_w_online":29},
+  "allocator_bench": {
+    "global_ms": 0.0000, "global_coal_pct": 0.00, "global_128b_txns": 0, "global_gbs": 0.00,
+    "warp_arena_ms": 0.0000, "warp_arena_coal_pct": 0.00, "warp_arena_128b_txns": 0, "warp_arena_gbs": 0.00,
+    "speedup": 0.000, "sb_pops": 0, "sb_pushes": 0, "sb_live": 0, "slot_live": 0, "leak_free": true
+  },
+  "omega_batched": [
+  ],
+  "tests_eal_batched": [
+  ],
+  "non_eal_full_device": [
+  ],
+  "group_e_verification": {
+    "cut64_gpu_test": {"checked":0,"eq":0,"ne":0,"mismatches":0,"leak_free":false},
+    "double_conj_m8_uncond_ablation": {"gpu_ms":0.0000,"gpu_cycles":0,"l1_steps":0,"peak_ze":0,"peak_ropes":0,"beta_queries":0,"parity":false,"leak_free":false},
+    "extra_ab": [
+    ],
+    "tests_non_eal_corpus": {"passed":0,"checked":0,"v04_ms":0.0000,"v08_ms":0.0000,"v04_cycles":0,"v08_cycles":0,"v04_l1":0,"v08_l1":0,"v04_bq":0,"v08_bq":0,"v04_io":0,"v08_io":0,"v04_pkz_sum":0,"v08_pkz_sum":0,"v04_pkb_sum":0,"v08_pkb_sum":0,"v08_gc":0,"v08_rt_hits":0,"v08_rt_ins":0,"v08_rt_frej":0,"v08_aff":0,"v08_ok":0,"v08_ofc":0,"v08_dcomm":0,"v08_dann":0,"v08_c64":0},
+    "e5_rangetable_dag_gpu_audit": [
+    ],
+    "e6_gpu_jumprope_fibword": {
+      "gpu_ms": 0.0000, "all_ok": true, "consec20_passed": 0, "consec20_max_hops": 0,
+      "live_bits_after": 0, "live_biglimbs_after": 0, "live_jumpblocks_after": 0, "peak_jumpblocks": 0,
+      "left_spine_jumps": 0, "left_spine_hops_saved": 0,
+      "rows": [
+        {"n":0,"bit_len":0,"dec_digits":0,"dec_prefix":"","left_depth":0,"pop1_jump_hops":0,"pop1_naive_hops":0,"pophalf_jump_hops":0,"pophalf_naive_hops":0,"pop3q_jump_hops":0,"pop3q_naive_hops":0,"pop1_jump_cycles":0,"pop1_naive_cycles":0,"pop1_speedup":0.000,"pophalf_jump_cycles":0,"pophalf_naive_cycles":0,"pophalf_speedup":0.000,"parity":false},
+        {"n":0,"bit_len":0,"dec_digits":0,"dec_prefix":"","left_depth":0,"pop1_jump_hops":0,"pop1_naive_hops":0,"pophalf_jump_hops":0,"pophalf_naive_hops":0,"pop3q_jump_hops":0,"pop3q_naive_hops":0,"pop1_jump_cycles":0,"pop1_naive_cycles":0,"pop1_speedup":0.000,"pophalf_jump_cycles":0,"pophalf_naive_cycles":0,"pophalf_speedup":0.000,"parity":false},
+        {"n":0,"bit_len":0,"dec_digits":0,"dec_prefix":"","left_depth":0,"pop1_jump_hops":0,"pop1_naive_hops":0,"pophalf_jump_hops":0,"pophalf_naive_hops":0,"pop3q_jump_hops":0,"pop3q_naive_hops":0,"pop1_jump_cycles":0,"pop1_naive_cycles":0,"pop1_speedup":0.000,"pophalf_jump_cycles":0,"pophalf_naive_cycles":0,"pophalf_speedup":0.000,"parity":false},
+        {"n":0,"bit_len":0,"dec_digits":0,"dec_prefix":"","left_depth":0,"pop1_jump_hops":0,"pop1_naive_hops":0,"pophalf_jump_hops":0,"pophalf_naive_hops":0,"pop3q_jump_hops":0,"pop3q_naive_hops":0,"pop1_jump_cycles":0,"pop1_naive_cycles":0,"pop1_speedup":0.000,"pophalf_jump_cycles":0,"pophalf_naive_cycles":0,"pophalf_speedup":0.000,"parity":false},
+        {"n":0,"bit_len":0,"dec_digits":0,"dec_prefix":"","left_depth":0,"pop1_jump_hops":0,"pop1_naive_hops":0,"pophalf_jump_hops":0,"pophalf_naive_hops":0,"pop3q_jump_hops":0,"pop3q_naive_hops":0,"pop1_jump_cycles":0,"pop1_naive_cycles":0,"pop1_speedup":0.000,"pophalf_jump_cycles":0,"pophalf_naive_cycles":0,"pophalf_speedup":0.000,"parity":false}
+      ]
+    },
+    "e6_gpu_dag_jumprope_symmask": {"gpu_ms":0.0000,"all_ok":true,"rt_head_bytes":8,"deep_height":0,"probes_checked":0,"probes_mismatches":0,"dag_ljumps":0,"ljump_entries":0,"symmask_stacks_checked":0,"symmask_mismatches":0,"post_reset_mismatches":0,"rt_fast_rejects":0},
+    "e7_orig_fast_comm_gpu_oracle_audit": {
+      "total_orig_fast_comm": 0, "total_dup_comm": 0, "total_dup_ann": 0, "total_audited": 0, "total_mismatches": 0, "total_58c_ainf_audited": 0, "total_58c_ainf_violations": 0, "tower1_58c_ainf_audited": 0, "tower1_58c_ainf_violations": 0,
+      "tests_corpus": {"passed":0,"checked":0,"gpu_ms":0.0000,"orig_fast_comm":0,"dup_comm":0,"dup_ann":0,"audited":0,"mismatches":0,"ainf_audited":0,"ainf_violations":0},
+      "titans": [
+      ]
+    }
+  },
+  "group_f_cantor_suite": {
+    "total_terms": 0, "total_audit_gc_checked": 0, "total_audit_gc_mismatches": 0, "total_audit_orig_checked": 0, "total_audit_orig_mismatches": 0, "total_audit_ainf_checked": 0, "total_audit_ainf_violations": 0,
+    "rows": [
+    ]
+  },
+  "group_g_crucible_58": {
+    "total_terms": 0, "total_audit_gc_checked": 0, "total_audit_gc_mismatches": 0, "total_audit_orig_checked": 0, "total_audit_orig_mismatches": 0, "total_audit_ainf_checked": 0, "total_audit_ainf_violations": 0,
+    "rows": [
+    ]
+  },
+  "group_h_singularity_61": {
+    "total_terms": 0, "total_audit_gc_checked": 0, "total_audit_gc_mismatches": 0, "total_audit_orig_checked": 0, "total_audit_orig_mismatches": 0, "total_audit_ainf_checked": 0, "total_audit_ainf_violations": 0,
+    "rows": [
+    ]
+  },
+  "group_i_sprint63": {
+    "total_terms": 0, "total_audit_gc_checked": 0, "total_audit_gc_mismatches": 0, "total_audit_orig_checked": 0, "total_audit_orig_mismatches": 0, "total_audit_ainf_checked": 0, "total_audit_ainf_violations": 0,
+    "rows": [
+    ]
+  },
+  "group_j_sprint65": {
+    "total_terms": 0, "total_audit_gc_checked": 0, "total_audit_gc_mismatches": 0, "total_audit_orig_checked": 0, "total_audit_orig_mismatches": 0, "total_audit_ainf_checked": 0, "total_audit_ainf_violations": 0,
+    "rows": [
+    ]
+  },
+  "group_k_sprint68": {
+    "k1_lcp_topdown": {
+      "gpu_ms": 0.0000, "all_ok": true, "pairs_checked": 0, "pairs_mismatches": 0, "pairs_td_bit_allocs": 0, "pairs_td_big_allocs": 0, "live_bits_after": 0, "live_biglimbs_after": 0,
+      "thue_morse": [
+        {"k":0,"rope_len":0,"expected_lcp":0,"td_lcp":0,"bs_lcp":0,"td_hops":0,"bs_work":0,"td_bit_allocs":0,"td_big_allocs":0,"bs_bit_allocs":0,"bs_big_allocs":0,"td_cycles":0,"bs_cycles":0,"cycle_speedup":0.000,"work_speedup":0.000,"parity":false},
+        {"k":0,"rope_len":0,"expected_lcp":0,"td_lcp":0,"bs_lcp":0,"td_hops":0,"bs_work":0,"td_bit_allocs":0,"td_big_allocs":0,"bs_bit_allocs":0,"bs_big_allocs":0,"td_cycles":0,"bs_cycles":0,"cycle_speedup":0.000,"work_speedup":0.000,"parity":false},
+        {"k":0,"rope_len":0,"expected_lcp":0,"td_lcp":0,"bs_lcp":0,"td_hops":0,"bs_work":0,"td_bit_allocs":0,"td_big_allocs":0,"bs_bit_allocs":0,"bs_big_allocs":0,"td_cycles":0,"bs_cycles":0,"cycle_speedup":0.000,"work_speedup":0.000,"parity":false},
+        {"k":0,"rope_len":0,"expected_lcp":0,"td_lcp":0,"bs_lcp":0,"td_hops":0,"bs_work":0,"td_bit_allocs":0,"td_big_allocs":0,"bs_bit_allocs":0,"bs_big_allocs":0,"td_cycles":0,"bs_cycles":0,"cycle_speedup":0.000,"work_speedup":0.000,"parity":false},
+        {"k":0,"rope_len":0,"expected_lcp":0,"td_lcp":0,"bs_lcp":0,"td_hops":0,"bs_work":0,"td_bit_allocs":0,"td_big_allocs":0,"bs_bit_allocs":0,"bs_big_allocs":0,"td_cycles":0,"bs_cycles":0,"cycle_speedup":0.000,"work_speedup":0.000,"parity":false},
+        {"k":0,"rope_len":0,"expected_lcp":0,"td_lcp":0,"bs_lcp":0,"td_hops":0,"bs_work":0,"td_bit_allocs":0,"td_big_allocs":0,"bs_bit_allocs":0,"bs_big_allocs":0,"td_cycles":0,"bs_cycles":0,"cycle_speedup":0.000,"work_speedup":0.000,"parity":false},
+        {"k":0,"rope_len":0,"expected_lcp":0,"td_lcp":0,"bs_lcp":0,"td_hops":0,"bs_work":0,"td_bit_allocs":0,"td_big_allocs":0,"bs_bit_allocs":0,"bs_big_allocs":0,"td_cycles":0,"bs_cycles":0,"cycle_speedup":0.000,"work_speedup":0.000,"parity":false}
+      ],
+      "fibonacci": [
+        {"n":0,"rope_len":0,"expected_lcp":0,"td_lcp":0,"bs_lcp":0,"td_hops":0,"bs_work":0,"td_bit_allocs":0,"td_big_allocs":0,"bs_bit_allocs":0,"bs_big_allocs":0,"td_cycles":0,"bs_cycles":0,"cycle_speedup":0.000,"work_speedup":0.000,"parity":false},
+        {"n":0,"rope_len":0,"expected_lcp":0,"td_lcp":0,"bs_lcp":0,"td_hops":0,"bs_work":0,"td_bit_allocs":0,"td_big_allocs":0,"bs_bit_allocs":0,"bs_big_allocs":0,"td_cycles":0,"bs_cycles":0,"cycle_speedup":0.000,"work_speedup":0.000,"parity":false},
+        {"n":0,"rope_len":0,"expected_lcp":0,"td_lcp":0,"bs_lcp":0,"td_hops":0,"bs_work":0,"td_bit_allocs":0,"td_big_allocs":0,"bs_bit_allocs":0,"bs_big_allocs":0,"td_cycles":0,"bs_cycles":0,"cycle_speedup":0.000,"work_speedup":0.000,"parity":false},
+        {"n":0,"rope_len":0,"expected_lcp":0,"td_lcp":0,"bs_lcp":0,"td_hops":0,"bs_work":0,"td_bit_allocs":0,"td_big_allocs":0,"bs_bit_allocs":0,"bs_big_allocs":0,"td_cycles":0,"bs_cycles":0,"cycle_speedup":0.000,"work_speedup":0.000,"parity":false},
+        {"n":0,"rope_len":0,"expected_lcp":0,"td_lcp":0,"bs_lcp":0,"td_hops":0,"bs_work":0,"td_bit_allocs":0,"td_big_allocs":0,"bs_bit_allocs":0,"bs_big_allocs":0,"td_cycles":0,"bs_cycles":0,"cycle_speedup":0.000,"work_speedup":0.000,"parity":false}
+      ]
+    },
+    "k2_highway4_comb_orbit": {
+      "gpu_ms": 0.0000, "all_ok": true, "live_ropes_after": 0, "live_bits_after": 0, "live_biglimbs_after": 0,
+      "rows": [
+        {"k":0,"bumps":0,"h4_base_evals":0,"h4_orbit_jumps":0,"h4_steps_skipped":0,"h4_cycles":0,"flat_ran":false,"flat_cycles":0,"flat_l1_steps":0,"cycle_speedup":0.000,"oracle_match":false,"flat_match":false},
+        {"k":0,"bumps":0,"h4_base_evals":0,"h4_orbit_jumps":0,"h4_steps_skipped":0,"h4_cycles":0,"flat_ran":false,"flat_cycles":0,"flat_l1_steps":0,"cycle_speedup":0.000,"oracle_match":false,"flat_match":false},
+        {"k":0,"bumps":0,"h4_base_evals":0,"h4_orbit_jumps":0,"h4_steps_skipped":0,"h4_cycles":0,"flat_ran":false,"flat_cycles":0,"flat_l1_steps":0,"cycle_speedup":0.000,"oracle_match":false,"flat_match":false},
+        {"k":0,"bumps":0,"h4_base_evals":0,"h4_orbit_jumps":0,"h4_steps_skipped":0,"h4_cycles":0,"flat_ran":false,"flat_cycles":0,"flat_l1_steps":0,"cycle_speedup":0.000,"oracle_match":false,"flat_match":false},
+        {"k":0,"bumps":0,"h4_base_evals":0,"h4_orbit_jumps":0,"h4_steps_skipped":0,"h4_cycles":0,"flat_ran":false,"flat_cycles":0,"flat_l1_steps":0,"cycle_speedup":0.000,"oracle_match":false,"flat_match":false},
+        {"k":0,"bumps":0,"h4_base_evals":0,"h4_orbit_jumps":0,"h4_steps_skipped":0,"h4_cycles":0,"flat_ran":false,"flat_cycles":0,"flat_l1_steps":0,"cycle_speedup":0.000,"oracle_match":false,"flat_match":false},
+        {"k":0,"bumps":0,"h4_base_evals":0,"h4_orbit_jumps":0,"h4_steps_skipped":0,"h4_cycles":0,"flat_ran":false,"flat_cycles":0,"flat_l1_steps":0,"cycle_speedup":0.000,"oracle_match":false,"flat_match":false},
+        {"k":0,"bumps":0,"h4_base_evals":0,"h4_orbit_jumps":0,"h4_steps_skipped":0,"h4_cycles":0,"flat_ran":false,"flat_cycles":0,"flat_l1_steps":0,"cycle_speedup":0.000,"oracle_match":false,"flat_match":false},
+        {"k":0,"bumps":0,"h4_base_evals":0,"h4_orbit_jumps":0,"h4_steps_skipped":0,"h4_cycles":0,"flat_ran":false,"flat_cycles":0,"flat_l1_steps":0,"cycle_speedup":0.000,"oracle_match":false,"flat_match":false},
+        {"k":0,"bumps":0,"h4_base_evals":0,"h4_orbit_jumps":0,"h4_steps_skipped":0,"h4_cycles":0,"flat_ran":false,"flat_cycles":0,"flat_l1_steps":0,"cycle_speedup":0.000,"oracle_match":false,"flat_match":false},
+        {"k":0,"bumps":0,"h4_base_evals":0,"h4_orbit_jumps":0,"h4_steps_skipped":0,"h4_cycles":0,"flat_ran":false,"flat_cycles":0,"flat_l1_steps":0,"cycle_speedup":0.000,"oracle_match":false,"flat_match":false},
+        {"k":0,"bumps":0,"h4_base_evals":0,"h4_orbit_jumps":0,"h4_steps_skipped":0,"h4_cycles":0,"flat_ran":false,"flat_cycles":0,"flat_l1_steps":0,"cycle_speedup":0.000,"oracle_match":false,"flat_match":false},
+        {"k":0,"bumps":0,"h4_base_evals":0,"h4_orbit_jumps":0,"h4_steps_skipped":0,"h4_cycles":0,"flat_ran":false,"flat_cycles":0,"flat_l1_steps":0,"cycle_speedup":0.000,"oracle_match":false,"flat_match":false}
+      ]
+    },
+    "k3_fixes_ge_one_parity": [
+    ],
+    "k4_cascutlc_bf_h2h": {
+      "total_terms": 0, "total_audit_gc_checked": 0, "total_audit_gc_mismatches": 0, "total_audit_orig_checked": 0, "total_audit_orig_mismatches": 0, "total_audit_ainf_checked": 0, "total_audit_ainf_violations": 0, "total_audit_fge1_checked": 0, "total_audit_fge1_mismatches": 0,
+      "rows": [
+      ]
+    }
+  },
+  "group_l_sprint69": {
+    "l1a_highway5_pieceslp_symbolic": {
+      "gpu_ms": 0.0000, "all_ok": true, "num_rows": 0, "live_ropes_after": 0, "live_bits_after": 0, "live_biglimbs_after": 0,
+      "rows": [
+      ]
+    },
+    "l1b_closed_utlc_multicomb": {
+      "total_terms": 0, "total_audit_gc_checked": 0, "total_audit_gc_mismatches": 0, "total_audit_orig_checked": 0, "total_audit_orig_mismatches": 0, "total_audit_ainf_checked": 0, "total_audit_ainf_violations": 0, "total_audit_fge1_checked": 0, "total_audit_fge1_mismatches": 0,
+      "rows": [
+      ]
+    },
+    "l2_68c2_jumppow_detlc": {
+      "gpu_ms": 0.0000, "all_ok": true, "native_sbp_td_hops": 0, "native_sbp_td_allocs": 0, "live_bits_after": 0, "live_biglimbs_after": 0,
+      "rows": [
+        {"name":"PowExpTower(5)","dag_size":0,"height":0,"length_bits":0,"table_entries":0,"table_exact_ok":false,"left_hops":0,"right_hops":0,"strip_hops":0,"dropped_ones_bits":0,"heavy_mid_hops":0,"heavy_mid_pow_mod":0,"lcp_steps":0,"lcp_alt_steps":0,"lcp_lo":0,"lcp_hi":0,"query_cycles":0,"native_bitslp_ok":false,"mismatches":0},
+        {"name":"PowExpTower(10)","dag_size":0,"height":0,"length_bits":0,"table_entries":0,"table_exact_ok":false,"left_hops":0,"right_hops":0,"strip_hops":0,"dropped_ones_bits":0,"heavy_mid_hops":0,"heavy_mid_pow_mod":0,"lcp_steps":0,"lcp_alt_steps":0,"lcp_lo":0,"lcp_hi":0,"query_cycles":0,"native_bitslp_ok":false,"mismatches":0},
+        {"name":"SameBasePow(2^64,2^64-1)","dag_size":0,"height":0,"length_bits":0,"table_entries":0,"table_exact_ok":false,"left_hops":0,"right_hops":0,"strip_hops":0,"dropped_ones_bits":0,"heavy_mid_hops":0,"heavy_mid_pow_mod":0,"lcp_steps":0,"lcp_alt_steps":0,"lcp_lo":0,"lcp_hi":0,"query_cycles":0,"native_bitslp_ok":false,"mismatches":0},
+        {"name":"Fib(100)++0++1^(2^64)","dag_size":0,"height":0,"length_bits":0,"table_entries":0,"table_exact_ok":false,"left_hops":0,"right_hops":0,"strip_hops":0,"dropped_ones_bits":0,"heavy_mid_hops":0,"heavy_mid_pow_mod":0,"lcp_steps":0,"lcp_alt_steps":0,"lcp_lo":0,"lcp_hi":0,"query_cycles":0,"native_bitslp_ok":false,"mismatches":0},
+        {"name":"Fib(100)^(2^30)","dag_size":0,"height":0,"length_bits":0,"table_entries":0,"table_exact_ok":false,"left_hops":0,"right_hops":0,"strip_hops":0,"dropped_ones_bits":0,"heavy_mid_hops":0,"heavy_mid_pow_mod":0,"lcp_steps":0,"lcp_alt_steps":0,"lcp_lo":0,"lcp_hi":0,"query_cycles":0,"native_bitslp_ok":false,"mismatches":0},
+        {"name":"Fib(1000)","dag_size":0,"height":0,"length_bits":0,"table_entries":0,"table_exact_ok":false,"left_hops":0,"right_hops":0,"strip_hops":0,"dropped_ones_bits":0,"heavy_mid_hops":0,"heavy_mid_pow_mod":0,"lcp_steps":0,"lcp_alt_steps":0,"lcp_lo":0,"lcp_hi":0,"query_cycles":0,"native_bitslp_ok":false,"mismatches":0},
+        {"name":"ThueMorse(1000)","dag_size":0,"height":0,"length_bits":0,"table_entries":0,"table_exact_ok":false,"left_hops":0,"right_hops":0,"strip_hops":0,"dropped_ones_bits":0,"heavy_mid_hops":0,"heavy_mid_pow_mod":0,"lcp_steps":0,"lcp_alt_steps":0,"lcp_lo":0,"lcp_hi":0,"query_cycles":0,"native_bitslp_ok":false,"mismatches":0}
+      ]
+    }
+  },
+  "group_m_sprint70": {
+    "m1_p0r1_double_squeeze": {
+      "total_terms": 0, "total_phi0_collapses": 0, "total_r1_collapses": 0, "total_potband_checks": 0, "total_potband_violations": 0, "total_audit_gc_checked": 0, "total_audit_gc_mismatches": 0,
+      "rows": [
+      ]
+    },
+    "m2a_highray_and_depth1_psi": {
+      "gpu_ms": 0.0000, "all_ok": true, "wires_checked": 0, "pts_checked": 0, "o1_hits": 0, "hr_mismatches": 0, "tot_o1_cycles": 0, "tot_full_cycles": 0, "psi_matrix_checked": 0, "psi_matrix_mismatches": 0, "psi_bf_checked": 0, "psi_bf_mismatches": 0, "psi_ln_checked": 0, "psi_ln_mismatches": 0, "psi_o1_cycles": 0, "psi_l1_cycles": 0, "live_ropes_after": 0, "live_bits_after": 0, "live_biglimbs_after": 0
+    },
+    "m2b_nb_bf_oracle_live": [
+    ],
+    "m3a_fgj_and_h6_bandslp": {
+      "gpu_ms": 0.0000, "all_ok": true, "fgj_all_ok": false, "h6_all_ok": false, "live_ropes_after": 0, "live_bits_after": 0, "live_biglimbs_after": 0,
+      "fgj_rows": [
+        {"name":"ContractCell_65536","rem":0,"jumps":0,"steps_skipped":0,"fgj_cycles":0,"naive_ran":false,"naive_cycles":0,"cycle_speedup":0.000,"oracle_ok":false,"naive_match":false},
+        {"name":"ContractCell_2pow30","rem":0,"jumps":0,"steps_skipped":0,"fgj_cycles":0,"naive_ran":false,"naive_cycles":0,"cycle_speedup":0.000,"oracle_ok":false,"naive_match":false},
+        {"name":"ExpandCell_65536","rem":0,"jumps":0,"steps_skipped":0,"fgj_cycles":0,"naive_ran":false,"naive_cycles":0,"cycle_speedup":0.000,"oracle_ok":false,"naive_match":false},
+        {"name":"NegRay_d-3_65536","rem":0,"jumps":0,"steps_skipped":0,"fgj_cycles":0,"naive_ran":false,"naive_cycles":0,"cycle_speedup":0.000,"oracle_ok":false,"naive_match":false},
+        {"name":"ZeroRay_dz+2_65536","rem":0,"jumps":0,"steps_skipped":0,"fgj_cycles":0,"naive_ran":false,"naive_cycles":0,"cycle_speedup":0.000,"oracle_ok":false,"naive_match":false}
+      ],
+      "h6_bandslp_rows": [
+      ]
+    },
+    "m3b_dpn_f9_champions": [
+    ]
+  },
+  "uni_tower2_50": {"passed":50,"checked":50,"streams":11,"gpu_ms":134067.2707,"gpu_cycles":1619886861592,"total_u":29369050,"total_l1":88352867,"beta_queries":0,"io_msgs":0,"rt_hits":8826053,"rt_inserts":1696748,"rt_merges":0,"max_w_table":29,"max_w_online":29,"ainf_audited":2417534,"ainf_violations":0,"max_peak_l0":2050071,"max_peak_bits":1555}
+}

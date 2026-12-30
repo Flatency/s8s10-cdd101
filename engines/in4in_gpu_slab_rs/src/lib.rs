@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Track 70F1: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.9.4`)
+//! Track 71F1: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.9.5`)
 //!
 //! Next-Generation Flagship Hardware-First Converged Flat-Slab Engine:
 //! - 100% Safe (`#![forbid(unsafe_code)]`), Zero-Dependency, Zero-Heap-Per-Node
@@ -7,6 +7,21 @@
 //!   `L0BkSlot=32B`, `L1RopeSlot=64B`, `L1BitSlot=64B`, `L1BitAuxSlot=64B`, `BigLimbSlot=64B`,
 //!   `ZEntrySlot=32B`, `BasePtSlot=8B`, `IOMsg=32B`) AND 4 `RangeTable_DAG` POD widths
 //!   (`RtHead=8B`, `RtRecSlot=32B`, `DagRopeNode=64B`, `DagJumpNode=32B`) — `+0B`!
+//! - `v0.9.5` Upgrades (`71B1` + `70C1` + `70B1` + `70I1` + `70L1` + `69G3` + `PR #10` + `71F1`):
+//!   - **Highway #8 (`71B1` + `69G3` + `70I1`) Multi-Slot Compact-Window `[s_lo, s_hi]` `BandSLP` (`src/highway8.rs`)**:
+//!     Full 7-constructor `SlotBandNode` (`AtomicSlot`, `LiftSlot`, `ShiftSlot`, `PowSlot`, `CompSlot`,
+//!     `ConjSlot`, unbounded `ResidualBand` with ZERO `cost <= 48` cliff!) + `O(1)` disjoint-slot
+//!     commutation/dispatch + `lift(u);lift(v)=lift(u;v)` homomorphism fusion + `69G3` `O(log rem)`
+//!     `FixedGermJump` (contracting/expanding `Cell`, `ZeroRay`, positive/negative `Ray`) +
+//!     Budget-Dovetailed `DualViewH8` (`P0_R1 || M0`, `<= 2*min` ops, `0`-mismatch parity) +
+//!     `PR #10` causal birth-slot screen diagnostics (`passive`/`no-pair`/`distinct`/`unresolved`) —
+//!     crushing `Slot1TrapDAG(k=1..50)` (`2^{50}` slot-1 pieces in `< 1 ms`, `W_{H8} <= 2`),
+//!     `70I1` Weapon 14 Breaker Class I (`w14_xover_se_dpn_3593`, `w14_xover_fifo_3611`) AND
+//!     Class II (`w14_xover_se_dpn_2943`, `w14_xover_fifo_3321`), and `FixedGermJump(2^{30})`!
+//!   - **Extended `src/potential_band.rs` (`70C1` + `70B1` + `70L1`)**:
+//!     - `70C1` `O(1)` metadata-only `P0_R1` (`φ(a) == 0 || R_ub(w) <= 1`) free-end collapse (`0` mismatches, `0` `PotBandOK` violations),
+//!     - `70B1` `d_max <= 1` `O(1)` `Ψ`-coboundary fast-path (`sign(b - a)`, `O(log(u+1))` counter per port, `100%` wire-for-wire `BF == NB` parity on `Ω(10,000+)`, `T_n T_m`, and random `d_max = 1` terms),
+//!     - `70L1` `d_max <= 3` SKI constant-window `[1, 4]` verification (`R_live <= 4` across `SKIBC` titans, `0` violations, `SKIBC` `0`-`COMM` preservation vs `PureSKI`)!
 //! - `v0.9.4` Upgrades (`69B6` + `69G1` + `70F1`):
 //!   - **Highway #6 (`69B6`) `BandSLP` Multi-Band Lift-Grammar & Exact Free-Group Cancellation (`src/highway6.rs`)**:
 //!     Zero-randomness, zero-hashing `ExactFGBandStore` (exact associative `top_node`, `z_node`, and
@@ -182,6 +197,7 @@ pub mod heavy_jump;
 pub mod highway4;
 pub mod highway5;
 pub mod highway6;
+pub mod highway8;
 pub mod layer0;
 pub mod layer1;
 pub mod potential_band;
