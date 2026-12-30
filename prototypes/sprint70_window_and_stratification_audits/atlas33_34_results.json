@@ -1,0 +1,847 @@
+{
+  "sprint": "70E1",
+  "track": "34/34 Zero-Choice Atlas Milestone (55,726 > 55,000 Unfiltered Words!) & Historic Dormant-e9 Closure",
+  "pillar1_atlas33_AsymL12R4_zc4e1_zc11e9": {
+    "family": "Asym_L12R4_zc4e1_zc11e9",
+    "term_structure": "((L_12 x)(R_4 y))[x := zc4_e1, y := zc11_e9] (HISTORIC FIRST e9-containing dormant-e9 Side-A sharp onset!)",
+    "cells": 86,
+    "ast_size": 106,
+    "is_closed": true,
+    "onset_step": 2391,
+    "W_count": 809,
+    "total_unfiltered_words": 1618,
+    "max_L": 407,
+    "max_word_len": 240,
+    "rational_net_parity": {
+      "steps_checked": 2391,
+      "halted": false,
+      "diffs": 0,
+      "comms": 875
+    },
+    "sharp_onset_pre_W808": {
+      "W": 808,
+      "twin_reps": 1526,
+      "has_K4": false,
+      "is_3col": true,
+      "is_4col": true
+    },
+    "sharp_onset_W809": {
+      "W": 809,
+      "twin_reps": 1531,
+      "has_K4": false,
+      "is_3col": false,
+      "is_4col": true
+    },
+    "peeling": {
+      "free_total": 190,
+      "peeled": 190,
+      "unpeeled": 0,
+      "nkB": 268,
+      "killers": 291
+    },
+    "h7_verts": 7,
+    "h7_edges": 11,
+    "h7_type": "Moser spindle M_7 (minimal 4-chromatic K_4-free graph)",
+    "h7_directed_tri": [
+      0,
+      2,
+      6
+    ],
+    "wfa3_exact_int": {
+      "pos_err": 0,
+      "neg_err": 0,
+      "M_pos1": [
+        1,
+        1,
+        0,
+        1,
+        0,
+        1,
+        0,
+        -1,
+        0
+      ],
+      "M_neg1": [
+        0,
+        -1,
+        -1,
+        1,
+        0,
+        -1,
+        0,
+        0,
+        1
+      ],
+      "M_neg1_order4": true,
+      "num_custom": 182,
+      "num_zero": 291,
+      "max_abs": 637488744241431002087,
+      "max_digits": 21,
+      "tot_mat_muls": 81393
+    },
+    "nfa4": {
+      "init": 1,
+      "acc": 15,
+      "custom": 72,
+      "contracted_from_custom": 72,
+      "full": 315,
+      "zero": 291,
+      "pos_err": 0,
+      "neg_err": 0
+    },
+    "exact_verdict": "Side A (r_K = 3 < 4 = r_+ = r_NFA) -- HISTORIC FIRST e9-containing dormant-e9 Side-A sharp onset!"
+  },
+  "pillar2_atlas34_CplR2L7_zc6e4": {
+    "family": "Cpl_R2L7_zc6e4",
+    "term_structure": "(lam x. (R_2 x)(L_7 x)) zc6_e4 (coupled-left-square active-e4 closed zero-Church Side-B closure)",
+    "cells": 42,
+    "ast_size": 50,
+    "is_closed": true,
+    "h7_onset_step": 5349,
+    "h7_onset_W": 1082,
+    "obs_activation_step": 8109,
+    "W_count": 1718,
+    "total_unfiltered_words": 3436,
+    "e4_delay_law": {
+      "delta_W": 636,
+      "delta_steps": 2760
+    },
+    "max_L": 1700,
+    "max_word_len": 560,
+    "rational_net_parity": {
+      "steps_checked": 8109,
+      "halted": false,
+      "diffs": 0,
+      "comms": 1883
+    },
+    "graph_at_W1081_preH7": {
+      "W": 1081,
+      "twin_reps": 1555,
+      "has_K4": false,
+      "is_3col": true,
+      "is_4col": true
+    },
+    "graph_at_W1082_H7": {
+      "W": 1082,
+      "twin_reps": 1562,
+      "has_K4": false,
+      "is_3col": false,
+      "is_4col": true
+    },
+    "graph_at_W1718_obsE4": {
+      "W": 1718,
+      "twin_reps": 2571,
+      "has_K4": false,
+      "is_3col": false,
+      "is_4col": true
+    },
+    "obs_e4_witness": {
+      "m": 4,
+      "mid": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        53,
+        -48
+      ],
+      "pre": [
+        3,
+        -5
+      ],
+      "tail": [
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        4,
+        -2
+      ],
+      "verified_words": "28/28 (13 W + 15 B)",
+      "max_W_idx": 1717,
+      "max_B_idx": 1357
+    },
+    "nfa4": {
+      "init": 1,
+      "acc": 3,
+      "custom": 170,
+      "contracted_from_custom": 344,
+      "full": 1141,
+      "zero": 1043,
+      "pos_err": 0,
+      "neg_err": 0
+    },
+    "exact_verdict": "Side B (omega = 3 < 4 = r_K = r_+ = r_NFA) -- coupled-left-square active-e4 (1^5, m=4) closure, all-time record 3,436w, completes 34/34 Atlas & SMASHES 55,000 unfiltered words (55,726 total)!"
+  },
+  "atlas34_registry": {
+    "total_families": 34,
+    "side_A_count": 18,
+    "side_B_count": 16,
+    "total_W_pos": 27863,
+    "total_unfiltered_words": 55726,
+    "milestone_55000_exceeded_by": 726,
+    "exponents_covered": [
+      "e1",
+      "e2",
+      "e3",
+      "e4",
+      "e5",
+      "e6",
+      "e7",
+      "e8",
+      "e9"
+    ],
+    "dichotomy_law": "18/18 pure-e1/dormant-e2..e9 onset = Side A (r_K=3 < 4=r_+=r_NFA), 16/16 active-e2..e4 K_4-free onset = Side B (omega=3 < 4=r_K=r_+=r_NFA), ZERO exceptions! At m=5 (e5), K_4 overtakes 1^6 before activation.",
+    "taxonomy_e1_e9": {
+      "pure-e1": {
+        "count": 10,
+        "side": "Side A",
+        "total_W_pos": 6198,
+        "total_unfiltered_words": 12396,
+        "families": [
+          "ZeroC_k4_d5_e1",
+          "utNestLK4D5E1",
+          "utNestLK4D6E1",
+          "Cpl_XL5_n4e1",
+          "Cpl_H7jK1_ZeroC4e1",
+          "Cpl_H7jK1_n4e1",
+          "Cpl_H7jK1_IterMyc_n4e1",
+          "DblZeroC_k4e1_k5e1",
+          "Cpl_3way_L5R3_B3_N5",
+          "Cpl_n4e1_n5e1"
+        ]
+      },
+      "dormant-e2": {
+        "count": 1,
+        "side": "Side A",
+        "total_W_pos": 900,
+        "total_unfiltered_words": 1800,
+        "families": [
+          "Asym_L6R4_n4e1_n4e2"
+        ]
+      },
+      "dormant-e3": {
+        "count": 1,
+        "side": "Side A",
+        "total_W_pos": 860,
+        "total_unfiltered_words": 1720,
+        "families": [
+          "Asym_L6R4_zc4e1_zc5e3"
+        ]
+      },
+      "dormant-e4": {
+        "count": 1,
+        "side": "Side A",
+        "total_W_pos": 782,
+        "total_unfiltered_words": 1564,
+        "families": [
+          "Asym_L7R4_zc4e1_zc6e4"
+        ]
+      },
+      "dormant-e5": {
+        "count": 1,
+        "side": "Side A",
+        "total_W_pos": 787,
+        "total_unfiltered_words": 1574,
+        "families": [
+          "Asym_L8R4_zc4e1_zc7e5"
+        ]
+      },
+      "dormant-e6": {
+        "count": 1,
+        "side": "Side A",
+        "total_W_pos": 791,
+        "total_unfiltered_words": 1582,
+        "families": [
+          "Asym_L9R4_zc4e1_zc8e6"
+        ]
+      },
+      "dormant-e7": {
+        "count": 1,
+        "side": "Side A",
+        "total_W_pos": 797,
+        "total_unfiltered_words": 1594,
+        "families": [
+          "Asym_L10R4_zc4e1_zc9e7"
+        ]
+      },
+      "dormant-e8": {
+        "count": 1,
+        "side": "Side A",
+        "total_W_pos": 803,
+        "total_unfiltered_words": 1606,
+        "families": [
+          "Asym_L11R4_zc4e1_zc10e8"
+        ]
+      },
+      "dormant-e9": {
+        "count": 1,
+        "side": "Side A",
+        "total_W_pos": 809,
+        "total_unfiltered_words": 1618,
+        "families": [
+          "Asym_L12R4_zc4e1_zc11e9"
+        ]
+      },
+      "active-e2": {
+        "count": 9,
+        "side": "Side B",
+        "total_W_pos": 5391,
+        "total_unfiltered_words": 10782,
+        "families": [
+          "utNestLK4D5E2",
+          "Cpl_XL5_n4e2",
+          "Cpl_L5R2_n4e2",
+          "Cpl_H7jK1_ZeroC4e2",
+          "Cpl_H7jK1_n4e2",
+          "DblZeroC_k4e1_k4e2",
+          "DblZeroC_k5e1_k4e2",
+          "DblH7_n4e1_n4e2",
+          "Asym_R4L6_n4e1_n4e2"
+        ]
+      },
+      "active-e3": {
+        "count": 2,
+        "side": "Side B",
+        "total_W_pos": 1776,
+        "total_unfiltered_words": 3552,
+        "families": [
+          "Asym_R4L6_zc4e1_zc5e3",
+          "ZeroC_k5_d6_e3"
+        ]
+      },
+      "active-e4": {
+        "count": 5,
+        "side": "Side B",
+        "total_W_pos": 7969,
+        "total_unfiltered_words": 15938,
+        "families": [
+          "Asym_R4L7_zc4e1_zc6e4",
+          "ZeroC_k6_d7_e4",
+          "Cpl_L7R2_zc6e4",
+          "Cpl_XL7_zc6e4",
+          "Cpl_R2L7_zc6e4"
+        ]
+      },
+      "active-e5_K4_overtake_boundary": {
+        "count": 0,
+        "atlas_status": "Excluded from K_4-free Side B; machine-proved in Sprint 67E2 (E5K4OvertakeClosure.lean)",
+        "representative": "ZeroC_k7_d8_e5(12161) -- pre-1^6 K_4 at W=1,859 (st=9,637) overtakes 1^6 at W=2,412 (st=12,161) by +553w / +2,524st"
+      }
+    },
+    "families": [
+      {
+        "idx": 1,
+        "name": "ZeroC_k4_d5_e1",
+        "cells": 30,
+        "ast": 36,
+        "step": 1456,
+        "W": 496,
+        "words_2W": 992,
+        "onset_regime": "pure-e1",
+        "r_K": 3,
+        "r_NFA": 4,
+        "side": "Side A",
+        "sprint": "57E"
+      },
+      {
+        "idx": 2,
+        "name": "utNestLK4D5E1",
+        "cells": 32,
+        "ast": 39,
+        "step": 1464,
+        "W": 499,
+        "words_2W": 998,
+        "onset_regime": "pure-e1",
+        "r_K": 3,
+        "r_NFA": 4,
+        "side": "Side A",
+        "sprint": "53E/56E"
+      },
+      {
+        "idx": 3,
+        "name": "utNestLK4D6E1",
+        "cells": 34,
+        "ast": 41,
+        "step": 1715,
+        "W": 625,
+        "words_2W": 1250,
+        "onset_regime": "pure-e1",
+        "r_K": 3,
+        "r_NFA": 4,
+        "side": "Side A",
+        "sprint": "56E"
+      },
+      {
+        "idx": 4,
+        "name": "Cpl_XL5_n4e1",
+        "cells": 34,
+        "ast": 41,
+        "step": 1497,
+        "W": 512,
+        "words_2W": 1024,
+        "onset_regime": "pure-e1",
+        "r_K": 3,
+        "r_NFA": 4,
+        "side": "Side A",
+        "sprint": "54E"
+      },
+      {
+        "idx": 5,
+        "name": "Cpl_H7jK1_ZeroC4e1",
+        "cells": 38,
+        "ast": 44,
+        "step": 1890,
+        "W": 662,
+        "words_2W": 1324,
+        "onset_regime": "pure-e1",
+        "r_K": 3,
+        "r_NFA": 4,
+        "side": "Side A",
+        "sprint": "60E"
+      },
+      {
+        "idx": 6,
+        "name": "Cpl_H7jK1_n4e1",
+        "cells": 40,
+        "ast": 47,
+        "step": 1959,
+        "W": 691,
+        "words_2W": 1382,
+        "onset_regime": "pure-e1",
+        "r_K": 3,
+        "r_NFA": 4,
+        "side": "Side A",
+        "sprint": "56E-58E"
+      },
+      {
+        "idx": 7,
+        "name": "Cpl_H7jK1_IterMyc_n4e1",
+        "cells": 50,
+        "ast": 57,
+        "step": 1830,
+        "W": 594,
+        "words_2W": 1188,
+        "onset_regime": "pure-e1",
+        "r_K": 3,
+        "r_NFA": 4,
+        "side": "Side A",
+        "sprint": "61E"
+      },
+      {
+        "idx": 8,
+        "name": "DblZeroC_k4e1_k5e1",
+        "cells": 62,
+        "ast": 76,
+        "step": 1864,
+        "W": 587,
+        "words_2W": 1174,
+        "onset_regime": "pure-e1",
+        "r_K": 3,
+        "r_NFA": 4,
+        "side": "Side A",
+        "sprint": "62E"
+      },
+      {
+        "idx": 9,
+        "name": "Cpl_3way_L5R3_B3_N5",
+        "cells": 64,
+        "ast": 79,
+        "step": 2772,
+        "W": 908,
+        "words_2W": 1816,
+        "onset_regime": "pure-e1",
+        "r_K": 3,
+        "r_NFA": 4,
+        "side": "Side A",
+        "sprint": "59E"
+      },
+      {
+        "idx": 10,
+        "name": "Cpl_n4e1_n5e1",
+        "cells": 66,
+        "ast": 82,
+        "step": 1998,
+        "W": 624,
+        "words_2W": 1248,
+        "onset_regime": "pure-e1",
+        "r_K": 3,
+        "r_NFA": 4,
+        "side": "Side A",
+        "sprint": "57E/58E"
+      },
+      {
+        "idx": 11,
+        "name": "Asym_L6R4_n4e1_n4e2",
+        "cells": 64,
+        "ast": 79,
+        "step": 2512,
+        "W": 900,
+        "words_2W": 1800,
+        "onset_regime": "dormant-e2",
+        "r_K": 3,
+        "r_NFA": 4,
+        "side": "Side A",
+        "sprint": "63E"
+      },
+      {
+        "idx": 12,
+        "name": "Asym_L6R4_zc4e1_zc5e3",
+        "cells": 62,
+        "ast": 76,
+        "step": 2513,
+        "W": 860,
+        "words_2W": 1720,
+        "onset_regime": "dormant-e3",
+        "r_K": 3,
+        "r_NFA": 4,
+        "side": "Side A",
+        "sprint": "64E"
+      },
+      {
+        "idx": 13,
+        "name": "Asym_L7R4_zc4e1_zc6e4",
+        "cells": 67,
+        "ast": 81,
+        "step": 2203,
+        "W": 782,
+        "words_2W": 1564,
+        "onset_regime": "dormant-e4",
+        "r_K": 3,
+        "r_NFA": 4,
+        "side": "Side A",
+        "sprint": "65E"
+      },
+      {
+        "idx": 14,
+        "name": "Asym_L8R4_zc4e1_zc7e5",
+        "cells": 70,
+        "ast": 86,
+        "step": 2237,
+        "W": 787,
+        "words_2W": 1574,
+        "onset_regime": "dormant-e5",
+        "r_K": 3,
+        "r_NFA": 4,
+        "side": "Side A",
+        "sprint": "66E"
+      },
+      {
+        "idx": 15,
+        "name": "Asym_L9R4_zc4e1_zc8e6",
+        "cells": 74,
+        "ast": 91,
+        "step": 2259,
+        "W": 791,
+        "words_2W": 1582,
+        "onset_regime": "dormant-e6",
+        "r_K": 3,
+        "r_NFA": 4,
+        "side": "Side A",
+        "sprint": "67E2"
+      },
+      {
+        "idx": 16,
+        "name": "Asym_L10R4_zc4e1_zc9e7",
+        "cells": 78,
+        "ast": 96,
+        "step": 2303,
+        "W": 797,
+        "words_2W": 1594,
+        "onset_regime": "dormant-e7",
+        "r_K": 3,
+        "r_NFA": 4,
+        "side": "Side A",
+        "sprint": "68E2"
+      },
+      {
+        "idx": 17,
+        "name": "Asym_L11R4_zc4e1_zc10e8",
+        "cells": 82,
+        "ast": 101,
+        "step": 2347,
+        "W": 803,
+        "words_2W": 1606,
+        "onset_regime": "dormant-e8",
+        "r_K": 3,
+        "r_NFA": 4,
+        "side": "Side A",
+        "sprint": "69E1"
+      },
+      {
+        "idx": 18,
+        "name": "Asym_L12R4_zc4e1_zc11e9",
+        "cells": 86,
+        "ast": 106,
+        "step": 2391,
+        "W": 809,
+        "words_2W": 1618,
+        "onset_regime": "dormant-e9",
+        "r_K": 3,
+        "r_NFA": 4,
+        "side": "Side A",
+        "sprint": "70E1"
+      },
+      {
+        "idx": 19,
+        "name": "utNestLK4D5E2",
+        "cells": 32,
+        "ast": 39,
+        "step": 1681,
+        "W": 475,
+        "words_2W": 950,
+        "onset_regime": "active-e2",
+        "r_K": 4,
+        "r_NFA": 4,
+        "side": "Side B",
+        "sprint": "55E/56E"
+      },
+      {
+        "idx": 20,
+        "name": "Cpl_XL5_n4e2",
+        "cells": 34,
+        "ast": 41,
+        "step": 1714,
+        "W": 488,
+        "words_2W": 976,
+        "onset_regime": "active-e2",
+        "r_K": 4,
+        "r_NFA": 4,
+        "side": "Side B",
+        "sprint": "55E"
+      },
+      {
+        "idx": 21,
+        "name": "Cpl_L5R2_n4e2",
+        "cells": 36,
+        "ast": 43,
+        "step": 1794,
+        "W": 510,
+        "words_2W": 1020,
+        "onset_regime": "active-e2",
+        "r_K": 4,
+        "r_NFA": 4,
+        "side": "Side B",
+        "sprint": "55E"
+      },
+      {
+        "idx": 22,
+        "name": "Cpl_H7jK1_ZeroC4e2",
+        "cells": 38,
+        "ast": 44,
+        "step": 1996,
+        "W": 565,
+        "words_2W": 1130,
+        "onset_regime": "active-e2",
+        "r_K": 4,
+        "r_NFA": 4,
+        "side": "Side B",
+        "sprint": "60E"
+      },
+      {
+        "idx": 23,
+        "name": "Cpl_H7jK1_n4e2",
+        "cells": 40,
+        "ast": 47,
+        "step": 2079,
+        "W": 594,
+        "words_2W": 1188,
+        "onset_regime": "active-e2",
+        "r_K": 4,
+        "r_NFA": 4,
+        "side": "Side B",
+        "sprint": "58E"
+      },
+      {
+        "idx": 24,
+        "name": "DblZeroC_k4e1_k4e2",
+        "cells": 60,
+        "ast": 73,
+        "step": 2609,
+        "W": 781,
+        "words_2W": 1562,
+        "onset_regime": "active-e2",
+        "r_K": 4,
+        "r_NFA": 4,
+        "side": "Side B",
+        "sprint": "61E"
+      },
+      {
+        "idx": 25,
+        "name": "DblZeroC_k5e1_k4e2",
+        "cells": 62,
+        "ast": 76,
+        "step": 2053,
+        "W": 586,
+        "words_2W": 1172,
+        "onset_regime": "active-e2",
+        "r_K": 4,
+        "r_NFA": 4,
+        "side": "Side B",
+        "sprint": "62E"
+      },
+      {
+        "idx": 26,
+        "name": "DblH7_n4e1_n4e2",
+        "cells": 64,
+        "ast": 79,
+        "step": 2693,
+        "W": 810,
+        "words_2W": 1620,
+        "onset_regime": "active-e2",
+        "r_K": 4,
+        "r_NFA": 4,
+        "side": "Side B",
+        "sprint": "59E"
+      },
+      {
+        "idx": 27,
+        "name": "Asym_R4L6_n4e1_n4e2",
+        "cells": 64,
+        "ast": 79,
+        "step": 2094,
+        "W": 582,
+        "words_2W": 1164,
+        "onset_regime": "active-e2",
+        "r_K": 4,
+        "r_NFA": 4,
+        "side": "Side B",
+        "sprint": "63E"
+      },
+      {
+        "idx": 28,
+        "name": "Asym_R4L6_zc4e1_zc5e3",
+        "cells": 62,
+        "ast": 76,
+        "step": 4031,
+        "W": 944,
+        "words_2W": 1888,
+        "onset_regime": "active-e3",
+        "r_K": 4,
+        "r_NFA": 4,
+        "side": "Side B",
+        "sprint": "64E"
+      },
+      {
+        "idx": 29,
+        "name": "ZeroC_k5_d6_e3",
+        "cells": 34,
+        "ast": 41,
+        "step": 3435,
+        "W": 832,
+        "words_2W": 1664,
+        "onset_regime": "active-e3",
+        "r_K": 4,
+        "r_NFA": 4,
+        "side": "Side B",
+        "sprint": "66E"
+      },
+      {
+        "idx": 30,
+        "name": "Asym_R4L7_zc4e1_zc6e4",
+        "cells": 67,
+        "ast": 81,
+        "step": 7817,
+        "W": 1640,
+        "words_2W": 3280,
+        "onset_regime": "active-e4",
+        "r_K": 4,
+        "r_NFA": 4,
+        "side": "Side B",
+        "sprint": "65E"
+      },
+      {
+        "idx": 31,
+        "name": "ZeroC_k6_d7_e4",
+        "cells": 38,
+        "ast": 46,
+        "step": 6734,
+        "W": 1468,
+        "words_2W": 2936,
+        "onset_regime": "active-e4",
+        "r_K": 4,
+        "r_NFA": 4,
+        "side": "Side B",
+        "sprint": "67E2"
+      },
+      {
+        "idx": 32,
+        "name": "Cpl_L7R2_zc6e4",
+        "cells": 42,
+        "ast": 50,
+        "step": 7421,
+        "W": 1631,
+        "words_2W": 3262,
+        "onset_regime": "active-e4",
+        "r_K": 4,
+        "r_NFA": 4,
+        "side": "Side B",
+        "sprint": "68E2"
+      },
+      {
+        "idx": 33,
+        "name": "Cpl_XL7_zc6e4",
+        "cells": 40,
+        "ast": 48,
+        "step": 7075,
+        "W": 1512,
+        "words_2W": 3024,
+        "onset_regime": "active-e4",
+        "r_K": 4,
+        "r_NFA": 4,
+        "side": "Side B",
+        "sprint": "69E1"
+      },
+      {
+        "idx": 34,
+        "name": "Cpl_R2L7_zc6e4",
+        "cells": 42,
+        "ast": 50,
+        "step": 8109,
+        "W": 1718,
+        "words_2W": 3436,
+        "onset_regime": "active-e4",
+        "r_K": 4,
+        "r_NFA": 4,
+        "side": "Side B",
+        "sprint": "70E1"
+      }
+    ]
+  },
+  "lean_hygiene": {
+    "Atlas33SideAClosure.lean": {
+      "lines": 3828,
+      "bytes": 319610,
+      "theorems_pub": 181,
+      "theorems_priv": 26,
+      "theorems_total": 207,
+      "olean_exists": true,
+      "rawForb": 0,
+      "codeForb": 0
+    },
+    "Atlas34SideBClosure.lean": {
+      "lines": 3924,
+      "bytes": 492683,
+      "theorems_pub": 176,
+      "theorems_priv": 28,
+      "theorems_total": 204,
+      "olean_exists": true,
+      "rawForb": 0,
+      "codeForb": 0
+    }
+  },
+  "axiom_audit_clean": {
+    "verified_theorems": 19,
+    "zero_axiom_theorems": 5,
+    "propext_quot_only_theorems": 14,
+    "classical_choice_count": 0,
+    "sorryAx_count": 0,
+    "ofReduceBool_count": 0,
+    "trustCompiler_count": 0,
+    "constructive_propext_quot_only": true
+  },
+  "elapsed_s": 15.15
+}

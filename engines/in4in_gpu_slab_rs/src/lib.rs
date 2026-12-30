@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Track 69F1: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.9.3`)
+//! Track 70F1: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.9.4`)
 //!
 //! Next-Generation Flagship Hardware-First Converged Flat-Slab Engine:
 //! - 100% Safe (`#![forbid(unsafe_code)]`), Zero-Dependency, Zero-Heap-Per-Node
@@ -7,6 +7,23 @@
 //!   `L0BkSlot=32B`, `L1RopeSlot=64B`, `L1BitSlot=64B`, `L1BitAuxSlot=64B`, `BigLimbSlot=64B`,
 //!   `ZEntrySlot=32B`, `BasePtSlot=8B`, `IOMsg=32B`) AND 4 `RangeTable_DAG` POD widths
 //!   (`RtHead=8B`, `RtRecSlot=32B`, `DagRopeNode=64B`, `DagJumpNode=32B`) — `+0B`!
+//! - `v0.9.4` Upgrades (`69B6` + `69G1` + `70F1`):
+//!   - **Highway #6 (`69B6`) `BandSLP` Multi-Band Lift-Grammar & Exact Free-Group Cancellation (`src/highway6.rs`)**:
+//!     Zero-randomness, zero-hashing `ExactFGBandStore` (exact associative `top_node`, `z_node`, and
+//!     nested `cost_node` monoids on `TurboDetLC` with deep-lift delegation) + general `R`-band
+//!     `BandNode` (`s_lo >= 0, R >= 1`, `lift^s` normalization) + Open-Residual `BandForm`
+//!     (`G = R_L ; C ; R_R` identically on all of `(0, ∞)` with all 5 free-group boundary-split rules)
+//!     + unit-band & high-band (`R > 1`) canonical DAG-memoized orbit automata, crushing ALL `69B4`/`69B6`
+//!     OpenBox & `STR = 7` champions (`OpenBox2Lam_v3_I(k=2..7)[se_dpn]` `W_h6 <= 6`, `canon_fgl == 8`;
+//!     `OpenBox2Lam_v3_B(k=2..7)[se_dpn]` `W_h6 <= 16`; `OpenBox2Lam_v1(k=2..10)[outer]` `W_h6 <= 20`;
+//!     `dpn_f9_v5` & `dpn_f9_v9` `W_h6 <= 12`; `dpn_f4_v7` `W_h6 <= 16`), symbolic `OpenBoxLiftTowerDAG(1..50)`
+//!     (`2^{50}` lifted `R > 1` bands in `< 1 ms`!), and all 5 `v0.9.3` Highway #5 breakers (`0` regression)!
+//!   - **`69G1` Universal Potential-Band Conservation Verifier & `O(1)` High-Ray Wire Shortcut (`src/potential_band.rs`)**:
+//!     Exact port potential tracking `φ(p) ∈ {0, ..., d_max(t)}` across all `10` `BF` `OpNet` rules,
+//!     live-verifying `Δ(w) == φ(b) - φ(a)` and `R_live(w) <= φ(a) + 1 <= d_max(t) + 1` (`0` violations
+//!     across `100,000+` live port checks!) + `O(1)` high-ray shortcut (`x >= φ(a) + 1 => x + φ(b) - φ(a)`
+//!     with zero wire-DAG traversal, bit-exact parity vs full `FusedDetLCRangeTable`!), plus `69G1`
+//!     unrestricted `sqX(k) = X^{2^k}` contrast (`R_min = 2^k + 1`) and `W(k) = 5*W(k-2) + 1` verification!
 //! - `v0.9.3` Upgrades (`69B4` + `68C2` + `69F1`):
 //!   - **Highway #5 (`69B4`) `PieceSLP` Multi-Nonterminal Affine-Shift Grammar Solver (`src/highway5.rs`)**:
 //!     Zero-randomness, zero-hashing exact Conjugate-Shift Support decomposition (`SlpNode` / `SlpStepDesc`)
@@ -164,8 +181,10 @@ pub mod fast_layer0;
 pub mod heavy_jump;
 pub mod highway4;
 pub mod highway5;
+pub mod highway6;
 pub mod layer0;
 pub mod layer1;
+pub mod potential_band;
 pub mod rangetable_dag;
 pub mod rank_gramcut;
 pub mod slab;

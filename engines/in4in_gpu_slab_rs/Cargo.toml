@@ -1,8 +1,8 @@
 [package]
 name = "in4in_gpu_slab_rs"
-version = "0.9.3"
+version = "0.9.4"
 edition = "2021"
-description = "Track 69F1: Flagship Safe-Rust Flat-Slab Engine IN4IN-HW v0.9.3 (69B4 Highway #5 PieceSLP Multi-Nonterminal Affine-Shift Grammar Solver + 68C2 UnifiedJumpPowDetLC Pow & 4-Way Heavy-Path Binary-Lifting Tables + Highway #4 + FixesGeOne Gauge Erasure + Zero unsafe + +0B PODs)"
+description = "Track 70F1: Flagship Safe-Rust Flat-Slab Engine IN4IN-HW v0.9.4 (69B6 Highway #6 BandSLP Multi-Band Lift-Grammar & Exact Free-Group Cancellation + 69G1 Universal Potential-Band Conservation Verifier & O(1) High-Ray Wire Shortcut + Highway #5 + 68C2 UnifiedJumpPowDetLC + Zero unsafe + +0B PODs)"
 
 [dependencies]
 

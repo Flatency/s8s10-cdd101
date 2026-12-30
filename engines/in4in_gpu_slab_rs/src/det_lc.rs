@@ -6118,6 +6118,10 @@ impl DetLCBitOpNet {
         net
     }
 
+    pub fn next_nid(&self) -> u32 {
+        self.next_nid
+    }
+
     fn alloc_node(&mut self, tag: S8Tag, fw: i32, orig: u32) -> u32 {
         let nid = self.next_nid;
         self.next_nid += 1;
@@ -7321,7 +7325,7 @@ pub fn apply_fused_piece(td: &mut TurboDetLC, pc: FusedPiece, pt: DetLCBitPoint)
     }
 }
 
-fn zero_ray_to_cell(td: &mut TurboDetLC, min_z: u64, slope_sh: i64) -> FusedPiece {
+pub(crate) fn zero_ray_to_cell(td: &mut TurboDetLC, min_z: u64, slope_sh: i64) -> FusedPiece {
     let in_p = if min_z > 0 { td.mk_run_u64(0, min_z) } else { 0 };
     let out_z = (min_z as i128 - slope_sh as i128).max(0) as u64;
     let out_p = if out_z > 0 { td.mk_run_u64(0, out_z) } else { 0 };
@@ -9217,6 +9221,10 @@ impl S8Graph {
             }
             self.link_ports(a, cur, w);
         }
+    }
+
+    pub fn next_nid(&self) -> u32 {
+        self.next_nid
     }
 
     fn alloc_node(&mut self, tag: S8Tag, fw: i32, orig: u32) -> u32 {

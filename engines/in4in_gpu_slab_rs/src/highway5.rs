@@ -90,7 +90,7 @@ struct TravCacheEntry {
 /// **HIGHWAY #5: Multi-Nonterminal `PieceSLP` Solver (`PieceSLPSolver`)**.
 pub struct PieceSLPSolver {
     pub h4: SymbolicCombSolver,
-    slp_pool: Vec<SlpNode>,
+    pub(crate) slp_pool: Vec<SlpNode>,
     slp_memo: BTreeMap<i32, Option<usize>>,
     slp_step_memo: BTreeMap<i32, Option<SlpStepDesc>>,
     slp_canon_map: BTreeMap<Vec<(u64, u32)>, u32>,
@@ -147,7 +147,7 @@ impl PieceSLPSolver {
 
     /// Fast exact leading-zero rope prepending (avoids redundant DetLC seam re-parses!).
     #[inline]
-    fn prepend_zeros_rope(td: &mut TurboDetLC, u: u32, c: u64) -> u32 {
+    pub(crate) fn prepend_zeros_rope(td: &mut TurboDetLC, u: u32, c: u64) -> u32 {
         if c == 0 {
             return u;
         }
@@ -174,7 +174,7 @@ impl PieceSLPSolver {
     /// Exact positive `u64` left-shift (strips `d` leading zeros WITHOUT mutating trailing ones!
     /// Sound for BOTH canonical dyadic points and cell prefixes `p1, p2` that end in `1`!).
     #[inline]
-    fn shift_z_pos(td: &mut TurboDetLC, frac: u32, d: u64) -> u32 {
+    pub(crate) fn shift_z_pos(td: &mut TurboDetLC, frac: u32, d: u64) -> u32 {
         if d == 0 {
             return frac;
         }
@@ -183,7 +183,7 @@ impl PieceSLPSolver {
 
     /// Exact signed `i128` zero-count shift (`d < 0` prepends `|d|` zeros, `d > 0` strips `d` zeros).
     #[inline]
-    fn shift_z_signed(td: &mut TurboDetLC, frac: u32, d: i128) -> u32 {
+    pub(crate) fn shift_z_signed(td: &mut TurboDetLC, frac: u32, d: i128) -> u32 {
         if d == 0 {
             return frac;
         }
@@ -196,7 +196,7 @@ impl PieceSLPSolver {
 
     /// Exact conjugation `σ_c(pc)` for `c >= 0` on `slot = 0` pieces in `O(1)` DetLC seam work!
     #[inline]
-    fn shift_piece_pos_fast(td: &mut TurboDetLC, pc: FusedPiece, c: u64) -> FusedPiece {
+    pub(crate) fn shift_piece_pos_fast(td: &mut TurboDetLC, pc: FusedPiece, c: u64) -> FusedPiece {
         if c == 0 {
             return pc;
         }
@@ -240,7 +240,7 @@ impl PieceSLPSolver {
     }
 
     #[inline(always)]
-    fn is_usable_zray_val(z: (i128, i128)) -> bool {
+    pub(crate) fn is_usable_zray_val(z: (i128, i128)) -> bool {
         let (a, p) = z;
         let req = 0i128.max(-p).max(a);
         req <= 24 && i128_to_i64_safe(a).is_some()
@@ -650,7 +650,7 @@ impl PieceSLPSolver {
         None
     }
 
-    fn get_slp_node(
+    pub(crate) fn get_slp_node(
         &mut self,
         td: &mut TurboDetLC,
         words: &[WireOp],
@@ -765,7 +765,7 @@ impl PieceSLPSolver {
         found
     }
 
-    fn get_slp_step_desc(
+    pub(crate) fn get_slp_step_desc(
         &mut self,
         td: &mut TurboDetLC,
         words: &[WireOp],
@@ -942,7 +942,7 @@ impl PieceSLPSolver {
         Some((pc_acc?, f_now))
     }
 
-    fn eval_slp_node(
+    pub(crate) fn eval_slp_node(
         &mut self,
         td: &mut TurboDetLC,
         words: &[WireOp],
@@ -965,7 +965,7 @@ impl PieceSLPSolver {
         Some((pc, DetLCBitPoint { slot: 0, frac: out_f }))
     }
 
-    fn eval_slp_step_once(
+    pub(crate) fn eval_slp_step_once(
         &mut self,
         td: &mut TurboDetLC,
         words: &[WireOp],
@@ -1453,7 +1453,7 @@ impl PieceSLPSolver {
         }
     }
 
-    fn eval_power_comb_orbit(
+    pub(crate) fn eval_power_comb_orbit(
         &mut self,
         td: &mut TurboDetLC,
         words: &[WireOp],
@@ -1710,7 +1710,7 @@ impl PieceSLPSolver {
         (pc_acc, cur_pt)
     }
 
-    fn get_conj_pow_desc_fast(
+    pub(crate) fn get_conj_pow_desc_fast(
         &mut self,
         words: &[WireOp],
         g: i32,
@@ -1803,7 +1803,7 @@ impl PieceSLPSolver {
     // D. Core Highway #5 Evaluation Dispatch (`PieceSLP` FIRST!)
     // -------------------------------------------------------------------------
 
-    fn eval_core_inner(
+    pub(crate) fn eval_core_inner(
         &mut self,
         td: &mut TurboDetLC,
         words: &[WireOp],

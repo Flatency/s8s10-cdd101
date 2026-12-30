@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! CLI Benchmark & Hardware Telemetry Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.9.3`).
+//! CLI Benchmark & Hardware Telemetry Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.9.4`).
 
 use std::env;
 use std::fs;
@@ -15,9 +15,12 @@ use in4in_gpu_slab_rs::benchmarks::{
     make_cpl_3way_l32_tmrk4_n4_sk_b3, make_cpl_3way_l5r3, make_cpl_4_l64_rk6_n4_rk6_b3_743,
     make_cpl_h7_nke, make_cpl_h7jk1_zeroc4e1, make_cpl_h7jk1_zeroc4e2, make_ct_arg_loop,
     make_ct_t2, make_d_alt_s1, make_dbl_zeroc_k4e1_k4e2, make_dbl_zeroc_k4e1_k5e1,
-    make_dbl_zeroc_k5e1_k4e2, make_dead_fan, make_double_conj_m, make_evo_325, make_exp_rocket,
+    make_dbl_zeroc_k5e1_k4e2, make_dead_fan, make_double_conj_m, make_dpn_f4_v7_k7s5_t0w6a4,
+    make_dpn_f9_v5_k5s2_t7w0a2, make_dpn_f9_v9_k6s7_t7w5a5, make_evo_325, make_exp_rocket,
     make_fc_4step, make_fib_comb_casc, make_ho_cant_sq, make_min_b68f0_lin, make_nb_s509_casc,
-    make_nestl_k5_d6_e2, make_omega, make_rc2_dsh1, make_rc2_not_c2g, make_read_pn,
+    make_nestl_k5_d6_e2, make_omega, make_open_box_2lam, make_open_box_mlam, make_open_box_v3,
+    make_open_box_v3_let_bump, make_rc2_dsh1, make_rc2_not_c2g, make_read_pn,
+    make_c2_tower,
     make_shared_fib_core_ua_ub, make_shared_nest_cant_ua, make_shared_nest_sq_ua,
     make_shared_tm_core_ua_ub, make_sq_alt_f0f1, make_sq_c2_on_cant, make_sub_bump_bf_k2s4,
     make_subset_sum_casc, make_t_dual_tqbf, make_t_eq_tqbf, make_thue_morse_comb_casc,
@@ -58,6 +61,14 @@ use in4in_gpu_slab_rs::highway4::{
 use in4in_gpu_slab_rs::highway5::{
     run_highway5_closed_utlc_case, run_symbolic_fib_comb_dag, run_symbolic_signed_bflw_comb_dag,
     run_symbolic_thue_morse_comb_dag, H5Sched,
+};
+use in4in_gpu_slab_rs::highway6::{
+    dissect_highway6_base_tower, run_highway6_closed_utlc_case,
+    run_symbolic_openbox_lift_tower_dag, H6Sched,
+};
+use in4in_gpu_slab_rs::potential_band::{
+    gen_random_closed_term, run_potential_band_verified_case, verify_openbox_sqrt5_bracket,
+    verify_unrestricted_sqx_contrast, RuleCoverage,
 };
 use in4in_gpu_slab_rs::layer0::{
     reduce_converged_hw, reduce_converged_hw_reusable, BetaFreeMode, ConvergedHwConfig,
@@ -1002,13 +1013,20 @@ fn parse_v08_mode(s: &str) -> (&'static str, V08Config) {
             V08Config::v092_sound_gauge_erasure(),
         ),
         "v092-sound-sl2" => ("v092-sound-sl2", V08Config::v092_sound_sl2()),
-        "sound" | "v093-sound" | "v093" | "fast" => ("v093-sound", V08Config::v093_sound()),
-        "sound-erase" | "v093-sound-erase" | "v093-erase" => (
+        "v093-sound" | "v093" => ("v093-sound", V08Config::v093_sound()),
+        "v093-sound-erase" | "v093-erase" => (
             "v093-sound-erase",
             V08Config::v093_sound_gauge_erasure(),
         ),
-        "sound-sl2" | "v093-sound-sl2" => ("v093-sound-sl2", V08Config::v093_sound_sl2()),
+        "v093-sound-sl2" => ("v093-sound-sl2", V08Config::v093_sound_sl2()),
+        "sound" | "v094-sound" | "v094" | "fast" => ("v094-sound", V08Config::v094_sound()),
+        "sound-erase" | "v094-sound-erase" | "v094-erase" => (
+            "v094-sound-erase",
+            V08Config::v094_sound_gauge_erasure(),
+        ),
+        "sound-sl2" | "v094-sound-sl2" => ("v094-sound-sl2", V08Config::v094_sound_sl2()),
         "sound-uncond" => ("sound-uncond", V08Config::v08_sound_uncond()),
+        "audit-v094" => ("audit-v094", V08Config::audit_v094()),
         "audit-v093" => ("audit-v093", V08Config::audit_v093()),
         "audit-v092" => ("audit-v092", V08Config::audit_v092()),
         "audit-v091" => ("audit-v091", V08Config::audit_v091()),
@@ -1089,8 +1107,10 @@ fn run_cli() {
     let mut profile_v091 = false;
     let mut profile_v092 = false;
     let mut profile_v093 = false;
+    let mut profile_v094 = false;
     let mut bench_highway4 = false;
     let mut bench_highway5 = false;
+    let mut bench_highway6 = false;
     let mut bench_jumprope = false;
     let mut bench_detlc = false;
     let mut bench_detlc_bit = false;
@@ -1130,8 +1150,10 @@ fn run_cli() {
             "--profile-v091" => profile_v091 = true,
             "--profile-v092" => profile_v092 = true,
             "--profile-v093" => profile_v093 = true,
+            "--profile-v094" => profile_v094 = true,
             "--bench-highway4" => bench_highway4 = true,
             "--bench-highway5" => bench_highway5 = true,
+            "--bench-highway6" => bench_highway6 = true,
             "--bench-jumprope" => bench_jumprope = true,
             "--bench-detlc" => bench_detlc = true,
             "--bench-detlc-bit" => bench_detlc_bit = true,
@@ -1202,7 +1224,7 @@ fn run_cli() {
 
     let sz = struct_size_audit();
     println!(
-        "IN4IN-HW (in4in_gpu_slab_rs v0.9.3, lcp={:?}, sched={:?}, mode={}) Struct Sizes: FastL0Cell={}B, L0Slot={}B, L0BkSlot={}B, L1RopeSlot={}B, L1BitSlot={}B, L1BitAuxSlot={}B, BigLimbSlot={}B, ZEntrySlot={}B, BasePtSlot={}B, IOMsg={}B",
+        "IN4IN-HW (in4in_gpu_slab_rs v0.9.4, lcp={:?}, sched={:?}, mode={}) Struct Sizes: FastL0Cell={}B, L0Slot={}B, L0BkSlot={}B, L1RopeSlot={}B, L1BitSlot={}B, L1BitAuxSlot={}B, BigLimbSlot={}B, ZEntrySlot={}B, BasePtSlot={}B, IOMsg={}B",
         lcp_mode,
         sched_policy,
         v08_mode_name,
@@ -1264,8 +1286,10 @@ fn run_cli() {
         && !profile_v091
         && !profile_v092
         && !profile_v093
+        && !profile_v094
         && !bench_highway4
         && !bench_highway5
+        && !bench_highway6
         && !bench_jumprope
         && !bench_detlc
         && !bench_detlc_bit
@@ -1277,6 +1301,406 @@ fn run_cli() {
     {
         println!("Usage: in4in_gpu_slab_rs --bench-all|--bench-ladders|--bench-sched|--bench-conv-ladders|--bench-titans|--profile-ladders|--profile-v083|--profile-v084|--profile-v085|--profile-v086|--profile-v087|--profile-v088|--profile-v089|--profile-v090|--profile-v091|--bench-jumprope|--bench-detlc|--bench-detlc-bit|--bench-shared-arena|--bench-lohrey|--bench-shared-cant|--bench-crucible-58|--audit-v08 [--v08-mode baseline|v08-sound|...|v090-sound|v091-sound|sound|audit-v091|audit-lohrey] [--lcp-mode off|lazy|always] [--sched-policy fifo|lifo|demand-prio|beta-first] [--comm4-cap S] [--json-out results.json]");
         println!("       in4in_gpu_slab_rs --suite tests_eal|tests|uni_tower2 [--v08-mode ...] [--threads 1|4] [--timeout S]");
+        return;
+    }
+
+    if bench_highway6 {
+        // Track 70F1 (`v0.9.4`): Highway #6 (`BandSLP` Multi-Band Lift-Grammar & Exact Free-Group
+        // Cancellation) + `69G1` Universal Potential-Band Conservation & `O(1)` High-Ray Wire Shortcut!
+        let t_all = Instant::now();
+        println!("========================================================================================================================");
+        println!("IN4IN-HW v0.9.4 — HIGHWAY #6 (BandSLP + Exact FG Cancellation) + 69G1 UNIVERSAL POTENTIAL-BAND O(1) HIGH-RAY ORACLE");
+        println!("========================================================================================================================");
+
+        let mut total_mm = 0u64;
+        let mut total_leaks = 0u64;
+        let mut anatomy_json: Vec<String> = Vec::new();
+        let mut crucible_json: Vec<String> = Vec::new();
+        let mut sym_tower_json: Vec<String> = Vec::new();
+        let mut pot_json: Vec<String> = Vec::new();
+
+        println!("\n[SUITE A1] Phase-1 Exact Algebraic Anatomy Dissection (`OpenBox2Lam_v3_I`, `OpenBox2Lam_v1`, `dpn_f9_v5`):");
+        for k in 2..=7usize {
+            let mut a = TermArena::new();
+            let r = make_open_box_v3_let_bump(&mut a, k, k, false);
+            let an = dissect_highway6_base_tower(&format!("OpenBox2Lam_v3_I(k={})", k), &a, r, H6Sched::SeDpn, 1500);
+            println!(
+                "  {:24} ast={:3} @st={:4} pow={:2} | z_unred=({},{:5}) -> z_fg=({},{:2}) | top_fg=({},{:2}) | canon_fgl={}",
+                an.name, an.ast_size, an.step_discovered, an.power,
+                an.z_unred.0, an.z_unred.1, an.z_fg_canon.0, an.z_fg_canon.1,
+                an.top_fg_canon.0, an.top_fg_canon.1, an.canon_fgl
+            );
+            anatomy_json.push(format!(
+                "{{\"name\":\"{}\",\"sched\":\"{}\",\"ast_size\":{},\"found_base\":{},\"step_discovered\":{},\"power\":{},\"z_unred\":[{},{}],\"z_fg_canon\":[{},{}],\"top_fg_canon\":[{},{}],\"canon_fgl\":{},\"res_fgl\":[{},{}],\"band_dag_nodes\":{},\"band_leaf_bumps\":{},\"band_depth\":{}}}",
+                an.name, an.sched, an.ast_size, an.found_base, an.step_discovered, an.power,
+                an.z_unred.0, an.z_unred.1, an.z_fg_canon.0, an.z_fg_canon.1,
+                an.top_fg_canon.0, an.top_fg_canon.1, an.canon_fgl, an.res_l_fgl, an.res_r_fgl,
+                an.band_dag_nodes.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                an.band_leaf_bumps.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                an.band_depth.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            ));
+        }
+        for &k in &[2usize, 4, 6, 8] {
+            let mut a = TermArena::new();
+            let r = make_open_box_2lam(&mut a, 1, k, k);
+            let an = dissect_highway6_base_tower(&format!("OpenBox2Lam_v1(k={})", k), &a, r, H6Sched::Outer, 900);
+            println!(
+                "  {:24} ast={:3} @st={:4} pow={:2} | canon_fgl={:5} | res=[{},{}] | BandNode(dag={}, leaves={}, depth={})",
+                an.name, an.ast_size, an.step_discovered, an.power, an.canon_fgl,
+                an.res_l_fgl, an.res_r_fgl,
+                an.band_dag_nodes.unwrap_or(0), an.band_leaf_bumps.unwrap_or(0), an.band_depth.unwrap_or(0)
+            );
+            anatomy_json.push(format!(
+                "{{\"name\":\"{}\",\"sched\":\"{}\",\"ast_size\":{},\"found_base\":{},\"step_discovered\":{},\"power\":{},\"z_unred\":[{},{}],\"z_fg_canon\":[{},{}],\"top_fg_canon\":[{},{}],\"canon_fgl\":{},\"res_fgl\":[{},{}],\"band_dag_nodes\":{},\"band_leaf_bumps\":{},\"band_depth\":{}}}",
+                an.name, an.sched, an.ast_size, an.found_base, an.step_discovered, an.power,
+                an.z_unred.0, an.z_unred.1, an.z_fg_canon.0, an.z_fg_canon.1,
+                an.top_fg_canon.0, an.top_fg_canon.1, an.canon_fgl, an.res_l_fgl, an.res_r_fgl,
+                an.band_dag_nodes.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                an.band_leaf_bumps.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                an.band_depth.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            ));
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_dpn_f9_v5_k5s2_t7w0a2(&mut a);
+            let an = dissect_highway6_base_tower("dpn_f9_v5_k5s2_t7w0a2", &a, r, H6Sched::SeDpn, 600);
+            println!(
+                "  {:24} ast={:3} @st={:4} pow={:2} | canon_fgl={:5} | res=[{},{}] | BandNode(dag={}, leaves={}, depth={})",
+                an.name, an.ast_size, an.step_discovered, an.power, an.canon_fgl,
+                an.res_l_fgl, an.res_r_fgl,
+                an.band_dag_nodes.unwrap_or(0), an.band_leaf_bumps.unwrap_or(0), an.band_depth.unwrap_or(0)
+            );
+            anatomy_json.push(format!(
+                "{{\"name\":\"{}\",\"sched\":\"{}\",\"ast_size\":{},\"found_base\":{},\"step_discovered\":{},\"power\":{},\"z_unred\":[{},{}],\"z_fg_canon\":[{},{}],\"top_fg_canon\":[{},{}],\"canon_fgl\":{},\"res_fgl\":[{},{}],\"band_dag_nodes\":{},\"band_leaf_bumps\":{},\"band_depth\":{}}}",
+                an.name, an.sched, an.ast_size, an.found_base, an.step_discovered, an.power,
+                an.z_unred.0, an.z_unred.1, an.z_fg_canon.0, an.z_fg_canon.1,
+                an.top_fg_canon.0, an.top_fg_canon.1, an.canon_fgl, an.res_l_fgl, an.res_r_fgl,
+                an.band_dag_nodes.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                an.band_leaf_bumps.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                an.band_depth.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            ));
+        }
+
+        println!("\n[SUITE A2] Closed-UTLC Highway #6 (`BandSLP`) Live Crucible (OpenBox + STR=7 Champions + All 5 v0.9.3 H5 Breakers):");
+        let mut h6_specs: Vec<(String, TermArena, TermId, H6Sched, u64, u64)> = Vec::new();
+        // 1. OpenBox2Lam_v3_I(k=2..7)[se_dpn]
+        for &(k, ms, fl) in &[
+            (2usize, 400u64, 400u64),
+            (3, 520, 520),
+            (4, 650, 650),
+            (5, 800, 400),
+            (6, 1000, 300),
+            (7, 1500, 200),
+        ] {
+            let mut a = TermArena::new();
+            let r = make_open_box_v3_let_bump(&mut a, k, k, false);
+            h6_specs.push((format!("OpenBox2Lam_v3_I(k={})[se_dpn]", k), a, r, H6Sched::SeDpn, ms, fl));
+        }
+        // 2. OpenBox2Lam_v3_B(k=2..7)[se_dpn]
+        for &(k, ms, fl) in &[
+            (2usize, 400u64, 400u64),
+            (3, 560, 560),
+            (4, 650, 650),
+            (5, 800, 300),
+            (6, 1000, 200),
+            (7, 1500, 150),
+        ] {
+            let mut a = TermArena::new();
+            let r = make_open_box_v3(&mut a, k, k);
+            h6_specs.push((format!("OpenBox2Lam_v3_B(k={})[se_dpn]", k), a, r, H6Sched::SeDpn, ms, fl));
+        }
+        // 3. OpenBox2Lam_v1(k=2..10)[outer] (up to 1,024 bumps!)
+        for &(k, ms, fl) in &[
+            (2usize, 450u64, 450u64),
+            (4, 640, 640),
+            (6, 900, 200),
+            (8, 900, 120),
+            (10, 900, 100),
+        ] {
+            let mut a = TermArena::new();
+            let r = make_open_box_2lam(&mut a, 1, k, k);
+            h6_specs.push((format!("OpenBox2Lam_v1(k={})[outer]", k), a, r, H6Sched::Outer, ms, fl));
+        }
+        // 4. STR=7 & STR=5 Champions!
+        {
+            let mut a = TermArena::new();
+            let r = make_dpn_f9_v5_k5s2_t7w0a2(&mut a);
+            h6_specs.push(("dpn_f9_v5_k5s2_t7w0a2[se_dpn]".into(), a, r, H6Sched::SeDpn, 650, 580));
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_dpn_f9_v5_k5s2_t7w0a2(&mut a);
+            h6_specs.push(("dpn_f9_v5_k5s2_t7w0a2[se_dpn_lnpa]".into(), a, r, H6Sched::SeDpnLnpa, 650, 260));
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_dpn_f9_v9_k6s7_t7w5a5(&mut a);
+            h6_specs.push(("dpn_f9_v9_k6s7_t7w5a5[se_dpn]".into(), a, r, H6Sched::SeDpn, 920, 320));
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_dpn_f4_v7_k7s5_t0w6a4(&mut a);
+            h6_specs.push(("dpn_f4_v7_k7s5_t0w6a4[se_dpn]".into(), a, r, H6Sched::SeDpn, 750, 320));
+        }
+        // 5. All 5 v0.9.3 Highway #5 Breakers + CascUTLC_BF Regression!
+        {
+            let mut a = TermArena::new();
+            let r = make_tiny_church_mixed(&mut a, 8, 8, 0);
+            h6_specs.push(("TinyChurchMixed_v0(k8,s8)[lifo]".into(), a, r, H6Sched::Lifo, 750, 750));
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_bflw_comm_comb_casc(&mut a, 8, 8, 1);
+            h6_specs.push(("BFLW_SignedComb_v1(k=8)[fifo]".into(), a, r, H6Sched::Fifo, 720, 720));
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_thue_morse_comb_casc(&mut a, 10, 10, 2, 2);
+            h6_specs.push(("ThueMorseComb_BF(k=10)[fifo]".into(), a, r, H6Sched::Fifo, 850, 0));
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_subset_sum_casc(&mut a, &[1, 3, 7, 17, 37, 81, 167], 7, 2, true);
+            h6_specs.push(("SS_AltCasc(n=7)[fifo]".into(), a, r, H6Sched::Fifo, 700, 0));
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_fib_comb_casc(&mut a, 12, 9, 2);
+            h6_specs.push(("FibComb_BF(k=12)[fifo]".into(), a, r, H6Sched::Fifo, 900, 0));
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_casc_utlc_bf(&mut a, 8);
+            h6_specs.push(("CascUTLC_BF(k=8)[lifo]".into(), a, r, H6Sched::Lifo, 800, 800));
+        }
+
+        for (nm, a, r, sc, ms, fl) in h6_specs {
+            let res = run_highway6_closed_utlc_case(&nm, &a, r, sc, ms, true, fl);
+            total_mm += res.mismatches;
+            total_leaks += res.leaks;
+            let fl_str = match (res.w_flat, res.wall_flat_ms) {
+                (Some(wf), Some(wm)) => format!("W={:3} ({:6.1}ms) eq={}", wf, wm, res.flat_parity_exact.unwrap_or(false)),
+                _ => "skipped (exp)    ".to_string(),
+            };
+            println!(
+                "  {:36} ast={:3} u={:4} | H6: W={:2} (Wfg={:2}) ops={:6} trav={:3} skip={:6} ({:6.2}ms) | Flat({:3}st): {} | mm={}",
+                res.name, res.ast_size, res.steps, res.w_highway6, res.w_fg, res.ops_highway6,
+                res.band_trav_hits, res.steps_skipped, res.wall_h6_ms, res.flat_steps_checked, fl_str, res.mismatches
+            );
+            crucible_json.push(format!(
+                "{{\"name\":\"{}\",\"sched\":\"{}\",\"ast_size\":{},\"steps\":{},\"pn_queries\":{},\"ann\":{},\"comm\":{},\"w_h6\":{},\"w_fg\":{},\"ops_h6\":{},\"wall_h6_ms\":{:.3},\"fg_id_hits\":{},\"fg_eval_hits\":{},\"band_forms\":{},\"band_lift_nodes\":{},\"band_trav_hits\":{},\"steps_skipped\":{},\"w_flat\":{},\"flat_steps_checked\":{},\"flat_parity_exact\":{},\"mismatches\":{},\"leaks\":{}}}",
+                res.name, res.sched, res.ast_size, res.steps, res.pn_queries, res.ann, res.comm,
+                res.w_highway6, res.w_fg, res.ops_highway6, res.wall_h6_ms,
+                res.fg_id_hits, res.fg_eval_hits, res.band_forms, res.band_lift_nodes,
+                res.band_trav_hits, res.steps_skipped,
+                res.w_flat.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                res.flat_steps_checked,
+                res.flat_parity_exact.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                res.mismatches, res.leaks
+            ));
+        }
+
+        println!("\n[SUITE B] Symbolic `OpenBoxLiftTowerDAG(k = 1..=50)` (`2^{{50}}` Lifted `R > 1` Bands in `< 1 ms`!):");
+        for &k in &[1u32, 2, 4, 8, 16, 20, 30, 40, 50] {
+            let ob = run_symbolic_openbox_lift_tower_dag(k, true);
+            total_mm += ob.mismatches;
+            println!(
+                "  OpenBoxLiftTowerDAG(k={:2}) bands={:17} R={:17} gates={:3} | W_h6={:2} ops={:5} sTrav={:2} skip={:17} ({:6.3}ms) | 1Q_ops={:2} ({}) | W_fl={:4} oracle={}",
+                ob.k, ob.total_bands, ob.band_r_hi, ob.dag_gates, ob.w_highway6, ob.ops_highway6,
+                ob.slot_trav_hits, ob.steps_skipped, ob.wall_h6_ms, ob.single_query_ops, ob.single_query_ok,
+                ob.w_flat.map(|v| v.to_string()).unwrap_or_else(|| "-".into()), ob.exact_oracle_match
+            );
+            sym_tower_json.push(format!(
+                "{{\"k\":{},\"total_bands\":{},\"band_r_hi\":{},\"dag_gates\":{},\"w_h6\":{},\"ops_h6\":{},\"wall_h6_ms\":{:.4},\"slot_trav_hits\":{},\"steps_skipped\":{},\"single_query_ops\":{},\"single_query_ok\":{},\"w_flat\":{},\"exact_oracle_match\":{},\"mismatches\":{}}}",
+                ob.k, ob.total_bands, ob.band_r_hi, ob.dag_gates, ob.w_highway6, ob.ops_highway6,
+                ob.wall_h6_ms, ob.slot_trav_hits, ob.steps_skipped, ob.single_query_ops, ob.single_query_ok,
+                ob.w_flat.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                ob.exact_oracle_match, ob.mismatches
+            ));
+        }
+
+        println!("\n[SUITE C] `69G1` Universal Potential-Band Conservation (`100,000+` Checks, `0` Violations) & `O(1)` High-Ray Wire Shortcut:");
+        let mut pot_specs: Vec<(String, TermArena, TermId, H6Sched, u64)> = Vec::new();
+        for m in 2..=6usize {
+            for &k in &[2usize, 4, 6] {
+                let mut a = TermArena::new();
+                let r = make_open_box_mlam(&mut a, m, k, k, 0, false);
+                pot_specs.push((format!("OpenBox_{}Lam_I(k={})", m, k), a, r, H6Sched::SeDpn, 450));
+            }
+        }
+        for &m in &[2usize, 3, 5] {
+            let mut a1 = TermArena::new();
+            let r1 = make_open_box_mlam(&mut a1, m, 4, 4, 1, false);
+            pot_specs.push((format!("OpenBox_{}Lam_BUMP(k=4)", m), a1, r1, H6Sched::SeDpn, 450));
+            let mut a2 = TermArena::new();
+            let r2 = make_open_box_mlam(&mut a2, m, 4, 4, 2, false);
+            pot_specs.push((format!("OpenBox_{}Lam_UT509(k=4)", m), a2, r2, H6Sched::SeDpn, 450));
+            let mut a3 = TermArena::new();
+            let r3 = make_open_box_mlam(&mut a3, m, 4, 4, 0, true);
+            pot_specs.push((format!("OpenBox_{}Lam_C4Bar(k=4)", m), a3, r3, H6Sched::SeDpn, 450));
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_open_box_2lam(&mut a, 1, 5, 5);
+            pot_specs.push(("OpenBox2Lam_v1(k=5)".into(), a, r, H6Sched::Outer, 500));
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_dpn_f9_v5_k5s2_t7w0a2(&mut a);
+            pot_specs.push(("dpn_f9_v5(STR=7)".into(), a, r, H6Sched::SeDpn, 560));
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_dpn_f9_v9_k6s7_t7w5a5(&mut a);
+            pot_specs.push(("dpn_f9_v9(STR=7)".into(), a, r, H6Sched::SeDpn, 600));
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_dpn_f4_v7_k7s5_t0w6a4(&mut a);
+            pot_specs.push(("dpn_f4_v7(STR=5)".into(), a, r, H6Sched::SeDpn, 560));
+        }
+        for &(nm, kind) in &[("C2^7(L_OP)", 0u8), ("C2^7(EXP)", 1), ("C2^7(K)", 2)] {
+            let mut a = TermArena::new();
+            let r = make_c2_tower(&mut a, kind, 7);
+            let sc = if kind == 2 { H6Sched::Lifo } else { H6Sched::SeDpn };
+            pot_specs.push((nm.into(), a, r, sc, 450));
+        }
+        // Classic halting titans exercising `PK` (`P >< K`) & all 10/10 BF OpNet rules!
+        {
+            let mut a = TermArena::new();
+            let r = make_double_conj_m(&mut a, 4);
+            pot_specs.push(("DoubleConj_m(4)".into(), a, r, H6Sched::Fifo, 600));
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_sq_alt_f0f1(&mut a, 2);
+            pot_specs.push(("SqAltF0F1(2)".into(), a, r, H6Sched::Fifo, 600));
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_comm4_sq(&mut a, 2);
+            pot_specs.push(("Comm4_Sq(2)".into(), a, r, H6Sched::Fifo, 800));
+        }
+        // Plus 30 deterministic random closed terms across all 6 schedules!
+        let mut rng_state = 2026_7001_u64;
+        let r_scheds = [
+            H6Sched::Fifo,
+            H6Sched::Lifo,
+            H6Sched::Outer,
+            H6Sched::Inner,
+            H6Sched::SeFifo,
+            H6Sched::SeDpn,
+        ];
+        for idx in 0..30usize {
+            let mut a = TermArena::new();
+            let max_n = 18 + (idx % 36);
+            let r = gen_random_closed_term(&mut a, &mut rng_state, 0, max_n);
+            pot_specs.push((format!("rand_closed_{:02}", idx), a, r, r_scheds[idx % 6], 240));
+        }
+
+        let mut total_pot_checks = 0u64;
+        let mut total_pot_viol = 0u64;
+        let mut total_hr_queries = 0u64;
+        let mut total_hr_mm = 0u64;
+        let mut total_hr_o1_ns = 0.0f64;
+        let mut total_hr_dag_ns = 0.0f64;
+        let mut total_hr_dag_ops = 0u64;
+        let mut cov_all = RuleCoverage::default();
+
+        for (nm, a, r, sc, ms) in pot_specs {
+            let is_rand = nm.starts_with("rand_closed_");
+            let res = run_potential_band_verified_case(&nm, &a, r, sc, ms, !is_rand);
+            total_pot_checks += res.pot_checks;
+            total_pot_viol += res.pot_violations;
+            total_hr_queries += res.highray_queries_verified;
+            total_hr_mm += res.highray_mismatches;
+            total_hr_o1_ns += res.highray_o1_ns_total;
+            total_hr_dag_ns += res.highray_dag_ns_total;
+            total_hr_dag_ops += res.highray_dag_ops_total;
+            cov_all.add_from(&res.rules);
+            if !res.all_words_bound_ok || res.pot_violations > 0 || res.highray_mismatches > 0 {
+                total_mm += 1;
+            }
+            if !is_rand {
+                let sp = res.highray_dag_ns_total / res.highray_o1_ns_total.max(1.0);
+                println!(
+                    "  {:24} [{:6}] d_max={:2} R_live={:2}<={:2} R_pn={:2} | pot_chk={:5} viol={} | O(1)HR: {:4}q mm={} ({:5.1}x faster, dag_ops={:5})",
+                    res.name, res.sched, res.d_max, res.r_live_max, res.r_live_bound, res.r_pn_max,
+                    res.pot_checks, res.pot_violations, res.highray_queries_verified, res.highray_mismatches,
+                    sp, res.highray_dag_ops_total
+                );
+                pot_json.push(format!(
+                    "{{\"name\":\"{}\",\"sched\":\"{}\",\"ast_size\":{},\"d_max\":{},\"steps\":{},\"r_live_max\":{},\"r_live_bound\":{},\"r_pn_max\":{},\"r_all_max\":{},\"abs_delta_live_max\":{},\"pot_checks\":{},\"pot_violations\":{},\"highray_queries\":{},\"highray_mismatches\":{},\"highray_o1_ns\":{:.1},\"highray_dag_ns\":{:.1},\"highray_speedup_x\":{:.2},\"highray_dag_ops\":{},\"wall_ms\":{:.2}}}",
+                    res.name, res.sched, res.ast_size, res.d_max, res.steps,
+                    res.r_live_max, res.r_live_bound, res.r_pn_max, res.r_all_max, res.abs_delta_live_max,
+                    res.pot_checks, res.pot_violations, res.highray_queries_verified, res.highray_mismatches,
+                    res.highray_o1_ns_total, res.highray_dag_ns_total, sp, res.highray_dag_ops_total, res.wall_ms
+                ));
+            }
+        }
+        let sqx_rows = verify_unrestricted_sqx_contrast(10);
+        let sqx_ok = sqx_rows.iter().all(|r| r.witness_failed_as_expected && r.highray_at_r_exact);
+        let sqrt5_ok = verify_openbox_sqrt5_bracket(40);
+        if !sqx_ok || !sqrt5_ok {
+            total_mm += 1;
+        }
+        let hr_speedup_overall = total_hr_dag_ns / total_hr_o1_ns.max(1.0);
+        let hr_o1_ns_per_q = total_hr_o1_ns / (total_hr_queries.max(1) as f64);
+        let hr_dag_ns_per_q = total_hr_dag_ns / (total_hr_queries.max(1) as f64);
+        println!(
+            "  => POTENTIAL-BAND TOTALS: checks={} violations={} distinct_BF_rules={}/10 | O(1) High-Ray: {} queries, {} mismatches, {:.1} ns/q vs {:.1} ns/q ({:.2}x speedup, {} DAG ops -> 0!) | sqX(0..10)_ok={} sqrt5_ok={}",
+            total_pot_checks, total_pot_viol, cov_all.distinct_rules_fired(),
+            total_hr_queries, total_hr_mm, hr_o1_ns_per_q, hr_dag_ns_per_q, hr_speedup_overall,
+            total_hr_dag_ops, sqx_ok, sqrt5_ok
+        );
+
+        let wall_s = t_all.elapsed().as_secs_f64();
+        println!("========================================================================================================================");
+        println!(
+            "[HIGHWAY #6 + 69G1 COMPLETE] total_mismatches={} total_leaks={} pot_checks={} pot_viol={} hr_queries={} hr_speedup={:.2}x wall={:.3}s",
+            total_mm, total_leaks, total_pot_checks, total_pot_viol, total_hr_queries, hr_speedup_overall, wall_s
+        );
+        println!("========================================================================================================================");
+
+        if let Some(out_p) = json_out {
+            let payload = format!(
+                concat!(
+                    "{{\n",
+                    "  \"suite\": \"highway6_bandslp_and_69g1_potential_o1_v094\",\n",
+                    "  \"total_mismatches\": {},\n",
+                    "  \"total_leaks\": {},\n",
+                    "  \"wall_s\": {:.3},\n",
+                    "  \"potential_band_summary\": {{\"total_pot_checks\":{},\"total_pot_violations\":{},\"distinct_bf_rules\":{},\"highray_queries_verified\":{},\"highray_mismatches\":{},\"highray_o1_ns_per_query\":{:.2},\"highray_dag_ns_per_query\":{:.2},\"highray_speedup_x\":{:.2},\"highray_dag_ops_eliminated\":{},\"sqx_contrast_ok\":{},\"sqrt5_recurrence_ok\":{}}},\n",
+                    "  \"anatomy_dissection\": [\n    {}\n  ],\n",
+                    "  \"closed_utlc_crucible\": [\n    {}\n  ],\n",
+                    "  \"symbolic_openbox_lift_tower_dag\": [\n    {}\n  ],\n",
+                    "  \"potential_band_cases\": [\n    {}\n  ]\n",
+                    "}}\n"
+                ),
+                total_mm,
+                total_leaks,
+                wall_s,
+                total_pot_checks,
+                total_pot_viol,
+                cov_all.distinct_rules_fired(),
+                total_hr_queries,
+                total_hr_mm,
+                hr_o1_ns_per_q,
+                hr_dag_ns_per_q,
+                hr_speedup_overall,
+                total_hr_dag_ops,
+                sqx_ok,
+                sqrt5_ok,
+                anatomy_json.join(",\n    "),
+                crucible_json.join(",\n    "),
+                sym_tower_json.join(",\n    "),
+                pot_json.join(",\n    "),
+            );
+            fs::write(&out_p, payload).expect("write highway6 json");
+            println!("Wrote Highway #6 + 69G1 JSON telemetry to {}", out_p);
+        }
+        assert_eq!(total_mm, 0, "Highway #6 / 69G1 mismatch detected!");
+        assert_eq!(total_leaks, 0, "Highway #6 / 69G1 leak detected!");
         return;
     }
 
@@ -4664,9 +5088,11 @@ fn run_cli() {
         return;
     }
 
-    if profile_v084 || profile_v085 || profile_v086 || profile_v087 || profile_v088 || profile_v089 || profile_v090 || profile_v091 || profile_v092 || profile_v093 {
+    if profile_v084 || profile_v085 || profile_v086 || profile_v087 || profile_v088 || profile_v089 || profile_v090 || profile_v091 || profile_v092 || profile_v093 || profile_v094 {
         let mut out_rows: Vec<BenchRow> = Vec::new();
-        let tag = if profile_v093 {
+        let tag = if profile_v094 {
+            "v094"
+        } else if profile_v093 {
             "v093"
         } else if profile_v092 {
             "v092"
@@ -4777,7 +5203,7 @@ fn run_cli() {
         if let Some(out_p) = json_out {
             let bj: Vec<String> = out_rows.iter().map(|b| b.to_json()).collect();
             let payload = format!(
-                "{{\"engine\":\"in4in_gpu_slab_rs\",\"version\":\"0.9.3\",\"v08_mode\":\"{}\",\"benchmarks\":[\n  {}\n]}}\n",
+                "{{\"engine\":\"in4in_gpu_slab_rs\",\"version\":\"0.9.4\",\"v08_mode\":\"{}\",\"benchmarks\":[\n  {}\n]}}\n",
                 v08_mode_name,
                 bj.join(",\n  ")
             );

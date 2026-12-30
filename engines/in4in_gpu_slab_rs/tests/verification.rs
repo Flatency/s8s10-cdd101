@@ -26,9 +26,11 @@ use in4in_gpu_slab_rs::benchmarks::{
     make_cpl_h7_nke, make_cpl_h7jk1_zeroc4e1, make_cpl_h7jk1_zeroc4e2, make_ct_arg_loop,
     make_ct_t2, make_d_alt_s1, make_dbl_zeroc_k4e1_k4e2, make_dbl_zeroc_k4e1_k5e1,
     make_dbl_zeroc_k5e1_k4e2, make_dead_fan, make_dist_k, make_distinct_g6, make_double_conj_m,
+    make_dpn_f4_v7_k7s5_t0w6a4, make_dpn_f9_v5_k5s2_t7w0a2, make_dpn_f9_v9_k6s7_t7w5a5,
     make_evo_325, make_exp_rocket, make_fc_4step, make_fib_comb_casc, make_ho_cant_sq,
     make_min_b68f0_lin, make_nb_s509_casc, make_nest_l_k3_d4, make_nestl_k5_d6_e2, make_omega,
-    make_rc2_dsh1, make_rc2_not_c2g, make_read_pn, make_shared_fib_core_ua_ub,
+    make_open_box_2lam, make_open_box_mlam, make_open_box_v3, make_open_box_v3_let_bump,
+    make_c2_tower, make_rc2_dsh1, make_rc2_not_c2g, make_read_pn, make_shared_fib_core_ua_ub,
     make_shared_nest_cant_ua, make_shared_nest_sq_ua, make_shared_tm_core_ua_ub,
     make_sq_alt_f0f1, make_sq_c2_on_cant, make_sqpow_ff, make_sub_bump_bf_k2s4,
     make_subset_sum_casc, make_subset_sum_comb_utlc, make_t_bf, make_t_dual_tqbf, make_t_eq_tqbf,
@@ -76,11 +78,20 @@ use in4in_gpu_slab_rs::highway5::{
     run_highway5_closed_utlc_case, run_symbolic_fib_comb_dag, run_symbolic_signed_bflw_comb_dag,
     run_symbolic_thue_morse_comb_dag, H5Sched,
 };
+use in4in_gpu_slab_rs::highway6::{
+    dissect_highway6_base_tower, run_highway6_closed_utlc_case,
+    run_symbolic_openbox_lift_tower_dag, H6Sched,
+};
+use in4in_gpu_slab_rs::potential_band::{
+    eval_wire_potential_o1_highray, gen_random_closed_term, openbox_w_recurrence,
+    run_potential_band_verified_case, verify_openbox_sqrt5_bracket,
+    verify_unrestricted_sqx_contrast, RuleCoverage,
+};
 use in4in_gpu_slab_rs::layer0::{
     reduce_converged_hw, reduce_converged_hw_reusable, BetaFreeMode, ConvergedHwConfig,
     IN4INHwMachine, SchedPolicy, ScheduleMode, V081Config, V082Config, V083Config, V084Config,
     V085Config, V086Config, V087Config, V088Config, V089Config, V08Config, V090Config, V091Config,
-    V092Config, V093Config,
+    V092Config, V093Config, V094Config,
 };
 use in4in_gpu_slab_rs::layer1::{
     compose_lead0, pack_lead0, pow_lead0, unpack_lead0, Cut64, DyadBound, DyadEnd, L1SlabStore,
@@ -11961,6 +11972,500 @@ fn test_v093_pod_sizes_zero_bloat_bitslab_68c2_and_uni_tower2_peak_bits_1537() {
         assert_eq!(
             max_pk_b, 1_537,
             "v0.9.3 uni_tower2 50/50 max_peak_bits must be exact 1,537, got {}",
+            max_pk_b
+        );
+    }
+}
+
+// =============================================================================
+// Sprint 70 (`v0.9.4`) Flagship Verification Suite (`+10` Tests -> `140 / 140 PASS`!)
+// =============================================================================
+
+#[test]
+fn test_v094_highway6_openbox2lam_v3_i_k2_to_k7_sedpn_canon_fgl8_and_flat_parity() {
+    // 69B6 Headline Victory #1: Bump-free `OpenBox2Lam_v3_I(k=2..7)[se_dpn]`:
+    // Exact free-group cancellation collapses ALL `(k+1)*2^k` tokens to CONSTANT `canon_fgl == 8`,
+    // `z_fg_canon == (1, -3)`, `top_fg_canon == (0, 2*k + 6)`, and `W_h6 <= 6` (vs Mode-2 `W = 582`!)
+    // with 0 mismatches against exact flat `FusedDetLCRangeTable`!
+    for &(k, ms, fl) in &[
+        (2usize, 400u64, 400u64),
+        (3, 520, 520),
+        (4, 650, 650),
+        (5, 800, 400),
+        (6, 1000, 250),
+        (7, 1500, 200),
+    ] {
+        let mut a = TermArena::new();
+        let r = make_open_box_v3_let_bump(&mut a, k, k, false);
+        assert!(a.is_closed(r));
+
+        let an = dissect_highway6_base_tower(
+            &format!("OpenBox2Lam_v3_I(k={})", k),
+            &a,
+            r,
+            H6Sched::SeDpn,
+            1500,
+        );
+        assert!(an.found_base, "OpenBox2Lam_v3_I(k={}) failed to detect CONJ_POW base!", k);
+        assert_eq!(an.canon_fgl, 8, "OpenBox2Lam_v3_I(k={}) canon_fgl != 8!", k);
+        assert_eq!(an.z_fg_canon, (1, -3), "OpenBox2Lam_v3_I(k={}) z_fg_canon != (1,-3)!", k);
+        assert_eq!(
+            an.top_fg_canon,
+            (0, (2 * k + 6) as i128),
+            "OpenBox2Lam_v3_I(k={}) top_fg_canon mismatch!",
+            k
+        );
+
+        let res = run_highway6_closed_utlc_case(
+            &format!("OpenBox2Lam_v3_I(k={})[se_dpn]", k),
+            &a,
+            r,
+            H6Sched::SeDpn,
+            ms,
+            true,
+            fl,
+        );
+        assert_eq!(res.mismatches, 0, "OpenBox2Lam_v3_I(k={}) mismatch!", k);
+        assert_eq!(res.leaks, 0);
+        assert_eq!(res.flat_parity_exact, Some(true));
+        assert!(
+            res.w_highway6 <= 6,
+            "OpenBox2Lam_v3_I(k={}) expected W_h6 <= 6, got {}",
+            k,
+            res.w_highway6
+        );
+    }
+}
+
+#[test]
+fn test_v094_highway6_openbox2lam_v3_b_k2_to_k7_sedpn_and_sefifo_exact_parity() {
+    // 69B6 Headline Victory #2: Bumped `OpenBox2Lam_v3_B(k=2..7)[se_dpn]` (`W_h6 <= 16` vs Mode-2 `W = 582`!)
+    // plus `OpenBox2Lam_v3_B(k=6)[se_fifo]` with exact flat lockstep parity!
+    for &(k, sched, ms, fl) in &[
+        (2usize, H6Sched::SeDpn, 400u64, 400u64),
+        (3, H6Sched::SeDpn, 560, 560),
+        (4, H6Sched::SeDpn, 650, 650),
+        (5, H6Sched::SeDpn, 800, 300),
+        (6, H6Sched::SeDpn, 1000, 200),
+        (7, H6Sched::SeDpn, 1500, 150),
+        (6, H6Sched::SeFifo, 900, 200),
+    ] {
+        let mut a = TermArena::new();
+        let r = make_open_box_v3(&mut a, k, k);
+        assert!(a.is_closed(r));
+        let res = run_highway6_closed_utlc_case(
+            &format!("OpenBox2Lam_v3_B(k={})[{}]", k, sched.as_str()),
+            &a,
+            r,
+            sched,
+            ms,
+            true,
+            fl,
+        );
+        assert_eq!(res.mismatches, 0, "OpenBox2Lam_v3_B(k={}) mismatch!", k);
+        assert_eq!(res.leaks, 0);
+        assert_eq!(res.flat_parity_exact, Some(true));
+        assert!(
+            res.w_highway6 <= 16,
+            "OpenBox2Lam_v3_B(k={})[{}] expected W_h6 <= 16, got {}",
+            k,
+            sched.as_str(),
+            res.w_highway6
+        );
+        if k == 7 && sched == H6Sched::SeDpn {
+            assert!(res.steps_skipped >= 3_000, "Expected >= 3000 steps skipped at k=7, got {}", res.steps_skipped);
+        }
+    }
+}
+
+#[test]
+fn test_v094_highway6_openbox2lam_v1_k2_to_k10_outer_1024_bumps_bandnode_dag() {
+    // 69B6 Headline Victory #3: `OpenBox2Lam_v1(k=2..10)[outer]` (`1,024` bumps at `k = 10`,
+    // `BandNode` DAG collapses `2^k` leaves to exact `k + 1` unique DAG nodes, `W_h6 <= 20`!)
+    for &(k, ms, fl) in &[
+        (2usize, 450u64, 450u64),
+        (4, 640, 640),
+        (6, 900, 200),
+        (8, 900, 120),
+        (10, 900, 100),
+    ] {
+        let mut a = TermArena::new();
+        let r = make_open_box_2lam(&mut a, 1, k, k);
+        assert!(a.is_closed(r));
+
+        if k <= 8 {
+            let an = dissect_highway6_base_tower(
+                &format!("OpenBox2Lam_v1(k={})", k),
+                &a,
+                r,
+                H6Sched::Outer,
+                900,
+            );
+            assert!(an.found_base);
+            assert_eq!(an.band_dag_nodes, Some(k + 1), "OpenBox2Lam_v1(k={}) expected k+1 BandNode DAG nodes!", k);
+            assert_eq!(an.band_leaf_bumps, Some(1u64 << k), "OpenBox2Lam_v1(k={}) expected 2^k leaf bumps!", k);
+        }
+
+        let res = run_highway6_closed_utlc_case(
+            &format!("OpenBox2Lam_v1(k={})[outer]", k),
+            &a,
+            r,
+            H6Sched::Outer,
+            ms,
+            true,
+            fl,
+        );
+        assert_eq!(res.mismatches, 0, "OpenBox2Lam_v1(k={}) mismatch!", k);
+        assert_eq!(res.leaks, 0);
+        assert_eq!(res.flat_parity_exact, Some(true));
+        assert!(
+            res.w_highway6 <= 20,
+            "OpenBox2Lam_v1(k={}) expected W_h6 <= 20, got {}",
+            k,
+            res.w_highway6
+        );
+        if k == 10 {
+            assert!(
+                res.steps_skipped >= 30_000,
+                "OpenBox2Lam_v1(k=10) expected >= 30,000 steps skipped, got {}",
+                res.steps_skipped
+            );
+        }
+    }
+}
+
+#[test]
+fn test_v094_highway6_str7_champions_dpn_f9_v5_v9_and_f4_v7_exact_parity() {
+    // 69B6 Headline Victory #4: `69B4` `STR = 7` & `STR = 5` Champions crushed by Highway #6:
+    // - `dpn_f9_v5_k5s2_t7w0a2 [se_dpn & se_dpn_lnpa]` (`W_M2=221 -> W_h6 <= 12`, `6` DAG nodes / `32` leaves!)
+    // - `dpn_f9_v9_k6s7_t7w5a5 [se_dpn]` (`W_M2=256 -> W_h6 <= 12`, `> 200,000` steps skipped!)
+    // - `dpn_f4_v7_k7s5_t0w6a4 [se_dpn]` (`W_h6 <= 16`!)
+    {
+        let mut a = TermArena::new();
+        let r = make_dpn_f9_v5_k5s2_t7w0a2(&mut a);
+        assert!(a.is_closed(r));
+        assert_eq!(a.ast_size(r), 257);
+        let an = dissect_highway6_base_tower("dpn_f9_v5", &a, r, H6Sched::SeDpn, 600);
+        assert!(an.found_base);
+        assert_eq!(an.band_dag_nodes, Some(6));
+        assert_eq!(an.band_leaf_bumps, Some(32));
+
+        let res1 = run_highway6_closed_utlc_case("dpn_f9_v5[se_dpn]", &a, r, H6Sched::SeDpn, 650, true, 580);
+        assert_eq!(res1.mismatches, 0);
+        assert_eq!(res1.leaks, 0);
+        assert_eq!(res1.flat_parity_exact, Some(true));
+        assert!(res1.w_highway6 <= 12, "dpn_f9_v5 W_h6={} > 12", res1.w_highway6);
+        assert!(res1.steps_skipped >= 900);
+
+        let res2 = run_highway6_closed_utlc_case("dpn_f9_v5[se_dpn_lnpa]", &a, r, H6Sched::SeDpnLnpa, 650, true, 260);
+        assert_eq!(res2.mismatches, 0);
+        assert_eq!(res2.leaks, 0);
+        assert_eq!(res2.flat_parity_exact, Some(true));
+        assert!(res2.w_highway6 <= 12, "dpn_f9_v5[lnpa] W_h6={} > 12", res2.w_highway6);
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_dpn_f9_v9_k6s7_t7w5a5(&mut a);
+        assert!(a.is_closed(r));
+        assert_eq!(a.ast_size(r), 294);
+        let res = run_highway6_closed_utlc_case("dpn_f9_v9[se_dpn]", &a, r, H6Sched::SeDpn, 920, true, 320);
+        assert_eq!(res.mismatches, 0);
+        assert_eq!(res.leaks, 0);
+        assert_eq!(res.flat_parity_exact, Some(true));
+        assert!(res.w_highway6 <= 12, "dpn_f9_v9 W_h6={} > 12", res.w_highway6);
+        assert!(
+            res.steps_skipped >= 200_000,
+            "dpn_f9_v9 expected >= 200,000 steps skipped, got {}",
+            res.steps_skipped
+        );
+    }
+    {
+        let mut a = TermArena::new();
+        let r = make_dpn_f4_v7_k7s5_t0w6a4(&mut a);
+        assert!(a.is_closed(r));
+        assert_eq!(a.ast_size(r), 302);
+        let res = run_highway6_closed_utlc_case("dpn_f4_v7[se_dpn]", &a, r, H6Sched::SeDpn, 750, true, 320);
+        assert_eq!(res.mismatches, 0);
+        assert_eq!(res.leaks, 0);
+        assert_eq!(res.flat_parity_exact, Some(true));
+        assert!(res.w_highway6 <= 16, "dpn_f4_v7 W_h6={} > 16", res.w_highway6);
+    }
+}
+
+#[test]
+fn test_v094_highway6_symbolic_openbox_lift_tower_dag_k1_to_k50_2pow50_bands_subms() {
+    // 69B6 Pillar 2 Symbolic Mirror: `OpenBoxLiftTowerDAG(k = 1..=50)` (`2^{50} = 1.13×10^{15}`
+    // lifted non-unit `R > 1` bands, `¬ FixesGeOne`, evaluated in `< 1 ms` at `W_h6 <= 4`!),
+    // with exact closed-form orbit oracle, `O(depth)` single-query multi-band routing, and
+    // flat `FusedDetLCRangeTable` lockstep parity for `k <= 8`!
+    for &k in &[1u32, 2, 4, 8, 16, 20, 30, 40, 50] {
+        let r = run_symbolic_openbox_lift_tower_dag(k, true);
+        assert!(r.exact_oracle_match, "OpenBoxLiftTowerDAG(k={}) oracle mismatch!", k);
+        assert!(r.single_query_ok, "OpenBoxLiftTowerDAG(k={}) single-query routing mismatch!", k);
+        assert_eq!(r.mismatches, 0);
+        assert!(r.w_highway6 <= 6, "OpenBoxLiftTowerDAG(k={}) W_h6={} > 6", k, r.w_highway6);
+        if k == 8 {
+            assert!(r.w_flat.unwrap() >= 256, "Expected flat W >= 256 at k=8, got {}", r.w_flat.unwrap());
+        }
+        if k == 50 {
+            assert_eq!(r.total_bands, 1u64 << 50);
+            assert!(r.slot_trav_hits >= 45);
+            assert!(r.steps_skipped > 1_000_000_000_000_000);
+            assert!(r.wall_h6_ms < 20.0, "OpenBoxLiftTowerDAG(50) took {:.3}ms", r.wall_h6_ms);
+        }
+    }
+}
+
+#[test]
+fn test_v094_highway6_all_five_v093_h5_breakers_and_cascutlc_zero_regression() {
+    // Verify Highway #6 achieves ZERO regression & 0 mismatches across ALL 5 `v0.9.3` Highway #5
+    // breakers PLUS `CascUTLC_BF(k=8)`!
+    let specs: Vec<(&str, Box<dyn Fn(&mut TermArena) -> TermId>, H6Sched, u64, u64, usize)> = vec![
+        ("TinyChurchMixed_v0(k8,s8)[lifo]", Box::new(|a| make_tiny_church_mixed(a, 8, 8, 0)), H6Sched::Lifo, 750, 750, 8),
+        ("BFLW_SignedComb_v1(k=8)[fifo]", Box::new(|a| make_bflw_comm_comb_casc(a, 8, 8, 1)), H6Sched::Fifo, 720, 720, 18),
+        ("ThueMorseComb_BF(k=10)[fifo]", Box::new(|a| make_thue_morse_comb_casc(a, 10, 10, 2, 2)), H6Sched::Fifo, 850, 0, 22),
+        ("SS_AltCasc(n=7)[fifo]", Box::new(|a| make_subset_sum_casc(a, &[1, 3, 7, 17, 37, 81, 167], 7, 2, true)), H6Sched::Fifo, 700, 0, 16),
+        ("FibComb_BF(k=12)[fifo]", Box::new(|a| make_fib_comb_casc(a, 12, 9, 2)), H6Sched::Fifo, 900, 0, 24),
+        ("CascUTLC_BF(k=8)[lifo]", Box::new(|a| make_casc_utlc_bf(a, 8)), H6Sched::Lifo, 800, 800, 20),
+    ];
+    for (nm, ctor, sc, ms, fl, w_cap) in specs {
+        let mut a = TermArena::new();
+        let r = ctor(&mut a);
+        let res = run_highway6_closed_utlc_case(nm, &a, r, sc, ms, true, fl);
+        assert_eq!(res.mismatches, 0, "{} H6 mismatch!", nm);
+        assert_eq!(res.leaks, 0, "{} H6 leak!", nm);
+        if fl > 0 {
+            assert_eq!(res.flat_parity_exact, Some(true), "{} H6 flat parity failed!", nm);
+        }
+        assert!(res.w_highway6 <= w_cap, "{} W_h6={} > {}", nm, res.w_highway6, w_cap);
+    }
+}
+
+#[test]
+fn test_v094_69g1_potential_band_conservation_100k_checks_all_10_bf_rules_zero_violations() {
+    // 69G1 Universal Potential-Band Conservation Verifier across ALL 10 BF OpNet rules:
+    // Live-verifies `Delta(w) == phi(b) - phi(a)` AND `R_live(w) <= phi(a) + 1 <= d_max(t) + 1`
+    // AND `R_all(w) <= d_max(t) + 2` across > 100,000 live port checks with ZERO violations!
+    let mut total_checks = 0u64;
+    let mut total_viol = 0u64;
+    let mut cov = RuleCoverage::default();
+
+    for m in 2..=6usize {
+        for &k in &[2usize, 4, 6] {
+            let mut a = TermArena::new();
+            let r = make_open_box_mlam(&mut a, m, k, k, 0, false);
+            let res = run_potential_band_verified_case(
+                &format!("OpenBox_{}Lam_I(k={})", m, k),
+                &a,
+                r,
+                H6Sched::SeDpn,
+                450,
+                false,
+            );
+            assert_eq!(res.pot_violations, 0);
+            assert!(res.all_words_bound_ok);
+            assert!(res.r_live_max <= res.d_max + 1);
+            total_checks += res.pot_checks;
+            total_viol += res.pot_violations;
+            cov.add_from(&res.rules);
+        }
+    }
+    for &m in &[2usize, 3, 5] {
+        for &(seed, use_c4) in &[(1u8, false), (2, false), (0, true)] {
+            let mut a = TermArena::new();
+            let r = make_open_box_mlam(&mut a, m, 4, 4, seed, use_c4);
+            let res = run_potential_band_verified_case("OpenBox_var", &a, r, H6Sched::SeDpn, 450, false);
+            assert_eq!(res.pot_violations, 0);
+            assert!(res.all_words_bound_ok);
+            total_checks += res.pot_checks;
+            total_viol += res.pot_violations;
+            cov.add_from(&res.rules);
+        }
+    }
+    for (nm, ctor, sc, ms) in [
+        ("dpn_f9_v5", make_dpn_f9_v5_k5s2_t7w0a2 as fn(&mut TermArena) -> TermId, H6Sched::SeDpn, 560u64),
+        ("dpn_f9_v9", make_dpn_f9_v9_k6s7_t7w5a5, H6Sched::SeDpn, 600),
+        ("dpn_f4_v7", make_dpn_f4_v7_k7s5_t0w6a4, H6Sched::SeDpn, 560),
+        ("C2^7(L_OP)", |a| make_c2_tower(a, 0, 7), H6Sched::SeDpn, 450),
+        ("C2^7(EXP)", |a| make_c2_tower(a, 1, 7), H6Sched::SeDpn, 450),
+        ("C2^7(K)", |a| make_c2_tower(a, 2, 7), H6Sched::Lifo, 400),
+        ("DoubleConj_m(4)", |a| make_double_conj_m(a, 4), H6Sched::Fifo, 600),
+        ("SqAltF0F1(2)", |a| make_sq_alt_f0f1(a, 2), H6Sched::Fifo, 600),
+        ("Comm4_Sq(2)", |a| make_comm4_sq(a, 2), H6Sched::Fifo, 800),
+    ] {
+        let mut a = TermArena::new();
+        let r = ctor(&mut a);
+        let res = run_potential_band_verified_case(nm, &a, r, sc, ms, false);
+        assert_eq!(res.pot_violations, 0, "{} potential violation!", nm);
+        assert!(res.all_words_bound_ok);
+        total_checks += res.pot_checks;
+        total_viol += res.pot_violations;
+        cov.add_from(&res.rules);
+    }
+    // 30 deterministic random closed terms across all 6 schedules
+    let mut rng = 2026_7001_u64;
+    let scheds = [H6Sched::Fifo, H6Sched::Lifo, H6Sched::Outer, H6Sched::Inner, H6Sched::SeFifo, H6Sched::SeDpn];
+    for idx in 0..30usize {
+        let mut a = TermArena::new();
+        let r = gen_random_closed_term(&mut a, &mut rng, 0, 18 + (idx % 36));
+        let res = run_potential_band_verified_case("rand", &a, r, scheds[idx % 6], 240, false);
+        assert_eq!(res.pot_violations, 0);
+        assert!(res.all_words_bound_ok);
+        total_checks += res.pot_checks;
+        total_viol += res.pot_violations;
+        cov.add_from(&res.rules);
+    }
+    assert_eq!(total_viol, 0);
+    assert!(
+        total_checks >= 100_000,
+        "Expected >= 100,000 live potential-band port checks, got {}",
+        total_checks
+    );
+    assert_eq!(
+        cov.distinct_rules_fired(),
+        10,
+        "Expected all 10/10 BF OpNet rules exercised, got {}/10 ({:?})",
+        cov.distinct_rules_fired(),
+        cov
+    );
+}
+
+#[test]
+fn test_v094_69g1_o1_highray_wire_shortcut_exact_parity_and_speedup_vs_full_dag() {
+    // Verify `eval_wire_potential_o1_highray` (`x >= phi(a) + 1 => x + phi(b) - phi(a)` with ZERO
+    // wire-DAG traversal!) matches full exact `FusedDetLCRangeTable` bit-for-bit (`0` mismatches)
+    // across deep live wires on OpenBox & STR=7 champions AND delivers massive wall-clock speedup!
+    let mut total_q = 0u64;
+    let mut total_mm = 0u64;
+    let mut total_o1_ns = 0.0f64;
+    let mut total_dag_ns = 0.0f64;
+    let mut total_dag_ops = 0u64;
+
+    for (nm, ctor, sc, ms) in [
+        ("OpenBox2Lam_v3_I(k=5)", (|a: &mut TermArena| make_open_box_v3_let_bump(a, 5, 5, false)) as fn(&mut TermArena) -> TermId, H6Sched::SeDpn, 520u64),
+        ("OpenBox2Lam_v1(k=5)", |a| make_open_box_2lam(a, 1, 5, 5), H6Sched::Outer, 500),
+        ("dpn_f9_v5(STR=7)", make_dpn_f9_v5_k5s2_t7w0a2, H6Sched::SeDpn, 560),
+        ("dpn_f9_v9(STR=7)", make_dpn_f9_v9_k6s7_t7w5a5, H6Sched::SeDpn, 600),
+        ("dpn_f4_v7(STR=5)", make_dpn_f4_v7_k7s5_t0w6a4, H6Sched::SeDpn, 560),
+    ] {
+        let mut a = TermArena::new();
+        let r = ctor(&mut a);
+        let res = run_potential_band_verified_case(nm, &a, r, sc, ms, true);
+        assert_eq!(res.pot_violations, 0);
+        assert_eq!(res.highray_mismatches, 0, "{} O(1) High-Ray mismatch!", nm);
+        assert!(res.highray_queries_verified >= 100);
+        total_q += res.highray_queries_verified;
+        total_mm += res.highray_mismatches;
+        total_o1_ns += res.highray_o1_ns_total;
+        total_dag_ns += res.highray_dag_ns_total;
+        total_dag_ops += res.highray_dag_ops_total;
+    }
+
+    // Also unit-test boundary rejection: `slot == phi(a)` with `frac != 0` (`x < phi(a) + 1`) MUST return `None`!
+    assert_eq!(
+        eval_wire_potential_o1_highray(5, 8, DetLCBitPoint { slot: 5, frac: 1 }),
+        None
+    );
+    assert_eq!(
+        eval_wire_potential_o1_highray(5, 8, DetLCBitPoint { slot: 5, frac: 0 }),
+        Some(DetLCBitPoint { slot: 8, frac: 0 })
+    );
+    assert_eq!(
+        eval_wire_potential_o1_highray(5, 2, DetLCBitPoint { slot: 6, frac: 7 }),
+        Some(DetLCBitPoint { slot: 3, frac: 7 })
+    );
+
+    assert_eq!(total_mm, 0);
+    assert!(total_q >= 2_000);
+    assert!(total_dag_ops >= 2_000);
+    assert!(
+        total_dag_ns > total_o1_ns * 5.0,
+        "Expected > 5x speedup for O(1) high-ray shortcut vs DAG eval, got {:.2}x (o1={:.1}ns dag={:.1}ns)",
+        total_dag_ns / total_o1_ns.max(1.0),
+        total_o1_ns,
+        total_dag_ns
+    );
+}
+
+#[test]
+fn test_v094_69g1_unrestricted_fslp_sqx_contrast_and_openbox_sqrt5_recurrence() {
+    // 1. Sharp contrast: unrestricted `cat`-SLP `sqX(k) = X^{2^k}` (`k = 0..=10`) achieves exact
+    //    minimal `R_min = 2^k + 1` (exponential!), proving Potential-Band Conservation is strictly
+    //    stronger than bare `BandSupported` monoid closure!
+    let rows = verify_unrestricted_sqx_contrast(10);
+    assert_eq!(rows.len(), 11);
+    for r in &rows {
+        assert_eq!(r.r_ub, (1i64 << r.k) + 1);
+        assert_eq!(r.delta, -(1i64 << r.k));
+        assert!(r.witness_failed_as_expected, "sqX({}) witness failed!", r.k);
+        assert!(r.highray_at_r_exact, "sqX({}) highray at R failed!", r.k);
+    }
+
+    // 2. Exact `OpenBox2Lam_v3(I)` Mode-2 recurrence `W(k) = 5*W(k-2) + 1` (`k=1..7`: [10, 13, 23, 52, 116, 261, 581])
+    //    + choice-free `√5` bracket `4 * 5^k <= W(k)^2 <= 5 * 5^k` up to `k = 40` (`W(40) = 199,317,932,128,906`)!
+    let w_1_7: Vec<u128> = (1..=7).map(openbox_w_recurrence).collect();
+    assert_eq!(w_1_7, vec![10, 13, 23, 52, 116, 261, 581]);
+    assert_eq!(openbox_w_recurrence(40), 199_317_932_128_906);
+    assert!(verify_openbox_sqrt5_bracket(40));
+}
+
+#[test]
+fn test_v094_pod_sizes_zero_bloat_v094_config_and_uni_tower2_peak_bits_1537() {
+    // 1. ALL 10/10 GPU/ASIC POD widths (+0B) AND ALL 4/4 `RangeTable_DAG` POD widths (+0B)!
+    let sz = struct_size_audit();
+    assert_eq!(sz.fast_l0_cell, 32);
+    assert_eq!(sz.l0_slot, 32);
+    assert_eq!(sz.l0_bk_slot, 32);
+    assert_eq!(sz.l1_rope_slot, 64);
+    assert_eq!(sz.l1_bit_slot, 64);
+    assert_eq!(sz.l1_bit_aux_slot, 64);
+    assert_eq!(sz.big_limb_slot, 64);
+    assert_eq!(sz.z_entry_slot, 32);
+    assert_eq!(sz.base_pt_slot, 8);
+    assert_eq!(sz.io_msg, 32);
+    assert_eq!(RangeTableDagEngine::pod_sizes(), (8, 32, 64, 32));
+
+    let c94 = V094Config::v094_sound();
+    assert_eq!(c94.beta_free, BetaFreeMode::CoalescedO1);
+    assert!(c94.rangetable_dag_fast && !c94.fixes_ge_one_gauge_erasure);
+    let c94_er = V094Config::v094_sound_gauge_erasure();
+    assert!(c94_er.fixes_ge_one_gauge_erasure);
+
+    // 2. `v0.9.4` `uni_tower2` `50/50` exact `max_peak_bits == 1,537`, `BetaQuery = 0`, `0` leaks!
+    let repo = "d:/Documents/Google Gemini/Bookkeeping Research/research_auto_eta/dir8_strong_reduction_tests/repo";
+    let tests_p = format!("{}/tests", repo);
+    let uni_p = format!("{}/uni.blc", repo);
+    if Path::new(&tests_p).exists() && Path::new(&uni_p).exists() {
+        let cases = parse_test_file(&fs::read_to_string(&tests_p).unwrap()).unwrap();
+        let uni = fs::read_to_string(&uni_p).unwrap().trim().to_string();
+        let cfg = ConvergedHwConfig::v094_sound();
+        let mut reusable: Option<IN4INHwMachine> = None;
+        let mut tombs = 0u64;
+        let mut max_pk_b = 0usize;
+        for tc in cases.iter().take(50) {
+            let src = towerify_blc(&tc.source, &uni, 2);
+            let (arena, root) = TermArena::parse_blc(&src).expect("valid tower2");
+            let res = reduce_converged_hw_reusable(
+                &arena,
+                root,
+                &cfg,
+                &mut reusable,
+                &mut tombs,
+                u64::MAX,
+                30.0,
+                true,
+            )
+            .expect("demand walk ok");
+            assert!(res.stats.halted && res.stats.beta_queries == 0 && res.stats.cert_violations == 0);
+            assert!(res.audit.leak_free && res.audit.zero_heap_alloc_during_run);
+            let (ra, rr) = res.readback.expect("readback");
+            let got = ra.to_blc(rr);
+            assert!(got == tc.normal || TermArena::eta_eq_blc(&got, &tc.normal).unwrap_or(false));
+            max_pk_b = max_pk_b.max(res.audit.peak_bits);
+        }
+        assert_eq!(
+            max_pk_b, 1_537,
+            "v0.9.4 uni_tower2 50/50 max_peak_bits must be exact 1,537, got {}",
             max_pk_b
         );
     }
