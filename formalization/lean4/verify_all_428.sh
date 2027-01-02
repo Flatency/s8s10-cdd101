@@ -418,6 +418,15 @@ MODULES=(
   Atlas39SideAClosure
   Atlas40SideBClosure
   Highway10SLPRopeSpineClause
+  ClairvoyantPositiveSharingB1A
+  RTA12LSCMicroStepAndBFShiftObstruction
+  Atlas41SideAClosure
+  Atlas42SideBClosure
+  Boss2W1RAMLowerBoundAnalysis
+  Atlas43SideAClosure
+  Atlas44SideBClosure
+  Highway10PlusSqrtUAndDelta1QReduction
+  PotBandSafeAltDyckCombAndB1Q
 )
 if [[ "$INCLUDE_BRIDGE" -eq 1 ]]; then
   MODULES+=(RAMCostCertificate Candidate101UpstreamBridge)

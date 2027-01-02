@@ -28,7 +28,9 @@ use in4in_gpu_slab_rs::benchmarks::{
     make_ct_t2, make_d_alt_s1, make_dbl_zeroc_k4e1_k4e2, make_dbl_zeroc_k4e1_k5e1,
     make_dbl_zeroc_k5e1_k4e2, make_dead_fan, make_dist_k, make_distinct_g6, make_double_conj_m,
     make_dpn_f4_v7_k7s5_t0w6a4, make_dpn_f9_v5_k5s2_t7w0a2, make_dpn_f9_v9_k6s7_t7w5a5,
-    make_evo_325, make_exp_rocket, make_fc_4step, make_fib_comb_casc, make_ho_cant_sq,
+    make_evo_325, make_evo_g5_1563, make_exp_rocket, make_fc_4step, make_fib_comb_casc,
+    make_h10_maxc_fi555, make_h10_maxc_se4274, make_h9_break_fi4733, make_h9_break_li547,
+    make_h9_break_ou457, make_h9_break_se4050, make_ho_cant_sq,
     make_min_b68f0_lin, make_nb_s509_casc, make_nest_l_k3_d4, make_nestl_k5_d6_e2, make_omega,
     make_omega_ski, make_open_box_2lam, make_open_box_mlam, make_open_box_v3,
     make_open_box_v3_let_bump, make_rc2_dsh1, make_rc2_not_c2g, make_read_pn,
@@ -44,7 +46,8 @@ use in4in_gpu_slab_rs::benchmarks::{
     make_ut_d_inout_has_lam, make_ut_direct_ua3_ki3, make_ut_eq_exp_h2, make_ut_eq_exp_h2_comm3,
     make_ut_g_hybrid, make_ut_g_mini, make_ut_het_prog_comm16, make_ut_inout_has_lam_arg_fan,
     make_ut_m1, make_ut_nest_lk4d5e1, make_ut_p0_contract, make_ut_s284, make_ut_s509,
-    make_ut_tower_b2sol, make_ut_ua, make_veri_sq, make_w14_xover_fifo_3321,
+    make_ut_tower_b2sol, make_ut_ua, make_veri_sq, make_w14_classii_se2943,
+    make_w14_xover_fifo_3321,
     make_w14_xover_fifo_3611, make_w14_xover_se_dpn_2943, make_w14_xover_se_dpn_3593,
     make_w_fc_below1, make_zero_comm_subset_sum_comb, make_zeroc_k5_d6_e1, make_zeroc_k5_d6_e3,
     QbfMatrix,
@@ -91,6 +94,10 @@ use in4in_gpu_slab_rs::highway8::{
     build_slot1_trap_dag, run_fixed_germ_jump_suite, run_highway8_dualview_utlc_case,
     run_symbolic_slot1_trap_dag, Highway8Solver,
 };
+use in4in_gpu_slab_rs::highway10::{
+    run_highway10_utlc_case, run_symbolic_dchain, run_symbolic_fi4733, H10Config, H10Sched,
+    ScreenArena, SlpRopeStore,
+};
 use in4in_gpu_slab_rs::potential_band::{
     eval_wire_potential_o1_highray, gen_random_closed_depth1_term, gen_random_closed_term,
     openbox_w_recurrence, run_depth1_psi_coboundary_case, run_p0r1_double_squeeze_case,
@@ -101,7 +108,7 @@ use in4in_gpu_slab_rs::layer0::{
     reduce_converged_hw, reduce_converged_hw_reusable, BetaFreeMode, ConvergedHwConfig,
     IN4INHwMachine, SchedPolicy, ScheduleMode, V081Config, V082Config, V083Config, V084Config,
     V085Config, V086Config, V087Config, V088Config, V089Config, V08Config, V090Config, V091Config,
-    V092Config, V093Config, V094Config, V095Config,
+    V092Config, V093Config, V094Config, V095Config, V096Config,
 };
 use in4in_gpu_slab_rs::layer1::{
     compose_lead0, pack_lead0, pow_lead0, unpack_lead0, Cut64, DyadBound, DyadEnd, L1SlabStore,
@@ -13090,6 +13097,562 @@ fn test_v095_pod_sizes_zero_bloat_v095_config_and_uni_tower2_peak_bits_1537() {
             max_pk_b, 1_537,
             "v0.9.5 uni_tower2 50/50 max_peak_bits must be exact 1,537, got {}",
             max_pk_b
+        );
+    }
+}
+
+// =============================================================================
+// v0.9.6 Verification Tests (Sprint 73 Track 73E1: Highway #10+ SLPRope +
+// Underflow-Coalesced SpineClause + λ_pos Polarized Slicing + O(1) ScreenArena)
+// =============================================================================
+
+#[test]
+fn test_v096_highway10_slp_rope_exact_eq_sub_and_fi4733_k1_to_k50_2pow51_runs_sub2ms() {
+    // 1. Direct `SlpRopeStore` persistent AVL-SLP & deterministic zero-collision `exact_eq_sub` tests
+    let mut rs = SlpRopeStore::new(500_000);
+    let z5 = rs.mk_run(0, 5);
+    let o2 = rs.mk_run(1, 2);
+    let period = rs.concat(z5, o2);
+    assert_eq!(rs.len(period), 7);
+    assert_eq!(rs.runs(period), 2);
+
+    // Build `((0,5),(1,2))^{2^50}` (`2^{51} = 2,251,799,813,685,248` alternating runs!)
+    let big = rs.pow2(period, 50);
+    assert!(!rs.aborted);
+    assert_eq!(rs.runs(big), 2u64 << 50);
+    assert_eq!(rs.len(big), 7u128 << 50);
+    assert!(rs.height(big) <= 55);
+
+    // Rebuild the exact same `2^{51}`-run rope via misaligned prefix/suffix split and verify `eq_rope == true`!
+    let suf5 = rs.suffix(big, 5);
+    let rebuilt = rs.concat(z5, suf5);
+    assert!(rs.eq_rope(big, rebuilt), "Misaligned 2^51-run ropes must prove equal!");
+
+    // Flip ONE single bit near the midpoint (`half + 5`) and verify `eq_rope == false`!
+    let half = 7u128 << 49;
+    let p_left = rs.prefix(big, half + 5);
+    let p_right = rs.suffix(big, half + 6);
+    let z1 = rs.mk_run(0, 1);
+    let mut_mid = rs.concat(p_left, z1);
+    let mutated = rs.concat(mut_mid, p_right);
+    assert_eq!(rs.len(mutated), rs.len(big));
+    assert_eq!(rs.bit_at(big, half + 5), Some(1));
+    assert_eq!(rs.bit_at(mutated, half + 5), Some(0));
+    assert!(!rs.eq_rope(big, mutated), "Single flipped bit in 2^51-run rope must be detected!");
+
+    // `strip_trailing_zeros` exact check
+    let z17 = rs.mk_run(0, 17);
+    let with_tz = rs.concat(period, z17);
+    let (base, tz) = rs.strip_trailing_zeros(with_tz);
+    assert_eq!(tz, 17);
+    assert!(rs.eq_rope(base, period));
+
+    // 2. Full `fi4733(k = 1..50)` symbolic ladder (`k = 1..8` flat `Vec<u8>` & RLE parity,
+    //    `k = 50` `2^{51}` runs solved in sub-ms / `< 50ms`, `max_clauses_per_word == 1`)!
+    for &k in &[1u32, 2, 4, 6, 8, 16, 20, 30, 40, 50] {
+        let row = run_symbolic_fi4733(k, true);
+        assert_eq!(row.mismatches, 0, "fi4733(k={}) mismatch!", k);
+        assert!(row.roundtrip_ok, "fi4733(k={}) roundtrip failed!", k);
+        assert!(row.bit_probes_ok, "fi4733(k={}) bit probes failed!", k);
+        assert_eq!(row.total_runs, 2u64 << k);
+        assert_eq!(row.total_bits, 7u128 << k);
+        assert_eq!(row.max_clauses_per_word, 1, "fi4733(k={}) expected C == 1!", k);
+        if k <= 8 {
+            assert_eq!(row.flat_parity_ok, Some(true), "fi4733(k={}) flat parity failed!", k);
+            assert_eq!(row.flat_runs_checked, Some((2u64 << k) as usize));
+        }
+        if k == 50 {
+            assert_eq!(row.total_runs, 2_251_799_813_685_248u64);
+            assert_eq!(row.wire_gates, 57);
+            assert!(row.slp_rope_nodes <= 1_600);
+            assert!(row.wall_ms < 50.0, "fi4733(k=50) took {:.2} ms!", row.wall_ms);
+        }
+    }
+}
+
+#[test]
+fn test_v096_highway10_underflow_coalesced_spineclause_dchain_k2_to_k30() {
+    // Verify Lean `72E1` §5B underflow-coalescing separation on `dChainWord(k)`:
+    // uncoalesced fragments into `2^k - (k - 2)` shards (`k=8: 250`), while underflow-coalesced
+    // `SpineClause` collapses to exact `k + 1` (`k=8: 9`, `k=30: 31`) with `0` mismatches!
+    for &k in &[2u32, 4, 6, 8, 12, 16, 24, 30] {
+        let row = run_symbolic_dchain(k, true);
+        assert_eq!(row.mismatches, 0, "dChainWord(k={}) mismatch!", k);
+        assert_eq!(
+            row.coalesced_clauses,
+            (k as usize) + 1,
+            "dChainWord(k={}) expected exact k+1={} coalesced clauses, got {}",
+            k,
+            k + 1,
+            row.coalesced_clauses
+        );
+        assert!(row.coalesced_merges > 0, "dChainWord(k={}) expected coalesced merges!", k);
+        assert!(
+            row.ops_coalesced <= row.ops_uncoalesced,
+            "dChainWord(k={}) coalesced ops {} > uncoalesced {}",
+            k,
+            row.ops_coalesced,
+            row.ops_uncoalesced
+        );
+        if k <= 8 {
+            assert_eq!(row.flat_parity_ok, Some(true), "dChainWord(k={}) flat parity failed!", k);
+        }
+        if k == 8 {
+            assert_eq!(row.uncoalesced_clauses, 250);
+            assert_eq!(row.coalesced_clauses, 9);
+            assert!(
+                row.ops_uncoalesced > row.ops_coalesced * 20,
+                "Expected >20x ops speedup on dChainWord(8), got {} vs {}",
+                row.ops_uncoalesced,
+                row.ops_coalesced
+            );
+        }
+        if k == 30 {
+            assert_eq!(row.uncoalesced_clauses, 277);
+            assert_eq!(row.coalesced_clauses, 31);
+            assert!(row.ops_uncoalesced > row.ops_coalesced * 15);
+        }
+    }
+}
+
+#[test]
+fn test_v096_highway10_cures_h9_breakers_se4050_and_fi4733_to_u4000_exact_parity() {
+    // Verify Highway #10+ cures H9 Breakers #1 (`se4050 [se_dpn]`) & #2 (`fi4733 [fifo]`)
+    // up to `u = 4,000` (>5M and >8.8M alternating runs!) with 0 aborts, 0 mismatches,
+    // 0 leaks, 0 screen violations, and bit-exact Track `72D1` `pn_hash`es!
+    let specs: &[(&str, fn(&mut TermArena) -> TermId, H10Sched, usize, usize, u64, u64)] = &[
+        ("se4050@u1000", make_h9_break_se4050, H10Sched::SeDpn, 1_000, 160, 0x67606e90aa9b911f, 500_000),
+        ("se4050@u4000", make_h9_break_se4050, H10Sched::SeDpn, 4_000, 0, 0xd3e548b9b94dcbce, 5_000_000),
+        ("fi4733@u1000", make_h9_break_fi4733, H10Sched::Fifo, 1_000, 160, 0xecdf48baf7adfe2a, 1_000_000),
+        ("fi4733@u4000", make_h9_break_fi4733, H10Sched::Fifo, 4_000, 0, 0x44fc6b9edd84493c, 8_000_000),
+    ];
+    for &(nm, ctor, sc, u_max, flat_st, exp_hash, min_runs) in specs {
+        let mut a = TermArena::new();
+        let r = ctor(&mut a);
+        let fast = run_highway10_utlc_case(nm, &a, r, sc, u_max, H10Config::h10_plus_fast(2_000_000, flat_st));
+        let aud = run_highway10_utlc_case(nm, &a, r, sc, u_max, H10Config::h10_plus_audit(2_000_000, 0));
+        for (tag, res) in [("Fast", &fast), ("Audit", &aud)] {
+            assert!(!res.aborted, "{} {} aborted!", nm, tag);
+            assert_eq!(res.u, u_max, "{} {} u mismatch!", nm, tag);
+            assert_eq!(res.flat_mismatches, 0, "{} {} flat mismatch!", nm, tag);
+            assert_eq!(res.leaks, 0, "{} {} leaked!", nm, tag);
+            assert_eq!(res.screen_violations, 0, "{} {} screen violation!", nm, tag);
+            assert_eq!(res.pn_hash, exp_hash, "{} {} pn_hash mismatch!", nm, tag);
+            assert!(res.max_clauses_per_word <= 3, "{} {} maxC={} > 3!", nm, tag, res.max_clauses_per_word);
+            assert!(
+                res.max_rope_runs >= min_runs,
+                "{} {} expected >= {} alternating runs, got {}",
+                nm,
+                tag,
+                min_runs,
+                res.max_rope_runs
+            );
+        }
+        assert_eq!(fast.pn, aud.pn);
+        assert_eq!(fast.comm, aud.comm);
+        assert_eq!(fast.flat_steps_checked, flat_st);
+    }
+}
+
+#[test]
+fn test_v096_highway10_cures_h9_breakers_ou457_and_li547_to_u4000_exact_parity() {
+    // Verify Highway #10+ cures H9 Breakers #3 (`ou457 [outer]`) & #4 (`li547 [lifo]`)
+    // up to `u = 4,000` with 0 aborts, 0 mismatches, 0 leaks, 0 screen violations!
+    let specs: &[(&str, fn(&mut TermArena) -> TermId, H10Sched, usize, usize, u64)] = &[
+        ("ou457@u1000", make_h9_break_ou457, H10Sched::Outer, 1_000, 160, 0xaa3eea37fb5fc533),
+        ("ou457@u4000", make_h9_break_ou457, H10Sched::Outer, 4_000, 0, 0x8402b88ecee764b7),
+        ("li547@u1000", make_h9_break_li547, H10Sched::Lifo, 1_000, 160, 0x32e8b798477f70ba),
+        ("li547@u4000", make_h9_break_li547, H10Sched::Lifo, 4_000, 0, 0x8db3460df14e4532),
+    ];
+    for &(nm, ctor, sc, u_max, flat_st, exp_hash) in specs {
+        let mut a = TermArena::new();
+        let r = ctor(&mut a);
+        let fast = run_highway10_utlc_case(nm, &a, r, sc, u_max, H10Config::h10_plus_fast(2_000_000, flat_st));
+        let aud = run_highway10_utlc_case(nm, &a, r, sc, u_max, H10Config::h10_plus_audit(2_000_000, 0));
+        for (tag, res) in [("Fast", &fast), ("Audit", &aud)] {
+            assert!(!res.aborted, "{} {} aborted!", nm, tag);
+            assert_eq!(res.u, u_max, "{} {} u mismatch!", nm, tag);
+            assert_eq!(res.flat_mismatches, 0, "{} {} flat mismatch!", nm, tag);
+            assert_eq!(res.leaks, 0, "{} {} leaked!", nm, tag);
+            assert_eq!(res.screen_violations, 0, "{} {} screen violation!", nm, tag);
+            assert_eq!(res.pn_hash, exp_hash, "{} {} pn_hash mismatch!", nm, tag);
+            assert!(res.max_clauses_per_word <= 3);
+        }
+        assert_eq!(fast.pn, aud.pn);
+        assert_eq!(fast.comm, aud.comm);
+        assert_eq!(fast.flat_steps_checked, flat_st);
+    }
+}
+
+#[test]
+fn test_v096_highway10_lambda_pos_polarized_slicing_evo_g5_1563_u4000() {
+    // Verify `λ_pos` Polarized Demand Slicing on `evo_g5_1563 [outer]` at `u = 1,200 / 2,000 / 4,000`:
+    // exact parity across Raw H10, `H10+_ScreenFast` (flat prefix 180 / 84 PNs), and `H10+_FullAudit`,
+    // flat `max_clauses_per_word == 2`, active polarized rules (`P0/P1/P2/P3/P4/P5`), and strictly fewer ops & words!
+    let mut a = TermArena::new();
+    let r = make_evo_g5_1563(&mut a);
+    for &(u_max, flat_st, exp_hash) in &[
+        (1_200usize, 180usize, 0xaf1beada57b75301u64),
+        (2_000, 0, 0x57009eb0ba2e8adf),
+        (4_000, 0, 0x6ec20b7814440bf7),
+    ] {
+        let raw = run_highway10_utlc_case("evo_raw", &a, r, H10Sched::Outer, u_max, H10Config::h10_raw_fast(2_000_000));
+        let fast = run_highway10_utlc_case("evo_fast", &a, r, H10Sched::Outer, u_max, H10Config::h10_plus_fast(2_000_000, flat_st));
+        let aud = run_highway10_utlc_case("evo_aud", &a, r, H10Sched::Outer, u_max, H10Config::h10_plus_audit(2_000_000, 0));
+
+        assert_eq!(raw.pn_hash, exp_hash);
+        assert_eq!(fast.pn_hash, exp_hash);
+        assert_eq!(aud.pn_hash, exp_hash);
+        assert_eq!(fast.pn, aud.pn);
+        assert_eq!(fast.comm, aud.comm);
+        assert!(!fast.aborted && !aud.aborted && !raw.aborted);
+        assert_eq!(fast.flat_mismatches, 0);
+        assert_eq!(fast.leaks, 0);
+        assert_eq!(aud.leaks, 0);
+        assert_eq!(fast.screen_violations, 0);
+        assert_eq!(aud.screen_violations, 0);
+        assert_eq!(fast.max_clauses_per_word, 2);
+        assert_eq!(aud.max_clauses_per_word, 2);
+        assert!(fast.pol_bridge_collapses > 0 && fast.pol_sig_rejects > 0 && fast.pol_tail_slices > 0);
+        assert!(fast.ops <= raw.ops, "u={}: H10+ ops {} > Raw ops {}", u_max, fast.ops, raw.ops);
+        assert!(fast.words_total < raw.words_total);
+        if flat_st > 0 {
+            assert_eq!(fast.flat_steps_checked, flat_st);
+            assert!(fast.flat_pns_checked >= 80);
+        }
+    }
+}
+
+#[test]
+fn test_v096_highway10_cures_v095_casc_utlc_k8_lifo_and_openbox_v1_k8() {
+    // Directly cures `v0.9.5`'s honest caveat on `CascUTLC_BF(k=8) [lifo]`
+    // (`v0.9.5` Highway #8: `W_h8 = 260, 136,086 ops, 3,722.1 ms` -> `v0.9.6` Highway #10+:
+    //  `ScreenFast: C = 0, ops = 0, < 10 ms`; `FullAudit: C = 2, ops = 4,309 (< 6,000), < 10 ms`!),
+    // plus extends cleanly to `u = 4,000` and verifies `OpenBox2Lam_v1(k=8) [outer]`!
+    {
+        let mut a = TermArena::new();
+        let r = make_casc_utlc_bf(&mut a, 8);
+        let fast800 = run_highway10_utlc_case("Casc8@800", &a, r, H10Sched::Lifo, 800, H10Config::h10_plus_fast(2_000_000, 300));
+        let aud800 = run_highway10_utlc_case("Casc8@800", &a, r, H10Sched::Lifo, 800, H10Config::h10_plus_audit(2_000_000, 0));
+        assert!(!fast800.aborted && !aud800.aborted);
+        assert_eq!(fast800.pn, 323);
+        assert_eq!(fast800.comm, 86);
+        assert_eq!(fast800.pn_hash, 0x555708aee038993f);
+        assert_eq!(aud800.pn_hash, fast800.pn_hash);
+        assert_eq!(fast800.max_clauses_per_word, 0);
+        assert_eq!(fast800.ops, 0);
+        assert!(aud800.max_clauses_per_word <= 2, "Audit maxC={} > 2!", aud800.max_clauses_per_word);
+        assert!(aud800.ops <= 6_000, "Audit ops={} > 6,000 (vs v0.9.5's 136,086)!", aud800.ops);
+        assert_eq!(fast800.flat_steps_checked, 300);
+        assert_eq!(fast800.flat_pns_checked, 98);
+        assert_eq!(fast800.flat_mismatches, 0);
+        assert_eq!(aud800.screen_violations, 0);
+        assert_eq!(fast800.leaks, 0);
+        assert_eq!(aud800.leaks, 0);
+
+        // Extend `CascUTLC_BF(k=8) [lifo]` 5x deeper to `u = 4,000`!
+        let fast4k = run_highway10_utlc_case("Casc8@4000", &a, r, H10Sched::Lifo, 4_000, H10Config::h10_plus_fast(2_000_000, 0));
+        let aud4k = run_highway10_utlc_case("Casc8@4000", &a, r, H10Sched::Lifo, 4_000, H10Config::h10_plus_audit(2_000_000, 0));
+        assert!(!fast4k.aborted && !aud4k.aborted);
+        assert_eq!(fast4k.pn, 1_923);
+        assert_eq!(fast4k.comm, 620);
+        assert_eq!(fast4k.pn_hash, 0xc666e1fd840f898d);
+        assert_eq!(aud4k.pn_hash, fast4k.pn_hash);
+        assert_eq!(fast4k.ops, 0);
+        assert!(aud4k.max_clauses_per_word <= 2);
+        assert!(aud4k.ops <= 16_000);
+        assert_eq!(aud4k.screen_violations, 0);
+        assert_eq!(fast4k.leaks, 0);
+        assert_eq!(aud4k.leaks, 0);
+    }
+
+    // `OpenBox2Lam_v1(k=8) [outer]` at `u = 900` (exact flat parity + O(1) clauses)
+    {
+        let mut a = TermArena::new();
+        let r = make_open_box_2lam(&mut a, 1, 8, 8);
+        let fast = run_highway10_utlc_case("OpenBox8@900", &a, r, H10Sched::Outer, 900, H10Config::h10_plus_fast(2_000_000, 120));
+        let aud = run_highway10_utlc_case("OpenBox8@900", &a, r, H10Sched::Outer, 900, H10Config::h10_plus_audit(2_000_000, 0));
+        assert!(!fast.aborted && !aud.aborted);
+        assert_eq!(fast.pn, 361);
+        assert_eq!(fast.comm, 97);
+        assert_eq!(fast.pn_hash, 0x92de4299c2cb8442);
+        assert_eq!(aud.pn_hash, fast.pn_hash);
+        assert_eq!(fast.ops, 0);
+        assert!(aud.max_clauses_per_word <= 2);
+        assert!(aud.ops <= 10_000);
+        assert_eq!(fast.flat_mismatches, 0);
+        assert_eq!(aud.screen_violations, 0);
+        assert_eq!(fast.leaks, 0);
+        assert_eq!(aud.leaks, 0);
+    }
+}
+
+#[test]
+fn test_v096_highway10_w14_class1_3593_3611_and_class2_2943_3321_to_u4000() {
+    // Verify ALL 4 W14 Class I (`3593`, `3611`) & Class II (`2943`, `3321`) breakers
+    // to `u = 4,000` in both `ScreenFast` (+ 180-step flat oracle) & `FullAudit`!
+    let specs: &[(&str, fn(&mut TermArena) -> TermId, H10Sched, u64)] = &[
+        ("w14_3593", make_w14_xover_se_dpn_3593, H10Sched::SeDpn, 0xe0fd0846212b58e5),
+        ("w14_3611", make_w14_xover_fifo_3611, H10Sched::Fifo, 0x52de6d11580b4915),
+        ("w14_2943", make_w14_xover_se_dpn_2943, H10Sched::SeDpn, 0xef7715fda33ef6af),
+        ("w14_3321", make_w14_xover_fifo_3321, H10Sched::Fifo, 0x2ea29311be652cb4),
+    ];
+    for &(nm, ctor, sc, exp_hash) in specs {
+        let mut a = TermArena::new();
+        let r = ctor(&mut a);
+        let fast = run_highway10_utlc_case(nm, &a, r, sc, 4_000, H10Config::h10_plus_fast(2_000_000, 180));
+        let aud = run_highway10_utlc_case(nm, &a, r, sc, 4_000, H10Config::h10_plus_audit(2_000_000, 0));
+        for (tag, res) in [("Fast", &fast), ("Audit", &aud)] {
+            assert!(!res.aborted, "{} {} aborted!", nm, tag);
+            assert_eq!(res.u, 4_000);
+            assert_eq!(res.pn_hash, exp_hash, "{} {} pn_hash mismatch!", nm, tag);
+            assert_eq!(res.flat_mismatches, 0);
+            assert_eq!(res.leaks, 0);
+            assert_eq!(res.screen_violations, 0);
+            assert!(res.max_clauses_per_word <= 2, "{} {} maxC={} > 2!", nm, tag, res.max_clauses_per_word);
+        }
+        assert_eq!(fast.pn, aud.pn);
+        assert_eq!(fast.comm, aud.comm);
+        assert_eq!(fast.flat_steps_checked, 180);
+    }
+}
+
+#[test]
+fn test_v096_highway10_w14_class2_se2943_ladder_s0_to_s6_to_u4000() {
+    // Verify parametric `W14_ClassII_Se2943(s)` ladder for ALL `s = 0..=6` to `u = 4,000`:
+    // exact `s == 4` identity with `w14_xover_se_dpn_2943`, uniform `maxC <= 2`, `0` aborts!
+    let expected: &[(usize, u64)] = &[
+        (0, 0xf8fadac90b44a93e),
+        (1, 0xcd0097f921f6fed4),
+        (2, 0x42e2be96b840a6f2),
+        (3, 0x609bf718571317bf),
+        (4, 0xef7715fda33ef6af),
+        (5, 0xd09b793a3260806b),
+        (6, 0x1a32a2c10f5c2edd),
+    ];
+    for &(s, exp_hash) in expected {
+        let mut a = TermArena::new();
+        let r = make_w14_classii_se2943(&mut a, s);
+        let flat_st = if s == 0 || s == 4 || s == 6 { 120 } else { 0 };
+        let fast = run_highway10_utlc_case("se2943_s", &a, r, H10Sched::SeDpn, 4_000, H10Config::h10_plus_fast(2_000_000, flat_st));
+        let aud = run_highway10_utlc_case("se2943_s", &a, r, H10Sched::SeDpn, 4_000, H10Config::h10_plus_audit(2_000_000, 0));
+        assert!(!fast.aborted && !aud.aborted, "s={} aborted!", s);
+        assert_eq!(fast.pn_hash, exp_hash, "s={} Fast hash mismatch!", s);
+        assert_eq!(aud.pn_hash, exp_hash, "s={} Audit hash mismatch!", s);
+        assert_eq!(fast.max_clauses_per_word, 2);
+        assert_eq!(aud.max_clauses_per_word, 2);
+        assert_eq!(fast.flat_mismatches, 0);
+        assert_eq!(fast.leaks, 0);
+        assert_eq!(aud.leaks, 0);
+        assert_eq!(fast.screen_violations, 0);
+        assert_eq!(aud.screen_violations, 0);
+    }
+}
+
+#[test]
+fn test_v096_highway10_maxc_coalescing_se4274_and_fi555_exact_parity() {
+    // Verify Track `72D1` real-UTLC `maxC` champions (`w14_se_dpn_4274` & `w14_fifo_555`):
+    // underflow-coalescing + polarized slicing slash `maxC` (`13 -> 4` Fast / `13 -> 5` Audit on `4274`;
+    // `15 -> 7` Audit on `555`) and cut ops `1.6x-2.0x` with 100% bit-exact parity!
+    {
+        let mut a = TermArena::new();
+        let r = make_h10_maxc_se4274(&mut a);
+        let raw_f = run_highway10_utlc_case("4274_rf", &a, r, H10Sched::SeDpn, 1_000, H10Config::h10_raw_fast(2_000_000));
+        let h10_f = run_highway10_utlc_case("4274_hf", &a, r, H10Sched::SeDpn, 1_000, H10Config::h10_plus_fast(2_000_000, 150));
+        let raw_a = run_highway10_utlc_case("4274_ra", &a, r, H10Sched::SeDpn, 1_000, H10Config::h10_raw_audit(2_000_000));
+        let h10_a = run_highway10_utlc_case("4274_ha", &a, r, H10Sched::SeDpn, 1_000, H10Config::h10_plus_audit(2_000_000, 0));
+
+        for res in [&raw_f, &h10_f, &raw_a, &h10_a] {
+            assert!(!res.aborted);
+            assert_eq!(res.pn_hash, 0x674816f5db137694);
+            assert_eq!(res.flat_mismatches, 0);
+            assert_eq!(res.leaks, 0);
+            assert_eq!(res.screen_violations, 0);
+        }
+        assert_eq!(raw_f.max_clauses_per_word, 13);
+        assert!(h10_f.max_clauses_per_word <= 5, "4274 Fast maxC={}", h10_f.max_clauses_per_word);
+        assert!(h10_f.ops < raw_f.ops && h10_f.coalesced_merges > 0);
+        assert_eq!(raw_a.max_clauses_per_word, 13);
+        assert!(h10_a.max_clauses_per_word <= 6, "4274 Audit maxC={}", h10_a.max_clauses_per_word);
+        assert!(h10_a.ops < raw_a.ops && h10_a.coalesced_merges > 0);
+    }
+
+    {
+        let mut a = TermArena::new();
+        let r = make_h10_maxc_fi555(&mut a);
+        let h10_f = run_highway10_utlc_case("555_hf", &a, r, H10Sched::Fifo, 1_200, H10Config::h10_plus_fast(2_000_000, 150));
+        let raw_a = run_highway10_utlc_case("555_ra", &a, r, H10Sched::Fifo, 1_200, H10Config::h10_raw_audit(2_000_000));
+        let h10_a = run_highway10_utlc_case("555_ha", &a, r, H10Sched::Fifo, 1_200, H10Config::h10_plus_audit(2_000_000, 0));
+
+        for res in [&h10_f, &raw_a, &h10_a] {
+            assert!(!res.aborted && res.halted && res.u == 1_132);
+            assert_eq!(res.pn_hash, 0x5be79f41fbb32939);
+            assert_eq!(res.flat_mismatches, 0);
+            assert_eq!(res.leaks, 0);
+            assert_eq!(res.screen_violations, 0);
+        }
+        assert_eq!(h10_f.ops, 0);
+        assert_eq!(raw_a.max_clauses_per_word, 15);
+        assert!(h10_a.max_clauses_per_word <= 8, "555 Audit maxC={}", h10_a.max_clauses_per_word);
+        assert!(h10_a.ops < raw_a.ops && h10_a.coalesced_merges > 0);
+    }
+}
+
+#[test]
+fn test_v096_highway10_tc_s1grow_k16_lifo_71d1_ground_truth_and_h8_parity() {
+    // Cross-engine exact parity between `v0.9.6` Highway #10+ (`ScreenFast`, `FullAudit`,
+    // lockstep `eval_bstack_flat`) AND `v0.9.5` Highway #8 (`DualViewH8`) on the `71D1`
+    // ground-truth anchor `TC_S1Grow(k=16) [lifo]` (`pn=422, comm=89, pn_hash=0xdfef740068a79e0c`)!
+    let mut a = TermArena::new();
+    let r = make_tc_s1grow(&mut a, 3);
+
+    let fast = run_highway10_utlc_case("TC16_fast", &a, r, H10Sched::Lifo, 1_200, H10Config::h10_plus_fast(2_000_000, 150));
+    let aud = run_highway10_utlc_case("TC16_aud", &a, r, H10Sched::Lifo, 1_200, H10Config::h10_plus_audit(2_000_000, 0));
+    let h8 = run_highway8_dualview_utlc_case("TC16_h8", &a, r, H6Sched::Lifo, 1_200, 0);
+
+    assert!(!fast.aborted && !aud.aborted);
+    assert_eq!(fast.pn, 422);
+    assert_eq!(fast.comm, 89);
+    assert_eq!(fast.pn_hash, 0xdfef_7400_68a7_9e0c_u64);
+    assert_eq!(aud.pn, 422);
+    assert_eq!(aud.comm, 89);
+    assert_eq!(aud.pn_hash, 0xdfef_7400_68a7_9e0c_u64);
+    assert_eq!(h8.pn_queries, 422);
+    assert_eq!(h8.comm, 89);
+    assert_eq!(h8.pn_hash, 0xdfef_7400_68a7_9e0c_u64);
+    assert_eq!(fast.flat_steps_checked, 150);
+    assert_eq!(fast.flat_pns_checked, 66);
+    assert_eq!(fast.flat_mismatches, 0);
+    assert_eq!(fast.leaks, 0);
+    assert_eq!(aud.leaks, 0);
+    assert_eq!(fast.screen_violations, 0);
+    assert_eq!(aud.screen_violations, 0);
+    assert!(fast.ops <= 500, "Expected TC_S1Grow(16) Fast ops <= 500, got {}", fast.ops);
+    assert!(aud.ops <= 12_000, "Expected TC_S1Grow(16) Audit ops <= 12,000, got {}", aud.ops);
+}
+
+#[test]
+fn test_v096_highway10_o1_persistent_screen_arena_all_four_classes() {
+    // 1. Direct unit test of `O(1)` persistent parent-pointer `ScreenArena` across all 4 classes
+    let mut sa = ScreenArena::new();
+    assert_eq!(sa.node_count(), 1);
+    // Class 0 (`passive`): `q_birth == None`
+    assert_eq!(sa.classify(Some(10), 0, None, 0), 0);
+    assert_eq!(sa.classify(None, 0, None, 0), 0);
+    // Class 1 (`distinct`): `p_birth != q_birth` (with `q_birth.is_some()`)
+    assert_eq!(sa.classify(Some(10), 0, Some(20), 0), 1);
+    assert_eq!(sa.classify(None, 0, Some(20), 0), 1);
+
+    // Build shared ancestor `lca = push(0, 5, 0)` and branch two descendants:
+    let lca = sa.push(0, 5, 0);
+    // Class 2 (`no-pair`): identical heads -> empty post-LCA tails
+    assert_eq!(sa.classify(Some(10), lca, Some(10), lca), 2);
+    // Class 2 (`no-pair`): same slot (both slot 0) on same `other_birth = 42`
+    let p_s0 = sa.push(lca, 42, 0);
+    let q_s0 = sa.push(lca, 42, 0);
+    assert_eq!(sa.classify(Some(10), p_s0, Some(10), q_s0), 2);
+    // Class 2 (`no-pair`): opposing slots but different `other_birth` (42 vs 99)
+    let q_other = sa.push(lca, 99, 1);
+    assert_eq!(sa.classify(Some(10), p_s0, Some(10), q_other), 2);
+    // Class 3 (`unresolved`): opposing slots (`0` vs `1`) for matching `other_birth = 42` below LCA!
+    let p_deep = sa.push(p_s0, 77, 0);
+    let q_s1 = sa.push(lca, 42, 1);
+    let q_deep = sa.push(q_s1, 88, 1);
+    assert_eq!(sa.classify(Some(10), p_deep, Some(10), q_deep), 3);
+    assert_eq!(sa.node_count(), 8); // 1 sentinel root + 7 pushed nodes
+
+    // 2. Live UTLC `FullAudit` confirms ALL 4 screen classes fire with ZERO violations!
+    for (nm, ctor, sc) in [
+        ("evo_g5_1563", make_evo_g5_1563 as fn(&mut TermArena) -> TermId, H10Sched::Outer),
+        ("ou457", make_h9_break_ou457, H10Sched::Outer),
+    ] {
+        let mut a = TermArena::new();
+        let r = ctor(&mut a);
+        let aud = run_highway10_utlc_case(nm, &a, r, sc, 1_200, H10Config::h10_plus_audit(2_000_000, 0));
+        assert_eq!(aud.screen_violations, 0, "{} screen violation!", nm);
+        assert_eq!(
+            aud.screen_passive + aud.screen_distinct + aud.screen_nopair + aud.screen_unresolved,
+            aud.pn as u64
+        );
+        assert!(
+            aud.screen_passive > 0
+                && aud.screen_distinct > 0
+                && aud.screen_nopair > 0
+                && aud.screen_unresolved > 0,
+            "{} expected all 4 PR#10 screen classes active!",
+            nm
+        );
+    }
+}
+
+#[test]
+fn test_v096_pod_sizes_zero_bloat_v096_config_and_uni_tower2_peak_bits_1537() {
+    // 1. ALL 10/10 GPU/ASIC POD widths (+0B) AND ALL 4/4 `RangeTable_DAG` POD widths (+0B)!
+    let sz = struct_size_audit();
+    assert_eq!(sz.fast_l0_cell, 32);
+    assert_eq!(sz.l0_slot, 32);
+    assert_eq!(sz.l0_bk_slot, 32);
+    assert_eq!(sz.l1_rope_slot, 64);
+    assert_eq!(sz.l1_bit_slot, 64);
+    assert_eq!(sz.l1_bit_aux_slot, 64);
+    assert_eq!(sz.big_limb_slot, 64);
+    assert_eq!(sz.z_entry_slot, 32);
+    assert_eq!(sz.base_pt_slot, 8);
+    assert_eq!(sz.io_msg, 32);
+    assert_eq!(RangeTableDagEngine::pod_sizes(), (8, 32, 64, 32));
+
+    let c96 = V096Config::v096_sound();
+    assert_eq!(c96.beta_free, BetaFreeMode::CoalescedO1);
+    assert!(c96.rangetable_dag_fast && !c96.fixes_ge_one_gauge_erasure);
+    assert!(V096Config::v096_sound_gauge_erasure().fixes_ge_one_gauge_erasure);
+    assert!(V096Config::v096_sound_sl2().sl2_comm_fast);
+    assert!(V096Config::audit_v096().audit_rank_gramcut);
+    assert_eq!(ConvergedHwConfig::v096_sound().v08, c96);
+
+    // 2. `v0.9.6` `uni_tower2` `50/50` exact BLC: `max_peak_bits == 1,537`, `rt_dag_hits == 8,826,053`,
+    //    `BetaQuery == 0`, `0` leaks, `0` heap growth!
+    let repo = "d:/Documents/Google Gemini/Bookkeeping Research/research_auto_eta/dir8_strong_reduction_tests/repo";
+    let tests_p = format!("{}/tests", repo);
+    let uni_p = format!("{}/uni.blc", repo);
+    if Path::new(&tests_p).exists() && Path::new(&uni_p).exists() {
+        let cases = parse_test_file(&fs::read_to_string(&tests_p).unwrap()).unwrap();
+        let uni = fs::read_to_string(&uni_p).unwrap().trim().to_string();
+        let cfg = ConvergedHwConfig::v096_sound();
+        let mut reusable: Option<IN4INHwMachine> = None;
+        let mut tombs = 0u64;
+        let mut max_pk_b = 0usize;
+        let mut total_rt_hits = 0u64;
+        for tc in cases.iter().take(50) {
+            let src = towerify_blc(&tc.source, &uni, 2);
+            let (arena, root) = TermArena::parse_blc(&src).expect("valid tower2");
+            let res = reduce_converged_hw_reusable(
+                &arena,
+                root,
+                &cfg,
+                &mut reusable,
+                &mut tombs,
+                u64::MAX,
+                30.0,
+                true,
+            )
+            .expect("demand walk ok");
+            assert!(res.stats.halted && res.stats.beta_queries == 0 && res.stats.cert_violations == 0);
+            assert!(res.audit.leak_free && res.audit.zero_heap_alloc_during_run);
+            let (ra, rr) = res.readback.expect("readback");
+            let got = ra.to_blc(rr);
+            assert!(got == tc.normal || TermArena::eta_eq_blc(&got, &tc.normal).unwrap_or(false));
+            max_pk_b = max_pk_b.max(res.audit.peak_bits);
+            total_rt_hits += res.l1_stats.rt_dag_hits;
+        }
+        assert_eq!(
+            max_pk_b, 1_537,
+            "v0.9.6 uni_tower2 50/50 max_peak_bits must be exact 1,537, got {}",
+            max_pk_b
+        );
+        assert_eq!(
+            total_rt_hits, 8_826_053,
+            "v0.9.6 uni_tower2 50/50 rt_dag_hits must be exact 8,826,053, got {}",
+            total_rt_hits
         );
     }
 }

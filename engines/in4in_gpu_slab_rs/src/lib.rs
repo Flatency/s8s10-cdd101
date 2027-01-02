@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Track 71F1: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.9.5`)
+//! Track 73E1: `IN4IN-HW` (`in4in_gpu_slab_rs` `v0.9.6`)
 //!
 //! Next-Generation Flagship Hardware-First Converged Flat-Slab Engine:
 //! - 100% Safe (`#![forbid(unsafe_code)]`), Zero-Dependency, Zero-Heap-Per-Node
@@ -7,6 +7,26 @@
 //!   `L0BkSlot=32B`, `L1RopeSlot=64B`, `L1BitSlot=64B`, `L1BitAuxSlot=64B`, `BigLimbSlot=64B`,
 //!   `ZEntrySlot=32B`, `BasePtSlot=8B`, `IOMsg=32B`) AND 4 `RangeTable_DAG` POD widths
 //!   (`RtHead=8B`, `RtRecSlot=32B`, `DagRopeNode=64B`, `DagJumpNode=32B`) — `+0B`!
+//! - `v0.9.6` Upgrades (`72D1` + `72E1` + `73E1`):
+//!   - **Highway #10+ (`src/highway10.rs`) `SLPRope` + Underflow-Coalesced `SpineClause` +
+//!     `λ_pos` Polarized Demand Slicing + `O(1)` Persistent PR #10 `ScreenArena` + `CascUTLC` Cure**:
+//!     - Persistent hash-consed AVL-SLP binary rope (`SlpRopeStore`) with `O(log N)` split/concat/pow2,
+//!       Mersenne-61 Karp-Rabin sound reject filter, and 100% deterministic zero-collision `exact_eq_sub`,
+//!       solving symbolic `fi4733(k = 1..50)` (`2^{51}` alternating runs, `7 · 2^{50}` bits) in `< 2 ms`
+//!       with bit-exact flat parity for `k = 1..8`!
+//!     - Underflow-Coalesced `SpineClause` (monotone `0`-pop trace coalescing + exact `None` & `Some`
+//!       zero-affine interval-union merging), collapsing `dChainWord(k)` from `2^k - (k-2)` shards to
+//!       `k + 1` exact clauses and curing `72D1`'s `0^k`-ladder fragmentation (`w14_xover_se_dpn_4274`,
+//!       `w14_xover_fifo_555`)!
+//!     - `λ_pos` Polarized Demand Slicing (inspired by Accattoli–Sacerdoti Coen–Wu): exact positive-producer
+//!       inverse cancellation (`u ; -u = Id`), zero-run fusion/cancellation, positive/negative bridge
+//!       annihilation (`push0(k) ; +Bridge(m) = push0(k-1) ; m`, `-Bridge(m) ; pop0(k) = -m ; pop0(k-1)`),
+//!       and dead-cut/memo slicing on `P–N` queries — collapsing `evo_g5_1563 [outer]` through `u = 4,000`!
+//!     - Cures ALL 4 Highway #9 exponential-run breakers (`se4050`, `fi4733`, `ou457`, `li547`), ALL
+//!       `W14` Class I & II breakers (`3593`, `3611`, `2943`, `3321`, `W14_ClassII_Se2943(s=0..6)`) up to
+//!       `u = 4,000` (`0` aborts, `0` screen violations, `0` mismatches), cures `v0.9.5`'s honest caveat on
+//!       `CascUTLC_BF(k=8) [lifo]` (`W_h8 = 260` -> flat `O(1)` clause width & low ops!), and preserves exact
+//!       `TC_S1Grow(k=16) [lifo]` (`pn_hash = 0xdfef740068a79e0c`, `pn = 422, comm = 89`)!
 //! - `v0.9.5` Upgrades (`71B1` + `70C1` + `70B1` + `70I1` + `70L1` + `69G3` + `PR #10` + `71F1`):
 //!   - **Highway #8 (`71B1` + `69G3` + `70I1`) Multi-Slot Compact-Window `[s_lo, s_hi]` `BandSLP` (`src/highway8.rs`)**:
 //!     Full 7-constructor `SlotBandNode` (`AtomicSlot`, `LiftSlot`, `ShiftSlot`, `PowSlot`, `CompSlot`,
@@ -198,6 +218,7 @@ pub mod highway4;
 pub mod highway5;
 pub mod highway6;
 pub mod highway8;
+pub mod highway10;
 pub mod layer0;
 pub mod layer1;
 pub mod potential_band;

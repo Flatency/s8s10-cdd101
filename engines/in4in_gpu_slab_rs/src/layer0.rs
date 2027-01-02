@@ -734,6 +734,9 @@ pub type V094Config = V08Config;
 /// `v0.9.5` flagship configuration preset clarity (`71B1`/`70I1` Highway #8 Multi-Slot `[s_lo, s_hi]` `BandSLP`
 /// + `69G3` `FixedGermJump` + Budget-Dovetailed `DualViewH8` `P0_R1||M0` + `70C1` `P0_R1` + `70B1` `d_max<=1` `Ψ`-Coboundary).
 pub type V095Config = V08Config;
+/// `v0.9.6` flagship configuration preset clarity (`73E1` Highway #10+ `SLPRope` + Underflow-Coalesced
+/// `SpineClause` + `λ_pos` Polarized Demand Slicing + `O(1)` Persistent `ScreenArena` + `CascUTLC` Cure).
+pub type V096Config = V08Config;
 
 impl V08Config {
     pub const fn v07_baseline() -> Self {
@@ -1121,6 +1124,27 @@ impl V08Config {
     /// Diagnostic `v0.9.5` full 3-way audit (`audit_rank_gramcut` + `audit_orig_comm` + `58C` `oa=ob => a_∞=0`).
     pub const fn audit_v095() -> Self {
         Self::audit_v094()
+    }
+
+    /// Flagship `v0.9.6` 100% proved-sound preset (Highway #10+ `SLPRope` + Underflow-Coalesced
+    /// `SpineClause` + `λ_pos` Polarized Slicing + `O(1)` `ScreenArena` + `CascUTLC` Cure; `0` `unsafe`, `+0B` PODs!).
+    pub const fn v096_sound() -> Self {
+        Self::v095_sound()
+    }
+
+    /// Proved-sound `v0.9.6` with opt-in certified `FixesGeOne` single-`Lam` self-loop gauge erasure.
+    pub const fn v096_sound_gauge_erasure() -> Self {
+        Self::v095_sound_gauge_erasure()
+    }
+
+    /// Proved-sound `v0.9.6` + `SL_2(F_65521)` same-origin COMM kills.
+    pub const fn v096_sound_sl2() -> Self {
+        Self::v095_sound_sl2()
+    }
+
+    /// Diagnostic `v0.9.6` full 3-way audit (`audit_rank_gramcut` + `audit_orig_comm` + `58C` `oa=ob => a_∞=0`).
+    pub const fn audit_v096() -> Self {
+        Self::audit_v095()
     }
 
     /// Diagnostic `v0.8.7` live Lohrey `W = *_o C_2 ↪ F_2 ⋊_σ C_2` reflection-key audit + `58C` `a_∞=0`!
@@ -6359,6 +6383,10 @@ impl IN4INHwMachine {
         Self::new_v08(cfg, v095)
     }
 
+    pub fn new_v096(cfg: SlabConfig, v096: V096Config) -> Self {
+        Self::new_v08(cfg, v096)
+    }
+
     pub fn set_v08_config(&mut self, v08: V08Config) {
         self.l0.v08 = v08;
         self.l0.ensure_rank_gramcut_allocated();
@@ -8370,6 +8398,20 @@ impl ConvergedHwConfig {
     pub fn v095_sound_gauge_erasure() -> Self {
         Self {
             v08: V095Config::v095_sound_gauge_erasure(),
+            ..Self::default()
+        }
+    }
+
+    pub fn v096_sound() -> Self {
+        Self {
+            v08: V096Config::v096_sound(),
+            ..Self::default()
+        }
+    }
+
+    pub fn v096_sound_gauge_erasure() -> Self {
+        Self {
+            v08: V096Config::v096_sound_gauge_erasure(),
             ..Self::default()
         }
     }

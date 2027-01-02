@@ -1,8 +1,8 @@
 [package]
 name = "in4in_gpu_slab_rs"
-version = "0.9.5"
+version = "0.9.6"
 edition = "2021"
-description = "Track 71F1: Flagship Safe-Rust Flat-Slab Engine IN4IN-HW v0.9.5 (Highway #8 Multi-Slot [s_lo, s_hi] BandSLP + 69G3 FixedGermJump + Budget-Dovetailed DualViewH8 P0_R1||M0 + 70C1 O(1) P0_R1 Double-Squeeze + 70B1 d_max<=1 O(1) Psi-Coboundary + 70L1 d_max<=3 SKI [1,4] + PR #10 Causal Birth-Slot Screen Diagnostics + Zero unsafe + +0B PODs)"
+description = "Track 73E1: Flagship Safe-Rust Flat-Slab Engine IN4IN-HW v0.9.6 (Highway #10+ SLPRope + Underflow-Coalesced SpineClause + lambda_pos Polarized Demand Slicing + O(1) Persistent ScreenArena + CascUTLC Cure + Highway #8/#6/#5/#4 + Zero unsafe + +0B PODs)"
 
 [dependencies]
 

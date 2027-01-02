@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! CLI Benchmark & Hardware Telemetry Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.9.5`).
+//! CLI Benchmark & Hardware Telemetry Suite for `in4in_gpu_slab_rs` (`IN4IN-HW` `v0.9.6`).
 
 use std::env;
 use std::fs;
@@ -17,8 +17,10 @@ use in4in_gpu_slab_rs::benchmarks::{
     make_cpl_h7_nke, make_cpl_h7jk1_zeroc4e1, make_cpl_h7jk1_zeroc4e2, make_ct_arg_loop,
     make_ct_t2, make_d_alt_s1, make_dbl_zeroc_k4e1_k4e2, make_dbl_zeroc_k4e1_k5e1,
     make_dbl_zeroc_k5e1_k4e2, make_dead_fan, make_double_conj_m, make_dpn_f4_v7_k7s5_t0w6a4,
-    make_dpn_f9_v5_k5s2_t7w0a2, make_dpn_f9_v9_k6s7_t7w5a5, make_evo_325, make_exp_rocket,
-    make_fc_4step, make_fib_comb_casc, make_ho_cant_sq, make_min_b68f0_lin, make_nb_s509_casc,
+    make_dpn_f9_v5_k5s2_t7w0a2, make_dpn_f9_v9_k6s7_t7w5a5, make_evo_325, make_evo_g5_1563,
+    make_exp_rocket, make_fc_4step, make_fib_comb_casc, make_h10_maxc_fi555, make_h10_maxc_se4274,
+    make_h9_break_fi4733, make_h9_break_li547, make_h9_break_ou457, make_h9_break_se4050,
+    make_ho_cant_sq, make_min_b68f0_lin, make_nb_s509_casc,
     make_nestl_k5_d6_e2, make_omega, make_omega_ski, make_open_box_2lam, make_open_box_mlam,
     make_open_box_v3, make_open_box_v3_let_bump, make_rc2_dsh1, make_rc2_not_c2g, make_read_pn,
     make_shared_fib_core_ua_ub, make_shared_nest_cant_ua, make_shared_nest_sq_ua,
@@ -30,9 +32,9 @@ use in4in_gpu_slab_rs::benchmarks::{
     make_ut_c3c3_d_kxi, make_ut_comm3_kret, make_ut_d_di, make_ut_d_inout_has_lam,
     make_ut_direct_ua3_ki3, make_ut_eq_exp_h2, make_ut_eq_exp_h2_comm3, make_ut_g_hybrid,
     make_ut_g_mini, make_ut_het_prog_comm16, make_ut_inout_has_lam_arg_fan, make_ut_m1,
-    make_ut_nest_lk4d5e1, make_ut_tower_b2sol, make_veri_sq, make_w14_xover_fifo_3321,
-    make_w14_xover_fifo_3611, make_w14_xover_se_dpn_2943, make_w14_xover_se_dpn_3593,
-    make_zeroc_k5_d6_e1, make_zeroc_k5_d6_e3, QbfMatrix,
+    make_ut_nest_lk4d5e1, make_ut_tower_b2sol, make_veri_sq, make_w14_classii_se2943,
+    make_w14_xover_fifo_3321, make_w14_xover_fifo_3611, make_w14_xover_se_dpn_2943,
+    make_w14_xover_se_dpn_3593, make_zeroc_k5_d6_e1, make_zeroc_k5_d6_e3, QbfMatrix,
 };
 use in4in_gpu_slab_rs::bigint::FlatLen;
 use in4in_gpu_slab_rs::bits::{BitCtx, BitSlabStore, LocalL1Stats, PassIdx, BIT_ONE, BIT_ZERO};
@@ -70,6 +72,10 @@ use in4in_gpu_slab_rs::highway6::{
 };
 use in4in_gpu_slab_rs::highway8::{
     run_fixed_germ_jump_suite, run_highway8_dualview_utlc_case, run_symbolic_slot1_trap_dag,
+};
+use in4in_gpu_slab_rs::highway10::{
+    run_highway10_utlc_case, run_symbolic_dchain, run_symbolic_fi4733, H10Config, H10RunResult,
+    H10Sched,
 };
 use in4in_gpu_slab_rs::potential_band::{
     gen_random_closed_depth1_term, gen_random_closed_term, run_depth1_psi_coboundary_case,
@@ -1031,13 +1037,20 @@ fn parse_v08_mode(s: &str) -> (&'static str, V08Config) {
             V08Config::v094_sound_gauge_erasure(),
         ),
         "v094-sound-sl2" => ("v094-sound-sl2", V08Config::v094_sound_sl2()),
-        "sound" | "v095-sound" | "v095" | "fast" => ("v095-sound", V08Config::v095_sound()),
-        "sound-erase" | "v095-sound-erase" | "v095-erase" => (
+        "v095-sound" | "v095" => ("v095-sound", V08Config::v095_sound()),
+        "v095-sound-erase" | "v095-erase" => (
             "v095-sound-erase",
             V08Config::v095_sound_gauge_erasure(),
         ),
-        "sound-sl2" | "v095-sound-sl2" => ("v095-sound-sl2", V08Config::v095_sound_sl2()),
+        "v095-sound-sl2" => ("v095-sound-sl2", V08Config::v095_sound_sl2()),
+        "sound" | "v096-sound" | "v096" | "fast" => ("v096-sound", V08Config::v096_sound()),
+        "sound-erase" | "v096-sound-erase" | "v096-erase" => (
+            "v096-sound-erase",
+            V08Config::v096_sound_gauge_erasure(),
+        ),
+        "sound-sl2" | "v096-sound-sl2" => ("v096-sound-sl2", V08Config::v096_sound_sl2()),
         "sound-uncond" => ("sound-uncond", V08Config::v08_sound_uncond()),
+        "audit-v096" => ("audit-v096", V08Config::audit_v096()),
         "audit-v095" => ("audit-v095", V08Config::audit_v095()),
         "audit-v094" => ("audit-v094", V08Config::audit_v094()),
         "audit-v093" => ("audit-v093", V08Config::audit_v093()),
@@ -1122,10 +1135,12 @@ fn run_cli() {
     let mut profile_v093 = false;
     let mut profile_v094 = false;
     let mut profile_v095 = false;
+    let mut profile_v096 = false;
     let mut bench_highway4 = false;
     let mut bench_highway5 = false;
     let mut bench_highway6 = false;
     let mut bench_highway8 = false;
+    let mut bench_highway10 = false;
     let mut bench_jumprope = false;
     let mut bench_detlc = false;
     let mut bench_detlc_bit = false;
@@ -1167,10 +1182,12 @@ fn run_cli() {
             "--profile-v093" => profile_v093 = true,
             "--profile-v094" => profile_v094 = true,
             "--profile-v095" => profile_v095 = true,
+            "--profile-v096" => profile_v096 = true,
             "--bench-highway4" => bench_highway4 = true,
             "--bench-highway5" => bench_highway5 = true,
             "--bench-highway6" => bench_highway6 = true,
             "--bench-highway8" => bench_highway8 = true,
+            "--bench-highway10" => bench_highway10 = true,
             "--bench-jumprope" => bench_jumprope = true,
             "--bench-detlc" => bench_detlc = true,
             "--bench-detlc-bit" => bench_detlc_bit = true,
@@ -1241,7 +1258,7 @@ fn run_cli() {
 
     let sz = struct_size_audit();
     println!(
-        "IN4IN-HW (in4in_gpu_slab_rs v0.9.5, lcp={:?}, sched={:?}, mode={}) Struct Sizes: FastL0Cell={}B, L0Slot={}B, L0BkSlot={}B, L1RopeSlot={}B, L1BitSlot={}B, L1BitAuxSlot={}B, BigLimbSlot={}B, ZEntrySlot={}B, BasePtSlot={}B, IOMsg={}B",
+        "IN4IN-HW (in4in_gpu_slab_rs v0.9.6, lcp={:?}, sched={:?}, mode={}) Struct Sizes: FastL0Cell={}B, L0Slot={}B, L0BkSlot={}B, L1RopeSlot={}B, L1BitSlot={}B, L1BitAuxSlot={}B, BigLimbSlot={}B, ZEntrySlot={}B, BasePtSlot={}B, IOMsg={}B",
         lcp_mode,
         sched_policy,
         v08_mode_name,
@@ -1305,10 +1322,12 @@ fn run_cli() {
         && !profile_v093
         && !profile_v094
         && !profile_v095
+        && !profile_v096
         && !bench_highway4
         && !bench_highway5
         && !bench_highway6
         && !bench_highway8
+        && !bench_highway10
         && !bench_jumprope
         && !bench_detlc
         && !bench_detlc_bit
@@ -1320,6 +1339,355 @@ fn run_cli() {
     {
         println!("Usage: in4in_gpu_slab_rs --bench-all|--bench-ladders|--bench-sched|--bench-conv-ladders|--bench-titans|--profile-ladders|--profile-v083|--profile-v084|--profile-v085|--profile-v086|--profile-v087|--profile-v088|--profile-v089|--profile-v090|--profile-v091|--bench-jumprope|--bench-detlc|--bench-detlc-bit|--bench-shared-arena|--bench-lohrey|--bench-shared-cant|--bench-crucible-58|--audit-v08 [--v08-mode baseline|v08-sound|...|v090-sound|v091-sound|sound|audit-v091|audit-lohrey] [--lcp-mode off|lazy|always] [--sched-policy fifo|lifo|demand-prio|beta-first] [--comm4-cap S] [--json-out results.json]");
         println!("       in4in_gpu_slab_rs --suite tests_eal|tests|uni_tower2 [--v08-mode ...] [--threads 1|4] [--timeout S]");
+        return;
+    }
+
+    if bench_highway10 {
+        // Track 73E1 (`v0.9.6`): Highway #10+ (`SLPRope` + Underflow-Coalesced `SpineClause` +
+        // `λ_pos` Polarized Demand Slicing + `O(1)` Persistent PR #10 `ScreenArena` + `CascUTLC` Cure)!
+        let t_all = Instant::now();
+        println!("========================================================================================================================");
+        println!("IN4IN-HW v0.9.6 — HIGHWAY #10+ (SLPRope + Underflow-Coalesced SpineClause + lambda_pos Polarized Slicing + ScreenArena)");
+        println!("========================================================================================================================");
+
+        let mut total_mm = 0u64;
+        let mut total_leaks = 0u64;
+        let mut total_sv = 0u64;
+        let mut total_aborts = 0u64;
+
+        let mut fi4733_json: Vec<String> = Vec::new();
+        let mut dchain_json: Vec<String> = Vec::new();
+        let mut h9_breakers_json: Vec<String> = Vec::new();
+        let mut pol_and_casc_json: Vec<String> = Vec::new();
+        let mut w14_and_maxc_json: Vec<String> = Vec::new();
+        let mut tc_s1grow_json: Vec<String> = Vec::new();
+
+        let h10_row_to_json = |r: &H10RunResult| -> String {
+            format!(
+                concat!(
+                    "{{",
+                    "\"name\":\"{}\",\"sched\":\"{}\",\"mode\":\"{}\",",
+                    "\"coalesce_underflow\":{},\"polarized_slicing\":{},",
+                    "\"ast_size\":{},\"d_max\":{},\"u\":{},\"halted\":{},",
+                    "\"pn\":{},\"ann\":{},\"comm\":{},\"pn_hash\":\"{:016x}\",",
+                    "\"words_total\":{},\"words_cached\":{},\"total_clauses\":{},",
+                    "\"clauses_per_word\":{:.3},\"max_clauses_per_word\":{},",
+                    "\"rope_nodes\":{},\"max_rope_height\":{},\"max_rope_runs\":{},",
+                    "\"exact_eq_memo_size\":{},\"max_cuts\":{},",
+                    "\"ops\":{},\"ops_per_u\":{:.2},\"max_1q_ops\":{},",
+                    "\"unresolved_max_1q\":{},\"unresolved_ops\":{},",
+                    "\"cache_hits\":{},\"cache_misses\":{},",
+                    "\"coalesced_merges\":{},\"trace_backprop_coalesces\":{},",
+                    "\"pol_bridge_cuts\":{},\"pol_bridge_collapses\":{},\"pol_inv_cancels\":{},\"pol_zero_fusions\":{},",
+                    "\"pol_dead_cuts_pruned\":{},\"pol_empty_memo_hits\":{},\"pol_sig_rejects\":{},\"pol_tail_slices\":{},",
+                    "\"screen_arena_nodes\":{},\"screen_passive\":{},\"screen_distinct\":{},",
+                    "\"screen_nopair\":{},\"screen_unresolved\":{},\"screen_violations\":{},",
+                    "\"flat_steps_checked\":{},\"flat_pns_checked\":{},\"flat_mismatches\":{},",
+                    "\"leaks\":{},\"aborted\":{},\"wall_ms\":{:.3}",
+                    "}}"
+                ),
+                r.name, r.sched, r.mode,
+                r.coalesce_underflow, r.polarized_slicing,
+                r.ast_size, r.d_max, r.u, r.halted,
+                r.pn, r.ann, r.comm, r.pn_hash,
+                r.words_total, r.words_cached, r.total_clauses,
+                r.clauses_per_word, r.max_clauses_per_word,
+                r.rope_nodes, r.max_rope_height, r.max_rope_runs,
+                r.exact_eq_memo_size, r.max_cuts,
+                r.ops, r.ops_per_u, r.max_1q_ops,
+                r.unresolved_max_1q, r.unresolved_ops,
+                r.cache_hits, r.cache_misses,
+                r.coalesced_merges, r.trace_backprop_coalesces,
+                r.pol_bridge_cuts, r.pol_bridge_collapses, r.pol_inv_cancels, r.pol_zero_fusions,
+                r.pol_dead_cuts_pruned, r.pol_empty_memo_hits, r.pol_sig_rejects, r.pol_tail_slices,
+                r.screen_arena_nodes, r.screen_passive, r.screen_distinct,
+                r.screen_nopair, r.screen_unresolved, r.screen_violations,
+                r.flat_steps_checked, r.flat_pns_checked, r.flat_mismatches,
+                r.leaks, r.aborted, r.wall_ms,
+            )
+        };
+
+        // SUITE A: Symbolic `fi4733(k = 1..50)` (`2^{51}` alternating runs in `< 2 ms`, flat parity `k = 1..8`)
+        println!("\n[SUITE A] Symbolic `fi4733(k = 1..50)` (`2^{{51}}` Alternating Runs, Flat Parity `k = 1..8`):");
+        for &k in &[1u32, 2, 4, 6, 8, 16, 20, 30, 40, 50] {
+            let r = run_symbolic_fi4733(k, true);
+            total_mm += r.mismatches;
+            println!(
+                "  fi4733(k={:2}) runs={:17} bits={:17} gates={:2} | rope(nd={:3},h={:2}) cl={:3}(C={}) ops={:5} ({:6.3}ms) | rt={} bit={} flat={:?} mm={}",
+                r.k, r.total_runs, r.total_bits, r.wire_gates,
+                r.slp_rope_nodes, r.slp_rope_height, r.clauses_total, r.max_clauses_per_word,
+                r.ops_h10, r.wall_ms, r.roundtrip_ok, r.bit_probes_ok, r.flat_parity_ok, r.mismatches
+            );
+            fi4733_json.push(format!(
+                "{{\"k\":{},\"total_runs\":{},\"total_bits\":{},\"wire_gates\":{},\"slp_rope_nodes\":{},\"slp_rope_height\":{},\"clauses_total\":{},\"max_clauses_per_word\":{},\"ops_h10\":{},\"roundtrip_ok\":{},\"bit_probes_ok\":{},\"flat_runs_checked\":{},\"flat_parity_ok\":{},\"mismatches\":{},\"wall_ms\":{:.4}}}",
+                r.k, r.total_runs, r.total_bits, r.wire_gates,
+                r.slp_rope_nodes, r.slp_rope_height, r.clauses_total, r.max_clauses_per_word,
+                r.ops_h10, r.roundtrip_ok, r.bit_probes_ok,
+                r.flat_runs_checked.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                r.flat_parity_ok.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                r.mismatches, r.wall_ms
+            ));
+        }
+
+        // SUITE B: Symbolic `dChainWord(k = 2..30)` Underflow-Coalesced `SpineClause` Separation
+        println!("\n[SUITE B] Symbolic `dChainWord(k = 2..30)` Underflow-Coalesced `SpineClause` (`2^k - (k-2)` -> `<= k + 1` Clauses):");
+        for &k in &[2u32, 4, 6, 8, 12, 16, 24, 30] {
+            let r = run_symbolic_dchain(k, true);
+            total_mm += r.mismatches;
+            println!(
+                "  dChainWord(k={:2}) q={:3} | uncoal_cl={:3} -> coal_cl={:2} (cap={:2}) merges={:3} | ops: {:6} -> {:6} | flat={:?} mm={} ({:5.2}ms)",
+                r.k, r.queries_tested, r.uncoalesced_clauses, r.coalesced_clauses,
+                r.theoretical_cap_k_plus_1, r.coalesced_merges, r.ops_uncoalesced, r.ops_coalesced,
+                r.flat_parity_ok, r.mismatches, r.wall_ms
+            );
+            dchain_json.push(format!(
+                "{{\"k\":{},\"queries_tested\":{},\"uncoalesced_clauses\":{},\"coalesced_clauses\":{},\"theoretical_cap_k_plus_1\":{},\"coalesced_merges\":{},\"ops_uncoalesced\":{},\"ops_coalesced\":{},\"flat_parity_ok\":{},\"mismatches\":{},\"wall_ms\":{:.4}}}",
+                r.k, r.queries_tested, r.uncoalesced_clauses, r.coalesced_clauses,
+                r.theoretical_cap_k_plus_1, r.coalesced_merges, r.ops_uncoalesced, r.ops_coalesced,
+                r.flat_parity_ok.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                r.mismatches, r.wall_ms
+            ));
+        }
+
+        // Helper closure to run Fast + FullAudit pair and enforce exact parity (returns `(mm, leaks, sv, ab)`)
+        let run_dual_h10 = |nm: &str, a: &TermArena, root: TermId, sc: H10Sched, u_lim: usize, flat_st: usize, dst: &mut Vec<String>| -> (u64, u64, u64, u64) {
+            let rf = run_highway10_utlc_case(nm, a, root, sc, u_lim, H10Config::h10_plus_fast(8_000_000, flat_st));
+            let ra = run_highway10_utlc_case(nm, a, root, sc, u_lim, H10Config::h10_plus_audit(8_000_000, 0));
+            let hash_mm = if rf.pn_hash != ra.pn_hash || rf.pn != ra.pn || rf.comm != ra.comm { 1 } else { 0 };
+            let mm = rf.flat_mismatches + ra.flat_mismatches + hash_mm;
+            let lk = rf.leaks + ra.leaks;
+            let sv = rf.screen_violations + ra.screen_violations;
+            let ab = (rf.aborted as u64) + (ra.aborted as u64);
+            println!(
+                "  {:33} {:6} u={:4} pn={:4}(u:{:4}) | C={:2}(A:{:2}) cl={:5} mrg={:4} | rope(h={:2},r={:9}) | ops={:7}(1q:{:6}) A_ops={:7} | pol(B:{:5} I:{:4} Z:{:5} D:{:4}) | sv={} mm={} ab={}{} ({:6.1}ms) hash={:016x}",
+                rf.name, rf.sched, rf.u, rf.pn, rf.screen_unresolved,
+                rf.max_clauses_per_word, ra.max_clauses_per_word, rf.total_clauses, rf.coalesced_merges + rf.trace_backprop_coalesces,
+                rf.max_rope_height, rf.max_rope_runs,
+                rf.ops, rf.max_1q_ops, ra.ops,
+                rf.pol_bridge_cuts, rf.pol_inv_cancels, rf.pol_zero_fusions, rf.pol_dead_cuts_pruned,
+                sv, mm, rf.aborted as u8, ra.aborted as u8, rf.wall_ms, rf.pn_hash,
+            );
+            dst.push(format!(
+                "{{\"name\":\"{}\",\"sched\":\"{}\",\"fast_audit_hash_match\":{},\"H10p_ScreenFast\":{},\"H10p_FullAudit\":{}}}",
+                rf.name, rf.sched, hash_mm == 0, h10_row_to_json(&rf), h10_row_to_json(&ra)
+            ));
+            (mm, lk, sv, ab)
+        };
+        let mut add_tot = |(mm, lk, sv, ab): (u64, u64, u64, u64)| {
+            total_mm += mm;
+            total_leaks += lk;
+            total_sv += sv;
+            total_aborts += ab;
+        };
+
+        // SUITE C: All 4 `Highway #9` Breakers (`se4050`, `fi4733`, `ou457`, `li547`) up to `u = 4,000` (`0` aborts!)
+        println!("\n[SUITE C] All 4 Highway #9 Exponential-Run Breakers (`se4050`, `fi4733`, `ou457`, `li547`) to `u = 4,000`:");
+        {
+            let mut a = TermArena::new();
+            let r = make_h9_break_se4050(&mut a);
+            add_tot(run_dual_h10("H9_BREAK:se4050@u1000", &a, r, H10Sched::SeDpn, 1000, 160, &mut h9_breakers_json));
+            add_tot(run_dual_h10("H9_BREAK:se4050@u4000", &a, r, H10Sched::SeDpn, 4000, 0, &mut h9_breakers_json));
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_h9_break_fi4733(&mut a);
+            add_tot(run_dual_h10("H9_BREAK:fi4733@u1000", &a, r, H10Sched::Fifo, 1000, 160, &mut h9_breakers_json));
+            add_tot(run_dual_h10("H9_BREAK:fi4733@u4000", &a, r, H10Sched::Fifo, 4000, 0, &mut h9_breakers_json));
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_h9_break_ou457(&mut a);
+            add_tot(run_dual_h10("H9_BREAK:ou457@u1000", &a, r, H10Sched::Outer, 1000, 160, &mut h9_breakers_json));
+            add_tot(run_dual_h10("H9_BREAK:ou457@u4000", &a, r, H10Sched::Outer, 4000, 0, &mut h9_breakers_json));
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_h9_break_li547(&mut a);
+            add_tot(run_dual_h10("H9_BREAK:li547@u1000", &a, r, H10Sched::Lifo, 1000, 160, &mut h9_breakers_json));
+            add_tot(run_dual_h10("H9_BREAK:li547@u4000", &a, r, H10Sched::Lifo, 4000, 0, &mut h9_breakers_json));
+        }
+
+        // SUITE D: `evo_g5_1563 [outer]` (`u = 1,200..4,000` polarized slicing collapse!) +
+        //          `CascUTLC_BF(k=8) [lifo]` (`v0.9.5` honest caveat cure!) + `OpenBox2Lam_v1(k=8) [outer]`
+        println!("\n[SUITE D] `evo_g5_1563 [outer]` (`u=4,000` Polarized Slicing Collapse) & `CascUTLC_BF(k=8) [lifo]` Cure:");
+        {
+            let mut a = TermArena::new();
+            let r = make_evo_g5_1563(&mut a);
+            for &(lbl, u_lim, fl) in &[
+                ("evo_g5_1563@u1200", 1200usize, 180usize),
+                ("evo_g5_1563@u2000", 2000, 0),
+                ("evo_g5_1563@u4000", 4000, 0),
+            ] {
+                let raw = run_highway10_utlc_case(lbl, &a, r, H10Sched::Outer, u_lim, H10Config::h10_raw_fast(8_000_000));
+                let rf = run_highway10_utlc_case(lbl, &a, r, H10Sched::Outer, u_lim, H10Config::h10_plus_fast(8_000_000, fl));
+                let ra = run_highway10_utlc_case(lbl, &a, r, H10Sched::Outer, u_lim, H10Config::h10_plus_audit(8_000_000, 0));
+                let hash_mm = if raw.pn_hash != rf.pn_hash || rf.pn_hash != ra.pn_hash { 1 } else { 0 };
+                add_tot((
+                    rf.flat_mismatches + ra.flat_mismatches + hash_mm,
+                    rf.leaks + ra.leaks,
+                    rf.screen_violations + ra.screen_violations,
+                    (rf.aborted as u64) + (ra.aborted as u64),
+                ));
+                println!(
+                    "  {:33} outer  u={:4} pn={:4}(u:{:4}) | raw_ops={:6}(1q:{:5}) -> H10+_ops={:6}(1q:{:5}) ({:.2}x) | pol(B0:{:3} B:{:4} I:{:4} Z:{:4} S:{:5} T:{:5} M:{:4}) | sv={} mm={} ({:5.1}ms) hash={:016x}",
+                    lbl, rf.u, rf.pn, rf.screen_unresolved,
+                    raw.ops, raw.max_1q_ops, rf.ops, rf.max_1q_ops,
+                    (raw.ops as f64) / (rf.ops.max(1) as f64),
+                    rf.pol_bridge_collapses, rf.pol_bridge_cuts, rf.pol_inv_cancels, rf.pol_zero_fusions,
+                    rf.pol_sig_rejects, rf.pol_tail_slices, rf.pol_empty_memo_hits,
+                    rf.screen_violations + ra.screen_violations,
+                    rf.flat_mismatches + hash_mm, rf.wall_ms, rf.pn_hash,
+                );
+                pol_and_casc_json.push(format!(
+                    "{{\"name\":\"{}\",\"sched\":\"outer\",\"fast_audit_hash_match\":{},\"H10_RawFast\":{},\"H10p_ScreenFast\":{},\"H10p_FullAudit\":{}}}",
+                    lbl, hash_mm == 0, h10_row_to_json(&raw), h10_row_to_json(&rf), h10_row_to_json(&ra)
+                ));
+            }
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_casc_utlc_bf(&mut a, 8);
+            add_tot(run_dual_h10("CascUTLC_BF(k=8)@u800", &a, r, H10Sched::Lifo, 800, 300, &mut pol_and_casc_json));
+            add_tot(run_dual_h10("CascUTLC_BF(k=8)@u4000", &a, r, H10Sched::Lifo, 4000, 0, &mut pol_and_casc_json));
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_open_box_2lam(&mut a, 1, 8, 8);
+            add_tot(run_dual_h10("OpenBox2Lam_v1(k=8)@u900", &a, r, H10Sched::Outer, 900, 120, &mut pol_and_casc_json));
+        }
+
+        // SUITE E: `W14` Class I & II (`3593`, `3611`, `2943`, `3321`, `W14_ClassII_Se2943(s=0..6)`)
+        //          up to `u = 4,000`, PLUS `72D1` `maxC` champions (`se_dpn_4274`, `fifo_555`)!
+        println!("\n[SUITE E] W14 Class I & II (`3593`, `3611`, `2943`, `3321`, `W14_ClassII_Se2943(s=0..6)` to `u=4,000`) + `maxC` Coalescing:");
+        {
+            let mut a = TermArena::new();
+            let r = make_w14_xover_se_dpn_3593(&mut a);
+            add_tot(run_dual_h10("w14_xover_se_dpn_3593@u4000", &a, r, H10Sched::SeDpn, 4000, 180, &mut w14_and_maxc_json));
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_w14_xover_fifo_3611(&mut a);
+            add_tot(run_dual_h10("w14_xover_fifo_3611@u4000", &a, r, H10Sched::Fifo, 4000, 180, &mut w14_and_maxc_json));
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_w14_xover_se_dpn_2943(&mut a);
+            add_tot(run_dual_h10("w14_xover_se_dpn_2943@u4000", &a, r, H10Sched::SeDpn, 4000, 180, &mut w14_and_maxc_json));
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_w14_xover_fifo_3321(&mut a);
+            add_tot(run_dual_h10("w14_xover_fifo_3321@u4000", &a, r, H10Sched::Fifo, 4000, 180, &mut w14_and_maxc_json));
+        }
+        for s in 0..=6usize {
+            let mut a = TermArena::new();
+            let r = make_w14_classii_se2943(&mut a, s);
+            let nm = format!("W14_ClassII_Se2943_s{}@u4000", s);
+            add_tot(run_dual_h10(&nm, &a, r, H10Sched::SeDpn, 4000, if s == 0 || s == 4 || s == 6 { 120 } else { 0 }, &mut w14_and_maxc_json));
+        }
+        // `72D1` `maxC` underflow-fragmentation champions: Raw `H10` vs Underflow-Coalesced `H10+`
+        {
+            let mut a = TermArena::new();
+            let r = make_h10_maxc_se4274(&mut a);
+            let raw_f = run_highway10_utlc_case("w14_se_dpn_4274@u1000", &a, r, H10Sched::SeDpn, 1000, H10Config::h10_raw_fast(8_000_000));
+            let rf = run_highway10_utlc_case("w14_se_dpn_4274@u1000", &a, r, H10Sched::SeDpn, 1000, H10Config::h10_plus_fast(8_000_000, 150));
+            let raw_a = run_highway10_utlc_case("w14_se_dpn_4274@u1000", &a, r, H10Sched::SeDpn, 1000, H10Config::h10_raw_audit(8_000_000));
+            let ra = run_highway10_utlc_case("w14_se_dpn_4274@u1000", &a, r, H10Sched::SeDpn, 1000, H10Config::h10_plus_audit(8_000_000, 0));
+            let hash_mm = if raw_f.pn_hash != rf.pn_hash || rf.pn_hash != ra.pn_hash { 1 } else { 0 };
+            add_tot((
+                rf.flat_mismatches + ra.flat_mismatches + hash_mm,
+                rf.leaks + ra.leaks,
+                rf.screen_violations + ra.screen_violations,
+                (rf.aborted as u64) + (ra.aborted as u64),
+            ));
+            println!(
+                "  {:33} se_dpn u={:4} | Fast maxC: {:2} -> {:2} (ops {:5} -> {:5}) | Audit maxC: {:2} -> {:2} (merges={:3}) | sv={} mm={} hash={:016x}",
+                "w14_se_dpn_4274@u1000[maxC]", rf.u,
+                raw_f.max_clauses_per_word, rf.max_clauses_per_word, raw_f.ops, rf.ops,
+                raw_a.max_clauses_per_word, ra.max_clauses_per_word, ra.coalesced_merges + ra.trace_backprop_coalesces,
+                ra.screen_violations, rf.flat_mismatches + hash_mm, rf.pn_hash,
+            );
+            w14_and_maxc_json.push(format!(
+                "{{\"name\":\"w14_se_dpn_4274@u1000\",\"sched\":\"se_dpn\",\"fast_audit_hash_match\":{},\"H10_RawFast\":{},\"H10p_ScreenFast\":{},\"H10_RawAudit\":{},\"H10p_FullAudit\":{}}}",
+                hash_mm == 0, h10_row_to_json(&raw_f), h10_row_to_json(&rf), h10_row_to_json(&raw_a), h10_row_to_json(&ra)
+            ));
+        }
+        {
+            let mut a = TermArena::new();
+            let r = make_h10_maxc_fi555(&mut a);
+            let raw_a = run_highway10_utlc_case("w14_fifo_555@u1200", &a, r, H10Sched::Fifo, 1200, H10Config::h10_raw_audit(8_000_000));
+            let rf = run_highway10_utlc_case("w14_fifo_555@u1200", &a, r, H10Sched::Fifo, 1200, H10Config::h10_plus_fast(8_000_000, 150));
+            let ra = run_highway10_utlc_case("w14_fifo_555@u1200", &a, r, H10Sched::Fifo, 1200, H10Config::h10_plus_audit(8_000_000, 0));
+            let hash_mm = if raw_a.pn_hash != rf.pn_hash || rf.pn_hash != ra.pn_hash { 1 } else { 0 };
+            add_tot((
+                rf.flat_mismatches + ra.flat_mismatches + hash_mm,
+                rf.leaks + ra.leaks,
+                rf.screen_violations + ra.screen_violations,
+                (rf.aborted as u64) + (ra.aborted as u64),
+            ));
+            println!(
+                "  {:33} fifo   u={:4} | Fast ops={:5} | Audit maxC: {:2} -> {:2} (ops {:5} -> {:5}, merges={:3}) | sv={} mm={} hash={:016x}",
+                "w14_fifo_555@u1200[maxC]", rf.u, rf.ops,
+                raw_a.max_clauses_per_word, ra.max_clauses_per_word, raw_a.ops, ra.ops,
+                ra.coalesced_merges + ra.trace_backprop_coalesces,
+                ra.screen_violations, rf.flat_mismatches + hash_mm, rf.pn_hash,
+            );
+            w14_and_maxc_json.push(format!(
+                "{{\"name\":\"w14_fifo_555@u1200\",\"sched\":\"fifo\",\"fast_audit_hash_match\":{},\"H10p_ScreenFast\":{},\"H10_RawAudit\":{},\"H10p_FullAudit\":{}}}",
+                hash_mm == 0, h10_row_to_json(&rf), h10_row_to_json(&raw_a), h10_row_to_json(&ra)
+            ));
+        }
+
+        // SUITE F: `TC_S1Grow(k=16) [lifo]` Exact Regression Anchor (`pn_hash = 0xdfef740068a79e0c`, `pn = 422, comm = 89`)
+        println!("\n[SUITE F] `TC_S1Grow(k=16) [lifo]` Ground-Truth Regression Anchor (`pn=422, comm=89, hash=dfef740068a79e0c`):");
+        {
+            let mut a = TermArena::new();
+            let r = make_tc_s1grow(&mut a, 3);
+            add_tot(run_dual_h10("TC_S1Grow(k=16)[lifo]", &a, r, H10Sched::Lifo, 1200, 150, &mut tc_s1grow_json));
+        }
+
+        let wall_s = t_all.elapsed().as_secs_f64();
+        println!("========================================================================================================================");
+        println!(
+            "[HIGHWAY #10+ v0.9.6 COMPLETE] mismatches={} leaks={} screen_viol={} aborts={} wall={:.3}s",
+            total_mm, total_leaks, total_sv, total_aborts, wall_s
+        );
+        println!("========================================================================================================================");
+
+        if let Some(out_p) = json_out {
+            let payload = format!(
+                concat!(
+                    "{{\n",
+                    "  \"suite\": \"highway10_plus_slprope_pos_slicing_v096\",\n",
+                    "  \"track\": \"73E1\",\n",
+                    "  \"total_mismatches\": {},\n",
+                    "  \"total_leaks\": {},\n",
+                    "  \"total_screen_violations\": {},\n",
+                    "  \"total_aborts\": {},\n",
+                    "  \"wall_s\": {:.3},\n",
+                    "  \"symbolic_fi4733\": [\n    {}\n  ],\n",
+                    "  \"symbolic_dchain_coalescing\": [\n    {}\n  ],\n",
+                    "  \"h9_breakers_u4000\": [\n    {}\n  ],\n",
+                    "  \"polarized_slicing_and_casc_cure\": [\n    {}\n  ],\n",
+                    "  \"w14_and_maxc_coalescing\": [\n    {}\n  ],\n",
+                    "  \"tc_s1grow_anchor\": [\n    {}\n  ]\n",
+                    "}}\n"
+                ),
+                total_mm,
+                total_leaks,
+                total_sv,
+                total_aborts,
+                wall_s,
+                fi4733_json.join(",\n    "),
+                dchain_json.join(",\n    "),
+                h9_breakers_json.join(",\n    "),
+                pol_and_casc_json.join(",\n    "),
+                w14_and_maxc_json.join(",\n    "),
+                tc_s1grow_json.join(",\n    "),
+            );
+            fs::write(&out_p, payload).expect("write highway10 json");
+            println!("Wrote Highway #10+ v0.9.6 JSON telemetry to {}", out_p);
+        }
         return;
     }
 
@@ -5589,9 +5957,11 @@ fn run_cli() {
         return;
     }
 
-    if profile_v084 || profile_v085 || profile_v086 || profile_v087 || profile_v088 || profile_v089 || profile_v090 || profile_v091 || profile_v092 || profile_v093 || profile_v094 || profile_v095 {
+    if profile_v084 || profile_v085 || profile_v086 || profile_v087 || profile_v088 || profile_v089 || profile_v090 || profile_v091 || profile_v092 || profile_v093 || profile_v094 || profile_v095 || profile_v096 {
         let mut out_rows: Vec<BenchRow> = Vec::new();
-        let tag = if profile_v095 {
+        let tag = if profile_v096 {
+            "v096"
+        } else if profile_v095 {
             "v095"
         } else if profile_v094 {
             "v094"
@@ -5706,7 +6076,7 @@ fn run_cli() {
         if let Some(out_p) = json_out {
             let bj: Vec<String> = out_rows.iter().map(|b| b.to_json()).collect();
             let payload = format!(
-                "{{\"engine\":\"in4in_gpu_slab_rs\",\"version\":\"0.9.5\",\"v08_mode\":\"{}\",\"benchmarks\":[\n  {}\n]}}\n",
+                "{{\"engine\":\"in4in_gpu_slab_rs\",\"version\":\"0.9.6\",\"v08_mode\":\"{}\",\"benchmarks\":[\n  {}\n]}}\n",
                 v08_mode_name,
                 bj.join(",\n  ")
             );
